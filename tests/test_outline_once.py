@@ -153,16 +153,27 @@ def test_a_resumed_follow_up_repeats_no_unchanged_outline_and_a_fresh_one_does(e
     Worker(bus, bus.jobs(tid)[-1]["id"]).run()
     third = calls(env)[-1]["prompt"]
     assert f"  big.py (changes since your outline at head {h2[:12]}): Box 8-17; Box.open 12-14; Box.shut..filler_99 +1" in third
+    assert usages.OUTLINE_DELTA in third
+    rec = json.loads([e["text"] for e in bus.events(tid) if e["kind"] == "outline"][-1])
+    assert rec["legend"] is True
+    # #212: the next changes line in the same session comes without the legend it was given.
+    h3b = edit("return a\n", "a += 1\n        return a\n")
+    claude.request_review("antigravity", str(repo), base, h3b, prev_head_commit_id=h3)
+    Worker(bus, bus.jobs(tid)[-1]["id"]).run()
+    again = calls(env)[-1]["prompt"]
+    assert "changes since your outline at head" in again and usages.OUTLINE_DELTA not in again
+    assert json.loads([e["text"] for e in bus.events(tid) if e["kind"] == "outline"][-1])["legend"] is True
     # A session that can't be resumed starts fresh: the whole outline, and the record starts over.
     monkeypatch.setenv("FAKE_RESUME_FAILS", "antigravity")
     h4 = edit("return 2\n", "return 4\n")
-    claude.request_review("antigravity", str(repo), base, h4, prev_head_commit_id=h3)
+    claude.request_review("antigravity", str(repo), base, h4, prev_head_commit_id=h3b)
     Worker(bus, bus.jobs(tid)[-1]["id"]).run()
     fourth = calls(env)[-1]
     assert "--conversation" not in fourth["argv"]
-    assert "  big.py: first 4-5; Box 8-17 (open 12-14, shut 16-17); filler_0 20-21;" in fourth["prompt"]
+    assert "  big.py: first 4-5; Box 8-18 (open 12-15, shut 17-18); filler_0 21-22;" in fourth["prompt"]
     assert "changes since your outline" not in fourth["prompt"] and "Same as the outline" not in fourth["prompt"]
     assert record() == {h4: ["big.py"]}
+    assert "legend" not in json.loads([e["text"] for e in bus.events(tid) if e["kind"] == "outline"][-1])
     # codex-1: a record from a session that is no longer the saved one counts for nothing.
     w = Worker(bus, bus.jobs(tid)[-1]["id"])
     assert w.outlined_baseline("antigravity") == {"big.py": h4}

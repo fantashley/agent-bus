@@ -1253,7 +1253,7 @@ def _render_defs(defs: dict[str, list[tuple[str, int]]], mark, cut: bool = False
 def outline(diff: str, scopes: dict[tuple[str, str], PyScopes],
             readable: frozenset[str] | set[str] | None = None,
             seen: dict[str, tuple[str, Outline]] | None = None,
-            known: set[str] | None = None) -> tuple[list[str], list[str]]:
+            known: set[str] | None = None, legend: bool = True) -> tuple[list[str], list[str]]:
     """(The outline lines, the paths outlined) of ``diff``'s long changed Python files at the
     head (#196), outside test files first: ``path: name first-last (method first-last, ...);
     ...``, from their PyScopes (see pinned_python), for those over LONG_FILE characters.  At
@@ -1265,7 +1265,8 @@ def outline(diff: str, scopes: dict[tuple[str, str], PyScopes],
     (the head it was given at, the outline)): a file whose outline is the same is only named,
     with that head, and one whose outline changed gets only the changes (see _outline_delta)
     when that is shorter and fits, else its outline as usual.  ``known`` gets the paths whose
-    whole outline at the head the reader now has (one cut short is left out)."""
+    whole outline at the head the reader now has (one cut short is left out).  ``legend``:
+    False when the reader was given OUTLINE_DELTA before (#212), so a changes line comes without it."""
     heading = ("Outline of the changed files too long to read whole (definitions outside functions, a class's "
                "methods in parentheses, first-last line):")
     tail = " [+99999 more definitions]"
@@ -1286,7 +1287,7 @@ def outline(diff: str, scopes: dict[tuple[str, str], PyScopes],
     used = len(heading) + 1
     # The last lines, for the files left out and the unchanged ones counted, share COMPACT.
     room = OUTLINE_CHARS - COMPACT
-    legend = False
+    given_legend = False
     for p in paths:
         if p in done:
             continue
@@ -1303,12 +1304,12 @@ def outline(diff: str, scopes: dict[tuple[str, str], PyScopes],
         if change:
             # Its cost with the legend, if this is the first such line; only when it is cheaper and fits.
             short = f"  {mark(p)} (changes since your outline at head {seen[p][0][:12]}): {change}"
-            cost = len(short) + 1 + (0 if legend else len(OUTLINE_DELTA))
+            cost = len(short) + 1 + (0 if given_legend or not legend else len(OUTLINE_DELTA))
             if cost < len(whole) + 1 and used + cost <= room:
                 lines.append(short)
                 done.append(p)
                 used += cost
-                legend = True
+                given_legend = legend
                 if known is not None:
                     known.add(p)
                 continue
@@ -1346,7 +1347,7 @@ def outline(diff: str, scopes: dict[tuple[str, str], PyScopes],
         lines.append(footer + (names if used + len(footer) + len(names) + 2 <= OUTLINE_CHARS else "") + "]")
     if known is not None:
         known.update(p for ps in same.values() for p in ps)
-    return [heading + (OUTLINE_DELTA if legend else ""), *lines], done
+    return [heading + (OUTLINE_DELTA if given_legend else ""), *lines], done
 
 
 
@@ -1472,7 +1473,7 @@ def _lines_at(hits: list[tuple[str, int, str]], mark, limit: int = COMPACT, busi
 def note(repo: str, head: str, diff: str, readable: frozenset[str] | set[str] | None = None,
          mention: list[str] | None = None, mentioned_as: str | None = None,
          define: bool = False, seen: dict[str, str] | None = None,
-         known: dict[str, str] | None = None) -> tuple[str, bool, bool]:
+         known: dict[str, str] | None = None, legend: bool = True) -> tuple[str, bool, bool]:
     """(rendered hits, whether git grep's output was cut, whether a hit is outside
     ``readable``) for ``diff`` at ``head``, and for the names in ``mention`` (see
     mentioned()), with the outline of its long changed files; ("", False, False) when there
@@ -1480,7 +1481,8 @@ def note(repo: str, head: str, diff: str, readable: frozenset[str] | set[str] | 
     the mentioned names are defined too (a discussion's, which has no diff: codex-3 of #211).
     ``seen``: for a resumed follow-up, the head at which its session was last given each long
     file's whole outline (path -> head), so only what changed since is shown (see outline);
-    ``known`` gets the paths whose whole outline at ``head`` this note gives, mapped to it."""
+    ``known`` gets the paths whose whole outline at ``head`` this note gives, mapped to it.
+    ``legend``: see outline."""
     # The Python files' scopes, from the full diff (a capped one keeps it as ``raw``), whose
     # hunks rebuild the old sides; the names come from the diff the reviewer sees.
     raw = getattr(diff, "raw", None) or diff
@@ -1501,7 +1503,7 @@ def note(repo: str, head: str, diff: str, readable: frozenset[str] | set[str] | 
     given = seen_outlines(repo, seen, [p for (side, p), sc in scopes.items()
                                        if side == "+" and sc.chars > LONG_FILE]) if seen else None
     full: set[str] = set()
-    outlined, outlined_paths = outline(raw, scopes, readable, seen=given, known=full)
+    outlined, outlined_paths = outline(raw, scopes, readable, seen=given, known=full, legend=legend)
     if not found and not called and not outlined:
         return "", False, False
     u = search(repo, head, [t.pattern for t in found])

@@ -401,16 +401,20 @@ def test_a_confirmation_pass_leads_with_the_open_findings(env, no_spawn, monkeyp
     claude.request_review("codex", str(repo), base, h2, prev_head_commit_id=h1, testing="pytest: 12 passed")
     run_job(bus, tid)
     p = calls(env)[-1]["prompt"]
-    # With its path:line and full text since #196 (one line was hard to match to the verdict).
-    assert f"- codex-1 [high] a.txt:1: {' '.join(long.split())}\n" in p
-    # The copy's path goes with the findings, before the interdiff (#186); the note is labelled
-    # with the head it was sent for, and so is the testing note.
-    order = ["Your open blocking findings", "confirm or reopen it", "(the verdict format is at the end)",
-             "Reading the pinned head", "```diff", f"[message, before the pass on head {h2[:12]}]",
-             "`release_lock` now runs", f"Testing done on head {h2[:12]}", "pytest: 12 passed",
+    # With its path:line and first sentence since #212 (the session has the full text), and
+    # the author's line naming it.
+    assert "- codex-1 [high] a.txt:1: The lock is released too early. …\n" in p
+    assert f"] codex-1: `release_lock` now runs after the write.\n" in p
+    # The copy's path goes with the findings, before the interdiff (#186), and since #212 above
+    # them; the note is labelled with the head it was sent for, and so is the testing note.
+    order = ["Reading the pinned head", "Your open blocking findings", "Awaiting your decision: codex-1.",
+             "settle it in your verdict's", "(the verdict format is at the end)", "```diff", f"[message, before the pass on head {h2[:12]}]",
+             f"Testing done on head {h2[:12]}", "pytest: 12 passed",
              "settle the findings listed at the top", "End your reply with your verdict"]
     assert [p.index(s) for s in order] == sorted(p.index(s) for s in order)
     assert p.count("Reading the pinned head") == 1
+    # The note is in full below the diff too.
+    assert p.index("`release_lock` now runs", p.index("```diff")) > p.index(f"before the pass on head {h2[:12]}]")
     assert "why it wasn't visible on\nthe earlier head" in p
     # The snapshot's path first, then the commands by name with the pinned ids.
     assert f"use the read-only git commands from your first\npass with base {base} and head {h2}" in p

@@ -369,11 +369,15 @@ After a reviewer's first verdict, its later passes converge: they settle each ea
 finding (fixed, withdrawn or still blocking), and a new blocking finding must come from behavior
 the latest changes introduced or exposed, unless it is a newly substantiated `high`, and say why
 it wasn't visible on the earlier head. A resumed pass with findings to settle is a lighter
-confirmation pass (#159): its prompt leads with the open findings (each id with its `path:line`
-and full text) and the path of the head's read-only copy (saying the earlier pass's copy is gone),
-then the interdiff, then your notes and `testing`, and it names the read commands from the
-reviewer's first pass rather than listing them again, with how to read the head it last
-reviewed. In every review prompt, each of your notes on the thread is labelled with the head of
+confirmation pass (#159): its prompt leads with the path of the head's read-only copy (saying the
+earlier pass's copy is gone), the verdict format's version, and the ids still awaiting the
+reviewer's decision, each with its `path:line` and first sentence (the session has the full text
+in its own verdict; one it kept blocking with new text is quoted whole) and the first line of the
+newest note since that names it: yours, the human user's or a relayed PR reply, with the head it
+was sent for (#212). Then come the interdiff, your notes in full and `testing`. It doesn't repeat
+what the session already has: the read commands from the reviewer's first pass are named rather
+than listed, with how to read the head it last reviewed, and the commit messages are only named
+when they read the same as the ones that session was given (a `commits` event records them). In every review prompt, each of your notes on the thread is labelled with the head of
 the review pass that followed it, and the `testing` note with its head.
 
 A review counts your follow-up requests (each new base or head, and each pushback; reviewer
@@ -641,7 +645,7 @@ codex 0.171.0 and 0.172.0, and agy 1.5.13:
   parentheses, each with its first and last line (at most 8,000 characters in all; a file with
   more definitions than fit gets as many as fit, and a count of the rest). A resumed follow-up
   gets only what changed in an outline its session was given (`A..B +7` for a run of definitions that
-  moved 7 lines down), or just the file's name if nothing did. In a discussion with a `repo`, agy's prompt
+  moved 7 lines down; the legend for those lines only once per session), or just the file's name if nothing did. In a discussion with a `repo`, agy's prompt
   lists the repository's files at its checked-out commit (capped, like a review's snapshot list),
   and where the names in backticks in the question and evidence appear and are defined at that
   commit (not in a partial clone, where `git grep` would fetch missing blobs, nor in a jj repo
