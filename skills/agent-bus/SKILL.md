@@ -179,7 +179,8 @@ listed apart and never blocks, whatever its severity.
 
 **Finding ids.** Every finding in a verdict gets a stable id such as `codex-1`. On a follow-up,
 the reviewer settles each of its earlier blocking findings by id (fixed, withdrawn or still
-blocking), and the verdict shows how.
+blocking), and the verdict shows how. A still-blocking finding's entry can update its text and
+location; a finding that spans files can name a second location (`also`).
 
 **Reviewing a change to agent-bus itself.** Reviewers get the installed build, unless the user
 lists the repo in `self_hosted_reviews`: then the review job runs from the head's own Nix
