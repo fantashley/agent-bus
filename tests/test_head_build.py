@@ -4,6 +4,7 @@ with the reason, when the head's can't (no flake, another schema, a failed or sl
 old head, a worker that dies before any turn)."""
 import json
 import os
+import re
 import sqlite3
 import stat
 import subprocess
@@ -74,11 +75,114 @@ def test_what_keeps_the_heads_build_from_running(tmp_path):
         (snap_of(tmp_path / "b", {headbuild.DB_PATH: DB_SOURCE}), "it has no flake.nix"),
         (snap_of(tmp_path / "c", {"flake.nix": "{}"}), f"it has no {headbuild.DB_PATH}"),
         (snap_of(tmp_path / "d", {**ok, headbuild.DB_PATH: DB_SOURCE.replace("blind INTEGER", "blinded INTEGER")}),
-         "it changes the database schema or its migrations"),
+         "it changes the database schema or its migrations: _migrate"),
     ]
     for snap, why in cases:
         with pytest.raises(headbuild.Unusable, match=why):
             headbuild.check(snap)
+
+
+# #217: a head may add tables (and indexes on them); anything else still falls back.
+NEW_TABLE = ("CREATE TABLE IF NOT EXISTS widgets (  -- a head's new table; nothing creates it in the shared db\n"
+             "    id INTEGER PRIMARY KEY,\n    name TEXT NOT NULL DEFAULT 'a;b'\n);\n"
+             "CREATE UNIQUE INDEX IF NOT EXISTS widgets_name ON widgets(name);\n")
+ANCHOR = "CREATE INDEX IF NOT EXISTS jobs_dedupe ON jobs(dedupe_key);\n"
+
+
+def with_schema(extra: str, source: str = DB_SOURCE) -> str:
+    assert ANCHOR in source
+    return source.replace(ANCHOR, ANCHOR + extra)
+
+
+def test_a_new_table_and_its_indexes_keep_the_heads_build():
+    assert headbuild.schema_change(DB_SOURCE, DB_SOURCE) == (None, set())
+    assert headbuild.schema_change(DB_SOURCE, with_schema(NEW_TABLE)) == (None, {"widgets", "widgets_name"})
+    # Order, layout and comments don't count: pr_reviews moved to the end, reflowed.
+    i = DB_SOURCE.index("CREATE TABLE IF NOT EXISTS pr_reviews")
+    j = DB_SOURCE.index("CREATE TABLE IF NOT EXISTS human_actions")
+    moved = DB_SOURCE[:i] + DB_SOURCE[j:].replace(ANCHOR, ANCHOR + DB_SOURCE[i:j].replace("\n", "\n  /* x */ "))
+    assert headbuild.schema_change(DB_SOURCE, moved) == (None, set())
+    # Comments right after an operator are comments; a doubled backtick stays in its name.
+    toks = headbuild._statements("CREATE TABLE IF NOT EXISTS w (a CHECK(a=/*'*/1), `b``c` DEFAULT (1+--x'\n2));")
+    assert toks == [("CREATE", "TABLE", "IF", "NOT", "EXISTS", "w", "(", "a", "CHECK", "(", "a", "=", "1", ")", ",",
+                     "`b``c`", "DEFAULT", "(", "1", "+", "2", ")", ")")]
+
+
+@pytest.mark.parametrize("head, why", [
+    # A changed existing table: in SCHEMA alone, or with its migration.
+    (DB_SOURCE.replace("    pid INTEGER,\n", "    pid INTEGER, ppid INTEGER,\n", 1), "migrations: sessions$"),
+    (DB_SOURCE.replace("blind INTEGER", "blinded INTEGER"), "migrations: _migrate$"),
+    # A migration, the constructor or the guard, with SCHEMA as it was.
+    (DB_SOURCE.replace('ADD COLUMN purpose TEXT"', 'ADD COLUMN purpose BLOB"'), "migrations: _migrate$"),
+    (DB_SOURCE.replace("        if migrate:\n", "        self.conn.execute('CREATE TABLE IF NOT EXISTS x (a)')\n"
+                       "        if migrate:\n"), "migrations: __init__$"),
+    (DB_SOURCE.replace('"SQLITE_CREATE_", "SQLITE_DROP_"', '"SQLITE_DROP_"'), "migrations: _SCHEMA_ACTIONS$"),
+    # A table the installed build has, gone: an older head.
+    (DB_SOURCE.replace("CREATE INDEX IF NOT EXISTS jobs_dedupe ON jobs(dedupe_key);", ""),
+     "has no jobs_dedupe, which the installed build's has"),
+    # Additions that aren't a new table or an index on one.
+    (with_schema("CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status);\n"), "CREATE INDEX IF NOT EXISTS jobs_status"),
+    (with_schema("CREATE TABLE widgets (a);\n"), "CREATE TABLE widgets"),
+    (with_schema("CREATE TABLE IF NOT EXISTS cli_version_timeouts (a);\n"), "cli_version_timeouts"),
+    (with_schema("CREATE TABLE IF NOT EXISTS JOBS (a);\n"), "JOBS"),
+    (with_schema("CREATE TABLE IF NOT EXISTS main.widgets (a);\n"), "EXISTS main \\. \\.\\.\\."),
+    (with_schema("CREATE TABLE IF NOT EXISTS sqlite_x (a);\n"), "sqlite_x"),
+    (with_schema("CREATE TABLE IF NOT EXISTS dbstat (a);\n"), "dbstat"),  # codex-4: SQLite's own
+    (with_schema("CREATE TABLE IF NOT EXISTS pragma_x (a);\n"), "pragma_x"),
+    # codex-1: SQLite reads U+00A0 as part of a name, so "pid\xa0 INTEGER" renames pid.
+    (DB_SOURCE.replace("    pid INTEGER,\n", "    pid\xa0 INTEGER,\n", 1), "can't be read as SQL"),
+    (with_schema("CREATE TABLE IF NOT EXISTS widgets\xa0 (a);\n"), "can't be read as SQL"),
+    (with_schema("CREATE TABLE IF NOT EXISTS widgets AS SELECT * FROM jobs;\n"), "widgets AS"),
+    (with_schema("CREATE VIEW IF NOT EXISTS widgets AS SELECT * FROM jobs;\n"), "CREATE VIEW"),
+    (with_schema("CREATE TRIGGER IF NOT EXISTS t AFTER INSERT ON jobs BEGIN DELETE FROM jobs; END;\n"), "TRIGGER"),
+    (with_schema(NEW_TABLE + NEW_TABLE), "widgets"),
+    (DB_SOURCE.replace('\n# Created by Bus._migrate, not SCHEMA', '\nSCHEMA += "CREATE TABLE IF NOT EXISTS w (a);"\n'
+                       '# Created by Bus._migrate, not SCHEMA'), "binds SCHEMA more than once"),
+    (with_schema("CREATE TABLE IF NOT EXISTS widgets (a TEXT DEFAULT 'x);\n"), "can't be read as SQL"),
+    (with_schema("CREATE TABLE IF NOT EXISTS widgets ((a);\n"), "unbalanced parentheses"),
+    # antigravity-1: an unterminated block comment hides the rest from SQLite; a comment right
+    # after an operator is still a comment; `a``b` is one quoted name.
+    (with_schema("CREATE TABLE IF NOT EXISTS widgets (a TEXT) /* ;\n"), "can't be read as SQL"),
+    (with_schema("CREATE TABLE IF NOT EXISTS widgets (a TEXT /*/ );\n"), "can't be read as SQL"),
+    (DB_SOURCE.replace("blind INTEGER NOT NULL DEFAULT 0,", "blind INTEGER NOT NULL DEFAULT 0+/*x*/0,"),
+     "migrations: threads$"),
+])
+def test_anything_but_a_new_table_still_falls_back(head, why):
+    try:
+        got, added = headbuild.schema_change(DB_SOURCE, head)
+    except headbuild.Unusable as e:
+        got, added = str(e), set()
+    assert got is not None and added == set()
+    assert re.search(why, got), got
+
+
+def test_the_live_database_must_not_already_have_what_the_head_adds(tmp_path):
+    ok = {"flake.nix": "{}", headbuild.DB_PATH: with_schema(NEW_TABLE)}
+    assert headbuild.check(snap_of(tmp_path / "a", ok), lambda: {"jobs", "threads"}) == ok[headbuild.DB_PATH]
+    with pytest.raises(headbuild.Unusable, match="the shared database already has widgets_name, which its schema adds"):
+        headbuild.check(snap_of(tmp_path / "b", ok), lambda: {"jobs", "widgets_name"})
+
+
+OLDER = DB_SOURCE.replace("blind INTEGER", "blinded INTEGER")  # a base the installed build is older than
+
+
+def test_the_notice_says_when_the_difference_is_the_bases():
+    """#217's #218: a head that doesn't change db.py, on a base whose schema the installed
+    build doesn't have, falls back without blaming the head."""
+    why, _ = headbuild.refusal(OLDER, lambda: OLDER)
+    assert why == ("this base's database schema or migrations already differ from the installed build's, and this "
+                   "head doesn't change them")  # no direction without evidence (codex-3, antigravity-2)
+    no_pr_reviews = DB_SOURCE.replace(DB_SOURCE[DB_SOURCE.index("CREATE TABLE IF NOT EXISTS pr_reviews"):
+                                                DB_SOURCE.index("CREATE TABLE IF NOT EXISTS human_actions")], "")
+    assert headbuild.refusal(no_pr_reviews, lambda: no_pr_reviews)[0] == (
+        "this base's database schema or migrations already differ from the installed build's (the installed build "
+        "has tables the base doesn't: is it newer than the base?), and this head doesn't change them")
+    # The head's own change, or a base that can't be read: the head's reason.
+    assert headbuild.refusal(OLDER, lambda: DB_SOURCE)[0] == "it changes the database schema or its migrations: _migrate"
+    assert headbuild.refusal(OLDER, lambda: None)[0] == "it changes the database schema or its migrations: _migrate"
+    assert headbuild.refusal(OLDER, lambda: "def (")[0] == "it changes the database schema or its migrations: _migrate"
+    # A base only one new table away from the installed build's (#215 then #218): allowed.
+    assert headbuild.refusal(with_schema(NEW_TABLE), lambda: with_schema(NEW_TABLE)) == (None, {"widgets", "widgets_name"})
 
 
 def test_a_head_builds_worker_never_creates_or_migrates_the_database(env, tmp_path):
@@ -217,9 +321,10 @@ def test_the_probe_refuses_an_old_or_other_build(tmp_path):
 # ------------------------------------------------------------ a review job
 
 
-def agent_bus_repo(repo, head_prompts: str, head_db: str = DB_SOURCE, head_files: dict | None = None):
-    """A git repo shaped like agent-bus: a flake, db.py and prompts.py; the head changes
-    prompts.py (and db.py, if ``head_db`` differs), and writes ``head_files``."""
+def agent_bus_repo(repo, head_prompts: str, head_db: str = DB_SOURCE, head_files: dict | None = None,
+                   base_db: str = DB_SOURCE):
+    """A git repo shaped like agent-bus: a flake, db.py (``base_db``) and prompts.py; the head
+    changes prompts.py (and db.py, if ``head_db`` differs), and writes ``head_files``."""
     git_repo(repo)
     genv = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
                 GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
@@ -227,7 +332,7 @@ def agent_bus_repo(repo, head_prompts: str, head_db: str = DB_SOURCE, head_files
                                     text=True, env=genv).stdout.strip()
     (repo / "src" / "agent_bus").mkdir(parents=True)
     (repo / "flake.nix").write_text("{ outputs = _: { }; }\n")
-    (repo / headbuild.DB_PATH).write_text(DB_SOURCE)
+    (repo / headbuild.DB_PATH).write_text(base_db)
     (repo / "src/agent_bus/prompts.py").write_text(INSTALLED)
     git("add", ".")
     git("commit", "-qm", "agent-bus")
@@ -244,9 +349,9 @@ def agent_bus_repo(repo, head_prompts: str, head_db: str = DB_SOURCE, head_files
     return base, git("rev-parse", "HEAD")
 
 
-def review(env, head_db: str = DB_SOURCE, reviewers=("codex",)):
+def review(env, head_db: str = DB_SOURCE, reviewers=("codex",), base_db: str = DB_SOURCE):
     bus, repo = env["bus"], env["repo"]
-    base, head = agent_bus_repo(repo, changed(), head_db)
+    base, head = agent_bus_repo(repo, changed(), head_db, base_db=base_db)
     claude = Service(bus, "claude", bus.register_session("claude"))
     if len(reviewers) == 1:
         tid = claude.request_review(reviewers[0], str(repo), base, head, change_id="PR-1")["thread"]["id"]
@@ -298,6 +403,59 @@ def test_a_head_that_changes_the_schema_is_reviewed_by_the_installed_build(env, 
     p = calls(env)[-1]["prompt"]
     assert f"head {h}'s own build isn't running this review: {why}" in p.replace("\n", " ")
     assert NEW_LINE in p.split("```diff")[0] + p.split("```\n")[-1]
+
+
+def test_a_head_that_adds_a_table_is_reviewed_by_its_own_build(env, no_spawn, nix, tmp_path, monkeypatch):
+    """#217: the head's new table keeps its own build, and the shared database never gets it."""
+    write_config(env, self_hosted_reviews=[str(env["repo"])])
+    real, handed = headbuild.child_env, []
+
+    def child_env(handoff=None, adds=None):
+        if handoff:
+            handed.append(adds)
+        return real(handoff, adds)
+
+    monkeypatch.setattr(headbuild, "child_env", child_env)
+    head_db = with_schema(NEW_TABLE)
+    out = fake_build(tmp_path / "adds")
+    (out / "lib/python3/site-packages/agent_bus/db.py").write_text(head_db)
+    nix["out"] = out
+    job, events, head, _ = review(env, head_db=head_db)
+    assert job["status"] == "done" and nix["builds"] == 1
+    assert events[0][1].startswith(f"head {head[:12]}'s own build runs this review job (")
+    names = {r[0] for r in sqlite3.connect(env["bus"].path).execute("SELECT name FROM sqlite_master")}
+    assert "jobs" in names and not names & {"widgets", "widgets_name"}
+    assert handed == [{"widgets", "widgets_name"}]  # for its worker's guard (antigravity-3)
+
+
+def test_a_table_another_build_creates_during_the_build_still_falls_back(env, no_spawn, nix, tmp_path, monkeypatch):
+    """codex-2: the database is checked again once the build is ready."""
+    write_config(env, self_hosted_reviews=[str(env["repo"])])
+    head_db = with_schema(NEW_TABLE)
+    out = fake_build(tmp_path / "adds")
+    (out / "lib/python3/site-packages/agent_bus/db.py").write_text(head_db)
+    nix["out"] = out
+    probe = headbuild.probe
+
+    def upgraded_meanwhile(o):
+        probe(o)
+        conn = sqlite3.connect(env["bus"].path)
+        conn.execute("CREATE TABLE widgets (other TEXT)")
+        conn.close()
+
+    monkeypatch.setattr(headbuild, "probe", upgraded_meanwhile)
+    job, events, head, _ = review(env, head_db=head_db)
+    assert job["status"] == "done" and nix["builds"] == 1 and len(calls(env)) == 1
+    assert "the shared database already has widgets, which its schema adds" in events[0][1]
+
+
+def test_a_head_on_a_base_newer_than_the_installed_build_says_so(env, no_spawn, nix):
+    write_config(env, self_hosted_reviews=[str(env["repo"])])
+    job, events, head, _ = review(env, head_db=OLDER, base_db=OLDER)
+    assert job["status"] == "done" and nix["builds"] == 0
+    why = "this base's database schema or migrations already differ from the installed build's"
+    assert events[0][1].startswith(f"installed build runs this review: head {head[:12]}'s build can't ({why}, ")
+    assert "this head doesn't change" in calls(env)[-1]["prompt"].replace("\n", " ")
 
 
 def test_a_failed_build_falls_back_with_its_reason(env, no_spawn, nix):
@@ -479,8 +637,47 @@ def test_the_head_worker_never_changes_the_databases_shape(env):
         with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
             b.conn.execute(ddl)
     b.conn.execute("CREATE TEMP TABLE scratch (a)")  # its own connection's
+    b.conn.execute("INSERT INTO scratch VALUES (1)")
     b.add_event("t-x", "note", "rows are fine")
+    assert b.conn.execute("SELECT value FROM json_each('[1]')").fetchall()[0][0] == 1  # SQLite's own
     b.close()
+
+
+def test_the_head_worker_never_touches_a_table_it_didnt_open_with(env):
+    """#217's codex-2: a table that a head adds and that another build creates meanwhile, in
+    whatever shape, is refused, not read or written; so is one that doesn't exist yet."""
+    b = Bus(env["bus"].path, migrate=False)
+    with pytest.raises(sqlite3.DatabaseError, match="not authorized|no such table"):
+        b.conn.execute("SELECT * FROM widgets")
+    other = sqlite3.connect(env["bus"].path)
+    other.execute("CREATE TABLE widgets (other TEXT)")
+    other.commit()
+    other.close()
+    assert b._has_table("widgets")
+    for sql in ("SELECT * FROM widgets", "INSERT INTO widgets VALUES ('x')", "UPDATE widgets SET other='y'",
+                "DELETE FROM widgets"):
+        with pytest.raises(sqlite3.DatabaseError, match="not authorized|is prohibited"):
+            b.conn.execute(sql)
+    b.close()
+    Bus(env["bus"].path, migrate=False).conn.execute("SELECT * FROM widgets")  # there when it opens: fine
+
+
+def test_the_head_worker_never_touches_what_its_head_adds(env, monkeypatch):
+    """antigravity-3: named by its supervisor, a table the head adds is refused even if
+    another build created it before the head's worker opened the database."""
+    other = sqlite3.connect(env["bus"].path)
+    other.execute("CREATE TABLE widgets (other TEXT)")
+    other.commit()
+    other.close()
+    monkeypatch.setenv(headbuild.ADDS_ENV, "Widgets widgets_name")
+    b = Bus(env["bus"].path, migrate=False)
+    with pytest.raises(sqlite3.DatabaseError, match="is prohibited"):
+        b.conn.execute("SELECT * FROM widgets")
+    b.add_event("t-x", "note", "the rest is fine")
+    b.close()
+    env_ = headbuild.child_env("j-1 o " + "a" * 40, {"widgets_name", "widgets"})
+    assert env_[headbuild.ADDS_ENV] == "widgets widgets_name"
+    assert headbuild.ADDS_ENV not in headbuild.child_env()  # never inherited
 
 
 def test_the_handoff_needs_one_installed_executable(env, monkeypatch):
@@ -540,10 +737,12 @@ def requested(env, reviewers=("codex",), **head) -> tuple[dict, str]:
 @pytest.mark.parametrize("reviewers", [("codex",), ("codex", "antigravity")])
 @pytest.mark.parametrize("head, why", [
     ({"head_db": DB_SOURCE.replace("blind INTEGER", "blinded INTEGER")},
-     "it changes the database schema or its migrations"),
+     "it changes the database schema or its migrations: _migrate"),
     ({"head_files": {headbuild.SELF_PATH: "import ast\n\nPROTOCOL = 3\n"}},
      f"its {headbuild.SELF_PATH} sets hand-off protocol 3, the installed build's is {headbuild.PROTOCOL}"),
     ({"head_files": {"flake.nix": None}}, "it has no flake.nix"),
+    ({"head_db": OLDER, "base_db": OLDER}, "this base's database schema or migrations already differ from the "
+     "installed build's, and this head doesn't change them"),
 ])
 def test_the_request_says_when_the_installed_build_will_run_it(env, no_spawn, head, why, reviewers):
     write_config(env, self_hosted_reviews=[str(env["repo"])])
@@ -552,9 +751,10 @@ def test_the_request_says_when_the_installed_build_will_run_it(env, no_spawn, he
                                    f"can't ({why}).")
 
 
-def test_the_request_says_the_heads_build_will_be_tried(env, no_spawn):
+@pytest.mark.parametrize("db", [{}, {"head_db": with_schema(NEW_TABLE)}])
+def test_the_request_says_the_heads_build_will_be_tried(env, no_spawn, db):
     write_config(env, self_hosted_reviews=[str(env["repo"])])
-    same = {"head_files": {headbuild.SELF_PATH: f"PROTOCOL = {headbuild.PROTOCOL}\n"}}
+    same = {"head_files": {headbuild.SELF_PATH: f"PROTOCOL = {headbuild.PROTOCOL}\n"}, **db}
     res, h = requested(env, **same)
     assert res["build"].startswith(f"Head {h[:12]}'s own build will run this review once nix has built it")
     assert "the installed build runs it instead" in res["build"]

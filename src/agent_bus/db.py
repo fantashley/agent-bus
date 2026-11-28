@@ -19,7 +19,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from . import config as cfg
 from . import procinfo
@@ -254,8 +254,26 @@ _SCHEMA_ACTIONS = frozenset(getattr(sqlite3, n) for n in dir(sqlite3) if n.start
 ) | {sqlite3.SQLITE_ALTER_TABLE}
 
 
-def _no_schema_changes(action: int, *_args) -> int:
-    return sqlite3.SQLITE_DENY if action in _SCHEMA_ACTIONS else sqlite3.SQLITE_OK
+def _no_schema_changes(tables: set[str]) -> Callable[..., int]:
+    """The authorizer of a Bus opened with migrate=False: no change to the database's shape,
+    and no rows of a table outside ``tables`` (lower-cased: those it had when opened, #217).
+    A head's build may define a table the installed build doesn't, which nothing creates;
+    if another build creates one of that name meanwhile, in whatever shape, the head's
+    worker fails on it rather than reading or writing it.  SQLite's own tables (``json_each``
+    and the like, which no database lists) and the connection's own temporary tables stay
+    readable."""
+    built_in = ("json_each", "json_tree", "jsonb_each", "jsonb_tree", "dbstat", "generate_series", "carray")
+
+    def authorize(action: int, table: str | None, _column: str | None, db: str | None, *_args) -> int:
+        if action in _SCHEMA_ACTIONS:
+            return sqlite3.SQLITE_DENY
+        if action in (sqlite3.SQLITE_READ, sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE) \
+                and table is not None and db != "temp" and table.lower() not in tables and table.lower() not in built_in \
+                and not table.lower().startswith(("sqlite_", "pragma_")):
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    return authorize
 
 
 class BusError(Exception):
@@ -369,7 +387,13 @@ class Bus:
         raw = sqlite3.connect(self.path, timeout=timeout, isolation_level=None, check_same_thread=False)
         raw.row_factory = sqlite3.Row
         if not migrate:
-            raw.set_authorizer(_no_schema_changes)  # before anything else runs on it (#181)
+            tables: set[str] = set()
+            raw.set_authorizer(_no_schema_changes(tables))  # before anything else runs on it (#181)
+            # Never what the head adds, as its supervisor checked it was missing (#217): one
+            # created since, by another build, is in whatever shape that build gave it.
+            adds = set(os.environ.get("AGENT_BUS_HEAD_ADDS", "").lower().split())
+            tables.update(r[0].lower() for r in raw.execute("SELECT name FROM main.sqlite_master WHERE type='table'"))
+            tables.difference_update(adds)
         self.conn = _LockedConn(raw)
         self.conn.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
         self.conn.execute("PRAGMA journal_mode=WAL")

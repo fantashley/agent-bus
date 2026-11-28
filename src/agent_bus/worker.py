@@ -1290,7 +1290,10 @@ class Worker:
                                              f"{round(time.monotonic() - started[0])} s", purpose=f"end {head} {self.owner}")
 
         try:
-            headbuild.check(snap)
+            # What the database has, against what the head's schema adds; and the base's
+            # db.py, for whose a schema difference is (#217).
+            live = lambda: {r["name"].lower() for r in self.bus._all("SELECT name FROM main.sqlite_master")}  # noqa: E731
+            source = headbuild.check(snap, live, lambda: headbuild.db_at(refs["repo"], refs["base_commit_id"]))
             headbuild.child_env()  # the installed command it needs, before any build
             limit = min(self.config.self_hosted_build_timeout_s, self.deadline_left())
             try:
@@ -1300,21 +1303,22 @@ class Worker:
                 built("failed")
                 raise
             built("ready")
-            headbuild.check_package(out)
+            headbuild.check_package(out, source)
             headbuild.probe(out)
+            adds = headbuild.check_live(source, live)  # again: the build took minutes (codex-2)
         except (headbuild.Unusable, OSError) as e:
             self.check()
             return self.installed_build(head, str(e) if isinstance(e, headbuild.Unusable) else
                                         f"its build could not be made or found ({e})")
         self.check()
-        return self.run_head(out, head)
+        return self.run_head(out, head, adds)
 
     def installed_build(self, head: str, reason: str) -> None:
         """Run the job on this, the installed, build: the head's can't (#181)."""
         self.build_reason = reason
         self.event("prompts", f"installed build runs this review: head {head[:12]}'s build can't ({reason})")
 
-    def run_head(self, out: str, head: str) -> int | None:
+    def run_head(self, out: str, head: str, adds: set[str] | None = None) -> int | None:
         """Run the job's worker from the head's build ``out``, under this worker's lease, and
         wait for it.  Returns its exit code, or None (installed build) if it died before
         starting any turn."""
@@ -1339,7 +1343,7 @@ class Worker:
                 # Same process group (no new session): `agent-bus cancel` signals both.
                 proc = subprocess.Popen(
                     [os.path.join(out, "bin", "agent-bus"), "run-job", self.job["id"]],
-                    env=headbuild.child_env(f"{self.job['id']} {self.owner} {head}"),
+                    env=headbuild.child_env(f"{self.job['id']} {self.owner} {head}", adds),
                     stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, cwd=str(cfg.state_dir()))
             except OSError as e:
                 return self.installed_build(head, f"its worker could not be started ({e})")

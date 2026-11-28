@@ -8,9 +8,10 @@ hand-off protocol, and runs its ``agent-bus run-job`` as a child under the insta
 lease.  The installed worker stays the supervisor: it keeps the lease alive, stays the job's
 recorded process (so ``agent-bus cancel`` reaches both), and reports a child that dies.
 
-The shared database must never be migrated by the head: if the head's ``db.py`` defines a
-different schema or migrations (compared with ``ast``, never run), the installed build runs
-the job.  So it does when the head can't be built in time, isn't an agent-bus flake, or its
+The shared database must never be migrated by the head: if the head's ``db.py`` defines
+other migrations or changes the installed build's schema (compared with ``ast``, never run),
+the installed build runs the job; new tables, and indexes on them, are fine (#217), since
+nothing creates them.  So it does when the head can't be built in time, isn't an agent-bus flake, or its
 build doesn't speak ``PROTOCOL``, each with the reason in the prompt and in a ``prompts`` event.
 
 The hand-off contract (protocol 2), between the installed build and the head's:
@@ -32,6 +33,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import stat
@@ -45,6 +47,9 @@ from . import config as cfg
 
 PROTOCOL = 2
 ENV = "AGENT_BUS_HANDOFF"
+# What the head's schema adds to the installed build's (#217), for its worker's database guard
+# to refuse whatever another build may have created under those names since check_live.
+ADDS_ENV = "AGENT_BUS_HEAD_ADDS"
 DB_PATH = "src/agent_bus/db.py"
 MAX_BYTES = 512 * 1024
 # What a database's shape depends on: the tables and indexes every open creates, the table
@@ -64,21 +69,27 @@ class Unusable(Exception):
 # ------------------------------------------------------------ the database's shape
 
 
-def schema_fingerprint(source: str) -> str:
-    """A hash of the schema and migrations ``db.py``'s ``source`` defines (comments and
-    layout don't count).  Raises Unusable when they can't be found."""
+def _parts(source: str) -> dict[str, ast.AST]:
+    """What ``db.py``'s ``source`` binds each of ``SCHEMA_NAMES`` (at the top level) and
+    ``BUS_NAMES`` (in ``Bus``) to: one def or one plain ``NAME = value`` each.  Raises
+    Unusable otherwise."""
     try:
         tree = ast.parse(source)
-    except (SyntaxError, ValueError) as e:
+    except (SyntaxError, ValueError, RecursionError) as e:
         raise Unusable(f"its {DB_PATH} is not valid Python") from e
-    found: dict[str, str] = {}
+    found: dict[str, list[ast.AST]] = {}
 
     def note(node: ast.stmt, names: tuple) -> None:
-        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names:
-            found[node.name] = ast.dump(node)
-        elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name) \
-                and node.targets[0].id in names:
-            found[node.targets[0].id] = ast.dump(node.value)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if node.name in names:
+                found.setdefault(node.name, []).append(node)
+            return
+        targets = (node.targets if isinstance(node, ast.Assign) else
+                   [node.target] if isinstance(node, (ast.AnnAssign, ast.AugAssign)) else [])
+        plain = isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+        for name in sorted({n.id for t in targets for n in ast.walk(t) if isinstance(n, ast.Name)} & set(names)):
+            # Only a plain `NAME = value` is read; any other binding (`NAME += ...`) counts twice.
+            found.setdefault(name, []).extend([node.value] if plain else [node, node])
 
     for node in tree.body:
         note(node, SCHEMA_NAMES)
@@ -88,13 +99,170 @@ def schema_fingerprint(source: str) -> str:
     missing = [n for n in (*SCHEMA_NAMES, *BUS_NAMES) if n not in found]
     if missing:
         raise Unusable(f"its {DB_PATH} has no {', '.join(missing)}")
-    text = "\n".join(f"{n}={found[n]}" for n in (*SCHEMA_NAMES, *BUS_NAMES))
+    twice = [n for n in (*SCHEMA_NAMES, *BUS_NAMES) if len(found[n]) > 1]
+    if twice:
+        raise Unusable(f"its {DB_PATH} binds {', '.join(twice)} more than once")
+    return {n: found[n][0] for n in found}
+
+
+def schema_fingerprint(source: str) -> str:
+    """A hash of the schema and migrations ``db.py``'s ``source`` defines (comments and
+    layout don't count).  Raises Unusable when they can't be found."""
+    parts = _parts(source)
+    text = "\n".join(f"{n}={ast.dump(parts[n])}" for n in (*SCHEMA_NAMES, *BUS_NAMES))
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def installed_fingerprint() -> str:
+def installed_source() -> str:
     from . import db
-    return schema_fingerprint(Path(db.__file__).read_text())
+    return Path(db.__file__).read_text()
+
+
+def installed_fingerprint() -> str:
+    return schema_fingerprint(installed_source())
+
+
+# SQL is read, never run (#217): its tokens, with string literals and quoted names kept whole
+# and comments and whitespace (SQLite's: ASCII only, codex-1) dropped.  Operators are SQLite's,
+# one at a time, so a comment right after one is still a comment (antigravity-1).  Anything
+# else (an unterminated quote or comment, a character outside ASCII, which SQLite may read as
+# part of a name) can't be read.
+_SQL = re.compile(r"""(?P<skip>[ \t\n\f\r]+|--[^\n]*|/\*.*?\*/)"""
+                  r"""|(?P<tok>'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]"""
+                  r"""|[A-Za-z_][A-Za-z0-9_$]*|[0-9]+(?:\.[0-9]+)?|[(),;]"""
+                  r"""|->>|->|<<|>>|<=|>=|==|!=|<>|\|\||(?!/\*)[.=<>!|+*/%&~-])|(?P<bad>.)""", re.S)
+_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+_TABLE = ["CREATE", "TABLE", "IF", "NOT", "EXISTS"]
+# Tables SQLite may answer for without their being in the database (eponymous virtual tables,
+# codex-4): a head's new table of that name, missing from the database, would read them.
+_BUILT_IN = ("dbstat", "json_each", "json_tree", "jsonb_each", "jsonb_tree", "generate_series", "carray",
+             "completion", "fts3tokenize", "fts5vocab", "rtree", "zipfile")
+
+
+def _statements(sql: str) -> list[tuple[str, ...]]:
+    """``sql``'s statements, each as its tokens.  Raises Unusable for SQL it can't read."""
+    out: list[tuple[str, ...]] = []
+    stmt: list[str] = []
+    depth = 0
+    for m in _SQL.finditer(sql):
+        if m["bad"] is not None:
+            raise Unusable(f"its {DB_PATH}'s SCHEMA can't be read as SQL (at {m['bad']!r})")
+        tok = m["tok"]
+        if tok is None:
+            continue
+        depth += {"(": 1, ")": -1}.get(tok, 0)
+        if depth < 0:
+            break
+        if tok == ";" and depth == 0:
+            if stmt:
+                out.append(tuple(stmt))
+            stmt = []
+        else:
+            stmt.append(tok)
+    if depth:
+        raise Unusable(f"its {DB_PATH}'s SCHEMA can't be read as SQL (unbalanced parentheses)")
+    if stmt:
+        out.append(tuple(stmt))
+    return out
+
+
+def _created(stmt: tuple[str, ...]) -> str | None:
+    """The name (lower-cased, unquoted) of what ``stmt`` creates, if it is a CREATE."""
+    up = [t.upper() for t in stmt]
+    i = 1
+    while i < len(up) and up[i] in ("UNIQUE", "TEMP", "TEMPORARY", "VIRTUAL"):
+        i += 1
+    if up[:1] != ["CREATE"] or up[i:i + 1] not in (["TABLE"], ["INDEX"], ["VIEW"], ["TRIGGER"]):
+        return None
+    i += 4 if up[i + 1:i + 4] == ["IF", "NOT", "EXISTS"] else 1
+    return stmt[i].strip("'\"`[]").lower() if i < len(stmt) else None
+
+
+def _added(stmt: tuple[str, ...], taken: set[str], tables: set[str]) -> str | None:
+    """The name of the new table (``CREATE TABLE IF NOT EXISTS <name> (``) or of the new
+    index on one of the new ``tables`` (``CREATE [UNIQUE] INDEX IF NOT EXISTS <name> ON
+    <table> (``) ``stmt`` adds, a plain name not in ``taken``; None for anything else."""
+    up = [t.upper() for t in stmt]
+    if up[:5] == _TABLE and up[6:7] == ["("]:
+        name = stmt[5]
+    elif up[:5] == ["CREATE", "INDEX", "IF", "NOT", "EXISTS"] or up[:6] == ["CREATE", "UNIQUE", "INDEX", "IF", "NOT",
+                                                                             "EXISTS"]:
+        i = 5 if up[1] == "INDEX" else 6
+        if len(stmt) < i + 4 or up[i + 1] != "ON" or stmt[i + 2].lower() not in tables or stmt[i + 3] != "(":
+            return None
+        name = stmt[i]
+    else:
+        return None
+    if not _NAME.match(name) or name.lower().startswith(("sqlite_", "pragma_")) or name.lower() in _BUILT_IN \
+            or name.lower() in taken:
+        return None
+    return name.lower()
+
+
+def schema_change(installed: str, head: str) -> tuple[str | None, set[str]]:
+    """Whether a build whose ``db.py`` is ``head`` can share the database a build with
+    ``installed`` keeps (#217): (None, the names of the tables and indexes it adds) if it
+    can, else (why not, set()).  It can when everything but ``SCHEMA`` is the same, and its
+    ``SCHEMA`` keeps every statement of the installed build's and adds only new tables
+    (``CREATE TABLE IF NOT EXISTS``) and indexes on them.  Nothing creates those in the
+    shared database: the head's worker opens it with ``Bus(migrate=False)`` (the same
+    constructor and guard), which refuses rows of any table the database didn't have when
+    it opened, so code of the head's that queries a new table fails rather than reading
+    anything, even if another build creates a table of that name meanwhile.  Raises Unusable when a source can't be read."""
+    mine, theirs = _parts(installed), _parts(head)
+    for n in (*SCHEMA_NAMES, *BUS_NAMES):
+        if n != "SCHEMA" and ast.dump(mine[n]) != ast.dump(theirs[n]):
+            return f"it changes the database schema or its migrations: {n}", set()
+    if ast.dump(mine["SCHEMA"]) == ast.dump(theirs["SCHEMA"]):
+        return None, set()
+    sql = [p["SCHEMA"].value if isinstance(p["SCHEMA"], ast.Constant) and isinstance(p["SCHEMA"].value, str)
+           else None for p in (mine, theirs)]
+    timeouts = mine["CLI_VERSION_TIMEOUTS"]
+    if None in sql or not (isinstance(timeouts, ast.Constant) and isinstance(timeouts.value, str)):
+        return "it changes the database schema or its migrations: SCHEMA isn't one string", set()
+    old, new = _statements(sql[0]), _statements(sql[1])
+    for s in old:
+        if s not in new:
+            name = _created(s) or " ".join(s[:3])
+            if any(_created(t) == name for t in new):
+                return f"it changes the database schema or its migrations: {name}", set()
+            return (f"its database schema has no {name}, which the installed build's has (is the installed build "
+                    "newer than the head?)"), set()
+    taken = {_created(s) for s in old + _statements(timeouts.value)} - {None}
+    tables: set[str] = set()
+    added: set[str] = set()
+    for s in new:
+        if s in old:
+            continue
+        name = _added(s, taken | added, tables)
+        if name is None:
+            return (f"it changes the database schema or its migrations: {' '.join(s[:7])} ... isn't a new table "
+                    "or an index on one"), set()
+        added.add(name)
+        if s[1].upper() == "TABLE":
+            tables.add(name)
+    return None, added
+
+
+def refusal(head: str, base: Callable[[], str | None] | None = None) -> tuple[str | None, set[str]]:
+    """``schema_change`` from the installed build's ``db.py`` to the head's ``head``.  When
+    it refuses and ``base()`` (the base's ``db.py``, or None) has the head's schema and
+    migrations, it says the difference is the base's, not the head's (#217's #218)."""
+    installed = installed_source()
+    why, added = schema_change(installed, head)
+    if why is None or base is None:
+        return why, added
+    try:
+        source = base()
+        if source is None or schema_fingerprint(source) != schema_fingerprint(head):
+            return why, added
+        newer = schema_change(source, installed)[0] is None
+    except Unusable:
+        return why, added
+    # Only an installed build that adds tables to the base's tells a direction (codex-3).
+    guess = " (the installed build has tables the base doesn't: is it newer than the base?)" if newer else ""
+    return (f"this base's database schema or migrations already differ from the installed build's{guess}, "
+            "and this head doesn't change them"), set()
 
 
 def _read(snap, path: str) -> str:
@@ -113,31 +281,55 @@ def _read(snap, path: str) -> str:
     return data.decode("utf-8", "replace")
 
 
-def check_package(out: str) -> None:
-    """Raise Unusable unless the build at ``out`` packages a db.py with the installed
-    schema and migrations: what runs, not only the source it was built from."""
+def check_package(out: str, source: str) -> None:
+    """Raise Unusable unless the build at ``out`` packages a db.py with the schema and
+    migrations of ``source``, the head's that ``check`` accepted: what runs, not only the
+    source it was built from."""
     found = sorted(Path(out).glob("lib/python*/site-packages/agent_bus/db.py"))
     if len(found) != 1:
         raise Unusable("its build has no single agent_bus/db.py")
     try:
-        source = found[0].read_text(errors="replace")
+        packaged = found[0].read_text(errors="replace")
     except OSError as e:
         raise Unusable(f"its build's agent_bus/db.py could not be read ({e})") from None
-    if schema_fingerprint(source) != installed_fingerprint():
-        raise Unusable("its build's database schema or migrations differ from the installed build's")
+    if schema_fingerprint(packaged) != schema_fingerprint(source):
+        raise Unusable("its build's database schema or migrations differ from its source's")
 
 
-def check(snap) -> None:
+def check(snap, live: Callable[[], set[str]] | None = None, base: Callable[[], str | None] | None = None) -> str:
     """Raise Unusable unless the head's full read-only copy ``snap`` is an agent-bus flake
-    whose database schema and migrations are the installed build's."""
+    whose database schema and migrations can share the installed build's database
+    (``schema_change``), and the database (``live()``: the lower-cased names of everything
+    it has) has nothing already named like what the head's schema adds: something left by
+    another build, whose shape the head might misread.  ``base`` is as for ``refusal``.
+    Returns the head's db.py, for ``check_package``."""
     if snap is None or not snap.path or snap.mode != "full":
         why = snap.reason if snap is not None and snap.reason else f"it is {getattr(snap, 'mode', 'missing')}"
         raise Unusable(f"there is no full read-only copy of the head ({why})")
     if "flake.nix" not in snap.files:
         raise Unusable("it has no flake.nix")
-    if schema_fingerprint(_read(snap, DB_PATH)) != installed_fingerprint():
-        raise Unusable("it changes the database schema or its migrations, and the shared database is "
-                       "never migrated by a head")
+    source = _read(snap, DB_PATH)
+    why, _ = refusal(source, base)
+    if why:
+        raise Unusable(f"{why}, and the shared database is never migrated by a head")
+    if live:
+        check_live(source, live)
+    return source
+
+
+def check_live(source: str, live: Callable[[], set[str]]) -> set[str]:
+    """Raise Unusable if the database (``live()``: the lower-cased names of everything it
+    has) already has something named like what the head's db.py ``source`` adds to the
+    installed build's schema: left by another build, in a shape the head may not expect.
+    The worker checks before the build and again just before the head's worker starts
+    (codex-2), and passes the names (returned) to that worker (``child_env``), whose
+    database guard refuses them whatever happens meanwhile (antigravity-3)."""
+    added = schema_change(installed_source(), source)[1]
+    clash = sorted(added & live())
+    if clash:
+        raise Unusable(f"the shared database already has {', '.join(clash)}, which its schema adds: "
+                       "left by another build, in a shape the head may not expect")
+    return added
 
 
 # ------------------------------------------------------------ predicted at request time
@@ -226,12 +418,19 @@ def _head_files(repo: str, head: str) -> dict[str, str | None] | None:
     return files
 
 
-def predict(repo: str, head: str) -> str | None:
+def db_at(repo: str, commit: str) -> str | None:
+    """``commit``'s db.py in ``repo``, read from git as ``predict`` reads the head's, or None."""
+    return (_head_files(repo, commit) or {}).get(DB_PATH)
+
+
+def predict(repo: str, head: str, base: str | None = None) -> str | None:
     """Why the head's own build won't run a review of ``head`` in ``repo``, as far as its
-    files at that commit tell (#188): no flake.nix, another hand-off protocol, or another
-    database schema.  The files are read from git and parsed with ``ast``, never run.  None
-    when nothing rules the head's build out (or git can't say, or a file can't be parsed):
-    its build and checks can still fail.  Never raises."""
+    files at that commit tell (#188): no flake.nix, another hand-off protocol, or a
+    database schema the installed build's database can't be shared with (``refusal``; the
+    ``base`` commit's db.py says whose difference that is).  The files are read from git
+    and parsed with ``ast``, never run.  None when nothing rules the head's build out (or
+    git can't say, or a file can't be parsed): its build and checks can still fail.  Never
+    raises."""
     try:
         files = _head_files(repo, head)
         if files is None:
@@ -247,11 +446,9 @@ def predict(repo: str, head: str) -> str | None:
         if files[DB_PATH] is None:
             return f"it has no {DB_PATH}"
         try:
-            if schema_fingerprint(files[DB_PATH]) != installed_fingerprint():
-                return "it changes the database schema or its migrations"
+            return refusal(files[DB_PATH], (lambda: db_at(repo, base)) if base else None)[0]
         except Unusable as e:
             return str(e)
-        return None
     except Exception:  # noqa: BLE001 - optional: a parser or formatting limit only means "can't tell"
         return None
 
@@ -423,10 +620,11 @@ def prune(keep: str) -> None:
 # ------------------------------------------------------------ handing the job over
 
 
-def child_env(handoff: str | None = None) -> dict[str, str]:
+def child_env(handoff: str | None = None, adds: set[str] | None = None) -> dict[str, str]:
     """The head build's worker's environment: the caller's PATH from before this build's
     Nix wrapper (the head's wrapper adds its own), the installed build for anything it
-    starts (a waiter, a relaunched job), and the hand-off ("<job> <owner> <head>")."""
+    starts (a waiter, a relaunched job), the hand-off ("<job> <owner> <head>") and the
+    names of what its schema adds (``check_live``)."""
     from .mcp_shim import without_wrapper_dirs
     env = dict(os.environ)
     caller = env.get("AGENT_BUS_CALLER_PATH")
@@ -440,8 +638,11 @@ def child_env(handoff: str | None = None) -> dict[str, str]:
                        "things with")
     env["AGENT_BUS_BIN"] = me[0]
     env.pop(ENV, None)
+    env.pop(ADDS_ENV, None)
     if handoff:
         env[ENV] = handoff
+    if adds:
+        env[ADDS_ENV] = " ".join(sorted(adds))
     return env
 
 
