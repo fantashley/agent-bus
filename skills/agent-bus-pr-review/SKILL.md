@@ -80,20 +80,21 @@ host in the URL):
 
 ## 2. Wait for the verdicts
 
-Follow the thread with `wait(thread)`, one call at a time. Each result's `review` and
-`next_action` say where the review stands; the user started it, so `next_action` is written for
-them:
+Follow the thread with `wait(thread)`, one call at a time. You follow a review the user
+started, so `wait` gives you its verdicts and system notices (each once, your own verdicts
+and debrief replies too if you are also one of its reviewers), and each result's `review` and
+`next_action` say where it stands, phrased for you as a follower:
 
 - `wait:` keep waiting; a pass often takes several minutes.
 - `await_head:` or `done:`: every reviewer has a verdict on this head. **Draft**.
-- `retry:` or `stop:`: tell the user what the latest system notice says. Don't make the call a
-  `retry:` names; the user can run `agent-bus resume <thread>`.
+- `stop:` (or `retry:`): tell the user what the latest system notice says, with the command
+  for them (such as `agent-bus resume <thread>`). Don't make any call it names yourself.
 
-`wait` doesn't hand you every message on this thread: the verdicts and notices go to the user,
-and if you are also one of its reviewers, that reviewer's messages count as yours. Read the
-messages themselves (a failure notice, a reviewer's verdict or debrief reply) with
-`agent-bus history <thread>` (`--json` for the data). `agent-bus tail <thread> --once` shows a
-reviewer's progress, but not `next_action`.
+The bus's notices come with a `note` saying they are written for the user: their calls
+(`request_review`, `finish_review`, pushing a commit) are not yours. If the notice that
+explains a `stop:` isn't among the messages `wait` gave you (it returns at most 50 at a time,
+oldest first, and another session of yours may have read it), read it with
+`agent-bus history <thread>`. `agent-bus tail <thread> --once` shows a reviewer's progress.
 
 Don't `send`, `request_review` or `finish_review` on the thread yourself: the user's
 `pr update` relays the author's replies and requests the follow-ups, and `pr finish` ends it.

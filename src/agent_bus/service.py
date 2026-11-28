@@ -109,17 +109,29 @@ def finished_line(f: dict) -> str:
             + (f"; {'; '.join(left)}" if left else ""))
 
 
+def follow_owner(t: dict, pr_url: str | None) -> tuple[bool, str]:
+    """Who makes the initiator's moves on a review an agent follows (#228): the human user on
+    a review they started, or continue with `agent-bus pr` (#151), else the agent that
+    requested it.  (Whether it is the human user, and how to name them.)"""
+    by_human = t.get("initiator") == HUMAN or pr_url is not None
+    return by_human, "the human user" if by_human else f"{t.get('initiator')} (the initiator)"
+
+
 def review_next_action(t: dict, st: dict, job: dict | None, last_failed: bool = False,
-                       pushback_pending: bool = False) -> str:
+                       pushback_pending: bool = False, follower: bool = False, pr_url: str | None = None) -> str:
     """A one-line hint for a review's initiator (#117): keep waiting, fix, done, or stop, or,
     on a review-only review (#145), await_head: the change's author fixes it, not the initiator.
     ``st`` is the thread's review_standings, ``job`` its active job (or None),
     ``last_failed`` whether its latest review job failed with nothing running (a worker that
     died, say), and ``pushback_pending`` whether the current pass is a pushback still due
-    its verdict."""
+    its verdict.  ``follower``: phrased for an agent following someone else's review (#228),
+    which has none of the initiator's moves: where the initiator would retry, fix or request
+    the next head, it says who does (with the human user's command; ``pr_url`` when
+    `agent-bus pr` maps the review), and it never offers finish_review."""
     head = st.get("head_commit_id") or ""
     review_only = bool((t.get("refs") or {}).get("review_only"))
     tid = t.get("id") or "<thread>"
+    by_human, owner = follow_owner(t, pr_url)
     if job is not None and job["kind"] == "debrief":
         return "wait: debrief replies are on their way"
     if (t.get("refs") or {}).get("finished"):
@@ -127,6 +139,11 @@ def review_next_action(t: dict, st: dict, job: dict | None, last_failed: bool = 
     if t["status"] == "cancelled":
         return "stop: the review was cancelled"
     offer = worker.retry_offer(t) if job is None else None
+    if offer and follower:
+        how = (f"tell the human user, who can run `agent-bus resume {tid}` to retry it" if by_human else
+               f"{owner} may retry it once, or the human user can run `agent-bus resume {tid}`")
+        return (f"stop: {offer['reviewer']}'s pass at head {head} gave no usable verdict (see the latest system "
+                f"notice); {how}")
     if offer:
         # A pass that gave no usable verdict, with its one initiator retry still unused (#154).
         return (f"retry: {offer['reviewer']}'s pass at head {head} gave no usable verdict (see the latest system "
@@ -151,11 +168,24 @@ def review_next_action(t: dict, st: dict, job: dict | None, last_failed: bool = 
     # would fail with REVIEW_LIMIT_REACHED.
     if st["changes_requested"] and over_followup_limit(st):
         return ("stop: the review still asks for changes after its follow-up limit (REVIEW_LIMIT_REACHED); "
-                "tell the human user" + (f", or finish_review(\"{tid}\", reason) to end it" if review_only else ""))
+                "tell the human user" + (f", or finish_review(\"{tid}\", reason) to end it"
+                                         if review_only and not follower else ""))
     if st["changes_requested"] and review_only and job is not None and unreviewed:
         # Every reviewer gives a verdict on each head of a review-only review (#148).
         return (f"wait: {', '.join(st['changes_requested'])} asked for changes on head {head}; "
                 f"{', '.join(unreviewed)} still to review it")
+    if st["changes_requested"] and follower:
+        who = ", ".join(st["changes_requested"])
+        if not review_only:
+            return (f"await_head: {who} asked for changes on head {head}; {owner} addresses them and requests "
+                    "the next head, not you: stop waiting until it does")
+        nxt = (f"the human user runs `agent-bus pr update {pr_url}`" if pr_url else
+               f"{owner} requests the follow-up")
+        end = (f"`agent-bus pr finish {pr_url} --reason ...`" if pr_url else
+               f"`agent-bus finish {tid} --reason ...`" if by_human else f"{owner} or the human user")
+        return (f"await_head: {who} asked for changes on head {head}. This review is review-only: the change's "
+                f"author fixes them, and when they push a new head (or reply), {nxt}. Stop waiting until then; "
+                f"ending the review is up to {end}")
     if st["changes_requested"] and review_only:
         # The initiator isn't the change's author (#145): nothing for it to fix.
         return (f"await_head: {', '.join(st['changes_requested'])} asked for changes on head {head}. This review is "
@@ -281,12 +311,34 @@ class Service:
         to = sender if sender not in (HUMAN, SYSTEM, self.agent) else None
         return self.send(body, thread=orig["thread_id"], to=to)
 
+    def _present_all(self, msgs: list[dict]) -> list[dict]:
+        """``msgs`` (from one thread) as present() shows them, with a note on each bus notice
+        on a review this agent follows (#228): the notice is written for whoever makes the
+        initiator's moves, so its calls (request_review, finish_review, pushing a commit)
+        aren't the reader's.  Only where next_action comes with them: wait, inbox(thread),
+        history."""
+        owners: dict[str, str | None] = {}
+        out = []
+        for m in msgs:
+            p = present(m)
+            if m["sender"] == SYSTEM and not is_quiet(m):
+                tid = m["thread_id"]
+                if tid not in owners:
+                    t = self.bus.thread(tid)
+                    following, url = self._following(t)
+                    owners[tid] = follow_owner(t, url)[1] if following else None
+                if owners[tid]:
+                    p["note"] = (f"Written for {owners[tid]}, not you: you follow this review, so leave the calls "
+                                 "it names to them. next_action says what is yours to do.")
+            out.append(p)
+        return out
+
     def inbox(self, thread: str | None = None, limit: int = 50) -> dict:
         msgs = self.bus.unread(self.subscriber, self.agent, thread_id=thread, limit=max(1, min(limit, 200)))
         return self._batch(thread, msgs)
 
     def _batch(self, thread: str | None, msgs: list[dict]) -> dict:
-        res: dict[str, Any] = {"messages": [present(m) for m in msgs]}
+        res: dict[str, Any] = {"messages": self._present_all(msgs) if thread else [present(m) for m in msgs]}
         if thread:
             t = self.bus.thread(thread)
             res["thread"] = thread_summary(t, goal=False)
@@ -295,7 +347,7 @@ class Service:
             # The last message in this batch (or, with none, the last one read on the
             # thread): pass it to wait(after_message_id=...) to replay anything after it,
             # e.g. a reply lost when the connection dropped, or the next page (#72).
-            res["cursor"] = msgs[-1]["id"] if msgs else self.bus.cursor(self.subscriber, thread)
+            res["cursor"] = msgs[-1]["id"] if msgs else self.bus.cursor(self.subscriber, thread, self.agent)
             if self.bus._blind(t, self.agent):
                 res["blind"] = BLIND_NOTE
             else:
@@ -320,7 +372,7 @@ class Service:
         msgs = self.bus.unread(self.subscriber, self.agent, thread_id=thread, limit=limit, advance=False)
         if not msgs or (not wake_quiet and len(msgs) < limit and all(is_quiet(m) for m in msgs)):
             return None
-        self.bus.mark_read(self.subscriber, thread, msgs[-1]["id"])
+        self.bus.mark_read_msgs(self.subscriber, self.bus.thread(thread), self.agent, msgs)
         return self._batch(thread, msgs)
 
     def wait_timeout(self, thread: str, deliver: bool = True) -> dict:
@@ -333,7 +385,7 @@ class Service:
         res["thread"].pop("goal_provenance", None)  # and its marker with it
         if delivered:
             res["messages"] = delivered["messages"]
-        res["cursor"] = delivered["cursor"] if delivered else self.bus.cursor(self.subscriber, thread)
+        res["cursor"] = delivered["cursor"] if delivered else self.bus.cursor(self.subscriber, thread, self.agent)
         progress = self.progress(thread)
         if progress:
             res["progress"] = progress
@@ -349,7 +401,7 @@ class Service:
         if t["status"] in ("resolved", "cancelled"):
             return True
         return t["kind"] == "review" and t["status"] == "open" and \
-            self.review_state(t)["next_action"].startswith(("fix:", "await_head:"))
+            self.review_state(t, as_initiator=True)["next_action"].startswith(("fix:", "await_head:"))
 
     def may_settle(self, thread: str) -> bool:
         """A cheap read for ``wait``'s poller before settled_wait's write transaction: no
@@ -431,7 +483,7 @@ class Service:
     def history(self, thread: str, limit: int = 200) -> dict:
         self.bus.expire_discussion(thread)
         h = self.bus.history(thread, viewer=None if self.agent == HUMAN else self.agent, limit=limit)
-        res = {"thread": thread_summary(h["thread"]), "messages": [present(m) for m in h["messages"]]}
+        res = {"thread": thread_summary(h["thread"]), "messages": self._present_all(h["messages"])}
         if ev.of(h["thread"]):
             res["evidence"] = ev.present(h["thread"])
         if h["thread"]["kind"] == "review":
@@ -463,14 +515,33 @@ class Service:
             res.update(self.review_state(t))
         return res
 
-    def review_state(self, t: dict) -> dict:
-        """A review thread's standings and what its initiator should do next (#117)."""
+    def review_state(self, t: dict, as_initiator: bool = False) -> dict:
+        """A review thread's standings and what its initiator should do next (#117), or, for
+        an agent following someone else's review, what happens next (#228)."""
         job = self.bus.active_job(t["id"])  # reaps first: a dead worker's reviewer is no longer "reviewing"
         st = self.bus.review_standings(t["id"])
         jobs = [j for j in self.bus.jobs(t["id"]) if j["kind"] != "debrief"] if job is None else []
         failed = t["status"] == "open" and bool(jobs) and jobs[-1]["status"] == "failed"
-        return {"review": st, "next_action": review_next_action(t, st, job, failed,
-                                                                failed and self._pushback_pending(t))}
+        follower, url = (False, None) if as_initiator else self._following(t)
+        return {"review": st, "next_action": review_next_action(
+            t, st, job, failed, failed and self._pushback_pending(t), follower=follower, pr_url=url)}
+
+    def _following(self, t: dict) -> tuple[bool, str | None]:
+        """Whether this agent follows review ``t`` (#228), and the pull request it maps to.
+        An agent that isn't its initiator follows it; on a review `agent-bus pr` maps (#151),
+        which the human user drives with the PR commands, every agent does, its initiator
+        included (a review the v1 skill started, imported or adopted)."""
+        if t["kind"] != "review" or self.agent in (HUMAN, SYSTEM):
+            return False, None
+        url = self._pr_url(t)
+        return url is not None or self.bus.follows(t, self.agent), url
+
+    def _pr_url(self, t: dict) -> str | None:
+        """The pull request `agent-bus pr` maps a review-only review to (#151), if any."""
+        if not (t["refs"] or {}).get("review_only") or not self.bus._has_table("pr_reviews"):
+            return None
+        r = self.bus._one("SELECT host, repo, pr FROM pr_reviews WHERE thread_id=?", t["id"])
+        return f"https://{r['host']}/{r['repo']}/pull/{r['pr']}" if r else None
 
     # ------------------------------------------------------------- coordination
 
