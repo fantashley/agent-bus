@@ -1814,13 +1814,12 @@ class Worker:
         if verdict["earlier"] and introduced:
             lines += ["", "Findings:"]
         for f in introduced:
-            loc = f"{f['file']}:{f['line']}" if f["line"] else f["file"]
-            lines.append(f"- [{severity_tag(f['severity'])}] {f['id']} {loc}: {f['comment']}")
+            lines.append(f"- [{severity_tag(f['severity'])}] {f['id']} {location(f)}: {f['comment']}")
         if pre:
             lines += ["", "Pre-existing (already in the base, not introduced by this change; non-blocking):"]
         for f in pre:
-            loc = f"{f['file']}:{f['line']}" if f["line"] else f["file"]
-            lines.append(f"- [{severity_tag(f['severity'], pre_existing=True)}] {f['id']} {loc}: {f['comment']}")
+            tag = severity_tag(f["severity"], pre_existing=True)
+            lines.append(f"- [{tag}] {f['id']} {location(f)}: {f['comment']}")
         # The outlines the session that gave the verdict has (#196), for its next resumed pass.
         self.record_outlines(refs, outlines, fresh_turn, gave.external_id)
         # The session that gave the verdict, so a later pass resumes it only if it is still
@@ -1830,7 +1829,9 @@ class Worker:
             self.bus_post(reviewer, "\n".join(lines).strip(), kind="review_verdict",
                           session_id=f"job:{self.job['id']}", recipient=t["initiator"],
                           data={"verdict": verdict["verdict"], "findings": verdict["findings"],
-                                "earlier": verdict["earlier"], "head_commit_id": refs["head_commit_id"],
+                                # An entry's update is in its finding now (settle_earlier).
+                                "earlier": [{k: e[k] for k in ("id", "status", "note")} for e in verdict["earlier"]],
+                                "head_commit_id": refs["head_commit_id"],
                                 "base_commit_id": refs["base_commit_id"], "revision": refs.get("revision", 0),
                                 "request_id": t["id"], "session": gave.external_id})
             if new_blocker:
@@ -2786,28 +2787,70 @@ def normalize_verdict(v: object) -> dict | None:
     for f in findings:
         if not isinstance(f, dict):
             continue
-        line = f.get("line")
-        clean.append({"file": str(f.get("file") or "?")[:300],
-                      "line": line if isinstance(line, int) and not isinstance(line, bool) else None,
+        file, line = str(f.get("file") or "?")[:300], valid_line(f.get("line"))
+        clean.append({"file": file, "line": line,
                       "severity": f.get("severity") if f.get("severity") in ("high", "medium", "low") else "?",
                       "comment": str(f.get("comment") or "")[:4000],
                       # An earlier finding's id, when it raises that one again (#101); checked later.
                       "id": f["id"] if isinstance(f.get("id"), str) and FINDING_ID.fullmatch(f["id"]) else None,
                       # Already in the base, not introduced by the change: never blocks (#145).
-                      **({"pre_existing": True} if f.get("pre_existing") is True else {})})
+                      **({"pre_existing": True} if f.get("pre_existing") is True else {}),
+                      # A second location, for a finding that spans files (#151).
+                      **with_also(f.get("also"), file, line)})
     earlier = []
     for e in v.get("earlier") if isinstance(v.get("earlier"), list) else []:
         if (isinstance(e, dict) and isinstance(e.get("id"), str) and FINDING_ID.fullmatch(e["id"])
                 and e.get("status") in SETTLED):
             note = e.get("note")
             earlier.append({"id": e["id"], "status": e["status"],
-                            "note": " ".join(note.split())[:2000] if isinstance(note, str) else ""})
+                            "note": " ".join(note.split())[:2000] if isinstance(note, str) else "",
+                            **({"update": u} if e["status"] == "still_blocking" and (u := entry_update(e)) else {})})
     return {"verdict": v["verdict"], "summary": str(v.get("summary") or "").strip()[:8000], "findings": clean,
             "earlier": earlier}
 
 
 FINDING_ID = re.compile(r"\S{1,80}-[0-9]{1,6}")
 SETTLED = ("fixed", "withdrawn", "still_blocking")
+
+
+def valid_line(line: object) -> int | None:
+    """A finding's line: an integer, or None for a whole-file finding (or one that isn't)."""
+    return line if isinstance(line, int) and not isinstance(line, bool) else None
+
+
+def with_also(also: object, file: str, line: int | None) -> dict:
+    """``{"also": {"file", "line"}}``: a finding's second location (#151), for one that spans
+    files, or {} when there is none, it has no file, or it is the finding's own location."""
+    if not isinstance(also, dict) or not isinstance(also.get("file"), str) or not also["file"].strip():
+        return {}
+    loc = {"file": also["file"][:300], "line": valid_line(also.get("line"))}
+    return {} if (loc["file"], loc["line"]) == (file, line) else {"also": loc}
+
+
+def location(f: dict) -> str:
+    """A finding's ``path:line`` (just the path for a whole-file one), and its second
+    location when it has one (#151): ``a.py:3 (also b.py:7)``."""
+    def at(loc: dict) -> str:
+        return f"{loc.get('file')}:{loc['line']}" if loc.get("line") else str(loc.get("file"))
+    also = f.get("also")
+    return at(f) + (f" (also {at(also)})" if isinstance(also, dict) and also.get("file") else "")
+
+
+def entry_update(e: dict) -> dict:
+    """What a still_blocking "earlier" entry updates of its finding on this head (#151, verdict
+    format v4): its "comment", its location ("file" and "line", as in a finding; a "line" alone
+    keeps the file) and its second location ("also"; null drops it).  Only what it gives."""
+    up: dict = {}
+    if isinstance(e.get("comment"), str) and e["comment"].strip():
+        up["comment"] = e["comment"][:4000]
+    if isinstance(e.get("file"), str) and e["file"].strip():
+        up["file"] = e["file"][:300]
+        up["line"] = valid_line(e.get("line"))
+    elif "line" in e and (e["line"] is None or valid_line(e["line"]) is not None):
+        up["line"] = e["line"]
+    if "also" in e:
+        up["also"] = e["also"]  # checked against the finding's location once it is known
+    return up
 
 
 def prior_blocking(mine: dict | None) -> dict[str, dict]:
@@ -2837,7 +2880,7 @@ def finding_rows(prior: dict[str, dict]) -> str:
     budget = EARLIER_TEXT_CAP
     rows = []
     for fid, f in prior.items():
-        loc = f"{f.get('file')}:{f['line']}" if f.get("line") else str(f.get("file"))
+        loc = location(f)
         comment = comments[fid]
         later -= min(least, len(comment))
         room = budget - later  # never below this one's share: budget >= what is still reserved
@@ -2940,15 +2983,24 @@ def settle_earlier(v: dict | None, prior: dict[str, dict], reusable: set[str] = 
         else:
             listed.add(f["id"])
     settled = {e["id"]: e["status"] for e in v["earlier"]}
+    updates = {e["id"]: e.get("update") or {} for e in v["earlier"]}
     for fid, old in prior.items():
         # Still blocking, or left unsaid by a request for changes: it stays open, carried over
         # (an approval that leaves one unsaid is refused: settlement_problem).
         carry = settled.get(fid) == "still_blocking" or (fid not in settled and v["verdict"] == "request_changes")
         if carry and fid not in listed:
-            # Marked carried: its location is from an earlier head, not confirmed on this one (#148).
-            v["findings"].append({"file": str(old.get("file") or "?"), "line": old.get("line"),
-                                  "severity": old.get("severity"), "comment": str(old.get("comment") or ""),
-                                  "id": fid, "carried": True})  # blocking: never pre-existing (prior_blocking)
+            # Its "earlier" entry may update its text and location (#151); one listed again in
+            # "findings" (the older form) is taken as listed, and the entry's update is ignored.
+            # Blocking, so never pre-existing (prior_blocking).
+            up = updates.get(fid) or {}
+            file = up.get("file", str(old.get("file") or "?"))
+            line = up["line"] if "line" in up else old.get("line")
+            also = with_also(up["also"] if "also" in up else old.get("also"), file, line)
+            v["findings"].append({"file": file, "line": line, "severity": old.get("severity"),
+                                  "comment": up.get("comment", str(old.get("comment") or "")), "id": fid,
+                                  # Marked carried: its location is from an earlier head, not
+                                  # confirmed on this one (#148), unless the entry gave one.
+                                  **also, **({} if "line" in up else {"carried": True})})
     return v
 
 

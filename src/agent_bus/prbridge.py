@@ -348,8 +348,16 @@ def checked(text: str, what: str) -> str:
     return text
 
 
+def also_note(f: dict) -> str:
+    """Where else a finding that spans files is (#151), as a paragraph of its own (a comment may
+    end in a code block): ``Also at `b.py:7`.``, or ""."""
+    also = f.get("also")
+    return f"\n\nAlso at {where(also)}." if isinstance(also, dict) and also.get("file") else ""
+
+
 def finding_body(f: dict) -> str:
-    return f"**[{f['id']}]** ({severity_label(f)}) {f.get('comment', '').strip()}\n\n{MARKER.format(f['id'])}"
+    return (f"**[{f['id']}]** ({severity_label(f)}) {f.get('comment', '').strip()}{also_note(f)}\n\n"
+            f"{MARKER.format(f['id'])}")
 
 
 def merged_body(fs: list[dict]) -> str:
@@ -358,12 +366,20 @@ def merged_body(fs: list[dict]) -> str:
     if len(fs) == 1:
         return finding_body(fs[0])
     parts = [f"**[{', '.join(f['id'] for f in fs)}]**"]
-    parts += [f"**{f['id']}** ({f['reviewer']}; {severity_label(f)}) {f.get('comment', '').strip()}" for f in fs]
+    parts += [f"**{f['id']}** ({f['reviewer']}; {severity_label(f)}) {f.get('comment', '').strip()}{also_note(f)}"
+              for f in fs]
     return "\n\n".join(parts) + "\n\n" + "\n".join(MARKER.format(f["id"]) for f in fs)
 
 
 def where(f: dict) -> str:
-    return f"{f['file']}:{f['line']}" if f.get("line") else str(f.get("file") or "?")
+    """A location as inline code: `` `a.py:3` `` (just the path for a whole-file finding)."""
+    return "`" + (f"{f['file']}:{f['line']}" if f.get("line") else str(f.get("file") or "?")) + "`"
+
+
+def where_all(f: dict) -> str:
+    """A finding's location, and its second one when it spans files (#151)."""
+    also = f.get("also")
+    return where(f) + (f" (also {where(also)})" if isinstance(also, dict) and also.get("file") else "")
 
 
 def build_draft(state: dict, history: dict, diff: str, ai_label: str | None = None,
@@ -391,20 +407,21 @@ def build_draft(state: dict, history: dict, diff: str, ai_label: str | None = No
             if f.get("severity") in BLOCKING and not f.get("pre_existing"):
                 reopen.append(fid)
                 if tracked[fid].get("comment_id"):
-                    replies.append(reply(fid, "reopened", f"**[{fid}]** open again at `{short}` ({f['reviewer']}): "
+                    replies.append(reply(fid, "reopened", f"**[{fid}]** open again at `{short}` ({f['reviewer']}), {where_all(f)}: "
                                                           f"{f.get('comment', '').strip()}"))
                 else:
-                    open_in_body.append(f"- open again: **{fid}** ({f['reviewer']}) `{where(f)}`: "
+                    open_in_body.append(f"- open again: **{fid}** ({f['reviewer']}) {where_all(f)}: "
                                         f"{one_line(f.get('comment'))}")
             continue
         if fid in posted and posted[fid].get("comment_id"):
             if head in (posted[fid].get("head"), posted[fid].get("still_open_at")):
                 continue  # already said on this head
             # Raised again: a reply on its own thread, not a second comment.
-            replies.append(reply(fid, "still_open", f"**[{fid}]** still open at `{short}` ({f['reviewer']}): "
+            replies.append(reply(fid, "still_open", f"**[{fid}]** still open at `{short}` ({f['reviewer']}), {where_all(f)}: "
                                                     f"{f.get('comment', '').strip()}"))
         elif fid in posted:
-            open_in_body.append(f"- **[{fid}]** still open ({f['reviewer']}) `{where(f)}`")
+            open_in_body.append(f"- **[{fid}]** still open ({f['reviewer']}) {where_all(f)}: "
+                                f"{one_line(f.get('comment'))}")
         elif fid in rv["anchored"] and f.get("line") and f["line"] in lines.get(f.get("file"), set()):
             # Only a location given on this head: a carried one may point at moved code.
             # Findings at the same file and line share one comment (#151).
@@ -451,7 +468,7 @@ def build_draft(state: dict, history: dict, diff: str, ai_label: str | None = No
     if outside:
         body.append("\n**Findings outside the diff's lines:**")
         for f in outside:
-            body.append(f"- **[{f['id']}]** ({severity_label(f)}) `{where(f)}`: {one_line(f.get('comment'))} "
+            body.append(f"- **[{f['id']}]** ({severity_label(f)}) {where_all(f)}: {one_line(f.get('comment'))} "
                         f"{MARKER.format(f['id'])}")
     if any(rv["info"][fid].get("pre_existing") for fid in rv["open"]):
         body.append("\nPre-existing findings are problems already in the base branch; they don't block this PR.")

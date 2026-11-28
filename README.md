@@ -267,7 +267,7 @@ same things in parallel:
   there is none and the prompt says files on disk may not match. Codex also gets copyable
   read-only `git` (and `jj`) commands for the pinned commits' history. The prompt
   states the turn's time limit, and that only the JSON verdict is posted. It names the verdict
-  format's version and the running build (`Verdict format v3 … agent-bus 0.3.0, <store item>`),
+  format's version and the running build (`Verdict format v4 … agent-bus 0.3.0, <store item>`),
   so a reviewer of a change to the format can tell which one the running worker expects.
 - **Reviewing agent-bus itself with the head's own build** (opt-in). Reviewers normally get the
   installed build, so a change to a review prompt, the usage search, an adapter or the verdict
@@ -349,6 +349,14 @@ A reviewer can mark a finding `"pre_existing": true`: a problem already in the b
 change neither introduces nor makes worse (#145). It never blocks, whatever its severity, and the
 verdict lists it apart, under "Pre-existing", as e.g. `[high, pre-existing]`, with its own stable
 id. The flag stays in the verdict's `data.findings`.
+
+A finding that spans two files can name its second location, `"also": {"file": …, "line": …}`
+(verdict format v4, #151). The verdict shows it as `a.py:3 (also b.py:7)`, and a PR draft anchors
+the inline comment at the first location and names the second in its text. On a follow-up, a
+still-blocking finding needs only its `earlier` entry, which may update its `comment`, `file` and
+`line` (a `line` alone keeps the file) and `also` on the new head; the worker records the result
+under the finding's id in `data.findings`. The older form, the finding listed again in `findings`
+by its id, is still accepted (it wins over the entry's update), as are older verdicts.
 
 After a reviewer's first verdict, its later passes converge: they settle each earlier blocking
 finding (fixed, withdrawn or still blocking), and a new blocking finding must come from behavior

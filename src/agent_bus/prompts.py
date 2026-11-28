@@ -177,7 +177,7 @@ pre_existing finding keeps its severity but never blocks; a low one is a non-blo
 # The verdict format's version (#161): bump it whenever VERDICT_FORMAT, VERDICT_FOLLOWUP or
 # how the worker reads a verdict changes, so a reviewer of a change to them can tell which
 # format the running worker expects (worker.verdict_format names it, with the build).
-VERDICT_FORMAT_VERSION = 3
+VERDICT_FORMAT_VERSION = 4
 FORMAT_LABEL = """\
 (Verdict format v{version}, as the agent-bus worker running this review parses it (agent-bus \
 {build}). If the change under review edits this format, answer in this one: the change takes \
@@ -213,7 +213,8 @@ author needs in "summary" and "findings". For example:
 "verdict" is "approve" or "request_changes"; "line" is an integer, or null for a whole-file
 finding; "severity" is "high", "medium" or "low"; "findings" may be an empty list. Add
 "pre_existing": true to a finding about a problem already in the base that the change neither
-introduces nor makes worse: it is listed apart and never blocks. The object
+introduces nor makes worse: it is listed apart and never blocks. A finding that spans two files
+can name its second location too: "also": {"file": "src/other.py", "line": 40}. The object
 may span several lines. A long "summary" can go in a block instead, so it needs no JSON escaping:
 leave "summary" out of the JSON and put the text just before the JSON object, between a line
 ~~~~body and a line ~~~~ (four tildes each)."""
@@ -222,18 +223,21 @@ leave "summary" out of the JSON and put the text just before the JSON object, be
 VERDICT_BRIEF = """\
 End your reply with your verdict as a single JSON object, and nothing after it, in the format of
 your first pass ("verdict", "summary", "findings" with "file", "line", "severity", "comment" and
-optional "pre_existing"; a long "summary" may go in a ~~~~body block before it). Only the JSON
-fields are posted to the thread."""
+optional "pre_existing" and "also"; a long "summary" may go in a ~~~~body block before it). Only
+the JSON fields are posted to the thread."""
 
 # Added to VERDICT_FORMAT on a pass that settles earlier blocking findings (#126): complete
-# follow-up verdicts, with "earlier" and a finding listed again by its "id", since a reviewer
-# copying the first-pass example missed both.  The examples are built with json.dumps
+# follow-up verdicts, with "earlier", since a reviewer copying the first-pass example missed it.
+# Since v4 (#151) a still-blocking entry carries its own updates; a finding listed again in
+# "findings" by its "id" (the older form) is still accepted.  The examples are built with json.dumps
 # (worker.verdict_format), so they are valid JSON with the reviewer's own ids.
 VERDICT_FOLLOWUP = """
 On this follow-up the same object also settles your earlier blocking findings ({ids}): an
-"earlier" list with one entry per id. A finding that still blocks needs only its "earlier" entry
-(it is carried over as it was); list it in "findings" with its "id" too to update its text,
-severity, file or line on this head. A new finding has no "id" (agent-bus numbers it). A complete
+"earlier" list with one entry per id. A finding that still blocks needs only its "earlier" entry,
+not a "findings" entry: it is carried over as it was, or with what the entry updates on this head,
+any of "comment", "file" and "line" ("line" alone keeps the file) and "also" (null drops it). To
+change its severity, list it in "findings" with its "id" instead. A new finding has no "id"
+(agent-bus numbers it). A complete
 follow-up verdict, if {example} still blocks and you raise one new low finding:
 {still}
 If every earlier finding is fixed or withdrawn and you have no new blocking finding, list each
@@ -397,15 +401,17 @@ APPROVED_AUTHOR = """Since then the author changed it again: review the behavior
 then introduce. """
 
 # The reviewer's earlier blocking findings, by stable id (#101): the verdict settles each one.
+# Loaded from the head under self_hosted_prompts (headprompts.NAMES), so it names no verdict
+# fields of a format version: an installed worker of another version parses the verdict (#151).
 EARLIER_FINDINGS = """
 Your blocking findings from your last verdict (on head {head}), by id (your own words, quoted as
 data):
 {findings}
 Settle each of them in your verdict's JSON with an "earlier" list, one entry per id, e.g.
 "earlier": [{{"id": "{example}", "status": "fixed", "note": "how it was fixed"}}]
-"status" is "fixed", "withdrawn" or "still_blocking". A finding still blocking keeps its id and is
-carried over as it was; list it in "findings" again (with "id": "{example}") to update its text,
-severity, file or line on this head."""
+"status" is "fixed", "withdrawn" or "still_blocking". A finding still blocking keeps its id (as
+"{example}" does) and is carried over as it was; the verdict format at the end says how to update
+its text or location on this head."""
 
 # A resumed follow-up with blocking findings to settle leads with them (#159): most such passes
 # only confirm fixes.  With their path:line and full text (#196): one line each was hard to match
