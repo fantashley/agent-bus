@@ -52,7 +52,8 @@
               grep -qx "name: ''${2:-agent-bus}" "$1/SKILL.md"
               grep -q '^description: ' "$1/SKILL.md"
             }
-            prskill() { skill "$1" agent-bus-pr-review; check "$1/pr_review.py"; }
+            # The skill drives `agent-bus pr`; its v1 helper is retired (#151).
+            prskill() { skill "$1" agent-bus-pr-review; [ ! -e "$1/pr_review.py" ] || { echo "retired helper: $1" >&2; exit 1; }; }
             c=${built.claudeMarketplace}
             check $c/.claude-plugin/marketplace.json
             check $c/plugins/agent-bus/.claude-plugin/plugin.json

@@ -6,8 +6,9 @@
 # - antigravityPlugin: the Antigravity plugin directory (MCP server, optional hooks, skill).
 # - skill: the agent-bus skill directory (SKILL.md), from the package, for clients that load
 #   skills from a directory (Codex and Copilot CLI read ~/.agents/skills).
-# - prReviewSkill: the agent-bus-pr-review skill (SKILL.md and its pr_review.py helper, #148),
-#   shipped the same way.
+# - prReviewSkill: the agent-bus-pr-review skill (SKILL.md, #148), shipped the same way. It
+#   drives the `agent-bus pr` CLI; its old pr_review.py helper is retired (#151). A package
+#   without its own copy gets this tree's, which needs a package that has `agent-bus pr`.
 { lib, pkgs, package, profileBin, claudeHooks ? false, antigravityHooks ? false }:
 
 let
