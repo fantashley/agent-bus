@@ -51,7 +51,7 @@ def test_a_confirmation_pass_says_the_earlier_copy_is_gone_and_how_to_read_the_o
     run_job(bus, tid)
     p = calls(env)[-1]["prompt"]
     assert f"(you last reviewed {h1})" in p
-    assert "- codex-1 [high] a.txt:1: Broken. Second sentence.\n" in p
+    assert "- codex-1 [high] a.txt:1: Broken. …\n" in p  # its first sentence since #212
     assert "The read-only copy from your earlier pass was deleted when that pass ended" in p
     assert "for the head you last reviewed, use its id (at the top of\nthis prompt) in place of the head's" in p
     # How to update a carried-over finding: on its "earlier" entry since v4 (#151); one example (#196 again).
