@@ -1,7 +1,6 @@
 """#151 stage 1: `agent-bus pr`, the PR review bridge as a CLI with its state in the bus database.
 GitHub is a fake `gh` (tests/fake_gh.py); git is real, with a local "origin" holding the PR's refs."""
 
-import importlib.util
 import json
 import os
 import stat
@@ -16,7 +15,6 @@ from agent_bus.db import HUMAN, PR_RELAY
 from agent_bus.service import Service
 from test_review_rounds import run_job
 
-ROOT = Path(__file__).resolve().parent.parent
 FAKE_GH = Path(__file__).resolve().parent / "fake_gh.py"
 URL = "https://github.com/Octo/Widgets/pull/7"
 BOTH = ["codex", "antigravity"]
@@ -426,15 +424,6 @@ def v1_review(env, gh):
                                  review_only=True)["thread"]["id"]
 
 
-def load_v1():
-    spec = importlib.util.spec_from_file_location("pr_review_v1", ROOT / "skills" / "agent-bus-pr-review" / "pr_review.py")
-    mod = importlib.util.module_from_spec(spec)
-    _bytecode, sys.dont_write_bytecode = sys.dont_write_bytecode, True
-    spec.loader.exec_module(mod)
-    sys.dont_write_bytecode = _bytecode
-    return mod
-
-
 def test_import_takes_over_both_v1_shapes(env, gh, capsys, monkeypatch):
     bus = env["bus"]
     tid = v1_review(env, gh)
@@ -474,15 +463,6 @@ def test_import_takes_over_both_v1_shapes(env, gh, capsys, monkeypatch):
     bus.conn.execute("DELETE FROM pr_reviews WHERE pr=8")
     rc, out, _ = run(capsys, "pr", "import")
     assert "octo__widgets__8.json: imported as github.com/octo/widgets#8" in out
-    # The v1 helper refuses an imported PR, even to start it again with --force.
-    prr = load_v1()
-    monkeypatch.setenv("AGENT_BUS_PR_STATE_DIR", str(v1))
-    with pytest.raises(prr.Fail, match="imported"):
-        prr.load(current)
-    assert prr.main(["init", "octo/widgets", "7", "--thread", "t", "--checkout", co, "--base", gh["base"],
-                     "--head", gh["h1"], "--base-ref", "main", "--force"]) == 1
-    assert "imported" in capsys.readouterr().err
-
     # The human continues the agent-initiated thread: a follow-up on the author's next head.
     run_job(bus, tid)
     h2 = gh["push"]("hello world\nline two\n", "fix")
@@ -510,6 +490,33 @@ def test_legacy_import_posts_only_after_an_update(env, gh, capsys, monkeypatch):
     assert rc == 0 and "nothing to review" in out, err
     assert json.loads(bus._one("SELECT state FROM pr_reviews")["state"])["base_ref"] == "main"
     assert run(capsys, "pr", "post", URL, "--approved", dig)[0] == 0
+
+
+def test_import_catches_up_with_a_follow_up_the_v1_state_never_recorded(env, gh, capsys):
+    """The v1 skill requested a follow-up (the thread is at head 2) but stopped before its
+    `reviewed`: import records the thread's head, so the next update continues from it."""
+    bus = env["bus"]
+    tid = v1_review(env, gh)
+    run_job(bus, tid)
+    co = str(gh["checkout"])
+    h2 = gh["push"]("hello world\nline two\n", "fix")
+    sh(co, "git", "fetch", "-q", "origin", "+refs/pull/7/head:refs/agent-bus/pr/7/head")
+    Service(bus, "claude", bus.register_session("claude")).request_review(
+        None, co, gh["base"], h2, prev_head_commit_id=gh["h1"], change_id="PR #7", reviewers=BOTH, thread=tid)
+    run_job(bus, tid)
+    v1 = env["tmp"] / "v1"
+    v1.mkdir()
+    (v1 / "github.com__octo__widgets__7.json").write_text(json.dumps({
+        "host": "github.com", "repo": "octo/widgets", "pr": 7, "thread": tid, "checkout": co, "base_ref": "main",
+        "base": gh["base"], "last_reviewed_head": gh["h1"], "revision": 0, "findings": {}, "posted": [],
+        "posting": None, "seen_replies": []}))
+    rc, out, err = run(capsys, "pr", "import")
+    assert rc == 0 and f"caught up with the thread's head {h2[:12]}" in out, (out, err)
+    s = json.loads(bus._one("SELECT state FROM pr_reviews")["state"])
+    assert (s["last_reviewed_head"], s["revision"]) == (h2, 1)
+    h3 = gh["push"]("hello world\nline three\n", "more")
+    rc, out, err = run(capsys, "pr", "update", URL)
+    assert rc == 0 and f"a follow-up for {h3[:12]}" in out, err
 
 
 def test_legacy_posted_heads_block_a_second_review(env, gh, capsys):

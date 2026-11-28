@@ -1,9 +1,11 @@
 """`agent-bus pr` (#151, stage 1): review a GitHub pull request with agent-bus reviewers from
 the human user's own terminal, keeping each pull request's state in the bus database.
 
-The draft and post engine is the agent-bus-pr-review skill's helper (skills/agent-bus-pr-review/
-pr_review.py, #148) on a database row instead of a JSON file: the same markers, draft, digest,
-freshness checks and marker-based retries.  What changed (agreed on thread t-be30c1):
+The draft and post engine is the one the agent-bus-pr-review skill's v1 helper (pr_review.py,
+#148) ran on a JSON state file, here on a database row: the same markers, draft, digest,
+freshness checks and marker-based retries.  The skill now drives this CLI, and the helper is
+retired (#151 stage 4); `pr import` takes over its state files.  What changed (agreed on thread
+t-be30c1):
 
 - every GitHub write is under the approved digest: whether to resolve settled threads is chosen
   when drafting, and the threads to unresolve are listed in the draft;
@@ -98,6 +100,11 @@ def parse_url(url: str) -> tuple[str, str, int]:
 def file_key(host: str, repo: str, pr: int) -> str:
     owner, name = repo.split("/")
     return f"{host}__{owner}__{name}__{pr}"
+
+
+# The retired v1 helper's last version (#151 stage 4), for finishing a v1 post before `import`:
+# it knows the `.imported` marker and shared comments, which agent-bus 0.3's copy doesn't.
+V1_HELPER = "skills/agent-bus-pr-review/pr_review.py at agent-bus commit 53ad83c"
 
 
 def v1_state_dir() -> Path:
@@ -1292,8 +1299,9 @@ def read_v1(path: Path) -> dict:
 
 def import_file(bus: Bus, path: Path, config: cfg.Config) -> str:
     """Take over one v1 state file.  Under the helper's own locks for each of the PR's file names
-    (so no v1 command runs meanwhile), it reads the file again, marks every name ``.imported`` (the
-    helper refuses those from then on, so the file can't change after) and then records the row;
+    (so no v1 command runs meanwhile: an older release's helper may still be around), it reads the
+    file again, marks every name ``.imported`` (the helper refuses those from then on, so the file
+    can't change after) and then records the row;
     a rerun after a stop between the two finishes the import.  The files themselves stay as they
     are.  The current name wins over the oldest one when both exist."""
     try:
@@ -1325,7 +1333,8 @@ def import_file(bus: Bus, path: Path, config: cfg.Config) -> str:
                 return ("skipped: already imported" if row["thread_id"] == s["thread"]
                         else f"skipped: {store.label} is already under review here (thread {row['thread_id']})")
             if s.get("posting"):
-                return "skipped: a post didn't finish; finish it with the v1 helper first"
+                return ("skipped: a post didn't finish; finish it with the v1 helper first (now retired: use its "
+                        f"last version, {V1_HELPER}, which honours the import marker), then import again")
             try:
                 t = bus.thread(s["thread"])
             except BusError:
@@ -1338,6 +1347,15 @@ def import_file(bus: Bus, path: Path, config: cfg.Config) -> str:
             state = {**s, "base_ref": s.get("base_ref") or "", "revision": s.get("revision", 0),
                      "findings": s.get("findings") or {}, "posted": s.get("posted") or [], "posting": None,
                      "seen_replies": s.get("seen_replies") or []}
+            refs = t["refs"] or {}
+            pinned = (refs.get("base_commit_id"), refs.get("head_commit_id"))
+            caught_up = pinned != (s["base"], s["last_reviewed_head"])
+            if caught_up:
+                # The v1 skill requested a follow-up but never ran its `reviewed`: record the
+                # thread's pinned base and head as that would have, a new revision included.
+                state["base"], state["last_reviewed_head"] = (full_sha(pinned[0] or "", "the thread's base"),
+                                                             full_sha(pinned[1] or "", "the thread's head"))
+                state["revision"] += 1
             made = [m for m in markers if not m.exists()]
             for m in made:
                 m.touch()
@@ -1351,6 +1369,7 @@ def import_file(bus: Bus, path: Path, config: cfg.Config) -> str:
         for f in locks:
             f.close()
     return (f"imported as {store.label} ({s['thread']})"
+            + (f"; caught up with the thread's head {state['last_reviewed_head'][:12]}" if caught_up else "")
             + ("; run `agent-bus pr update` before posting (no base branch recorded)" if not state["base_ref"] else ""))
 
 

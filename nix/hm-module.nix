@@ -73,7 +73,10 @@ in
       type = lib.types.package;
       default = self.packages.${pkgs.stdenv.hostPlatform.system}.${if cfg.jujutsu.enable then "default" else "agent-bus-git"};
       defaultText = lib.literalExpression ''agent-bus.packages.''${system}.''${if jujutsu.enable then "default" else "agent-bus-git"}'';
-      description = "The agent-bus package.";
+      description = ''
+        The agent-bus package. One without its own skills (`share/agent-bus/skills`) gets this
+        flake's, so use a build of the same version: the agent-bus-pr-review skill needs `agent-bus pr`.
+      '';
     };
 
     jujutsu.enable = lib.mkOption {

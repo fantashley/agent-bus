@@ -1,14 +1,12 @@
 """#151 stage 2, verdict format v4: a still-blocking "earlier" entry carries its own updates
 (comment, location, second location) instead of the finding being listed in "findings" too, and
 a finding may name a second location ("also") for an issue that spans files.  The older form
-(listed in both) and older verdicts stay readable, by the worker and by both PR drafters."""
-
-import pytest
+(listed in both) and older verdicts stay readable, by the worker and by the PR drafter."""
 
 from agent_bus import prbridge, prompts
 from agent_bus.service import Service
 from agent_bus.worker import normalize_verdict, settle_earlier, settlement_problem, verdict_problem
-from test_pr_review_skill import BASE, DIFF, H1, H2, finding, history, new_state, posted_state, prr
+from test_pr_review_skill import BASE, DIFF, H1, H2, finding, history, new_state, posted_state
 from test_pr_review_skill import verdict as hist_verdict
 from test_review_rounds import calls, git_repo, run_job
 from test_reviewer_friction import HIGH, verdict
@@ -106,12 +104,11 @@ def test_the_worker_records_updates_in_the_finding_and_shows_both_locations(env,
     assert "codex-1 still blocking: moved" in v2["body"] and "codex-1 a.txt:2: still a typo" in v2["body"]
 
 
-@pytest.mark.parametrize("mod", [prbridge, prr], ids=["pr-cli", "v1-helper"])
-def test_drafts_show_the_second_location(mod):
+def test_drafts_show_the_second_location():
     h = history(H1, hist_verdict("codex", H1, findings=[
         finding("codex-1", also={"file": "docs/new.md", "line": 2}),
         finding("codex-2", file="README.md", line=3, also={"file": "src/app.py", "line": None})]))
-    d = mod.build_draft(new_state(), h, DIFF)
+    d = prbridge.build_draft(new_state(), h, DIFF)
     (c,) = d["review"]["comments"]
     assert (c["path"], c["line"]) == ("src/app.py", 11)  # anchored at its first location
     assert c["body"].startswith("**[codex-1]** (high, blocking) broken\n\nAlso at `docs/new.md:2`.\n\n<!-- ")
@@ -119,28 +116,26 @@ def test_drafts_show_the_second_location(mod):
     # Two findings sharing a line: each keeps its own second location.
     h = history(H1, hist_verdict("codex", H1, findings=[finding("codex-1", also={"file": "x.py", "line": 1})]),
                 hist_verdict("antigravity", H1, findings=[finding("antigravity-1")]))
-    (c,) = mod.build_draft(new_state(), h, DIFF)["review"]["comments"]
+    (c,) = prbridge.build_draft(new_state(), h, DIFF)["review"]["comments"]
     assert "**codex-1** (codex; high, blocking) broken\n\nAlso at `x.py:1`.\n\n**antigravity-1**" in c["body"]
     assert "**antigravity-1** (antigravity; high, blocking) broken\n" in c["body"]
 
 
-@pytest.mark.parametrize("mod", [prbridge, prr], ids=["pr-cli", "v1-helper"])
-def test_drafts_anchor_a_finding_whose_entry_gave_this_heads_location(mod):
+def test_drafts_anchor_a_finding_whose_entry_gave_this_heads_location():
     """A v4 still-blocking entry with a location is recorded uncarried, so it may be an inline
     comment; an older verdict's carried finding stays in the body (unchanged)."""
     first = hist_verdict("codex", H1, findings=[finding("codex-1", line=1)])
     entry = [{"id": "codex-1", "status": "still_blocking", "note": "n"}]
     moved = hist_verdict("codex", H2, findings=[finding("codex-1", line=12)], earlier=entry)
-    d = mod.build_draft(new_state(H2), history(H2, first, moved), DIFF)
+    d = prbridge.build_draft(new_state(H2), history(H2, first, moved), DIFF)
     assert [(c["path"], c["line"]) for c in d["review"]["comments"]] == [("src/app.py", 12)]
     carried = hist_verdict("codex", H2, findings=[finding("codex-1", line=12, carried=True)], earlier=entry)
-    d = mod.build_draft(new_state(H2), history(H2, first, carried), DIFF)
+    d = prbridge.build_draft(new_state(H2), history(H2, first, carried), DIFF)
     assert d["review"]["comments"] == [] and "`src/app.py:12`" in d["review"]["body"]
     assert BASE in d["key"]
 
 
-@pytest.mark.parametrize("mod", [prbridge, prr], ids=["pr-cli", "v1-helper"])
-def test_a_posted_finding_that_moved_says_where_it_is_now(mod):
+def test_a_posted_finding_that_moved_says_where_it_is_now():
     """A still-open finding already on GitHub: its reply (or its body entry) gives this head's
     location, second one included, and its current text."""
     first = hist_verdict("codex", H1, findings=[finding("codex-1"), finding("codex-4", file="README.md", line=1)])
@@ -150,7 +145,7 @@ def test_a_posted_finding_that_moved_says_where_it_is_now(mod):
         finding("codex-4", file="README.md", line=2, comment="still wrong")])
     state = posted_state()
     state["findings"] = {k: v for k, v in state["findings"].items() if k in ("codex-1", "codex-4")}
-    d = mod.build_draft(state, history(H2, first, moved), DIFF)
+    d = prbridge.build_draft(state, history(H2, first, moved), DIFF)
     (r,) = d["replies"]
     assert r["body"].startswith(f"**[codex-1]** still open at `{H2[:12]}` (codex), `src/app.py:12` "
                                 "(also `docs/new.md:1`): moved")

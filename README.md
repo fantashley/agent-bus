@@ -408,25 +408,28 @@ the review again (a first pass) or run `agent-bus resume <thread>` (either pass)
 
 ### Reviewing GitHub pull requests
 
-The `agent-bus-pr-review` skill ([`skills/agent-bus-pr-review/SKILL.md`](skills/agent-bus-pr-review/SKILL.md),
-#148) lets your agent relay a review of a colleague's GitHub pull request; the colleague doesn't
-need agent-bus. Given a PR URL, the agent fetches the PR's head into an allow-listed git
-checkout (fetch only: nothing from the branch runs), pins the merge base and head, and starts a
-review-only review with your reviewers and the PR's text and linked issue as `evidence`. Its
-helper, `pr_review.py`, turns the verdicts into a **draft** review: a summary plus an inline
-comment per finding, tagged with the finding's id (pre-existing ones marked non-blocking; findings
-two reviewers raise at the same line share one comment tagged with both ids, #151). The
-agent shows you the draft and posts it with `gh` only after you approve it. When the author
-pushes, ask for an update: the agent relays the author's replies on the finding threads (as
-untrusted notes), requests a follow-up on the same thread, and drafts replies on the existing
-threads (resolving the fixed ones) instead of new comments. A small state file per PR, under
-`~/.local/state/agent-bus/pr-reviews/`, maps the PR to its thread, last reviewed head and each
-finding's comment and thread ids. `finish_review` ends the review when you're done.
+`agent-bus pr` (#151) relays a review of a colleague's GitHub pull request by your agents; the
+colleague doesn't need agent-bus. It fetches the PR's head into an allow-listed git checkout
+(fetch only: nothing from the branch runs), pins the merge base and head, and starts a
+review-only review with your reviewers and the PR's text and linked issues as `evidence`. It
+turns the verdicts into a **draft** review: a summary plus an inline comment per finding, tagged
+with the finding's id (pre-existing ones marked non-blocking; findings two reviewers raise at
+the same line share one comment tagged with both ids). Nothing is posted until you run
+`agent-bus pr post` with the digest of the draft you read. When the author pushes, `pr update`
+relays the author's replies on the finding threads (as untrusted notes), requests a follow-up
+on the same thread, and the next draft replies on the existing threads (resolving the fixed
+ones) instead of adding new comments. Each pull request's state is kept in the bus database.
 
-#### From your own terminal: `agent-bus pr`
+The `agent-bus-pr-review` skill ([`skills/agent-bus-pr-review/SKILL.md`](skills/agent-bus-pr-review/SKILL.md))
+lets an agent help: it tells you which `agent-bus pr` commands to run (those that act as you are
+`HUMAN_ONLY`, below), follows the review, drafts it, shows you the draft and edits it on request.
+It never posts: you run `pr post` yourself. Its first version (#148) drove the review through a
+helper script, `pr_review.py`, with a state file per pull request; that helper is retired, and
+`agent-bus pr import` takes over its state files.
 
-`agent-bus pr` (#151) runs the same review from your own terminal, with no agent driving each
-step. It keeps each pull request's state in the bus database instead of a state file:
+#### The `agent-bus pr` commands
+
+Run from your own terminal (with or without an agent helping):
 
 ```sh
 agent-bus pr review https://github.com/OWNER/NAME/pull/N --checkout ~/src/NAME-pr-review
@@ -460,10 +463,16 @@ agent-bus pr list
 - **`update`** relays new replies on the finding threads to the reviewers. They arrive from
   `github:pr`, fenced as untrusted data and never with your trust. `update` then requests the
   follow-up for the author's new head, or the same head again so the reviewers reconsider.
-- **`import`** takes over the skill's v1 state files. It reads them, records each review in the
-  database and leaves an `<file>.json.imported` marker; the helper refuses to work on an imported
-  PR. Finish an unfinished post with the helper before importing it. A file from before the
-  host was recorded can be posted only after an `update`.
+- **`import`** takes over the state files of the skill's retired v1 helper (under
+  `~/.local/state/agent-bus/pr-reviews/`). It reads them, records each review in the database and
+  leaves an `<file>.json.imported` marker, which the helper's last version refuses to work on. `pr review` sends a PR with a v1 state file to `import`. A file with an unfinished
+  post is skipped: finish that post first with the helper's last version,
+  `skills/agent-bus-pr-review/pr_review.py` at commit 53ad83c (`git show 53ad83c:skills/agent-bus-pr-review/pr_review.py`),
+  which honours the import marker (agent-bus 0.3's copy doesn't), and stop using any older
+  copy. If the author has pushed since, rerun that post (it records what landed) and then the
+  helper's `reviewed --abandon-unfinished`. A file whose thread already has a follow-up the
+  file never recorded is caught up with the thread's head. A file from before the host was
+  recorded can be posted only after an `update`.
 - **`finish`** ends the review. A finished review posts nothing more, and this version doesn't
   start a second review of the same pull request.
 - **`watch`** (opt-in, per pull request) runs `update` and `draft` for you after the author pushes;
@@ -1336,6 +1345,11 @@ which ships with the build:
 
 The `agent-bus-pr-review` skill ([above](#reviewing-github-pull-requests)) ships the same way,
 next to it (`skills/agent-bus-pr-review/`, `~/.agents/skills/agent-bus-pr-review`).
+
+Both skills come from the package (`share/agent-bus/skills/`). A `local.agentBus.package`
+without them (one built some other way, a plain Python wheel say) gets this flake's copies
+instead, so it should be a build of the same version: the `agent-bus-pr-review` skill drives
+`agent-bus pr`, which agent-bus 0.3 doesn't have.
 
 A client without skills can be pointed at that file from its global instructions instead.
 
