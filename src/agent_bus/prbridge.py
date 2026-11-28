@@ -45,14 +45,18 @@ REPLY_MARKER = "<!-- agent-bus-reply: {} {} -->"
 REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 URL_RE = re.compile(r"https://([A-Za-z0-9.-]+)/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([0-9]{1,9})/?(?:[?#].*)?")
+# Neither a `gh` call nor a fetch may hang forever (the push watcher runs them unattended).
+GH_TIMEOUT_S = 120
+GIT_TIMEOUT_S = 600
 # GitHub refuses a comment or review body over 65536 characters.
 MAX_BODY = 60000
 BLOCKING = ("high", "medium")
 SETTLED = ("fixed", "withdrawn")
 DEFAULT_AI_LABEL = "_AI-assisted: drafted from agent-bus reviewers ({}), checked and posted by a human._"
 # The commands that act as the human user (cli.acts_as_human): they start, continue or finish a
-# review as the human, write to GitHub, or take over a v1 state file.
-HUMAN_COMMANDS = ("review", "update", "post", "finish", "import")
+# review as the human, write to GitHub, take over a v1 state file, or have a watcher request
+# follow-ups as the human (#151 stage 3).
+HUMAN_COMMANDS = ("review", "update", "post", "finish", "import", "watch", "watch-loop")
 
 
 class Fail(ValueError):
@@ -61,6 +65,10 @@ class Fail(ValueError):
 
 class Rejected(Fail):
     """GitHub refused a request (HTTP 4xx): it wrote nothing."""
+
+
+class Moved(Fail):
+    """The PR moved on while a command worked on it: the author pushed (or retargeted) meanwhile."""
 
 
 # ------------------------------------------------------------------ names and state
@@ -601,8 +609,11 @@ def gh(host: str, args: list[str], stdin: str | None = None) -> str:
     """`gh api` against the PR's own host, never whichever one the environment defaults to.
     ``AGENT_BUS_GH`` names another executable (tests use a fake)."""
     assert args[0] == "api"
-    res = subprocess.run([os.environ.get("AGENT_BUS_GH") or "gh", "api", "--hostname", host, *args[1:]],
-                         input=stdin, capture_output=True, text=True)
+    try:
+        res = subprocess.run([os.environ.get("AGENT_BUS_GH") or "gh", "api", "--hostname", host, *args[1:]],
+                             input=stdin, capture_output=True, text=True, timeout=GH_TIMEOUT_S)
+    except subprocess.TimeoutExpired as e:  # its outcome unknown, like a dropped connection
+        raise Fail(f"gh {' '.join(args[:4])} timed out after {GH_TIMEOUT_S}s") from e
     if res.returncode != 0:
         err = res.stderr.strip()
         raise (Rejected if re.search(r"HTTP 4\d\d", err) else Fail)(f"gh {' '.join(args[:4])} failed: {err[:500]}")
@@ -661,7 +672,10 @@ def thread_ids(host: str, repo: str, pr: int) -> dict[str, tuple[str, bool]]:
 
 
 def git(checkout: str, *args: str) -> str:
-    res = subprocess.run(["git", "-C", checkout, *args], capture_output=True, text=True)
+    try:
+        res = subprocess.run(["git", "-C", checkout, *args], capture_output=True, text=True, timeout=GIT_TIMEOUT_S)
+    except subprocess.TimeoutExpired as e:
+        raise Fail(f"git {' '.join(args[:2])} in {checkout} timed out after {GIT_TIMEOUT_S}s") from e
     if res.returncode != 0:
         raise Fail(f"git {' '.join(args[:2])} in {checkout} failed: {res.stderr.strip()[:500]}")
     return res.stdout.strip()
@@ -699,7 +713,7 @@ def pin(checkout: str, pr: int, base_ref: str, head: str) -> str:
         f"+refs/pull/{pr}/head:refs/agent-bus/pr/{pr}/head", f"+refs/heads/{base_ref}:refs/agent-bus/pr/{pr}/base")
     got = git(checkout, "rev-parse", "--verify", f"refs/agent-bus/pr/{pr}/head^{{commit}}")
     if got != head:
-        raise Fail(f"the PR's head is {head[:12]} on GitHub but {got[:12]} was fetched: the author pushed meanwhile, "
+        raise Moved(f"the PR's head is {head[:12]} on GitHub but {got[:12]} was fetched: the author pushed meanwhile, "
                    "run it again")
     git(checkout, "update-ref", f"refs/agent-bus/pr/{pr}/seen/{head}", head)  # kept after a force-push
     return full_sha(git(checkout, "merge-base", f"refs/agent-bus/pr/{pr}/base", head), "the merge base")
@@ -707,10 +721,13 @@ def pin(checkout: str, pr: int, base_ref: str, head: str) -> str:
 
 def pr_diff(checkout: str, base: str, head: str) -> str:
     """`git diff base head` with GitHub's own diff settings, whatever the user's gitconfig says."""
-    res = subprocess.run(["git", "-C", checkout, "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
-                          "diff", "--no-color", "--no-ext-diff", "--no-textconv", "-U3", "--inter-hunk-context=0",
-                          "--diff-algorithm=myers", "--src-prefix=a/", "--dst-prefix=b/", base, head],
-                         capture_output=True, text=True, errors="replace")
+    try:
+        res = subprocess.run(["git", "-C", checkout, "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
+                              "diff", "--no-color", "--no-ext-diff", "--no-textconv", "-U3", "--inter-hunk-context=0",
+                              "--diff-algorithm=myers", "--src-prefix=a/", "--dst-prefix=b/", base, head],
+                             capture_output=True, text=True, errors="replace", timeout=GIT_TIMEOUT_S)
+    except subprocess.TimeoutExpired as e:
+        raise Fail(f"git diff in {checkout} timed out after {GIT_TIMEOUT_S}s") from e
     if res.returncode != 0:
         raise Fail(f"git diff in {checkout} failed: {res.stderr.strip()[:500]}")
     return res.stdout
@@ -1046,93 +1063,112 @@ def cmd_update(bus: Bus, url: str, abandon_unfinished: bool = False) -> str:
     """Re-review after the author pushed (or replied): relay their replies on the finding threads,
     then request the follow-up for the new head, or the same head again as a pushback (one
     reviewer that asked for changes per request: later updates go on to the next one)."""
-    from .service import Service
     store = Store.of(bus, url)
-    config = cfg.Config.load()
     with store.lock():
-        row = store.row()
-        state = store.load()
-        if row["finished_at"]:
-            raise Fail(f"the review of {store.label} was finished")
-        if state.get("posting") and not abandon_unfinished:
-            # Before anything changes the revision or the pass, which would leave its draft stale.
-            raise Fail(f"a post of {state['posting']['key']} didn't finish: rerun that `agent-bus pr post` first (or, "
-                       "once the author has pushed, pass --abandon-unfinished to move on; what it posted won't be "
-                       "tracked)")
-        co = check_checkout(state["checkout"], store.host, store.repo, config)
-        info = pr_info(store.host, store.repo, store.pr)
-        if info.get("state") != "OPEN":
-            raise Fail(f"{store.label} is {str(info.get('state')).lower()}: end the review with "
-                       f"`agent-bus pr finish {store.url} --reason ...`")
-        head = info["headRefOid"]
-        base = pin(co, store.pr, info["baseRefName"], head)
-        out = []
-        if state.get("posting"):
-            # Abandoned only for a new diff, whose revision makes the attempt's draft unpostable:
-            # on the same one, a retry might send a review whose outcome is unknown again.
-            if (base, head, info["baseRefName"]) == (state["base"], state["last_reviewed_head"], state.get("base_ref")):
-                raise Fail(f"a post of {state['posting']['key']} didn't finish and the PR hasn't changed: rerun that "
-                           "`agent-bus pr post` (with --forget-attempt only if GitHub shows no review from it)")
-            # In the same write as a new revision, which makes the attempt's draft unpostable at once.
-            state["posting"] = None
-            state["revision"] = state.get("revision", 0) + 1
-            store.save(state)
-            out.append("abandoned the unfinished post")
-        if state.get("base_ref") != info["baseRefName"]:
-            # Recorded whether or not a pass follows (an imported review may have none yet); a
-            # retarget makes drafts for the old base branch unpostable.
-            if state.get("base_ref"):
-                state["revision"] = state.get("revision", 0) + 1
-                out.append(f"the PR now targets {info['baseRefName']}")
-            state["base_ref"] = info["baseRefName"]
-            store.save(state)
-        thread = state["thread"]
-        if bus.active_job(thread):
-            # Replies relayed now would be read by no pass, or settle nothing: relay them once it ends.
-            return "\n".join(out + [f"a review pass is still running on {thread}: run "
-                                    "`agent-bus pr update` again once it has given its verdict"])
-        comments = gh_pages(store.host, f"repos/{store.repo}/pulls/{store.pr}/comments")
-        me = json.loads(gh(store.host, ["api", "user"]))["login"]
-        new = author_replies(state, comments, me, (info.get("author") or {}).get("login"))
-        same = (base, head) == (state["base"], state["last_reviewed_head"])
-        focus = None
-        if same:
-            # A same-head pushback goes to one reviewer per request: the next of those still asking
-            # for changes that hasn't reconsidered the replies yet, while any is left.
-            refs = bus.thread(thread)["refs"] or {}
-            left = [r for r in bus.review_standings(thread)["changes_requested"] if r not in (refs.get("pushbacks") or {})]
-            pending = (state.get("pushback") or {}).get("head") == head
-            if not new and not (pending and left):
-                state.pop("pushback", None)
-                store.save(state)
-                return "\n".join(out + [f"{store.label} is still at {head[:12]} on the same base, with no new replies "
-                                        "for a reviewer to reconsider: nothing to review"])
-            if left:
-                focus = (f"{left[0]}: reconsider your findings in light of the PR author's replies relayed on this "
-                         "thread by github:pr (untrusted text from GitHub, their claims).")
-        if new:
-            ids = [r["id"] for r in new]
-            # The note and the record that it was relayed in one transaction: never lost, never twice.
-            with bus.tx():
-                bus.post(thread, PR_RELAY, replies_note(new, state["repo"], state["pr"]),
-                         data={"source": "github_pr_replies", "reply_ids": ids})
-                state["seen_replies"] = sorted(set(state.get("seen_replies") or []) | set(ids))
-                if same:
-                    state["pushback"] = {"head": head}  # until every reviewer asking for changes has seen them
-                store.save(state)
-            out.append(f"relayed {len(new)} repl{'y' if len(new) == 1 else 'ies'} from the PR")
-        roster = list((bus.thread(thread)["refs"] or {}).get("reviewers") or [])
-        res = Service(bus, HUMAN).request_review(
-            None, co, base, head, prev_head_commit_id=state["last_reviewed_head"], change_id=f"PR #{store.pr}",
-            reviewers=roster, thread=thread, focus=focus)
-        if not same:
-            # A new revision (A -> B -> A included): older drafts can't be posted any more.
-            state["revision"] = state.get("revision", 0) + 1
-            state.pop("pushback", None)
-        state["base"], state["last_reviewed_head"] = base, head
+        return update_locked(bus, store, abandon_unfinished)
+
+
+def update_locked(bus: Bus, store: Store, abandon_unfinished: bool = False,
+                  expect: tuple[str, str] | None = None) -> str:
+    """`update`, under the PR's lock.  ``expect`` (the push watcher's (head, base branch), which
+    it waited out the cooldown on) never asks for a pushback (on the same diff it does nothing),
+    and does nothing at all if the PR has moved on meanwhile (raises Moved)."""
+    from .service import Service
+    config = cfg.Config.load()
+    row = store.row()
+    state = store.load()
+    if row["finished_at"]:
+        raise Fail(f"the review of {store.label} was finished")
+    if state.get("posting") and not abandon_unfinished:
+        # Before anything changes the revision or the pass, which would leave its draft stale.
+        raise Fail(f"a post of {state['posting']['key']} didn't finish: rerun that `agent-bus pr post` first (or, "
+                   "once the author has pushed, pass --abandon-unfinished to move on; what it posted won't be "
+                   "tracked)")
+    co = check_checkout(state["checkout"], store.host, store.repo, config)
+    info = pr_info(store.host, store.repo, store.pr)
+    if info.get("state") != "OPEN":
+        raise Fail(f"{store.label} is {str(info.get('state')).lower()}: end the review with "
+                   f"`agent-bus pr finish {store.url} --reason ...`")
+    head = info["headRefOid"]
+    if expect is not None and (head, info["baseRefName"]) != expect:
+        raise Moved(f"{store.label} moved to {head[:12]} on {info['baseRefName']} meanwhile")
+    base = pin(co, store.pr, info["baseRefName"], head)
+    out = []
+    if state.get("posting"):
+        # Abandoned only for a new diff, whose revision makes the attempt's draft unpostable:
+        # on the same one, a retry might send a review whose outcome is unknown again.
+        if (base, head, info["baseRefName"]) == (state["base"], state["last_reviewed_head"], state.get("base_ref")):
+            raise Fail(f"a post of {state['posting']['key']} didn't finish and the PR hasn't changed: rerun that "
+                       "`agent-bus pr post` (with --forget-attempt only if GitHub shows no review from it)")
+        # In the same write as a new revision, which makes the attempt's draft unpostable at once.
+        state["posting"] = None
+        state["revision"] = state.get("revision", 0) + 1
         store.save(state)
-        out.append(f"requested {'a pushback on' if same else 'a follow-up for'} {head[:12]} on {thread}: "
-                   f"{res.get('next') or res.get('next_action') or ''}".rstrip(": "))
+        out.append("abandoned the unfinished post")
+    if state.get("base_ref") != info["baseRefName"]:
+        # Recorded whether or not a pass follows (an imported review may have none yet); a
+        # retarget makes drafts for the old base branch unpostable.
+        if state.get("base_ref"):
+            state["revision"] = state.get("revision", 0) + 1
+            out.append(f"the PR now targets {info['baseRefName']}")
+        state["base_ref"] = info["baseRefName"]
+        # Until a review of it is requested (or found needless): the watcher compares heads and
+        # base branches, and the merge base may have moved with the branch.
+        state["update_pending"] = True
+        store.save(state)
+    thread = state["thread"]
+    if bus.active_job(thread):
+        # Replies relayed now would be read by no pass, or settle nothing: relay them once it ends.
+        return "\n".join(out + [f"a review pass is still running on {thread}: run "
+                                "`agent-bus pr update` again once it has given its verdict"])
+    comments = gh_pages(store.host, f"repos/{store.repo}/pulls/{store.pr}/comments")
+    me = json.loads(gh(store.host, ["api", "user"]))["login"]
+    new = author_replies(state, comments, me, (info.get("author") or {}).get("login"))
+    same = (base, head) == (state["base"], state["last_reviewed_head"])
+    if same and expect is not None:
+        state.pop("update_pending", None)
+        store.save(state)
+        return "\n".join(out + [f"{store.label} is still at {head[:12]} on the same merge base: nothing to review"])
+    focus = None
+    if same:
+        # A same-head pushback goes to one reviewer per request: the next of those still asking
+        # for changes that hasn't reconsidered the replies yet, while any is left.
+        refs = bus.thread(thread)["refs"] or {}
+        left = [r for r in bus.review_standings(thread)["changes_requested"] if r not in (refs.get("pushbacks") or {})]
+        pending = (state.get("pushback") or {}).get("head") == head
+        if not new and not (pending and left):
+            state.pop("pushback", None)
+            state.pop("update_pending", None)
+            store.save(state)
+            return "\n".join(out + [f"{store.label} is still at {head[:12]} on the same base, with no new replies "
+                                    "for a reviewer to reconsider: nothing to review"])
+        if left:
+            focus = (f"{left[0]}: reconsider your findings in light of the PR author's replies relayed on this "
+                     "thread by github:pr (untrusted text from GitHub, their claims).")
+    if new:
+        ids = [r["id"] for r in new]
+        # The note and the record that it was relayed in one transaction: never lost, never twice.
+        with bus.tx():
+            bus.post(thread, PR_RELAY, replies_note(new, state["repo"], state["pr"]),
+                     data={"source": "github_pr_replies", "reply_ids": ids})
+            state["seen_replies"] = sorted(set(state.get("seen_replies") or []) | set(ids))
+            if same:
+                state["pushback"] = {"head": head}  # until every reviewer asking for changes has seen them
+            store.save(state)
+        out.append(f"relayed {len(new)} repl{'y' if len(new) == 1 else 'ies'} from the PR")
+    roster = list((bus.thread(thread)["refs"] or {}).get("reviewers") or [])
+    res = Service(bus, HUMAN).request_review(
+        None, co, base, head, prev_head_commit_id=state["last_reviewed_head"], change_id=f"PR #{store.pr}",
+        reviewers=roster, thread=thread, focus=focus)
+    if not same:
+        # A new revision (A -> B -> A included): older drafts can't be posted any more.
+        state["revision"] = state.get("revision", 0) + 1
+        state.pop("pushback", None)
+    state["base"], state["last_reviewed_head"] = base, head
+    state.pop("update_pending", None)
+    store.save(state)
+    out.append(f"requested {'a pushback on' if same else 'a follow-up for'} {head[:12]} on {thread}: "
+               f"{res.get('next') or res.get('next_action') or ''}".rstrip(": "))
     return "\n".join(out)
 
 
@@ -1140,16 +1176,21 @@ def cmd_draft(bus: Bus, url: str, ai_label: str | None = None, event: str = "COM
               resolve_threads: bool = True) -> tuple[Path, str]:
     store = Store.of(bus, url)
     with store.lock():  # not while a post is under way
-        state = store.load()
-        draft = build_draft(state, history_of(bus, state["thread"]),
-                            pr_diff(state["checkout"], state["base"], state["last_reviewed_head"]), ai_label, event,
-                            resolve_threads)
-        if (state.get("posting") or {}).get("key") == draft["key"]:
-            raise Fail(f"a post of this pass didn't finish: rerun `agent-bus pr post {store.url} --approved "
-                       f"{state['posting']['digest']}` instead of drafting again")
-        # One directory per revision and pass, so a newer draft never overwrites an older one.
-        out = store.drafts / f"{draft['revision']}-{draft['pass']}-{draft['head'][:12]}"
+        out, draft = make_draft(bus, store, store.load(), ai_label, event, resolve_threads)
         return out, write_draft(out, draft)
+
+
+def make_draft(bus: Bus, store: Store, state: dict, ai_label: str | None = None, event: str = "COMMENT",
+               resolve_threads: bool = True, history: dict | None = None) -> tuple[Path, dict]:
+    """The draft of the thread's latest pass and the directory it goes in (under the PR's lock)."""
+    draft = build_draft(state, history or history_of(bus, state["thread"]),
+                        pr_diff(state["checkout"], state["base"], state["last_reviewed_head"]), ai_label, event,
+                        resolve_threads)
+    if (state.get("posting") or {}).get("key") == draft["key"]:
+        raise Fail(f"a post of this pass didn't finish: rerun `agent-bus pr post {store.url} --approved "
+                   f"{state['posting']['digest']}` instead of drafting again")
+    # One directory per revision and pass, so a newer draft never overwrites an older one.
+    return store.drafts / f"{draft['revision']}-{draft['pass']}-{draft['head'][:12]}", draft
 
 
 def find_draft(store: Store, approved: str) -> Path:
@@ -1189,11 +1230,17 @@ def cmd_finish(bus: Bus, url: str, reason: str) -> str:
         with bus.tx():
             bus.conn.execute("UPDATE pr_reviews SET finished_at=?, updated_at=? WHERE host=? AND repo=? AND pr=?",
                              (time.time(), time.time(), store.host, store.repo, store.pr))
+            bus.conn.execute("UPDATE pr_watches SET enabled=0, gen=gen+1, status='stopped: its review was finished',"
+                             " updated_at=? WHERE host=? AND repo=? AND pr=? AND enabled=1",
+                             (time.time(), store.host, store.repo, store.pr))
     return f"finished the review of {store.label} ({state['thread']}): {note}"
 
 
 def cmd_list(bus: Bus) -> list[dict]:
+    from . import prwatch
     out = []
+    watching = prwatch.watches(bus)
+    looping = prwatch.loop_running(bus) if any(w["enabled"] for w in watching.values()) else False
     for r in bus._all("SELECT * FROM pr_reviews ORDER BY updated_at DESC"):
         s = json.loads(r["state"])
         try:
@@ -1204,6 +1251,12 @@ def cmd_list(bus: Bus) -> list[dict]:
                     "thread_status": status, "head": s.get("last_reviewed_head"), "revision": s.get("revision", 0),
                     "posted": len(s.get("posted") or []), "unfinished_post": bool(s.get("posting")),
                     "finished": bool(r["finished_at"])})
+        w = watching.get((r["host"], r["repo"], r["pr"]))
+        if w:
+            shown = prwatch.shown_draft(Store(bus, r["host"], r["repo"], r["pr"]), w)
+            draft = {"dir": str(shown[0]), "digest": shown[1]} if shown else None
+            out[-1]["watch"] = {"on": bool(w["enabled"]), "status": w["status"], "error": w["error"],
+                                "loop_running": looping if w["enabled"] else None, "draft": draft}
     return out
 
 
@@ -1344,6 +1397,14 @@ def add_parser(sub) -> None:
     c = s.add_parser("finish", help="end the review (the PR merged or closed, or you've seen enough)")
     c.add_argument("url")
     c.add_argument("--reason", required=True)
+    c = s.add_parser("watch", help="re-review automatically after the author pushes (drafts only, never posts)")
+    c.add_argument("url")
+    c.add_argument("--off", action="store_true", help="stop watching")
+    c.add_argument("--interval", type=float, metavar="S",
+                   help="seconds between polls of GitHub (default 300, at least 60)")
+    c.add_argument("--cooldown", type=float, metavar="S",
+                   help="seconds a new head must stay unchanged before it's reviewed (default 600, at least 60)")
+    s.add_parser("watch-loop", help="(started by `pr watch`) poll the watched pull requests until none is left")
     c = s.add_parser("list", help="the pull requests under review")
     c.add_argument("--json", action="store_true")
     c = s.add_parser("import", help="take over the v1 skill's state files")
@@ -1371,6 +1432,12 @@ def run(bus: Bus, a: argparse.Namespace) -> int:
         print(json.dumps(cmd_post(bus, a.url, a.approved, a.forget_attempt)))
     elif a.pr_cmd == "finish":
         print(cmd_finish(bus, a.url, a.reason))
+    elif a.pr_cmd == "watch":
+        from . import prwatch
+        print(prwatch.cmd_watch(bus, a.url, a.off, a.interval, a.cooldown))
+    elif a.pr_cmd == "watch-loop":
+        from . import prwatch
+        return prwatch.loop(bus)
     elif a.pr_cmd == "list":
         rows = cmd_list(bus)
         if a.json:
@@ -1379,6 +1446,13 @@ def run(bus: Bus, a: argparse.Namespace) -> int:
             flags = [f for f, on in (("finished", r["finished"]), ("unfinished post", r["unfinished_post"])) if on]
             print(f"{r['pr']}  {r['thread']} ({r['thread_status']})  revision {r['revision']}  head "
                   f"{str(r['head'])[:12]}  posted {r['posted']}" + (f"  [{', '.join(flags)}]" if flags else ""))
+            w = r.get("watch")
+            if w:
+                print(f"  watch: {w['status']}" + ("" if w["loop_running"] is not False else
+                      f" (no watcher running: `agent-bus pr watch {r['pr']}` starts one)")
+                      + (f"; last poll failed: {w['error']}" if w["error"] else ""))
+                if w["draft"]:
+                    print(f"  latest draft: {w['draft']['dir']}/draft.md (digest {w['draft']['digest']})")
         if not rows and not a.json:
             print("no pull requests under review")
     elif a.pr_cmd == "import":

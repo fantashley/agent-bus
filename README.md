@@ -434,6 +434,7 @@ agent-bus pr draft  https://github.com/OWNER/NAME/pull/N     # once every review
 agent-bus pr post   https://github.com/OWNER/NAME/pull/N --approved <digest>
 agent-bus pr update https://github.com/OWNER/NAME/pull/N     # after the author pushes or replies
 agent-bus pr finish https://github.com/OWNER/NAME/pull/N --reason "merged"
+agent-bus pr watch  https://github.com/OWNER/NAME/pull/N     # optional: update and draft after each push
 agent-bus pr list
 ```
 
@@ -465,6 +466,21 @@ agent-bus pr list
   host was recorded can be posted only after an `update`.
 - **`finish`** ends the review. A finished review posts nothing more, and this version doesn't
   start a second review of the same pull request.
+- **`watch`** (opt-in, per pull request) runs `update` and `draft` for you after the author pushes;
+  it never posts. A detached `agent-bus pr watch-loop` polls GitHub read-only (`--interval`,
+  default 300 s, at least 60). A new head starts a cooldown (`--cooldown`, default 600 s, at least
+  60), and every further push restarts it, so a burst of pushes is reviewed once, at the head the
+  author left in place. The cooldown is kept in the database, so a restarted watcher picks it
+  up. Then the watcher requests the follow-up for that head (if the author pushed again
+  meanwhile, the new head gets its own cooldown), but not while a pass is running or has failed,
+  a post is unfinished or the thread needs you. It never asks for a same-head pushback over
+  replies alone: run `update` for that. Once every reviewer has a verdict it writes the draft
+  (never over a draft directory that's already there, such as one you drafted yourself), and
+  `agent-bus pr list` shows its `draft.md` and digest for you to read and post yourself. A
+  failing poll waits longer each time, up to an hour, and `gh` and `git` calls time out. Watching stops when the pull request is
+  merged or closed, when you `finish` the review, or with `watch --off`. After a reboot, run
+  `watch` again to start the watcher (`pr list` says when none is running). `watch` and
+  `watch-loop` are `HUMAN_ONLY`, because the follow-ups are requested as you.
 
 ## Debriefs
 
@@ -990,7 +1006,7 @@ failure as each arrives.
 ### Commands only you can run
 
 `ask`, `reply`, `resume`, `cancel`, `finish`, `debrief`, `agents --clear-quota` and `pr review`,
-`update`, `post`, `finish` and `import` act as you: what
+`update`, `post`, `finish`, `import`, `watch` and `watch-loop` act as you: what
 `reply` posts carries `trust: "human"`. So they refuse to run (`HUMAN_ONLY`, exit 2) in what
 looks like an agent's shell: one of `AI_AGENT`, `CLAUDECODE`, `CLAUDE_CODE_ENTRYPOINT`,
 `CODEX_THREAD_ID`, `CODEX_SANDBOX` or `CODEX_CI` is set, or a parent process is `claude`,

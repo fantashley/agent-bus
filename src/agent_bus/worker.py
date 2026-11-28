@@ -66,18 +66,19 @@ def launch(bus: Bus, job_id: str, attempt: int = 1) -> bool:
     return True
 
 
-def relaunch_stalled(bus: Bus, exclude: frozenset = frozenset()) -> list[str]:
+def relaunch_stalled(bus: Bus, exclude: frozenset = frozenset(), only: frozenset | None = None) -> list[str]:
     """Relaunch queued jobs whose worker never claimed them: their launcher died before
     starting it, or it exited first (#64).  Each gets Bus.MAX_LAUNCHES attempts in all;
     one whose last attempt went unclaimed is failed here.  Runs with the automatic-resume
     sweeps (on every MCP call and CLI command, and in the waiter) and in the CLI's polling
-    loops; skips jobs on the threads in ``exclude``.  Returns the ids of the jobs relaunched."""
+    loops; skips jobs on the threads in ``exclude`` (and, with ``only``, on any other thread than
+    those: the PR watcher's loop, #151).  Returns the ids of the jobs relaunched."""
     # Only those out of attempts: a dead worker that had claimed its job is left to the
     # caller's own reaping (`agent-bus stream` reports the failures it reaps itself).
-    bus.reap_unstarted(exclude)
+    bus.reap_unstarted(exclude, only)
     out = []
     for j in bus.stalled_jobs():
-        if j["thread_id"] in exclude:
+        if j["thread_id"] in exclude or (only is not None and j["thread_id"] not in only):
             continue
         attempt = bus.reserve_relaunch(j["id"])
         if attempt is None:

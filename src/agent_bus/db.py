@@ -220,6 +220,27 @@ CREATE TABLE IF NOT EXISTS pr_reviews (  -- a GitHub pull request reviewed with 
     finished_at REAL,                   -- `agent-bus pr finish`
     PRIMARY KEY (host, repo, pr)
 );
+CREATE TABLE IF NOT EXISTS pr_watches (  -- `agent-bus pr watch`: push watching of a pr_reviews row (#151 stage 3)
+    host TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    pr INTEGER NOT NULL,
+    enabled INTEGER NOT NULL,           -- 0 once stopped (status says why)
+    gen INTEGER NOT NULL DEFAULT 0,     -- moved on by every `pr watch` and stop: an older poll's results are dropped
+    interval_s REAL NOT NULL,           -- how often GitHub is polled
+    cooldown_s REAL NOT NULL,           -- how long a new head must stay the PR's head before its review
+    seen_head TEXT,                     -- the PR's head and base branch at the last poll,
+    seen_base_ref TEXT,
+    seen_at REAL,                       -- and since when (the cooldown, kept across loop restarts)
+    next_poll REAL NOT NULL,
+    drafted TEXT,                       -- the last draft directory the watcher wrote, and its digest
+    digest TEXT,
+    status TEXT,                        -- watching | waiting: ... | stopped: ...
+    errors INTEGER NOT NULL DEFAULT 0,  -- failed polls in a row (each waits longer)
+    error TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (host, repo, pr)
+);
 CREATE TABLE IF NOT EXISTS human_actions (  -- what the human's CLI did, and from which process (#108)
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     command TEXT NOT NULL,              -- ask | reply | resume | cancel | debrief | agents --clear-quota
@@ -1096,12 +1117,12 @@ class Bus:
         attempt).  Returns their ids."""
         return self._reap(unstarted_only=False)
 
-    def reap_unstarted(self, exclude: frozenset = frozenset()) -> list[str]:
+    def reap_unstarted(self, exclude: frozenset = frozenset(), only: frozenset | None = None) -> list[str]:
         """Fail only the queued jobs never claimed after every launch attempt (not those on
-        the threads in ``exclude``)."""
-        return self._reap(unstarted_only=True, exclude=exclude)
+        the threads in ``exclude``; with ``only``, just those on these threads)."""
+        return self._reap(unstarted_only=True, exclude=exclude, only=only)
 
-    def _reap(self, unstarted_only: bool, exclude: frozenset = frozenset()) -> list[str]:
+    def _reap(self, unstarted_only: bool, exclude: frozenset = frozenset(), only: frozenset | None = None) -> list[str]:
         """Fail jobs whose worker died (expired lease, unless ``unstarted_only``, or never
         claimed after every launch attempt), except on the threads in ``exclude``.  Returns
         their ids.
@@ -1115,9 +1136,11 @@ class Bus:
                 "UPDATE jobs SET status='failed', error='worker died (lease expired or never claimed)',"
                 f" updated_at=? WHERE ((status='running' AND lease_expires<? AND NOT ?)"
                 f" OR ({self._STALLED} AND launches>=?)) AND thread_id NOT IN (SELECT value FROM json_each(?))"
+                " AND (? IS NULL OR thread_id IN (SELECT value FROM json_each(?)))"
                 " RETURNING id, thread_id, dedupe_key, lease_owner",
                 (now, now, unstarted_only, now - self.QUEUE_GRACE_S, self.MAX_LAUNCHES,
-                 json.dumps(sorted(exclude)))).fetchall()
+                 json.dumps(sorted(exclude)), None if only is None else 1,
+                 json.dumps(sorted(only or ())))).fetchall()
             for r in rows:
                 if r["lease_owner"] is None:
                     self._never_started(r)
