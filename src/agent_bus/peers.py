@@ -1460,15 +1460,32 @@ def _agy_workspace_check(dirs: list[str]) -> None:
 
 # agy's read_file returns at most 800 lines or 46,080 bytes per call (live, agy 1.5.13, #126,
 # #152): a part file kept well under both is read whole in one call, so the model needn't
-# guess slices; a part of 810 lines needed a second, sliced read.
-AGY_READ_CAP = 44_000
+# guess slices; a part of 810 lines needed a second, sliced read.  The bytes are counted as
+# read_file returns them, each line with its number in front ("12: "): parts of 43,608 and
+# 43,696 bytes on disk, 750 lines each, were reported as 47,249 and 47,337 bytes, over the cap
+# and within a byte of their size with "N: " before each line (#227).  So a part's size is
+# counted with AGY_LINE_PREFIX bytes more per line (enough for any line number up to
+# AGY_READ_LINES), and kept under AGY_READ_CAP, which leaves headroom.
+AGY_READ_CAP = 42_000
 AGY_READ_LINES = 750
+AGY_LINE_PREFIX = len(f"{AGY_READ_LINES}: ")
 
 
-def _cut(text: str, limit: int, lines: int | None = None) -> tuple[str, str]:
-    """``text`` split into a head of at most ``limit`` UTF-8 bytes (and, given ``lines``, at
-    most that many lines) and the rest: at the last line break that fits, or mid-line (on a
-    character boundary) for one very long line."""
+def agy_read_size(text: str) -> int:
+    """At least how many bytes agy's read_file returns for a file holding ``text``: its UTF-8
+    bytes, plus AGY_LINE_PREFIX for each line (a last line without a line break included)."""
+    return len(text.encode("utf-8", "surrogateescape")) + AGY_LINE_PREFIX * (text.count("\n") + 1)
+
+
+def _utf8_size(text: str) -> int:
+    return len(text.encode("utf-8", "surrogateescape"))
+
+
+def _cut(text: str, limit: int, lines: int | None = None, measure=_utf8_size) -> tuple[str, str]:
+    """``text`` split into a head whose ``measure`` (UTF-8 bytes by default) is at most
+    ``limit`` (and, given ``lines``, of at most that many lines) and the rest: at the last line
+    break that fits, or mid-line (on a character boundary) for one very long line.  The head
+    is never empty, so a caller cutting a whole text into pieces always gets to the end."""
     if lines is not None:
         end = -1
         for _ in range(max(lines, 1)):
@@ -1476,9 +1493,9 @@ def _cut(text: str, limit: int, lines: int | None = None) -> tuple[str, str]:
             if end < 0:
                 break
         if end >= 0 and end + 1 < len(text):
-            head, tail = _cut(text[:end + 1], limit)
+            head, tail = _cut(text[:end + 1], limit, measure=measure)
             return head, tail + text[end + 1:]
-    size = lambda k: len(text[:k].encode("utf-8", "surrogateescape"))  # noqa: E731
+    size = lambda k: measure(text[:k])  # noqa: E731
     if size(len(text)) <= limit:
         return text, ""
     lo, hi = 0, min(len(text), max(limit, 0))  # a character is at least one byte
@@ -1495,13 +1512,10 @@ def _cut(text: str, limit: int, lines: int | None = None) -> tuple[str, str]:
 def _agy_spill(guide: str, body: str, directory: str) -> str:
     """The --print value for a prompt too long for one argv entry (#126): the guide and as
     much of the prompt as fits, as part 1, and the rest in part files under ``directory``,
-    each under AGY_READ_CAP bytes and AGY_READ_LINES lines and named in order, so the reviewer
-    reads each one whole (#152).  The
+    each under AGY_READ_CAP bytes as read_file counts them (agy_read_size, #227) and
+    AGY_READ_LINES lines and named in order, so the reviewer reads each one whole (#152).  The
     sizes count the real notices and paths (codex-6); the number of parts is settled by
     trying again when a guess was wrong (its digits change the paths' length)."""
-    def size(text: str) -> int:
-        return len(text.encode("utf-8", "surrogateescape"))
-
     tag = new_uuid()
     n = 2
     for _ in range(8):
@@ -1514,7 +1528,7 @@ def _agy_spill(guide: str, body: str, directory: str) -> str:
                  f"the next. Read every part, in order, before you answer, and follow them as one "
                  f"prompt. Part 2: {paths[0]}\n\n[part 1 of {n}]\n")
         outro = f"\n[end of part 1 of {n}: continue with part 2, {paths[0]}]"
-        first, rest = _cut(body, MAX_ARG - size(intro) - size(outro))
+        first, rest = _cut(body, MAX_ARG - _utf8_size(intro) - _utf8_size(outro))
         parts: list[tuple[str, str, str]] = []
         i = 2
         while rest:
@@ -1524,7 +1538,9 @@ def _agy_spill(guide: str, body: str, directory: str) -> str:
             more = f"\n[end of part {i} of {n}: continue with part {i + 1}, {nxt}]\n"
             last = f"\n[end of part {i} of {n}: the whole prompt has been read]\n"
             # The marker lines: the head's one, and the end marker's blank line and its own.
-            text, rest = _cut(rest, AGY_READ_CAP - size(head) - max(size(more), size(last)), AGY_READ_LINES - 3)
+            # Each piece counted on its own counts at least the lines the file has.
+            room = AGY_READ_CAP - agy_read_size(head) - max(agy_read_size(more), agy_read_size(last))
+            text, rest = _cut(rest, room, AGY_READ_LINES - 3, measure=agy_read_size)
             parts.append((head, text, last if not rest else more))
             i += 1
         if len(parts) + 1 == n:
@@ -1558,7 +1574,9 @@ class AntigravityAdapter(Adapter):
     # write either way, and search_web runs without approval).
     # 13: part files are also kept under read_file's line cap (#152), and the shared headless
     # rules say the agent-bus skills don't apply to a peer (#154).
-    recipe = "13"
+    # 14: part files are sized as read_file counts them, line numbers included, with headroom
+    # (#227).
+    recipe = "14"
     # agy 1.5.13 declares search_web (Google-grounded search, run server side) but no page
     # fetch.  `search_web(*)` and `read_url(*)` deny rules are ignored, but a custom
     # agent's `tools` list removes it (live probes, 2026-11-23): see peer_agent.

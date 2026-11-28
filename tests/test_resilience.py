@@ -465,10 +465,61 @@ def test_agy_spill_splits_a_long_diff_under_read_files_line_cap(env, no_spawn):
     assert first + "".join(rest) == big
 
 
+def read_file_size(data: bytes) -> int:
+    """What agy's read_file counts against its 46,080-byte cap: each line with its number,
+    a colon and a space in front (#227: parts of 43,608 and 43,696 bytes, 750 lines, were
+    reported as 47,249 and 47,337 bytes)."""
+    lines = data.split(b"\n")
+    if data.endswith(b"\n"):
+        lines.pop()
+    return sum(len(f"{i}: ".encode()) + len(line) + 1 for i, line in enumerate(lines, start=1))
+
+
+# t-f12d97's shape: ~58-byte lines, a full 750-line part 43.6 KB on disk but 47.2 KB as read
+# ("+" lines like a diff's); many short multi-byte lines; and lines longer than a part.
+_SPILL_PROMPTS = {
+    "ascii": "Review this change.\n\n" + "".join(f"+    value_{i:06d} = compute(alpha, beta, gamma, delta)  # n\n"
+                                                 for i in range(9_000)),
+    "multibyte": "".join(f"{i:05d} " + "é字🙂" * (1 + i % 40) + "\n" for i in range(9_000)),
+    "long-lines": "intro\n" + "y" * 150_000 + "\n" + "z字" * 60_000 + "\n" + "short\n" * 2_000 + "🙂" * 50_000,
+}
+
+
+@pytest.mark.parametrize("kind", sorted(_SPILL_PROMPTS))
+def test_agy_spill_parts_fit_read_files_byte_cap_as_it_counts_them(env, no_spawn, kind):
+    # Each part is read whole in one read_file call, as part 1 promises: under 46,080 bytes as
+    # read_file counts them (line numbers included), with headroom, and never empty (#227).
+    ad = adapter("antigravity", cfg.Config.load())
+    scratch = env["tmp"] / f"scratch-{kind}"
+    scratch.mkdir()
+    big = _SPILL_PROMPTS[kind]
+    inline = ad.invocation(big, None, str(env["repo"]), [str(scratch)]).argv[-1]
+    written = sorted(scratch.glob("prompt-*-part*-of-*.md"), key=lambda p: int(p.name.split("-part")[1].split("-")[0]))
+    n = len(written) + 1
+    assert n > 2 and f"in {n} parts" in inline and len(inline.encode()) <= peers.MAX_ARG
+    sizes = [read_file_size(p.read_bytes()) for p in written]
+    assert max(sizes) <= peers.AGY_READ_CAP <= 46_080 - 4_000
+    assert all(peers.agy_read_size(p.read_text()) >= s for p, s in zip(written, sizes))  # an upper bound
+    assert all(len(p.read_text().splitlines()) <= peers.AGY_READ_LINES for p in written)
+    rest = [p.read_text().split("\n", 1)[1].rsplit("\n[end of part", 1)[0] for p in written]
+    assert all(rest), "no part is empty"
+    first = inline.split(f"[part 1 of {n}]\n", 1)[1].rsplit(f"\n[end of part 1 of {n}", 1)[0]
+    assert first and first + "".join(rest) == big
+    if kind == "ascii":  # full parts: the cap, not the line count, is what's tight
+        assert max(sizes) > peers.AGY_READ_CAP - 2_000
+
+
+def test_agy_cut_never_returns_an_empty_head():
+    for text in ("x", "é" * 10, "a\nb\n", "🙂" * 5):
+        for limit in (-5, 0, 1, 3):
+            head, tail = peers._cut(text, limit, 1, measure=peers.agy_read_size)
+            assert head and head + tail == text
+
+
 def test_agy_headless_guidance_on_every_turn(env, no_spawn, monkeypatch):
     from agent_bus.prompts import AGY_HEADLESS
     ad = adapter("antigravity", cfg.Config.load())
-    assert ad.recipe == "13" and "run_command" in AGY_HEADLESS and "search_web" in AGY_HEADLESS
+    assert ad.recipe == "14" and "run_command" in AGY_HEADLESS and "search_web" in AGY_HEADLESS
     assert "do not use search_web" not in AGY_HEADLESS.lower()  # no contradiction with the preamble
     for resume_id in (None, "conv-1"):
         argv = ad.invocation("PROMPT-BODY", resume_id, str(env["repo"]), []).argv
@@ -521,7 +572,7 @@ def test_agy_headless_guidance_on_every_turn(env, no_spawn, monkeypatch):
     assert not any(AGY_HEADLESS.strip() in c["prompt"] for c in calls(env, "codex"))
     starts = [e["text"] for e in env["bus"]._all(
         "SELECT * FROM events WHERE thread_id=? AND kind='turn_start' AND agent='antigravity'", tid)]
-    assert starts and all("recipe antigravity/13" in s for s in starts)
+    assert starts and all("recipe antigravity/14" in s for s in starts)
 
 
 def test_incomplete_agy_discussion_turn_is_reported_without_a_drift_notice(env, no_spawn, monkeypatch):
