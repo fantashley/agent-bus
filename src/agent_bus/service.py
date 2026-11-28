@@ -822,7 +822,7 @@ class Service:
         if not conf.head_builds(refs["repo"]):
             why = "head builds are off (self_hosted_build_timeout_s is 0)"
         else:
-            why = headbuild.predict(refs["repo"], refs["head_commit_id"])
+            why = headbuild.predict(refs["repo"], refs["head_commit_id"], refs.get("base_commit_id"))
         if why:
             res["build"] = (f"Expect the installed build to run this review: head {h}'s own build can't ({why}). "
                             "The worker checks again when the pass starts.")

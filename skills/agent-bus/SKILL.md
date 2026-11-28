@@ -185,7 +185,7 @@ location; a finding that spans files can name a second location (`also`).
 **Reviewing a change to agent-bus itself.** Reviewers get the installed build, unless the user
 lists the repo in `self_hosted_reviews`: then the review job runs from the head's own Nix
 build, its prompts, adapters and verdict parsing included. When it can't (the build fails or
-is too slow, the head changes the database schema, builds are off), or the repo is listed only
+is too slow, the head changes the database schema beyond adding tables, builds are off), or the repo is listed only
 in the older `self_hosted_prompts`, the installed build runs it and takes the review prompt
 text from the head's `src/agent_bus/prompts.py` (read, never run). The prompt says which build and prompts it used,
 and why it fell back; check that line before judging how a change reads to a reviewer.

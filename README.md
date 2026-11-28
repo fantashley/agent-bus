@@ -284,9 +284,16 @@ same things in parallel:
   parsing all run, for every reviewer's pass in that job. The installed worker stays the
   job's process (`agent-bus cancel` stops both) and reports a head worker that dies. The
   shared database is never migrated by a head: a head whose `src/agent_bus/db.py` defines
-  another schema or other migrations (compared with Python's `ast`, before anything is
-  built) is reviewed by the installed build, and the head's worker opens the database
-  without creating or migrating anything. The installed build also runs the job, and says
+  other migrations or changes the installed build's schema (compared with Python's `ast`,
+  before anything is built) is reviewed by the installed build, and the head's worker opens
+  the database without creating or migrating anything. A head that only adds tables
+  (`CREATE TABLE IF NOT EXISTS`) and indexes on them keeps its own build: nothing creates
+  them in the shared database, and a head's worker is refused access to them and to any
+  table the database didn't have when it opened it (one another build creates meanwhile,
+  whatever its shape), so its code that queries one fails rather than reading or writing
+  anything. When the base
+  already differs from the installed build (say, the installed build is older than the base)
+  and the head doesn't change that, the reason says so rather than blaming the head. The installed build also runs the job, and says
   why, when the head has no full snapshot or `flake.nix`, `nix` isn't on PATH, the build
   fails or takes over `self_hosted_build_timeout_s` (600 s, capped by the thread's deadline;
   set it to 0 to turn the builds off), the build doesn't speak the hand-off protocol
@@ -298,7 +305,7 @@ same things in parallel:
   `request_review` result predicts, in `build`, which build will run the pass, from the head's
   files (read from git with `ast` within a few seconds, never run): the installed build when
   they show no `flake.nix`, another hand-off protocol (`PROTOCOL` in
-  `src/agent_bus/headbuild.py`) or another database schema, otherwise the head's own build,
+  `src/agent_bus/headbuild.py`) or a database schema the installed build's can't share, otherwise the head's own build,
   which can still fall back. The worker's checks when the pass starts decide. The nix build itself shows as a `head_build` event pair (start, and how long it took),
   which `agent-bus tail` prints even without `--events`. List only
   repos whose heads you'd run as your own code: any head reviewed there, someone else's pull
