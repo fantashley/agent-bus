@@ -678,8 +678,9 @@ codex 0.171.0 and 0.172.0, and agy 1.5.13:
   15 seconds, since every peer's first turn waits for it). A file list that shows a name
   escaped (a control character or non-UTF-8 byte as `\xNN`, a backslash doubled) says so. A
   prompt too long for one argument goes in as far as fits and continues in numbered part files, each small enough for
-  one `read_file` call (agy reads at most 800 lines or 46,080 bytes per call; a part stays under
-  750 lines and 44,000 bytes). Turns also
+  one `read_file` call (agy reads at most 800 lines or 46,080 bytes per call, counting the line
+  number it puts before each line; a part stays under 750 lines and 42,000 bytes counted that
+  way). Turns also
   pass `--disable-slash-commands`, so nothing in the prompt expands as a slash command or skill,
   and there is no `/plan` meta-prompt (plan and walkthrough artifacts and asking for approval).
   That flag makes `--mode` a no-op, so turns pass none: the agent's tool list, the deny rules
