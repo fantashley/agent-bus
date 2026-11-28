@@ -404,6 +404,49 @@ threads (resolving the fixed ones) instead of new comments. A small state file p
 `~/.local/state/agent-bus/pr-reviews/`, maps the PR to its thread, last reviewed head and each
 finding's comment and thread ids. `finish_review` ends the review when you're done.
 
+#### From your own terminal: `agent-bus pr`
+
+`agent-bus pr` (#151) runs the same review from your own terminal, with no agent driving each
+step. It keeps each pull request's state in the bus database instead of a state file:
+
+```sh
+agent-bus pr review https://github.com/OWNER/NAME/pull/N --checkout ~/src/NAME-pr-review
+agent-bus pr draft  https://github.com/OWNER/NAME/pull/N     # once every reviewer has a verdict
+agent-bus pr post   https://github.com/OWNER/NAME/pull/N --approved <digest>
+agent-bus pr update https://github.com/OWNER/NAME/pull/N     # after the author pushes or replies
+agent-bus pr finish https://github.com/OWNER/NAME/pull/N --reason "merged"
+agent-bus pr list
+```
+
+- **`review`** fetches the PR into the checkout (an allow-listed clone of the PR's repository whose
+  `origin` is that repository; nothing from the branch is checked out or run). It then starts a
+  review-only review by every available agent (or `--reviewers a,b`, at least two), with the PR's
+  description and linked issues as untrusted `evidence`. A checkout listed in
+  `self_hosted_reviews` or `self_hosted_prompts` is refused, because a self-hosted review would build
+  the pull request's own agent-bus code. Review-only reviews never self-host anyway.
+- **`draft`** writes `draft.md` (what you read) and `draft.json` (exactly what `post` sends) next
+  to the database (`bus.db.pr-drafts/`) and prints the draft's digest. `--no-resolve` leaves the
+  settled threads unresolved. Every GitHub change a post may make is in the draft, so the digest
+  covers it. To change a draft, edit `draft.json` and run `agent-bus pr show <draft dir>`, which
+  prints the new digest.
+- **`post`** is the only command that writes to GitHub. It posts only the draft whose digest you
+  give, and only from your own terminal (it's `HUMAN_ONLY`, below). Each attempt is recorded
+  as your action before anything is written, and it posts from a kept copy of the approved
+  draft. It refuses a finished review, and a draft the
+  author's push, a newer pass or a moved merge base has made stale. It then retries safely:
+  it finds what already landed by its hidden markers, and it never sends a review twice on a guess.
+  An unfinished post blocks `update` until you rerun it, or, once the author has pushed, until
+  you run `update --abandon-unfinished`.
+- **`update`** relays new replies on the finding threads to the reviewers. They arrive from
+  `github:pr`, fenced as untrusted data and never with your trust. `update` then requests the
+  follow-up for the author's new head, or the same head again so the reviewers reconsider.
+- **`import`** takes over the skill's v1 state files. It reads them, records each review in the
+  database and leaves an `<file>.json.imported` marker; the helper refuses to work on an imported
+  PR. Finish an unfinished post with the helper before importing it. A file from before the
+  host was recorded can be posted only after an `update`.
+- **`finish`** ends the review. A finished review posts nothing more, and this version doesn't
+  start a second review of the same pull request.
+
 ## Debriefs
 
 To hear from the peers themselves after a review or discussion (what got in their way: prompts,
@@ -927,7 +970,8 @@ failure as each arrives.
 
 ### Commands only you can run
 
-`ask`, `reply`, `resume`, `cancel`, `finish`, `debrief` and `agents --clear-quota` act as you: what
+`ask`, `reply`, `resume`, `cancel`, `finish`, `debrief`, `agents --clear-quota` and `pr review`,
+`update`, `post`, `finish` and `import` act as you: what
 `reply` posts carries `trust: "human"`. So they refuse to run (`HUMAN_ONLY`, exit 2) in what
 looks like an agent's shell: one of `AI_AGENT`, `CLAUDECODE`, `CLAUDE_CODE_ENTRYPOINT`,
 `CODEX_THREAD_ID`, `CODEX_SANDBOX` or `CODEX_CI` is set, or a parent process is `claude`,
