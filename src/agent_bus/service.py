@@ -15,8 +15,8 @@ from typing import Any
 from . import config as cfg
 from . import autoresume, evidence as ev, headbuild, provenance, quota
 from . import rex, unvotable, worker
-from .db import (HUMAN, SYSTEM, Bus, BusError, deadline_message, head_build_attempt, is_quiet, over_followup_limit,
-                 overdue, past_deadline, review_progress, wrap_peer)
+from .db import (HUMAN, PR_RELAY, SYSTEM, Bus, BusError, deadline_message, head_build_attempt, is_quiet,
+                 over_followup_limit, overdue, past_deadline, review_progress, wrap_peer)
 
 # A pinned commit id: the full 40 hex digits, or a prefix of at least 7 that request_review
 # resolves to one commit in the repo (#73).  Upper case is accepted and lowered.
@@ -990,8 +990,9 @@ class Service:
 
     def _note_since(self, t: dict, after: int) -> int | None:
         """The requester's (or the human user's) newest note on ``t`` after message ``after``."""
+        # Replies `agent-bus pr update` relayed from the pull request count too (#151).
         row = self.bus._one("SELECT MAX(id) AS id FROM messages WHERE thread_id=? AND kind='message'"
-                            " AND sender IN (?,?) AND id>?", t["id"], self.agent, HUMAN, after)
+                            " AND sender IN (?,?,?) AND id>?", t["id"], self.agent, HUMAN, PR_RELAY, after)
         return row["id"] if row else None
 
     def _new_pushback(self, t: dict, focus: str | None) -> bool:
@@ -1498,7 +1499,7 @@ class Service:
         if thread is not None:
             t = self.bus.thread(thread)
             refs = t["refs"] or {}
-            if (t["kind"] != "review" or t["initiator"] != self.agent or t["repo"] != repo
+            if (t["kind"] != "review" or (t["initiator"] != self.agent and not self._mapped_pr(t)) or t["repo"] != repo
                     or set(refs.get("reviewers") or []) != set(reviewers) or t["status"] == "cancelled"):
                 raise ValueError(f"{thread} is not your review of this repo by {', '.join(reviewers)}")
             if refs.get("finished"):
@@ -1529,6 +1530,13 @@ class Service:
                            f"{prev_head[:12]} ({', '.join(t['id'] for t in found)}); pass `thread` (or a "
                            "distinguishing change_id) to say which one to continue")
         return found[0] if found else None
+
+    def _mapped_pr(self, t: dict) -> bool:
+        """The human user continuing a pull request's review-only review that `agent-bus pr`
+        maps (#151), whoever started it (a review the v1 skill started is imported as is)."""
+        return (self.agent == HUMAN and bool((t["refs"] or {}).get("review_only"))
+                and self.bus._has_table("pr_reviews")
+                and self.bus._one("SELECT 1 FROM pr_reviews WHERE thread_id=?", t["id"]) is not None)
 
     @staticmethod
     def _heads(t: dict) -> list[str]:

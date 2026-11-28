@@ -91,7 +91,14 @@ def state_path(repo: str, number: int, host: str = "github.com") -> Path:
     return state_dir() / f"{canonical_host(host)}__{owner}__{name}__{number}.json"
 
 
+def imported(path: str | Path) -> None:
+    """`agent-bus pr import` took this PR over (#151): its state is in the bus database now."""
+    if Path(f"{path}.imported").exists():
+        raise Fail(f"{path} was imported into `agent-bus pr`: continue with `agent-bus pr` commands")
+
+
 def load(path: str | Path) -> dict:
+    imported(path)
     try:
         return json.loads(Path(path).read_text())
     except FileNotFoundError:
@@ -808,6 +815,7 @@ def run(a: argparse.Namespace) -> int:
     elif a.cmd == "init":
         path = state_path(a.repo, a.pr, a.host)
         with locked(path):
+            imported(path)  # even with --force
             if path.exists() and not a.force:
                 raise Fail(f"{path} already exists (thread {load(path).get('thread')}): use it, or pass --force")
             save(path, {"host": canonical_host(a.host), "repo": canonical(a.repo), "pr": a.pr, "thread": a.thread,

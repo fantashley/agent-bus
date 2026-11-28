@@ -26,6 +26,9 @@ from . import procinfo
 
 HUMAN = "human"
 SYSTEM = "system"
+# The sender of replies `agent-bus pr update` relays from a pull request (#151): text from GitHub,
+# fenced as peer data like an agent's (":" never appears in a participant's name).
+PR_RELAY = "github:pr"
 
 KINDS = ("message", "proposal", "vote", "final", "status", "review_verdict", "debrief")
 # A peer's answer to a debrief of a finished thread (#91): bounded by its own one-per-peer
@@ -205,6 +208,18 @@ CREATE TABLE IF NOT EXISTS events (
     purpose TEXT                        -- a turn_start's: pass | repair | retry | debrief (#161)
 );
 CREATE INDEX IF NOT EXISTS events_thread ON events(thread_id, id);
+CREATE TABLE IF NOT EXISTS pr_reviews (  -- a GitHub pull request reviewed with `agent-bus pr` (#151)
+    host TEXT NOT NULL,                 -- lower-cased, e.g. github.com
+    repo TEXT NOT NULL,                 -- lower-cased OWNER/NAME
+    pr INTEGER NOT NULL,
+    thread_id TEXT NOT NULL UNIQUE,     -- its review-only review thread
+    checkout TEXT NOT NULL,             -- the allow-listed clone the reviewers read
+    state TEXT NOT NULL,                -- JSON: base, head, revision, findings, posts (as v1's state file)
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    finished_at REAL,                   -- `agent-bus pr finish`
+    PRIMARY KEY (host, repo, pr)
+);
 CREATE TABLE IF NOT EXISTS human_actions (  -- what the human's CLI did, and from which process (#108)
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     command TEXT NOT NULL,              -- ask | reply | resume | cancel | debrief | agents --clear-quota

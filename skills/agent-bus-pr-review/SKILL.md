@@ -229,3 +229,4 @@ say it has run long, which is a hint to finish once only minor findings remain.
 | `draft` says the head isn't the last reviewed one | run `reviewed` after each follow-up request |
 | `gh` refuses a comment's line | the line moved or isn't in the diff: move that finding into the review body |
 | the PR was force-pushed | fine: the follow-up diff is rebase-aware; the `seen/` refs keep old heads |
+| `... was imported into agent-bus pr` | the user moved this PR to the `agent-bus pr` CLI (`agent-bus pr import`): it continues there, from their terminal |

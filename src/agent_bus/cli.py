@@ -452,6 +452,20 @@ def _with_provenance(m: dict) -> dict:
     return out
 
 
+def history_dump(bus: Bus, thread: str) -> dict:
+    """What `agent-bus history --json` prints (also what `agent-bus pr` drafts from, #151)."""
+    h = bus.history(thread)
+    return {"thread": thread_summary(h["thread"]),
+            **({"review": bus.review_standings(thread)} if h["thread"]["kind"] == "review" else {}),
+            **({"evidence": ev.of(h["thread"])} if ev.of(h["thread"]) else {}),
+            "messages": [_with_provenance(m) for m in h["messages"]],
+            "human_actions": [{"id": a["id"], "command": a["command"], "detail": a["detail"],
+                               "at": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(a["created_at"])),
+                               "created_at": a["created_at"],
+                               "provenance": provenance.summary(a["provenance"])}
+                              for a in bus.human_actions(thread)]}
+
+
 def _one_line(text: str, n: int = 160) -> str:
     """A notice's first line, whitespace collapsed, at most ``n`` characters."""
     line = " ".join((text.strip().splitlines() or [""])[0].split())
@@ -538,7 +552,9 @@ HARNESS_ENV = provenance.HARNESS_ENV
 
 
 def acts_as_human(args: argparse.Namespace) -> bool:
-    return args.cmd in HUMAN_ONLY or (args.cmd == "agents" and bool(args.clear_quota))
+    from .prbridge import HUMAN_COMMANDS
+    return (args.cmd in HUMAN_ONLY or (args.cmd == "agents" and bool(args.clear_quota))
+            or (args.cmd == "pr" and args.pr_cmd in HUMAN_COMMANDS))  # #151: `pr post` writes to GitHub
 
 
 def agent_shell() -> str | None:
@@ -658,6 +674,9 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--question", help="what to ask (default: friction with prompts, tools, sandbox, diffs, "
                                       "verdict format)")
     s.add_argument("--peer", action="append", dest="peers", help="an agent to ask (repeatable; default: all)")
+
+    from . import prbridge
+    prbridge.add_parser(sub)
 
     s = sub.add_parser("agents", help="which agents you have, and whether they're out of usage")
     s.add_argument("--json", action="store_true")
@@ -817,7 +836,8 @@ def main(argv: list[str] | None = None) -> int:
     if acts_as_human(args):
         # Where this action came from, recorded with it (#108): after the guard, so an
         # override is visible in history.
-        bus.human_provenance = provenance.collect("agents --clear-quota" if args.cmd == "agents" else args.cmd)
+        bus.human_provenance = provenance.collect("agents --clear-quota" if args.cmd == "agents" else
+                                                  f"pr {args.pr_cmd}" if args.cmd == "pr" else args.cmd)
     done = False
     try:
         rc = _dispatch(bus, args)
@@ -841,6 +861,9 @@ def main(argv: list[str] | None = None) -> int:
 
 def _dispatch(bus: Bus, args: argparse.Namespace) -> int:
     from . import autoresume
+    if args.cmd == "pr":  # #151
+        from . import prbridge
+        return prbridge.run(bus, args)
     if args.cmd == "doctor":  # passive: before the auto-resume sweep, which may start turns
         from . import doctor
         repo = os.path.abspath(os.path.expanduser(args.repo or os.getcwd()))
@@ -1024,18 +1047,7 @@ def _dispatch(bus: Bus, args: argparse.Namespace) -> int:
         return 0
     if args.cmd == "history":
         if args.json:
-            h = bus.history(args.thread)
-            print(json.dumps({"thread": thread_summary(h["thread"]),
-                              **({"review": bus.review_standings(args.thread)}
-                                 if h["thread"]["kind"] == "review" else {}),
-                              **({"evidence": ev.of(h["thread"])} if ev.of(h["thread"]) else {}),
-                              "messages": [_with_provenance(m) for m in h["messages"]],
-                              "human_actions": [{"id": a["id"], "command": a["command"], "detail": a["detail"],
-                                                 "at": time.strftime("%Y-%m-%dT%H:%M:%S",
-                                                                     time.localtime(a["created_at"])),
-                                                 "created_at": a["created_at"],
-                                                 "provenance": provenance.summary(a["provenance"])}
-                                                for a in bus.human_actions(args.thread)]}, indent=2))
+            print(json.dumps(history_dump(bus, args.thread), indent=2))
         else:
             _print_history(bus, args.thread, color)
         return 0

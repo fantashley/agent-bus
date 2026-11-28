@@ -1258,8 +1258,10 @@ class Worker:
             return None
         t = self.thread()
         refs = t["refs"] or {}
-        if not self.config.self_hosted_review(refs["repo"]):
-            return None  # not opted in, or to the head's prompt text only (#138)
+        if not self.config.self_hosted_review(refs["repo"]) or refs.get("review_only"):
+            # Not opted in, or to the head's prompt text only (#138); never someone else's
+            # change, say a colleague's pull request (#151): that would build and run its code.
+            return None
         # A missing base or head (#179), or the first pass's missing previous head (#201), is
         # reported before any snapshot, build or prompts event: the pass of the reviewer that
         # runs first, which a resumed job hands on to after a recorded verdict (#206).
@@ -1580,8 +1582,8 @@ class Worker:
         if self.head_build:  # this is the head's build (#181): its prompts are its own
             self.event("prompts", f"head {head}'s own build runs this pass (agent-bus {build_label()})")
             return None
-        if not self.config.self_hosted(refs["repo"]):
-            return None
+        if not self.config.self_hosted(refs["repo"]) or refs.get("review_only"):
+            return None  # nor someone else's prompt text (#151)
         built, before = "", ""
         if self.build_reason:
             built = prompts.BUILD_INSTALLED.format(head=head, reason=clause(self.build_reason), build=build_label())
