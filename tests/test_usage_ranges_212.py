@@ -122,7 +122,7 @@ def test_the_names_searched_above_are_looked_up_first(tmp_path):
 
 def test_a_bom_or_cr_lines_dont_hide_the_decorator():
     # antigravity-2: lines as ast numbers them, after a byte order mark.
-    sc = usages.py_scopes("﻿@(\n    deco\n)\ndef f():\n    pass\n")
+    sc = usages.py_scopes("\ufeff@(\n    deco\n)\ndef f():\n    pass\n")
     assert sc.spans[4] == (1, 5)
     sc = usages.py_scopes("x = 1\r@(\r    deco\r)\rdef g():\r    pass\r")
     assert sc.spans[5] == (2, 6)

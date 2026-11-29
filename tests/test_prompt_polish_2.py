@@ -93,8 +93,10 @@ def test_a_discussion_shows_where_its_backticked_names_appear(env, no_spawn):
     agy, codex = _discussion(env, "Should `drop_usage()` go?",
                              evidence=[{"title": "Note", "text": "See `from_evidence`, and `cfg.from()`."}])
     assert f"agent-bus searched commit {rev[:12]} (the repository's checked-out commit" in agy
-    assert "drop_usage (2 hits in 1 file):\n  src/mod.py:1: def drop_usage(x):\n  src/mod.py:6:" in agy
-    assert "from_evidence (1 hit in 1 file):\n  src/mod.py:9: def from_evidence():" in agy
+    # Each hit with the definition it sits in (#212).
+    assert ("drop_usage (2 hits in 1 file):\n  src/mod.py:1 (in drop_usage 1-2): def drop_usage(x):\n"
+            "  src/mod.py:6 (in caller 5-6):") in agy
+    assert "from_evidence (1 hit in 1 file):\n  src/mod.py:9 (in from_evidence 9-10): def from_evidence():" in agy
     assert "named in the thread's findings" not in agy and "\nfrom (" not in agy
     # Where they are defined too (codex-3 of #211).
     assert "Where these names are defined (first-last line):\n  drop_usage: src/mod.py:1-2\n  from_evidence: src/mod.py:9-10\n" in agy
