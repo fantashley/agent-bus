@@ -1015,9 +1015,21 @@ class Bus:
             "INSERT INTO cursors VALUES (?,?,?) ON CONFLICT(subscriber, thread_id)"
             " DO UPDATE SET last_id=max(last_id, excluded.last_id)", (subscriber, thread_id, last_id))
 
-    def cursor(self, subscriber: str, thread_id: str) -> int:
-        """The id of the last message on the thread this subscriber has read (0: none)."""
-        return self._cursor(subscriber, thread_id)
+    def cursor(self, subscriber: str, thread_id: str, agent_type: str | None = None) -> int:
+        """The id of the last message on the thread this subscriber has read (0: none).  With
+        ``agent_type``, on a review it follows (#228), where its own mail and the follower-only
+        mail are read apart (a plain inbox reads only the first): the position a replay can
+        start from without skipping anything unread, so just before the earliest unread
+        message of either kind, or with none, the later of its two cursors."""
+        last = self._cursor(subscriber, thread_id)
+        if agent_type and self.follows(self.thread(thread_id), agent_type):
+            flast = self._cursor(subscriber, thread_id + self.FOLLOW)
+            first = self._one(
+                f"SELECT MIN(id) AS id FROM messages WHERE thread_id=? AND ((id>? AND {self.OWN_MAIL})"
+                f" OR (id>? AND NOT {self.OWN_MAIL} AND {self.FOLLOW_MAIL}))",
+                thread_id, last, agent_type, agent_type, flast, agent_type, agent_type, SYSTEM)["id"]
+            last = first - 1 if first is not None else max(last, flast)
+        return last
 
     def last_message_id(self, thread_id: str) -> int:
         row = self._one("SELECT MAX(id) AS id FROM messages WHERE thread_id=?", thread_id)
@@ -1041,13 +1053,56 @@ class Bus:
                 out.append(t)
         return out
 
+    @staticmethod
+    def follows(t: dict, agent_type: str | None) -> bool:
+        """Whether ``agent_type`` reads review ``t`` as a follower (#228): an agent that isn't
+        its initiator, such as one following a review the human started.  Any agent may read
+        any thread (history), so this widens what wait shows it, not what it may read."""
+        return t["kind"] == "review" and agent_type not in (None, HUMAN, SYSTEM, t["initiator"])
+
+    # The SQL condition for the mail every reader gets on a thread: addressed to it or to the
+    # whole thread, not its own (arguments: the reader twice).
+    OWN_MAIL = "(sender!=? AND (recipient IS NULL OR recipient=?))"
+    # What a review's follower gets besides (#228): the bus's notices and every verdict and
+    # debrief reply, whoever they are addressed to, its own included (argument: SYSTEM).
+    FOLLOW_MAIL = "(sender=? OR kind IN ('review_verdict','debrief'))"
+    # The suffix of the cursor key (in place of the thread id) that tracks follower-only mail
+    # apart from the reader's own, so a read without a thread neither delivers nor passes it.
+    FOLLOW = "#follow"
+
+    def _mail(self, t: dict, agent_type: str) -> tuple[str, tuple]:
+        """The SQL condition (and its arguments) for the messages on ``t`` that are mail for
+        ``agent_type`` on a read naming the thread: its own mail, and on a review it follows
+        the follower's too."""
+        if not self.follows(t, agent_type):
+            return self.OWN_MAIL, (agent_type, agent_type)
+        return f"({self.OWN_MAIL} OR {self.FOLLOW_MAIL})", (agent_type, agent_type, SYSTEM)
+
+    @staticmethod
+    def _follow_only(m: dict, agent_type: str) -> bool:
+        """A message only a follower gets: its own, or one addressed to someone else."""
+        return m["sender"] == agent_type or m["recipient"] not in (None, agent_type)
+
+    def mark_read_msgs(self, subscriber: str, t: dict, agent_type: str, msgs: list[dict]) -> None:
+        """Move the subscriber's cursors on ``t`` past ``msgs`` (never back): the reader's own
+        mail and, on a review it follows, the follower-only mail, each to its last message."""
+        own = [m["id"] for m in msgs if not self._follow_only(m, agent_type)]
+        rest = [m["id"] for m in msgs if self._follow_only(m, agent_type)]
+        if own:
+            self._set_cursor(subscriber, t["id"], max(own))
+        if rest:
+            self._set_cursor(subscriber, t["id"] + self.FOLLOW, max(rest))
+
     def unread(self, subscriber: str, agent_type: str, thread_id: str | None = None,
                limit: int = 50, advance: bool = True) -> list[dict]:
         """Messages for ``agent_type`` newer than this subscriber's cursor.
 
         Only messages addressed to the agent or to the whole thread count, and
         never the agent's own.  Without a thread, scans threads the agent is
-        involved in that are still open or changed in the last day.
+        involved in that are still open or changed in the last day.  A read that
+        names a review the agent follows (#228) also gives the follower-only mail
+        (see _mail), newer than a cursor of its own, so a read without a thread
+        never moves past it.
         """
         if thread_id:
             threads = [self.thread(thread_id)]
@@ -1056,15 +1111,20 @@ class Bus:
         out: list[dict] = []
         for t in threads:
             last = self._cursor(subscriber, t["id"], store=True)
-            rows = self._all(
-                "SELECT * FROM messages WHERE thread_id=? AND id>? AND sender!=?"
-                " AND (recipient IS NULL OR recipient=?) ORDER BY id LIMIT ?",
-                t["id"], last, agent_type, agent_type, limit)
+            if thread_id and self.follows(t, agent_type):
+                flast = self._cursor(subscriber, t["id"] + self.FOLLOW, store=True)
+                rows = self._all(
+                    f"SELECT * FROM messages WHERE thread_id=? AND ((id>? AND {self.OWN_MAIL})"
+                    f" OR (id>? AND NOT {self.OWN_MAIL} AND {self.FOLLOW_MAIL})) ORDER BY id LIMIT ?",
+                    t["id"], last, agent_type, agent_type, flast, agent_type, agent_type, SYSTEM, limit)
+            else:
+                rows = self._all(f"SELECT * FROM messages WHERE thread_id=? AND id>? AND {self.OWN_MAIL}"
+                                 " ORDER BY id LIMIT ?", t["id"], last, agent_type, agent_type, limit)
             msgs, blind = self._visible(t, rows, agent_type)
             msgs = msgs[: max(0, limit - len(out))]
             out.extend(msgs)
             if advance and msgs:
-                self._set_cursor(subscriber, t["id"], msgs[-1]["id"])
+                self.mark_read_msgs(subscriber, t, agent_type, msgs)
             if len(out) >= limit:
                 break
         return out
@@ -1080,6 +1140,9 @@ class Bus:
         with self.tx():
             t = self.thread(thread_id)
             self._cursor(subscriber, thread_id, store=True)  # an inherited position is stored first, so this never moves it back
+            follow = self.follows(t, agent_type)
+            if follow:
+                self._cursor(subscriber, thread_id + self.FOLLOW, store=True)
             after = max(0, after)
             bound = None
             if self._blind(t, agent_type):
@@ -1087,17 +1150,22 @@ class Bus:
                     "SELECT MIN(id) AS id FROM messages WHERE thread_id=? AND sender NOT IN (?,?,?)"
                     " AND (recipient IS NULL OR recipient=?)", thread_id, HUMAN, SYSTEM, agent_type,
                     agent_type)["id"]
-            rows = self._all(
-                "SELECT * FROM messages WHERE thread_id=? AND id>? AND id<? AND sender!=?"
-                " AND (recipient IS NULL OR recipient=?) ORDER BY id LIMIT ?",
-                thread_id, after, bound if bound is not None else 2**62, agent_type, agent_type, limit)
+            mine, args = self._mail(t, agent_type)
+            rows = self._all(f"SELECT * FROM messages WHERE thread_id=? AND id>? AND id<? AND {mine} ORDER BY id LIMIT ?",
+                             thread_id, after, bound if bound is not None else 2**62, *args, limit)
             msgs, _ = self._visible(t, rows, agent_type)
             if msgs:
+                # Every message of either kind up to the last one is now read: replayed, or at
+                # or before ``after``, which the reader says it has seen.
                 self._set_cursor(subscriber, thread_id, msgs[-1]["id"])
+                if follow:
+                    self._set_cursor(subscriber, thread_id + self.FOLLOW, msgs[-1]["id"])
             else:
                 upto = min(after, self.last_message_id(thread_id), bound - 1 if bound is not None else after)
                 if upto > 0:
                     self._set_cursor(subscriber, thread_id, upto)
+                    if follow:
+                        self._set_cursor(subscriber, thread_id + self.FOLLOW, upto)
             return msgs
 
     # ---------------------------------------------------------------------- jobs

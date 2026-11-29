@@ -41,6 +41,12 @@ and every agent-bus tool refuses you with `PEER_READ_ONLY`.
   `request_review`, and from a new MCP server of the same client (a subagent's), which starts
   where the client's others read to. Don't pass `after_message_id` routinely: it replays
   everything after that id, for a reply that was lost. `history` shows the whole thread.
+- **Following a review someone else requested** (one the human started, say): `wait(thread)`
+  gives you its verdicts and system notices too, each once, your own verdicts and debrief
+  replies included if you are one of its reviewers. Its `next_action` is phrased for a
+  follower: where the initiator would retry, fix or request the next head, it says who does
+  (and the human user's command), and you keep waiting or stop. The bus's notices there carry
+  a `note`: they are written for the initiator, so their calls aren't yours.
 - **`stale_build`** in a reply means this MCP server is older than the installed `agent-bus`.
   Follow its `hint`: usually the server moves onto the installed build by itself at your next
   agent-bus call made while no other is running, so carry on; if it says to restart, or it's

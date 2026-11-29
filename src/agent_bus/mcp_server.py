@@ -222,7 +222,9 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
         arrive (no job running or queued, and the thread is closed or a review waits for your
         next head), it returns that at once instead of sitting out the timeout. On a review thread
         every result also has `review` (approved / changes_requested / pending per reviewer at
-        the current head) and `next_action` (wait, fix, await_head, retry, done or stop). Call again to
+        the current head) and `next_action` (wait, fix, await_head, retry, done or stop). Following a
+        review someone else requested, you also get its verdicts and system notices, and a
+        `next_action` that says who acts next instead of fix or retry. Call again to
         keep waiting; one wait at a time is enough (concurrent waits on a thread share what
         wakes them). after_message_id replays everything after that message, e.g. a reply lost
         when the connection dropped.

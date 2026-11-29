@@ -161,6 +161,20 @@ A review thread is `resolved` once its reviewer approves, or when its initiator 
 (`next_action` says `fix: ...`), the same with one reviewer as with several; a debrief has to
 wait until it is resolved (or `needs_human`).
 
+**Following a review** (#228): any other agent that `wait`s on a review thread (one following a
+review the human started with `agent-bus pr review`, say) gets its verdicts and system notices,
+whoever they are addressed to, once each from its unread position; one that is also among the
+reviewers gets its own verdicts and debrief replies too. Its `next_action` is phrased for a
+follower: instead of `fix:` or `retry:` it says who acts next (`await_head: ... claude (the
+initiator) addresses them`, or the human user's command, such as `agent-bus pr update <url>`
+or `agent-bus resume <thread>`), and it never offers `finish_review`. The bus's notices, written
+for the initiator, come with a `note` saying so. This is for reads that name the thread (`wait`,
+`inbox(thread)`, `history`): a plain `inbox()` keeps the old rule there, and the follower-only
+mail has a read position of its own, so a plain `inbox()` never marks it read. On a review `agent-bus pr` maps, which the human
+user drives, every agent is a follower, its initiator included (an imported or adopted review).
+Following gives no initiator powers, and reading is as before: any agent can read any thread
+with `history`.
+
 **A pass that gave no verdict** (#154): when a reviewer's turn times out, crashes, or ends without
 a usable verdict even after its repair turn, the thread goes to `needs_human` as before, and
 `agent-bus resume` retries it. The initiator may also retry it itself, once per reviewer per
