@@ -76,7 +76,10 @@ moved or grew gets those changes (``A..B +7`` for a run that moved down 7 lines)
 #212: a definition is listed with its line range (``path:first-last``, a Python file's from
 the file parsed at the head), so a reviewer with no search reads it in one slice rather than
 guessing where it ends; and in a review the mentioned and read names are looked up as
-definitions too, after the calls.
+definitions too, after the calls.  A usage hit in a Python file says what it sits in, as
+``path:line (in name first-last)``, from the file parsed at the head: the outermost function
+or method, or failing that the class.  Most of Antigravity's guessed reads were slices around
+a hit, walking back to where its function starts (t-5008fe).
 """
 
 from __future__ import annotations
@@ -91,7 +94,7 @@ import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Iterator
+from typing import Callable, Iterator
 
 from . import snapshot
 
@@ -316,6 +319,14 @@ class PyScopes:
     # For the definitions listed with their line ranges (#212): each ``def`` and ``class`` line
     # (as in def_lines) -> its first line (decorators included) and its last.
     spans: dict[int, tuple[int, int]] = field(default_factory=dict)
+    # For a usage hit's enclosing definition (#212): what each line sits in, as ``at`` (the
+    # outermost function, or failing that the innermost class), as (name, first line, last line).
+    inside: list[tuple[str, int, int] | None] = field(default_factory=list)
+
+    def enclosing(self, ln: int) -> tuple[str, int, int] | None:
+        """(name, first line, last line) of the function or class line ``ln`` sits in (see
+        ``inside``), or None at module level."""
+        return self.inside[ln] if 0 < ln < len(self.inside) else None
 
     def touch(self, ln: int) -> list[tuple[str, str, str]]:
         """What a change to line ``ln`` touches, as (what, name, class) each: "defined" (a
@@ -342,13 +353,15 @@ def py_scopes(source: str) -> PyScopes | None:
         return None
     defs: dict[int, list[tuple[str, bool]]] = {}
     at: list[tuple[str, str] | None] = [None] * (source.count("\n") + 2)
+    inside: list[tuple[str, int, int] | None] = [None] * len(at)
     fields: dict[int, list[tuple[str, str]]] = {}
     consts: dict[int, list[str]] = {}
     alias = getattr(ast, "TypeAlias", ())  # Python 3.12's ``type X = ...``
 
     def mark(start: int, end: int, what: tuple[str, str]) -> None:
-        end = min(end, len(at) - 1)
-        at[start:end + 1] = [what] * max(0, end + 1 - start)
+        last = min(end, len(at) - 1)
+        at[start:last + 1] = [what] * max(0, last + 1 - start)
+        inside[start:last + 1] = [(what[1], start, end)] * max(0, last + 1 - start)
 
     outline: list[tuple[str, int, int, list[tuple[str, int, int]]]] = []
     text = re.split(r"\r\n|\r|\n", source.removeprefix("\ufeff"))  # as ast numbers lines (antigravity-2)
@@ -417,7 +430,7 @@ def py_scopes(source: str) -> PyScopes | None:
     return PyScopes({k: tuple(v) for k, v in defs.items()}, at, {k: tuple(v) for k, v in fields.items()},
                     {k: tuple(v) for k, v in consts.items()}, {k: tuple(v) for k, v in calls.items()},
                     {k: tuple(v) for k, v in def_lines.items()},
-                    tuple((n, a, b, tuple(m)) for n, a, b, m in outline), len(source), spans)
+                    tuple((n, a, b, tuple(m)) for n, a, b, m in outline), len(source), spans, inside)
 
 
 def _header(line: str, old: str, new: str) -> tuple[str, str, bool]:
@@ -1067,6 +1080,65 @@ def definitions(repo: str, head: str, names: list[str]) -> tuple[dict[str, list[
     return {n: found[n] for n in [n for n in names if n in found][:MAX_CALLEES]}, run[1]
 
 
+# What a usage hit sits in (#212): (path, line) -> (name, first line, last line), or None.
+Enclosing = Callable[[str, int], "tuple[str, int, int] | None"]
+
+
+def enclosing(repo: str, head: str, paths: list[str], parsed: dict[str, PyScopes] | None = None,
+              budget: int = MAX_SOURCES) -> Enclosing:
+    """What a line of one of ``paths`` sits in at ``head`` (see PyScopes.enclosing), for the
+    Python files among them: their sizes checked in one ``git cat-file`` call and the files
+    read in one more (see _read_blobs), in the order of ``paths`` (most needed first, see
+    _needed_paths), at most MAX_SOURCE each and ``budget`` in all, a blob two paths share
+    once; each is parsed only when first asked about.  ``parsed``: files already parsed at
+    ``head`` (the changed ones).  None for a line of any other file."""
+    known: dict[str, PyScopes | None] = dict(parsed or {})
+    want = [p for p in dict.fromkeys(paths) if p.endswith(_PY) and p not in known]
+    env = snapshot._git_env(repo) if want else None
+    sizes, blobs, _ = (_read_blobs(repo, env, head, want, budget) if env is not None else None) or ({}, {}, 0)
+    by_oid: dict[str, PyScopes | None] = {}  # a blob two paths share is parsed once
+
+    def lookup(path: str, ln: int) -> tuple[str, int, int] | None:
+        if path not in known:
+            oid = sizes.get(path, ("", 0))[0]
+            if oid in blobs and oid not in by_oid:
+                by_oid[oid] = py_scopes(blobs[oid])
+            known[path] = by_oid.get(oid)
+        sc = known[path]
+        return sc.enclosing(ln) if sc is not None else None
+    return lookup
+
+
+def _ranked(u: Usages) -> list[str]:
+    """``u``'s names in the order render gives them room: by priority, constant-like and new
+    names first within one (#186), then fewest hits, then as searched."""
+    index = {n: i for i, n in enumerate(u.names)}
+    return sorted(u.names, key=lambda n: (priority(u.terms.get(n) or Term(n)), not (u.terms.get(n) or Term(n)).sharp,
+                                          len(u.hits.get(n) or []), index[n]))
+
+
+def _needed_paths(u: Usages, changed: set[str] | frozenset[str] = frozenset()) -> list[str]:
+    """The files of ``u``'s hits, those render is most likely to show first (codex-3 of #233):
+    the hits each name lists (at most PER_SYMBOL, outside test files first; for a very common
+    name, the first SAMPLE files its line starts at, in _lines_at's busiest order), the names
+    that get room first first, then the rest of every name's hits."""
+    listed: list[str] = []
+    rest: list[str] = []
+    for n in _ranked(u):
+        hits = sorted(u.hits.get(n) or [], key=lambda h: is_test(h[0]))
+        if len(hits) > GENERIC_HITS:
+            files: dict[str, int] = {}
+            for p, _, _ in hits:
+                files[p] = files.get(p, 0) + 1
+            busiest = sorted(files, key=lambda p: (p not in changed, is_test(p), -files[p]))
+            listed += busiest[:SAMPLE]
+            rest += busiest[SAMPLE:]
+            continue
+        listed += [p for p, _, _ in hits[:PER_SYMBOL]]
+        rest += [p for p, _, _ in hits[PER_SYMBOL:]]
+    return list(dict.fromkeys(listed + rest))
+
+
 def search(repo: str, head: str, names: list[str]) -> Usages | None:
     """Every line of ``head``'s tree that mentions one of ``names`` as a whole word, or None
     if git can't read the repository.  Binary files are skipped.  When the output is cut,
@@ -1124,6 +1196,16 @@ def _clean(text: str) -> str:
     return text[:MAX_LINE] + " [...]" if len(text) > MAX_LINE else text
 
 
+# What the ``(in name first-last)`` after a Python hit means (#212), above the hits that have one.
+IN_LEGEND = "A Python line's (in name first-last): the outermost function or method it is in, else its class."
+
+
+def _in(enclosing: Enclosing | None, path: str, ln: int) -> str:
+    """`` (in name first-last)`` for what line ``ln`` of ``path`` sits in, or ""."""
+    where = enclosing(path, ln) if enclosing is not None else None
+    return f" (in {where[0]} {where[1]}-{where[2]})" if where else ""
+
+
 def _plural(n: int, word: str) -> str:
     return f"{n} {word}{'s' if n != 1 else ''}"
 
@@ -1148,7 +1230,8 @@ def render(u: Usages, limit: int = MAX_CHARS, per_symbol: int = PER_SYMBOL,
            readable: frozenset[str] | set[str] | None = None,
            defs: dict[str, list[Span]] | None = None, defs_cut: bool = False,
            outlined: list[str] | None = None, mentioned_as: str | None = None,
-           defs_title: str | None = None, changed: set[str] | frozenset[str] = frozenset()) -> str:
+           defs_title: str | None = None, changed: set[str] | frozenset[str] = frozenset(),
+           enclosing: Enclosing | None = None) -> str:
     """The hits, grouped by name, fewest hits first (names touched only in tests last), and
     capped: at most ``per_symbol`` lines each, hits outside test files first (then a count
     and the files of the rest), and ``limit`` characters in all; a name with no room for that
@@ -1169,23 +1252,38 @@ def render(u: Usages, limit: int = MAX_CHARS, per_symbol: int = PER_SYMBOL,
     findings or notes"; "" for nothing (a discussion's, whose names are all mentioned, #202).
     ``defs_title``: the definitions' heading, if not the changed lines' callees'.
     ``changed``: the files the diff changes, whose lines a very common name's line starts with
-    (#212: a call site in them is what a reviewer looks for, and was left out at the cap)."""
+    (#212: a call site in them is what a reviewer looks for, and was left out at the cap).
+    ``enclosing``: what a hit sits in (see enclosing()): a Python hit, listed or by line, says
+    so as ``(in name first-last)`` (#212), so a reviewer with no search reads the function
+    that uses a name in one slice, rather than guessing back to where it starts.  Its legend
+    (IN_LEGEND) comes first, within ``limit``."""
     def mark(p: str) -> str:
         return _defuse(p) + (" (not in the copy)" if readable is not None and p not in readable else "")
 
     lower = u.cut or (set(u.names) if u.truncated else set())
+    legend = enclosing is not None and any(p.endswith(_PY) for hs in u.hits.values() for p, _, _ in hs)
+    limit -= len(IN_LEGEND) + 1 if legend else 0
     full: dict[str, str] = {}
     sample: dict[str, str] = {}
     short: dict[str, str] = {}
+    # The short form without any (in ...), which a changed definition gets even over the room:
+    # the ranges only ever use room there is (codex-2 of #233).
+    plain: dict[str, str] = {}
     where: dict[str, str] = {}  # where a name's hits are, in one line (#186)
     compact: dict[str, str] = {}  # that line, for a name left out (#186)
-    for n in u.names:
+    index = {n: i for i, n in enumerate(u.names)}
+    prio = {n: priority(u.terms.get(n) or Term(n)) for n in u.names}
+    size = {n: len(u.hits.get(n) or []) for n in u.names}
+    # Room is handed out by priority, constant-like and new names first within one (#186), then
+    # fewest hits (_ranked), with the one-line form of every changed definition still to come kept in reserve.
+    rank = _ranked(u)
+    for n in rank:
         t = u.terms.get(n) or Term(n)
         desc = ", ".join(d for d in (mentioned_as if mentioned_as is not None and t.kind == "mentioned" else _desc(t),
                                      "only in tests" if t.test else "") if d)
         hits = u.hits.get(n) or []
         if not hits:
-            full[n] = sample[n] = short[n] = compact[n] = (
+            full[n] = sample[n] = short[n] = plain[n] = compact[n] = (
                 f"{n}{f' ({desc})' if desc else ''}: "
                 + ("none found before the search output was cut" if n in lower else "no uses at head"))
             continue
@@ -1202,47 +1300,45 @@ def render(u: Usages, limit: int = MAX_CHARS, per_symbol: int = PER_SYMBOL,
             lines = [head + ":"]
             for p, ln, text in hits[:k]:
                 out_of_copy = " (not in the copy)" if readable is not None and p not in readable else ""
-                lines.append(f"  {_defuse(p)}:{ln}{out_of_copy}: {_clean(text)}")
+                lines.append(f"  {_defuse(p)}:{ln}{out_of_copy}{_in(enclosing, p, ln)}: {_clean(text)}")
             if len(hits) > k:
                 # Where the rest are by line, not just by file (#194): a reviewer with no search reads by those.
-                lines.append(f"  [... {len(hits) - k} more at {_lines_at(hits[k:], mark)}]")
+                lines.append(f"  [... {len(hits) - k} more at {_lines_at(hits[k:], mark, enclosing=enclosing)}]")
             return "\n".join(lines)
-        full[n] = listing(per_symbol)
-        # Failing room for that, a sample of the hits rather than none (#156).
-        sample[n] = listing(SAMPLE) if len(hits) > SAMPLE else full[n]
         if len(hits) > GENERIC_HITS:
             busiest = sorted(files, key=lambda p: -files[p])[:6]
-            where[n] = ("most in " + ", ".join(f"{mark(p)} ({files[p]})" for p in busiest)
-                        + (f" and {len(files) - 6} more files" if len(files) > 6 else "")
-                        # and a few lines to start reading at (codex-3)
-                        + "; first at " + _lines_at(hits, mark, SAMPLE_CHARS, busiest=True, changed=changed))
+            most = ("most in " + ", ".join(f"{mark(p)} ({files[p]})" for p in busiest)
+                    + (f" and {len(files) - 6} more files" if len(files) > 6 else "")
+                    # and a few lines to start reading at (codex-3)
+                    + "; first at ")
+            where[n] = most + _lines_at(hits, mark, SAMPLE_CHARS, busiest=True, changed=changed, enclosing=enclosing)
             short[n] = full[n] = sample[n] = f"{head}: too common to list; {where[n]}"
+            plain[n] = f"{head}: too common to list; {most}" + _lines_at(hits, mark, SAMPLE_CHARS, busiest=True,
+                                                                        changed=changed)
         else:
+            full[n] = listing(per_symbol)
+            # Failing room for that, a sample of the hits rather than none (#156).
+            sample[n] = listing(SAMPLE) if len(hits) > SAMPLE else full[n]
             # Its line numbers, not just its files (#186): what a reviewer with no search reads by.
-            where[n] = "at " + _lines_at(hits, mark)
+            where[n] = "at " + _lines_at(hits, mark, enclosing=enclosing)
             short[n] = f"{head}: not listed, for space; {where[n]}"
+            plain[n] = f"{head}: not listed, for space; at " + _lines_at(hits, mark)
         compact[n] = f"{n} ({count}): {where[n]}"
-    index = {n: i for i, n in enumerate(u.names)}
-    prio = {n: priority(u.terms.get(n) or Term(n)) for n in u.names}
-    size = {n: len(u.hits.get(n) or []) for n in u.names}
-    # Room is handed out by priority, constant-like and new names first within one (#186), then
-    # fewest hits, with the one-line form of every changed definition still to come kept in reserve.
-    rank = sorted(u.names, key=lambda n: (prio[n], not (u.terms.get(n) or Term(n)).sharp, size[n], index[n]))
-    reserve = sum(len(short[n]) + 1 for n in u.names if prio[n] == 0)
+    reserve = sum(len(plain[n]) + 1 for n in u.names if prio[n] == 0)
     kept: dict[str, str] = {}
     used = 0
     for n in rank:
         if prio[n] == 0:
-            reserve -= len(short[n]) + 1
-        for block in dict.fromkeys((full[n], sample[n], short[n])):
-            if used + len(block) + 1 + reserve <= limit or (prio[n] == 0 and block is short[n]):
+            reserve -= len(plain[n]) + 1
+        for block in dict.fromkeys((full[n], sample[n], short[n], plain[n])):
+            if used + len(block) + 1 + reserve <= limit or (prio[n] == 0 and block == plain[n]):
                 kept[n] = block
                 used += len(block) + 1
                 break
     # Shown fewest hits first, but a name touched only in tests after the rest: kept because
     # there was room, it shouldn't come before the production names (#142 debrief).
     order = sorted(u.names, key=lambda n: ((u.terms.get(n) or Term(n)).test, size[n], index[n]))
-    out = [kept[n] for n in order if n in kept]
+    out = ([IN_LEGEND] if legend else []) + [kept[n] for n in order if n in kept]
     # The names left out, in the order they had room handed out: where each appears, compactly,
     # while LEFT_CHARS lasts (#186).
     left = [n for n in rank if n not in kept]
@@ -1472,38 +1568,87 @@ def seen_outlines(repo: str, seen: dict[str, str], paths: list[str]) -> dict[str
 
 
 def _lines_at(hits: list[tuple[str, int, str]], mark, limit: int = COMPACT, busiest: bool = False,
-              changed: set[str] | frozenset[str] = frozenset()) -> str:
+              changed: set[str] | frozenset[str] = frozenset(), enclosing: Enclosing | None = None) -> str:
     """Where ``hits`` are, in about ``limit`` characters (#186): outside test files first, as
     ``path:line,line; path:line``, then how many more there are; with ``busiest``, the files in
     ``changed`` first (#212), and those with the most hits first within that (#190).  Every
     file's first line is placed before any more lines of one (#194), then the extra lines
     outside tests before those in them; a file whose first line doesn't fit is skipped, not
-    the rest (codex-4).  ``mark`` shows a path."""
+    the rest (codex-4).  ``mark`` shows a path.
+    ``enclosing`` (#212): a Python file's lines are grouped by what they sit in, each group
+    followed by ``(in name first-last)`` (``path:12,15 (in run 10-40), 90 (in stop 88-99)``).
+    After the files' first lines outside tests, the first line of each other definition their
+    lines sit in comes before the test files' first lines, and every such first line before
+    any more lines of a definition: another caller's range tells a reviewer with no search
+    more than another line of one it has (t-5008fe: a caller in ``_review_round`` was left in
+    the count)."""
     by: dict[str, list[int]] = {}
     for p, ln, _ in sorted(hits, key=lambda h: is_test(h[0])):
         by.setdefault(p, []).append(ln)
     if busiest:
         by = dict(sorted(by.items(), key=lambda kv: (kv[0] not in changed, is_test(kv[0]), -len(kv[1]))))
+
+    def tier(p: str) -> bool:  # True for the files placed after the others: test files, but a changed one listed first
+        return is_test(p) and not (busiest and p in changed)
+
+    def where(p: str, ln: int) -> tuple[str, int, int] | None:
+        return enclosing(p, ln) if enclosing is not None else None
+
+    groups: dict[str, dict[tuple[str, int, int] | None, list[int]]] = {}
+
+    def grouped(p: str) -> dict[tuple[str, int, int] | None, list[int]]:
+        """``p``'s lines by what they sit in, in the order of their first lines: only for a
+        file that is placed, so a file left out is never parsed."""
+        if p not in groups:
+            for ln in by[p]:
+                groups.setdefault(p, {}).setdefault(where(p, ln), []).append(ln)
+        return groups[p]
+
+    def ann(key: tuple[str, int, int] | None) -> str:
+        return f" (in {key[0]} {key[1]}-{key[2]})" if key else ""
     room = limit - len(" [+99999 more]")  # what is left out is counted after
     # Every file's first line before more lines of any one (codex-5 of #194), so a file with
     # many hits can't crowd out the files after it, test files included; the files outside
-    # tests first each time.
-    take: dict[str, int] = {}
+    # tests first each time.  With ``enclosing``, the other definitions' first lines in the
+    # files outside tests come before the test files' first lines (#212).
+    take: dict[tuple[str, tuple[str, int, int] | None], int] = {}
+    bare_only: set[tuple[str, tuple[str, int, int] | None]] = set()  # placed without its (in ...)
     used = 0
-    for p in by:
-        first = len(f"{'; ' if take else ''}{mark(p)}:{by[p][0]}")
-        # A changed file's first line is given even over the room (codex-3 of #212).
-        if used + first <= room or (not take and p in changed):
-            take[p] = 1
-            used += first
-    for tier in (False, True):
-        for p in (p for p in by if p in take and is_test(p) == tier):
-            for ln in by[p][1:]:
+    for t in (False, True):
+        for p in (p for p in by if tier(p) == t):
+            bare = len(f"{'; ' if take else ''}{mark(p)}:{by[p][0]}")
+            # A changed file's first line is given even over the room (codex-3 of #212).
+            over = not take and p in changed
+            if used + bare > room and not over:
+                continue  # not looked up: a file left out is never parsed
+            key = where(p, by[p][0])
+            # The (in ...) only where it fits too: a location never yields to it, nor does the
+            # room to a changed file's (codex-1, codex-2 of #233).
+            take[p, key] = 1
+            used += bare
+            if used + len(ann(key)) <= room:
+                used += len(ann(key))
+            else:
+                bare_only.add((p, key))
+        # Then the first line of each other definition the placed files' lines sit in (#212).
+        for p in [p for p in by if tier(p) == t and any(q == p for q, _ in take)]:
+            for key, lns in grouped(p).items():
+                cost = len(f", {lns[0]}{ann(key)}")
+                if (p, key) not in take and used + cost <= room:
+                    take[p, key] = 1
+                    used += cost
+    for t in (False, True):
+        for p, key in [k for k in take if tier(k[0]) == t]:
+            for ln in grouped(p)[key][1:]:
                 if used + len(f",{ln}") > room:
                     break
-                take[p] += 1
+                take[p, key] += 1
                 used += len(f",{ln}")
-    out = "; ".join(f"{mark(p)}:" + ",".join(str(ln) for ln in by[p][:take[p]]) for p in by if p in take)
+    placed = [p for p in by if any(q == p for q, _ in take)]
+    out = "; ".join(f"{mark(p)}:" + ", ".join(",".join(str(ln) for ln in lns[:take[p, key]])
+                                              + ("" if (p, key) in bare_only else ann(key))
+                                              for key, lns in grouped(p).items() if (p, key) in take)
+                    for p in placed)
     done = sum(take.values())
     if not out and by:
         # No path fits the room: the shortest one's first line anyway, over it (antigravity-2).
@@ -1576,7 +1721,10 @@ def note(repo: str, head: str, diff: str, readable: frozenset[str] | set[str] | 
     if known is not None:  # only once the outline is sure to be shown
         known.update(dict.fromkeys(full, head))
     changed = {f.new for f in _files(raw) if not f.deleted}
+    # What each hit sits in (#212), the changed files' from the scopes parsed above.
+    inside = enclosing(repo, head, _needed_paths(u, changed),
+                       {p: sc for (side, p), sc in scopes.items() if side == "+"})
     return (render(u, readable=readable, defs=defs, defs_cut=defs_cut, outlined=outlined, mentioned_as=mentioned_as,
                    defs_title="Where these names are defined (first-last line):" if define else None,
-                   changed=changed),
+                   changed=changed, enclosing=inside),
             u.truncated, outside)

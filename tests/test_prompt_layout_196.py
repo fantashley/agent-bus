@@ -85,7 +85,7 @@ def test_a_deleted_call_is_searched_for_its_remaining_uses(tmp_path):
     assert [(t.pattern, t.kind) for t in found if t.kind == "removed"] == [("park_on_quota", "removed")]
     text, _, _ = usages.note(repo, head, diff)
     assert "park_on_quota (a call the change removes: where it is still used; " in text
-    assert "src/discuss.py:5: park_on_quota(t)" in text
+    assert "src/discuss.py:5 (in discuss 4-5): park_on_quota(t)" in text
     # A call the added lines still make (moved, not deleted) isn't one.
     moved = dict(before, **{"src/review.py": "from .q import park_on_quota\n\n\ndef review(t):\n    finish(t)\n"
                                              "    park_on_quota(t)\n"})
