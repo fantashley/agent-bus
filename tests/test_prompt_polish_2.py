@@ -97,7 +97,7 @@ def test_a_discussion_shows_where_its_backticked_names_appear(env, no_spawn):
     assert "from_evidence (1 hit in 1 file):\n  src/mod.py:9: def from_evidence():" in agy
     assert "named in the thread's findings" not in agy and "\nfrom (" not in agy
     # Where they are defined too (codex-3 of #211).
-    assert "Where these names are defined:\n  drop_usage: src/mod.py:1\n  from_evidence: src/mod.py:9\n" in agy
+    assert "Where these names are defined (first-last line):\n  drop_usage: src/mod.py:1-2\n  from_evidence: src/mod.py:9-10\n" in agy
     # Codex can search: no such block.
     assert "agent-bus searched commit" not in codex
     # Nothing in backticks: none.
@@ -176,7 +176,7 @@ def test_a_qualified_name_is_defined_by_its_last_part_its_qualifiers_file_first(
     subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "m"], cwd=repo, check=True)
     agy, _ = _discussion(env, "Where is `snapshot.ensure()`?")
     assert "snapshot.ensure (1 hit in 1 file):\n  b.py:2: snapshot.ensure()" in agy
-    assert "Where these names are defined:\n  ensure: snapshot.py:1, a.py:1\n" in agy
+    assert "Where these names are defined (first-last line):\n  ensure: snapshot.py:1-2, a.py:1-2\n" in agy
 
 
 def test_resumed_follow_ups_keep_a_changed_severity_in_full():

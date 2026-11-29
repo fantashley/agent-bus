@@ -73,6 +73,10 @@ A resumed follow-up gets a file's outline again only where it changed since the 
 session was given: a file with the same outline is named once, and one whose definitions only
 moved or grew gets those changes (``A..B +7`` for a run that moved down 7 lines).
 #202: a discussion's peer gets the same search for the names in its question and evidence.
+#212: a definition is listed with its line range (``path:first-last``, a Python file's from
+the file parsed at the head), so a reviewer with no search reads it in one slice rather than
+guessing where it ends; and in a review the mentioned and read names are looked up as
+definitions too, after the calls.
 """
 
 from __future__ import annotations
@@ -309,6 +313,9 @@ class PyScopes:
     # included; and the file's length in characters.
     outline: tuple[tuple[str, int, int, tuple[tuple[str, int, int], ...]], ...] = ()
     chars: int = 0
+    # For the definitions listed with their line ranges (#212): each ``def`` and ``class`` line
+    # (as in def_lines) -> its first line (decorators included) and its last.
+    spans: dict[int, tuple[int, int]] = field(default_factory=dict)
 
     def touch(self, ln: int) -> list[tuple[str, str, str]]:
         """What a change to line ``ln`` touches, as (what, name, class) each: "defined" (a
@@ -344,10 +351,21 @@ def py_scopes(source: str) -> PyScopes | None:
         at[start:end + 1] = [what] * max(0, end + 1 - start)
 
     outline: list[tuple[str, int, int, list[tuple[str, int, int]]]] = []
+    text = re.split(r"\r\n|\r|\n", source.removeprefix("\ufeff"))  # as ast numbers lines (antigravity-2)
+
+    def first(n: ast.AST) -> int:
+        """``n``'s first line, its decorators' included: a decorator's ``@`` can be above the
+        line its expression starts on (``@(`` then ``deco`` on the next line, codex-4 of #212)."""
+        start = min([d.lineno for d in getattr(n, "decorator_list", [])] + [n.lineno])
+        if start < n.lineno:
+            for ln in range(start, 0, -1):  # it is there: the decorator's own "@" (codex-7)
+                if ln <= len(text) and text[ln - 1].lstrip().startswith("@"):
+                    return ln
+        return start
 
     def walk(body: list, cls: str | None) -> None:
         for n in body:
-            start = min([d.lineno for d in getattr(n, "decorator_list", [])] + [n.lineno])
+            start = first(n)
             end = n.end_lineno or n.lineno
             if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 if cls is None:
@@ -381,11 +399,13 @@ def py_scopes(source: str) -> PyScopes | None:
 
     calls: dict[int, list[tuple[str, str]]] = {}
     def_lines: dict[int, list[str]] = {}
+    spans: dict[int, tuple[int, int]] = {}
     try:
         walk(tree.body, None)
         for n in ast.walk(tree):
             if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 def_lines.setdefault(n.lineno, []).append(n.name)
+                spans.setdefault(n.lineno, (first(n), n.end_lineno or n.lineno))
             elif isinstance(n, ast.Call) and isinstance(n.func, ast.Name):
                 calls.setdefault(n.func.lineno, []).append((n.func.id, ""))
             elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute):
@@ -397,7 +417,7 @@ def py_scopes(source: str) -> PyScopes | None:
     return PyScopes({k: tuple(v) for k, v in defs.items()}, at, {k: tuple(v) for k, v in fields.items()},
                     {k: tuple(v) for k, v in consts.items()}, {k: tuple(v) for k, v in calls.items()},
                     {k: tuple(v) for k, v in def_lines.items()},
-                    tuple((n, a, b, tuple(m)) for n, a, b, m in outline), len(source))
+                    tuple((n, a, b, tuple(m)) for n, a, b, m in outline), len(source), spans)
 
 
 def _header(line: str, old: str, new: str) -> tuple[str, str, bool]:
@@ -896,6 +916,13 @@ def callees(diff: str, scopes: dict[tuple[str, str], PyScopes] | None = None) ->
     return sorted(seen, key=lambda n: (n in defined, seen[n]))
 
 
+def read_names(diff: str, scopes: dict[tuple[str, str], PyScopes] | None = None) -> list[str]:
+    """The names ``diff``'s added lines read (see _scan) worth a search, those read outside test
+    files first: candidates for the definitions note looks up after the calls (#212)."""
+    _, _, _, _, reads, prod = _scan(diff, scopes)
+    return [n for n in sorted(reads, key=lambda n: n not in prod) if _specific(n)]
+
+
 def removed_calls(diff: str, scopes: dict[tuple[str, str], PyScopes] | None = None) -> list[tuple[str, bool]]:
     """The names ``diff``'s removed lines call that its added lines don't (#196: a reviewer
     checks whether a deleted call's function is still used elsewhere), first called first,
@@ -905,6 +932,11 @@ def removed_calls(diff: str, scopes: dict[tuple[str, str], PyScopes] | None = No
     gone, defined = _calls(diff, "-", scopes)
     still, _ = _calls(diff, "+", scopes)
     return sorted(((n, t) for n, t in gone.items() if n not in still and n not in defined), key=lambda i: i[1])
+
+
+# Where a name is defined (#212): (path, first line, last line), the last None if only its line
+# is known (codex-5: a parsed one-line definition is still a range, ``path:12-12``).
+Span = tuple[str, int, int | None]
 
 
 @dataclass
@@ -983,15 +1015,16 @@ def _grep(repo: str, env: dict, head: str, names: list[str]) -> tuple[dict, bool
     return hits, run[1]
 
 
-def definitions(repo: str, head: str, names: list[str]) -> tuple[dict[str, list[tuple[str, int]]], bool]:
-    """Where ``names`` (see callees) are defined at ``head`` (#191): ({name: [(path, line)
-    ...]}, outside test files first, for the first MAX_CALLEES of them that have one; whether
-    the search's output was cut, so some may be missing).  One git grep for a definition
-    keyword before any of them, and each line it finds checked: in a Python file, against
-    the file parsed at the head (a ``def`` or ``class`` there, not text in a string), or if
-    it can't be read or parsed, a ``def`` or ``class`` starting the line; elsewhere as _defs
-    reads the line's code (_code).  Prose and diff files define nothing.  Empty if git
-    can't search."""
+def definitions(repo: str, head: str, names: list[str]) -> tuple[dict[str, list[Span]], bool]:
+    """Where ``names`` (see callees) are defined at ``head`` (#191): ({name: [(path, first
+    line, last line) ...]}, outside test files first, for the first MAX_CALLEES of them that
+    have one; whether the search's output was cut, so some may be missing).  One git grep
+    for a definition keyword before any of them, and each line it finds checked: in a Python
+    file, against the file parsed at the head (a ``def`` or ``class`` there, not text in a
+    string, with its lines from its first decorator to its end, #212), or if it can't be read
+    or parsed, a ``def`` or ``class`` starting the line; elsewhere as _defs reads the line's
+    code (_code).  A definition whose end isn't known has None for it.  Prose and diff files
+    define nothing.  Empty if git can't search."""
     names = names[:MAX_CALLED]
     env = snapshot._git_env(repo) if names else None
     if env is None:
@@ -1007,7 +1040,7 @@ def definitions(repo: str, head: str, names: list[str]) -> tuple[dict[str, list[
     pys = list(dict.fromkeys(p for p, _, _ in records if p.endswith(_PY)))
     sizes, blobs, _ = (_read_blobs(repo, env, head, pys, MAX_SOURCES) if pys else None) or ({}, {}, 0)
     by_oid: dict[str, PyScopes | None] = {}  # a blob two paths share is parsed once (codex-7)
-    parsed: dict[str, dict[int, tuple[str, ...]]] = {}
+    parsed: dict[str, PyScopes] = {}
     for p in pys:
         oid = sizes.get(p, ("", 0))[0]
         if oid not in blobs:
@@ -1015,12 +1048,14 @@ def definitions(repo: str, head: str, names: list[str]) -> tuple[dict[str, list[
         if oid not in by_oid:
             by_oid[oid] = py_scopes(blobs[oid])
         if by_oid[oid] is not None:
-            parsed[p] = by_oid[oid].def_lines
+            parsed[p] = by_oid[oid]
     wanted = set(names)
-    found: dict[str, list[tuple[str, int]]] = {}
+    found: dict[str, list[Span]] = {}
     for path, ln, text in sorted(records, key=lambda r: is_test(r[0])):
+        span: tuple[int, int | None] = (ln, None)
         if path in parsed:
-            defined = parsed[path].get(ln, ())
+            defined = parsed[path].def_lines.get(ln, ())
+            span = parsed[path].spans.get(ln, span)
         elif path.endswith(_PY):
             m = _PY_DEF.match(text)
             defined = (m.group(1),) if m else ()
@@ -1028,7 +1063,7 @@ def definitions(repo: str, head: str, names: list[str]) -> tuple[dict[str, list[
             defined = _defs(_code(text, path), path)
         for n in dict.fromkeys(defined):
             if n in wanted:
-                found.setdefault(n, []).append((path, ln))
+                found.setdefault(n, []).append((path, *span))
     return {n: found[n] for n in [n for n in names if n in found][:MAX_CALLEES]}, run[1]
 
 
@@ -1111,9 +1146,9 @@ def _desc(t: Term) -> str:
 
 def render(u: Usages, limit: int = MAX_CHARS, per_symbol: int = PER_SYMBOL,
            readable: frozenset[str] | set[str] | None = None,
-           defs: dict[str, list[tuple[str, int]]] | None = None, defs_cut: bool = False,
+           defs: dict[str, list[Span]] | None = None, defs_cut: bool = False,
            outlined: list[str] | None = None, mentioned_as: str | None = None,
-           defs_title: str | None = None) -> str:
+           defs_title: str | None = None, changed: set[str] | frozenset[str] = frozenset()) -> str:
     """The hits, grouped by name, fewest hits first (names touched only in tests last), and
     capped: at most ``per_symbol`` lines each, hits outside test files first (then a count
     and the files of the rest), and ``limit`` characters in all; a name with no room for that
@@ -1132,7 +1167,9 @@ def render(u: Usages, limit: int = MAX_CHARS, per_symbol: int = PER_SYMBOL,
     ``outlined``: the outline lines of the long changed files (see outline), last (#196).
     ``mentioned_as``: what a mentioned name's heading says in place of "named in the thread's
     findings or notes"; "" for nothing (a discussion's, whose names are all mentioned, #202).
-    ``defs_title``: the definitions' heading, if not the changed lines' callees'."""
+    ``defs_title``: the definitions' heading, if not the changed lines' callees'.
+    ``changed``: the files the diff changes, whose lines a very common name's line starts with
+    (#212: a call site in them is what a reviewer looks for, and was left out at the cap)."""
     def mark(p: str) -> str:
         return _defuse(p) + (" (not in the copy)" if readable is not None and p not in readable else "")
 
@@ -1178,7 +1215,7 @@ def render(u: Usages, limit: int = MAX_CHARS, per_symbol: int = PER_SYMBOL,
             where[n] = ("most in " + ", ".join(f"{mark(p)} ({files[p]})" for p in busiest)
                         + (f" and {len(files) - 6} more files" if len(files) > 6 else "")
                         # and a few lines to start reading at (codex-3)
-                        + "; first at " + _lines_at(hits, mark, SAMPLE_CHARS, busiest=True))
+                        + "; first at " + _lines_at(hits, mark, SAMPLE_CHARS, busiest=True, changed=changed))
             short[n] = full[n] = sample[n] = f"{head}: too common to list; {where[n]}"
         else:
             # Its line numbers, not just its files (#186): what a reviewer with no search reads by.
@@ -1227,15 +1264,16 @@ def render(u: Usages, limit: int = MAX_CHARS, per_symbol: int = PER_SYMBOL,
     return f"{OPEN}\n" + "\n".join(out) + f"\n{CLOSE}"
 
 
-def _render_defs(defs: dict[str, list[tuple[str, int]]], mark, cut: bool = False,
+def _render_defs(defs: dict[str, list[Span]], mark, cut: bool = False,
                  title: str | None = None) -> list[str]:
-    """The lines for ``defs`` (see render): ``name: path:line`` each, at most DEF_HITS of its
-    definitions, and at most MAX_CALLEES names in DEF_CHARS; a name that doesn't fit is left
-    out (a shorter one after it may still fit), and how many were is said.  ``cut``: the
-    search was cut short, which is said even when it found nothing (codex-4)."""
+    """The lines for ``defs`` (see render): ``name: path:first-last`` each (``path:line`` when
+    only its line is known), at most DEF_HITS of its definitions, and at most MAX_CALLEES
+    names in DEF_CHARS; a name that doesn't fit is left out (a shorter one after it may still
+    fit), and how many were is said.  ``cut``: the search was cut short, which is said even
+    when it found nothing (codex-4)."""
     lines, used, left = [], 0, 0
     for n, where in list(defs.items())[:MAX_CALLEES]:
-        line = (f"  {n}: " + ", ".join(f"{mark(p)}:{ln}" for p, ln in where[:DEF_HITS])
+        line = (f"  {n}: " + ", ".join(f"{mark(p)}:{a}{'' if b is None else f'-{b}'}" for p, a, b in where[:DEF_HITS])
                 + (f" [+{len(where) - DEF_HITS} more]" if len(where) > DEF_HITS else ""))
         if used + len(line) + 1 > DEF_CHARS:
             left += 1
@@ -1245,7 +1283,8 @@ def _render_defs(defs: dict[str, list[tuple[str, int]]], mark, cut: bool = False
     left += max(0, len(defs) - MAX_CALLEES)
     if not lines and not cut:
         return []
-    return ([title or "Where what the changed lines call is defined:", *lines]
+    title = title or "Where what the changed lines call, and the names searched above, are defined (first-last line):"
+    return ([title, *lines]
             + ([f"[... {_plural(left, 'more name')} not shown]"] if left else [])
             + (["[the definition search's output was cut short: some definitions may be missing]"] if cut else []))
 
@@ -1432,17 +1471,19 @@ def seen_outlines(repo: str, seen: dict[str, str], paths: list[str]) -> dict[str
     return found
 
 
-def _lines_at(hits: list[tuple[str, int, str]], mark, limit: int = COMPACT, busiest: bool = False) -> str:
+def _lines_at(hits: list[tuple[str, int, str]], mark, limit: int = COMPACT, busiest: bool = False,
+              changed: set[str] | frozenset[str] = frozenset()) -> str:
     """Where ``hits`` are, in about ``limit`` characters (#186): outside test files first, as
-    ``path:line,line; path:line``, then how many more there are; with ``busiest``, the files
-    with the most hits first within that (#190).  Every file's first line is placed before
-    any more lines of one (#194), then the extra lines outside tests before those in them; a
-    file whose first line doesn't fit is skipped, not the rest (codex-4).  ``mark`` shows a path."""
+    ``path:line,line; path:line``, then how many more there are; with ``busiest``, the files in
+    ``changed`` first (#212), and those with the most hits first within that (#190).  Every
+    file's first line is placed before any more lines of one (#194), then the extra lines
+    outside tests before those in them; a file whose first line doesn't fit is skipped, not
+    the rest (codex-4).  ``mark`` shows a path."""
     by: dict[str, list[int]] = {}
     for p, ln, _ in sorted(hits, key=lambda h: is_test(h[0])):
         by.setdefault(p, []).append(ln)
     if busiest:
-        by = dict(sorted(by.items(), key=lambda kv: (is_test(kv[0]), -len(kv[1]))))
+        by = dict(sorted(by.items(), key=lambda kv: (kv[0] not in changed, is_test(kv[0]), -len(kv[1]))))
     room = limit - len(" [+99999 more]")  # what is left out is counted after
     # Every file's first line before more lines of any one (codex-5 of #194), so a file with
     # many hits can't crowd out the files after it, test files included; the files outside
@@ -1451,7 +1492,8 @@ def _lines_at(hits: list[tuple[str, int, str]], mark, limit: int = COMPACT, busi
     used = 0
     for p in by:
         first = len(f"{'; ' if take else ''}{mark(p)}:{by[p][0]}")
-        if used + first <= room:
+        # A changed file's first line is given even over the room (codex-3 of #212).
+        if used + first <= room or (not take and p in changed):
             take[p] = 1
             used += first
     for tier in (False, True):
@@ -1477,8 +1519,8 @@ def note(repo: str, head: str, diff: str, readable: frozenset[str] | set[str] | 
     """(rendered hits, whether git grep's output was cut, whether a hit is outside
     ``readable``) for ``diff`` at ``head``, and for the names in ``mention`` (see
     mentioned()), with the outline of its long changed files; ("", False, False) when there
-    is nothing to show or git can't search.  ``mentioned_as``: see render.  ``define``: where
-    the mentioned names are defined too (a discussion's, which has no diff: codex-3 of #211).
+    is nothing to show or git can't search.  ``mentioned_as``: see render.  ``define``: for a
+    discussion's, which has no diff (codex-3 of #211): the definitions are headed as the names'.
     ``seen``: for a resumed follow-up, the head at which its session was last given each long
     file's whole outline (path -> head), so only what changed since is shown (see outline);
     ``known`` gets the paths whose whole outline at ``head`` this note gives, mapped to it.
@@ -1489,38 +1531,52 @@ def note(repo: str, head: str, diff: str, readable: frozenset[str] | set[str] | 
     scopes = pinned_python(repo, head, raw)
     found = terms(diff, mention, scopes=scopes)
     called = callees(diff, scopes)
-    # A qualified mention (`snapshot.ensure`) is looked up by its last part, its qualifier's
-    # files first (codex-3 of #211).
+    # The mentioned names, and those the added lines read (#212: a reader the author names, a
+    # method passed by name), are looked up too, in a search of their own after the calls', so
+    # they can't use up its budgets (codex-2): those searched above as mentioned or read terms,
+    # then those searched above as another kind of term (codex-1), and no others (codex-6), at
+    # most MAX_MENTIONED + MAX_READ that the calls' search doesn't already look up
+    # (antigravity-1).  A qualified mention (`snapshot.ensure`) is looked up by its last part,
+    # its qualifier's files first (codex-3 of #211).
+    searched = set(called[:MAX_CALLED])
+    above = {t.pattern for t in found}
+    rest = [n for n in [*(mention or []), *read_names(diff, scopes)] if n in above]
+    extra: list[str] = []
     qualifier: dict[str, str] = {}
-    if define:
-        for t in found:
-            if t.kind == "mentioned":
-                q, _, last = t.pattern.rpartition(".")
-                if last.isidentifier() and last not in called:
-                    called.append(last)
-                    if q:
-                        qualifier.setdefault(last, q.rsplit(".", 1)[-1])
+    for name in [*(t.pattern for t in found if t.kind in ("mentioned", "read")), *rest]:
+        q, _, last = name.rpartition(".")
+        if last.isidentifier() and last not in searched and last not in extra:
+            extra.append(last)
+            if q:
+                qualifier.setdefault(last, q.rsplit(".", 1)[-1])
+    extra = extra[:MAX_MENTIONED + MAX_READ]
     given = seen_outlines(repo, seen, [p for (side, p), sc in scopes.items()
                                        if side == "+" and sc.chars > LONG_FILE]) if seen else None
     full: set[str] = set()
     outlined, outlined_paths = outline(raw, scopes, readable, seen=given, known=full, legend=legend)
-    if not found and not called and not outlined:
+    if not found and not called and not extra and not outlined:
         return "", False, False
     u = search(repo, head, [t.pattern for t in found])
     if u is None:
         return "", False, False
     u.terms = {t.pattern: t for t in found}
     defs, defs_cut = definitions(repo, head, called)
+    if extra and len(defs) < MAX_CALLEES:
+        more, more_cut = definitions(repo, head, [n for n in extra if n not in defs])
+        defs.update(list(more.items())[:MAX_CALLEES - len(defs)])
+        defs_cut |= more_cut
     for n, q in qualifier.items():
         if n in defs:
             defs[n] = sorted(defs[n], key=lambda w: q not in w[0])
     if not u.names and not defs and not defs_cut and not outlined:
         return "", False, False
-    shown = ([p for hs in u.hits.values() for p, _, _ in hs] + [p for ws in defs.values() for p, _ in ws[:DEF_HITS]]
+    shown = ([p for hs in u.hits.values() for p, _, _ in hs] + [p for ws in defs.values() for p, _, _ in ws[:DEF_HITS]]
              + outlined_paths)
     outside = readable is not None and any(p not in readable for p in shown)
     if known is not None:  # only once the outline is sure to be shown
         known.update(dict.fromkeys(full, head))
+    changed = {f.new for f in _files(raw) if not f.deleted}
     return (render(u, readable=readable, defs=defs, defs_cut=defs_cut, outlined=outlined, mentioned_as=mentioned_as,
-                   defs_title="Where these names are defined:" if define else None),
+                   defs_title="Where these names are defined (first-last line):" if define else None,
+                   changed=changed),
             u.truncated, outside)
