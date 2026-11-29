@@ -46,10 +46,11 @@ def test_definitions_are_found_at_head_outside_tests_first(tmp_path):
     })
     found, cut = usages.definitions(repo, head, ["vcs", "_allowed_repo", "missing_name", "Snapshot", "render_list"])
     assert not cut
-    assert found == {"vcs": [("src/config.py", 1), ("tests/test_x.py", 1)],
-                     "_allowed_repo": [("src/config.py", 7)],
-                     "Snapshot": [("src/snap.py", 1)],
-                     "render_list": [("web/app.js", 1)]}
+    # A Python definition with its lines (#212); elsewhere only its line is known.
+    assert found == {"vcs": [("src/config.py", 1, 3), ("tests/test_x.py", 1, 2)],
+                     "_allowed_repo": [("src/config.py", 7, 8)],
+                     "Snapshot": [("src/snap.py", 1, 2)],
+                     "render_list": [("web/app.js", 1, None)]}
     assert usages.definitions(repo, head, []) == ({}, False)
     assert usages.definitions(str(tmp_path), head, ["vcs"]) == ({}, False)  # not a repository
 
@@ -60,19 +61,20 @@ def test_note_lists_where_the_called_functions_are_defined(tmp_path):
         "src/snap.py": "def ensure(repo):\n    if cfg.vcs(repo) == 'jj':\n        cfg._allowed_repo(repo)\n",
     })
     text, _, outside = usages.note(repo, head, diff, readable={"src/snap.py"})
-    defs = text[text.index("Where what the changed lines call is defined:"):]
-    assert "  vcs: src/config.py (not in the copy):1\n" in defs
-    assert "  _allowed_repo: src/config.py (not in the copy):7\n" in defs
+    defs = text[text.index("Where what the changed lines call, and the names searched above, are defined "
+                           "(first-last line):"):]
+    assert "  vcs: src/config.py (not in the copy):1-3\n" in defs
+    assert "  _allowed_repo: src/config.py (not in the copy):7-8\n" in defs
     assert outside
     # The change's own names are listed with their uses, not here.
     assert "  ensure:" not in defs
 
 
 def test_called_definitions_are_capped():
-    defs = {f"name_{i}": [(f"src/m{j}.py", j) for j in range(5)] for i in range(30)}
+    defs = {f"name_{i}": [(f"src/m{j}.py", j, j + 2 if j % 2 else None) for j in range(5)] for i in range(30)}
     text = usages.render(usages.Usages(), defs=defs)
-    section = text[text.index("Where what the changed lines call is defined:"):]
-    assert "  name_0: src/m0.py:0, src/m1.py:1, src/m2.py:2 [+2 more]" in section
+    section = text[text.index("are defined (first-last line):"):]
+    assert "  name_0: src/m0.py:0, src/m1.py:1-3, src/m2.py:2 [+2 more]" in section
     assert sum(len(line) + 1 for line in section.split("\n") if line.startswith("  ")) <= usages.DEF_CHARS
     assert section.count("\n  name_") <= usages.MAX_CALLEES and "more names not shown]" in section
 
@@ -119,7 +121,7 @@ def test_definition_shaped_text_is_not_a_definition(tmp_path):
         "src/real.py": "class Outer:\n    def removed_fn(self):\n        def resolveItem():\n            pass\n",
     })
     found, _ = usages.definitions(repo, head, ["removed_fn", "resolveItem"])
-    assert found == {"removed_fn": [("src/real.py", 2)], "resolveItem": [("src/real.py", 3)]}
+    assert found == {"removed_fn": [("src/real.py", 2, 4)], "resolveItem": [("src/real.py", 3, 4)]}
 
 
 def test_a_cut_definition_search_is_said(tmp_path, monkeypatch):
@@ -129,7 +131,7 @@ def test_a_cut_definition_search_is_said(tmp_path, monkeypatch):
     found, cut = usages.definitions(repo, head, ["vcs", "_allowed_repo"])
     assert cut and found == {}
     text = usages.render(usages.Usages(), defs=found, defs_cut=cut)
-    assert "Where what the changed lines call is defined:" in text and "output was cut short" in text
+    assert "are defined (first-last line):" in text and "output was cut short" in text
 
 
 def test_a_tail_names_every_file_before_more_lines_of_one():
