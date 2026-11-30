@@ -496,7 +496,11 @@ def build_draft(state: dict, history: dict, diff: str, ai_label: str | None = No
     if any(rv["info"][fid].get("pre_existing") for fid in rv["open"]):
         body.append("\nPre-existing findings are problems already in the base branch; they don't block this PR.")
     if ai_label is not None:
-        body.append("\n" + (ai_label or DEFAULT_AI_LABEL.format(names)))
+        # One line (#241), and never one `body_findings` would count as a finding entry.
+        label = one_line(ai_label) or DEFAULT_AI_LABEL.format(names)
+        if BODY_ENTRY_RE.match(label):
+            raise Fail("the --ai-label text has the form of a finding entry; word it differently")
+        body.append("\n" + label)
     body.append("\n" + REVIEW_MARKER.format(key))
     review = {"commit_id": head, "event": event, "body": "\n".join(body), "comments": inline}
     # The threads to unresolve: reopened findings whose thread an earlier post couldn't unresolve
