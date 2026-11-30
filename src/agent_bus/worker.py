@@ -410,12 +410,15 @@ class Worker:
         kw.setdefault("session_id", f"job:{self.job['id']}")
         return self.bus.post(self.thread_id, sender, body, **kw)
 
-    def safe_post(self, sender: str, body: str, **kw) -> None:
-        """Post, reporting (not raising) protocol rejections such as THREAD_LIMIT_REACHED."""
+    def safe_post(self, sender: str, body: str, **kw) -> bool:
+        """Post, reporting (not raising) protocol rejections such as THREAD_LIMIT_REACHED.
+        Returns whether it was posted."""
         try:
             self.post(sender, body, **kw)
+            return True
         except BusError as e:
             self.event("error", f"post rejected: {e.code}: {e.message}", sender if sender != SYSTEM else None)
+            return False
 
     def system(self, body: str, kind: str = "status", recipient: str | None = None, quiet: bool = False) -> None:
         """A system notice.  ``quiet``: a routine lifecycle step that doesn't end a ``wait``
@@ -1158,11 +1161,13 @@ class Worker:
                 return
             action = extract_reply(res2.text, move_field) if res2.text else None
         if not self.valid_action(action, blind, target):
-            self.safe_post(agent, res.text.strip()[:20000] or "(empty reply)", kind="message",
-                           session_id=f"job:{self.job['id']}")
+            posted = self.safe_post(agent, res.text.strip()[:20000] or "(empty reply)", kind="message",
+                                    session_id=f"job:{self.job['id']}")
             refused = " was a refusal and" if is_refusal(res.text) else ""
-            self.safe_post(SYSTEM, f"{agent}'s reply{refused} had no valid {wanted}, "
-                        "so it was posted as a plain message.", kind="status")
+            # The message cap may refuse the plain message too (#239): say what happened.
+            self.safe_post(SYSTEM, f"{agent}'s reply{refused} had no valid {wanted}, " + (
+                "so it was posted as a plain message." if posted else
+                "and the message cap refused it as a plain message too."), kind="status")
             return
         prose = strip_trailing_json(fenced_body(res.text)[1])
         reasons = action.get("reasons") if isinstance(action.get("reasons"), str) else None
@@ -1326,13 +1331,23 @@ class Worker:
         self.system(f"Round {t['round']} ended with every participant agreeing with a proposal, but not the same "
                     f"one:\n{format_dissent(plan['dissent'])}\nOne reconcile turn, not counted as a round: asking "
                     f"{', '.join(plan['movers'])} to vote on {target} ({plan['why']}).",
-                    recipient=None if init == HUMAN else init)
+                    recipient=None if init == HUMAN else init, quiet=True)  # nothing to do yet (#239)
         for agent in plan["movers"]:
             self.check()
             now = self.thread()
             if (self.done() or self.deadline_left() <= 0 or now["limit_reached"]
-                    or now["max_rounds"] > t["max_rounds"] or self.stalemate()):
+                    or now["max_rounds"] > t["max_rounds"]):
                 break  # (a resume meanwhile: wrap_up runs its rounds instead)
+            s = self.standstill()  # says who is stuck and why when it is a stalemate
+            if s.stalemate:
+                break
+            if s.backs not in (None, target):
+                # A mover got stuck off the target (#239): it stays the target, and no further
+                # turn is spent on it, as no consensus on it is reachable now.  Say why from
+                # the same read (a block another job recorded has no notice here yet).
+                for p, r in s.stuck.items():
+                    self.unvotable_notice(p, r)
+                break
             prompt, fresh, upto = self.later_prompt(agent, reconcile={"target": target, "why": plan["why"]})
             self.contribute(agent, prompt, fresh_prompt=fresh, delivered_upto=upto, target=target,
                             stage="reconcile")
