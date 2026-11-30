@@ -2,6 +2,7 @@
 proposal, but split across them, gets one vote-only reconcile turn before needs_human."""
 
 import json
+import threading
 import time
 
 import pytest
@@ -155,26 +156,46 @@ def test_target_without_an_initiator_vote_or_with_a_stuck_peer(env, no_spawn, mo
     assert (p["target"], p["movers"]) == ("P2", ["codex"]) and "who can't vote again" in p["why"]
 
 
-def test_start_job_reconciles_after_its_last_round(env, no_spawn, monkeypatch):
+@pytest.mark.parametrize("first", ["codex", "antigravity"])
+def test_start_job_reconciles_after_its_last_round(env, no_spawn, monkeypatch, first):
+    """#252: round 1 runs the peers in parallel, so which proposal is P1 depends on which posts
+    first.  Each case fixes that order (the other peer's turn ends only once the first one's
+    proposal is posted), and each peer keeps backing its own proposal, whatever its id."""
     bus = env["bus"]
     tid = Service(bus, HUMAN).start_discussion("Q?", peers=["codex", "antigravity"], max_rounds=2)["thread"]["id"]
     seen = []
+    posted = threading.Event()
+    contribute = Worker.contribute
+
+    def contribute_then_signal(self, agent, prompt, **kw):
+        try:
+            return contribute(self, agent, prompt, **kw)
+        finally:
+            if agent == first and kw.get("blind"):
+                posted.set()
 
     def turn(self, agent, prompt, **kw):
         seen.append((agent, kw.get("stage")))
         if "round 1, which is blind" in prompt:
+            if agent != first:
+                assert posted.wait(10)
             text = json.dumps({"action": "propose", "proposal": f"{agent}'s plan", "reasons": "r"})
         elif "turn to settle that split" in prompt:
             text = vote("P1")
         else:  # round 2: each keeps backing its own
-            text = vote("P1" if agent == "codex" else "P2")
+            own = next(m["data"]["proposal_id"] for m in bus.history(tid)["messages"]
+                       if m["kind"] == "proposal" and m["sender"] == agent)
+            text = vote(own)
         return TurnResult(ok=True, text=text, external_id=f"s-{agent}")
 
+    monkeypatch.setattr(Worker, "contribute", contribute_then_signal)
     monkeypatch.setattr(Worker, "turn", turn)
     assert Worker(bus, bus.jobs(tid)[-1]["id"]).run() == 0
     t = bus.thread(tid)
     assert t["status"] == "resolved" and t["final_proposal"] == "P1" and t["round"] == 2
-    assert seen[-1] == ("antigravity", "reconcile")
+    # A tie with a human initiator targets the earliest proposal: the second poster moves.
+    second = "antigravity" if first == "codex" else "codex"
+    assert seen[-1] == (second, "reconcile")
 
 
 def test_prompts():

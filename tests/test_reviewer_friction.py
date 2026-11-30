@@ -273,10 +273,13 @@ def test_headless_agree_vote_caveats_and_a_proposal_in_a_body_block(env, no_spaw
     assert "~~~~" not in props["codex"]["data"]["discussion"]
 
     bus.set_thread(tid, blind=0)
-    monkeypatch.setenv("FAKE_REPLY_CODEX", '{"action": "vote", "on": "P2", "stance": "agree", "reasons": "fine", '
-                                           '"caveats": "watch the WAL size"}')
+    # Round 1 ran in parallel, so either may be P1 (#252): each backs its own, so neither
+    # vote settles the thread before the other peer's turn.
+    own = {a: props[a]["data"]["proposal_id"] for a in ("codex", "antigravity")}
+    monkeypatch.setenv("FAKE_REPLY_CODEX", f'{{"action": "vote", "on": "{own["codex"]}", "stance": "agree", '
+                                           '"reasons": "fine", "caveats": "watch the WAL size"}')
     monkeypatch.setenv("FAKE_REPLY_ANTIGRAVITY", '~~~body\nLong reasons\nover lines\n~~~\n'
-                                                 '{"action": "vote", "on": "P1", "stance": "agree"}')
+                                                 f'{{"action": "vote", "on": "{own["antigravity"]}", "stance": "agree"}}')
     w.later_round()
     votes = {m["sender"]: m for m in bus.history(tid)["messages"] if m["kind"] == "vote"}
     assert votes["codex"]["body"] == "fine\n\nCaveats (non-blocking): watch the WAL size"
