@@ -94,6 +94,21 @@ def with_schema(extra: str, source: str = DB_SOURCE) -> str:
     return source.replace(ANCHOR, ANCHOR + extra)
 
 
+def test_the_fallback_names_what_the_head_changes():
+    """#237: an edit to the guard or the connection wrapper still falls back, but isn't
+    called a change to the schema or its migrations."""
+    guard = DB_SOURCE.replace('"generate_series", "carray")', '"generate_series", "carray", "x")')
+    wrapper = DB_SOURCE.replace("        self._conn = conn\n", "        self._conn = conn\n        self.n = 0\n")
+    migration = DB_SOURCE.replace("blind INTEGER", "blinded INTEGER")
+    assert DB_SOURCE not in (guard, wrapper, migration)
+    assert headbuild.schema_change(DB_SOURCE, guard) == (
+        "it changes the head worker's database guard: _no_schema_changes", set())
+    assert headbuild.schema_change(DB_SOURCE, wrapper) == (
+        "it changes the database connection wrapper: _LockedConn", set())
+    assert headbuild.schema_change(DB_SOURCE, migration) == (
+        "it changes the database schema or its migrations: _migrate", set())
+
+
 def test_a_new_table_and_its_indexes_keep_the_heads_build():
     assert headbuild.schema_change(DB_SOURCE, DB_SOURCE) == (None, set())
     assert headbuild.schema_change(DB_SOURCE, with_schema(NEW_TABLE)) == (None, {"widgets", "widgets_name"})

@@ -305,7 +305,7 @@ def test_update_replies_and_resolves_instead_of_duplicating():
     assert replies["codex-3"]["comment_id"] == 102 and replies["codex-3"]["status"] == "still_open"
     assert d["resolve"] == [{"finding": "codex-1", "comment_id": 101, "node_id": "C_101"}]
     body = d["review"]["body"]
-    assert "**Settled since the last review:**\n- **[codex-2]** withdrawn (codex)" in body
+    assert "**Settled since the last review:**\n- withdrawn: **codex-2** (codex)\n" in body
     assert "**Still open from the last review:**\n- still open: **codex-4** (codex)" in body
     assert d["settled_in_body"] == {"codex-2": "withdrawn"}
     state = posted_state()
