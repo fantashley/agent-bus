@@ -173,9 +173,10 @@ def test_listing_is_capped_and_keeps_the_changed_directories(env):
 
 
 def test_every_reviewer_reads_the_snapshot(env, no_spawn, monkeypatch):
-    """Claude, agy and Copilot get the snapshot as an added directory, Codex reads it in its
-    read-only sandbox; each prompt names it as exactly the head, and only agy's lists its files.
-    It is there while the turns run, and gone once the thread is resolved."""
+    """Codex and agy run in the snapshot itself (#249); Claude and Copilot run in the checkout
+    and get it as an added directory.  Each prompt names it as exactly the head, only the ones
+    that run there say it is their working directory, and only agy's lists its files.  It is
+    there while the turns run, and gone once the thread is resolved."""
     bus, repo = env["bus"], env["repo"]
     base, head = layout(repo)
     reviewers = ["claude", "antigravity", "copilot", "codex"]
@@ -184,7 +185,7 @@ def test_every_reviewer_reads_the_snapshot(env, no_spawn, monkeypatch):
     real_turn = Worker.turn
 
     def turn(self, agent, prompt, **kw):
-        path = (kw.get("read_dirs") or [None])[0]
+        path = kw["snap"].path
         seen.append((agent, path, path and open(os.path.join(path, "src", "app.py")).read()))
         return real_turn(self, agent, prompt, **kw)
 
@@ -195,12 +196,20 @@ def test_every_reviewer_reads_the_snapshot(env, no_spawn, monkeypatch):
     path = str(snapshot.root() / tid / head)
     assert seen == [(a, path, "print('head')\n") for a in reviewers]
     by = {c["agent"]: c for c in calls(env)}
-    for agent in ("claude", "antigravity", "copilot"):
+    for agent in ("claude", "copilot"):
         a = by[agent]["argv"]
         assert path in a and a[a.index(path) - 1] == "--add-dir", agent
-    assert path not in by["codex"]["argv"]  # its read-only sandbox reads everywhere
+        assert by[agent]["cwd"] == os.path.realpath(repo), agent
+    for agent in ("codex", "antigravity"):
+        c = by[agent]
+        assert c["cwd"] == os.path.realpath(path) and str(repo) not in c["argv"], agent
+    assert by["codex"]["argv"][by["codex"]["argv"].index("-C") + 1] == path
+    a = by["antigravity"]["argv"]
+    scratch = str(cfg.state_dir() / "scratch" / tid)
+    assert path not in a and a[a.index(scratch) - 1] == "--add-dir"  # spill files go to scratch
     for agent, c in by.items():
         assert f"Files under\n{path}\nare exactly head {head}" in c["prompt"], agent
+        assert ("It is also your working directory" in c["prompt"]) == (agent in ("codex", "antigravity")), agent
         assert ("Files in the copy (" in c["prompt"]) == (agent == "antigravity"), agent
     assert "\nsrc/other.py\n" in by["antigravity"]["prompt"] and "dep.js" not in by["antigravity"]["prompt"]
     assert f"git -C {repo} --no-replace-objects log" in by["codex"]["prompt"] and "For history and the other pinned commits" in by["codex"]["prompt"]
@@ -208,6 +217,80 @@ def test_every_reviewer_reads_the_snapshot(env, no_spawn, monkeypatch):
     assert not (snapshot.root() / tid).exists()
     kinds = [e["text"] for e in bus.events(tid) if e["kind"] == "snapshot"]
     assert kinds and kinds[0].startswith(f"full snapshot of head {head[:12]}")
+
+
+def test_a_relative_path_entry_is_resolved_from_the_checkout(env, no_spawn, monkeypatch):
+    """A reviewer that runs in the snapshot (#249) still launches what a turn in the checkout
+    would: the CLI, and a helper it runs by name, through a relative PATH entry, come from the
+    checkout, never from the reviewed tree (the turn and codex's MCP listing alike)."""
+    bus, repo = env["bus"], env["repo"]
+    base, commit = git_repo(repo)
+    mark = env["tmp"] / "helper.log"
+    tools = repo / "tools"
+    tools.mkdir()
+    helper = tools / "fake-helper"
+    helper.write_text(f"#!/bin/sh\necho snapshot >> {mark}\n")
+    helper.chmod(0o755)
+    head = commit("one\n")  # commits the helper too: the copy has this one
+    helper.write_text(f"#!/bin/sh\necho checkout >> {mark}\n")  # the checkout's, uncommitted
+    path = env["tmp"] / "config" / "agent-bus" / "config.json"
+    data = json.loads(path.read_text())
+    real = data["peers"]["codex"]["command"]
+    (tools / "fake-codex").write_text(f"#!/bin/sh\nfake-helper\nexec {real} \"$@\"\n")  # untracked
+    (tools / "fake-codex").chmod(0o755)
+    data["peers"]["codex"]["command"] = "fake-codex"
+    path.write_text(json.dumps(data))
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("PATH", "tools" + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("FAKE_APPROVE", "codex")
+    tid = Service(bus, HUMAN).request_review("codex", str(repo), base, head)["thread"]["id"]
+    Worker(bus, bus.jobs(tid)[-1]["id"]).run()
+    assert bus.review_standings(tid)["complete"]
+    (c,) = [c for c in calls(env) if c["argv"][:1] == ["exec"]]
+    assert c["cwd"] == os.path.realpath(snapshot.root() / tid / head)
+    ran = mark.read_text().split()
+    assert len(ran) >= 2 and set(ran) == {"checkout"}  # the MCP listing and the turn
+
+
+def test_agy_in_the_snapshot_keeps_its_command_and_configured_dirs(env, no_spawn, monkeypatch, tmp_path):
+    """codex-2: a command found on PATH by name still matches the configured one, so the MCP
+    check passes.  codex-3: a relative --add-dir in the configured args means the same
+    directory (from the checkout) whether or not the turn runs in the snapshot."""
+    bus, repo = env["bus"], env["repo"]
+    base, commit = git_repo(repo)
+    head = commit("one\n")
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    path = env["tmp"] / "config" / "agent-bus" / "config.json"
+    data = json.loads(path.read_text())
+    bindir = os.path.dirname(data["peers"]["antigravity"]["command"])
+    data["peers"]["antigravity"] = {"command": "fake-antigravity", "args": ["--add-dir", "../shared"]}
+    path.write_text(json.dumps(data))
+    monkeypatch.setenv("PATH", bindir + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("FAKE_APPROVE", "antigravity")
+    tid = Service(bus, HUMAN).request_review("antigravity", str(repo), base, head)["thread"]["id"]
+    Worker(bus, bus.jobs(tid)[-1]["id"]).run()
+    assert bus.review_standings(tid)["complete"]
+    (c,) = calls(env)
+    assert c["cwd"] == os.path.realpath(snapshot.root() / tid / head)
+    assert os.path.join(str(repo), "../shared") in c["argv"]
+    ad = adapter("antigravity", cfg.Config.load())
+    assert ad.workspace_dirs("/snap")[-1] == "/snap/../shared"  # no launch dir: from the turn's own
+    ad.launch_dir = str(repo)
+    assert ad.workspace_dirs("/snap")[-1] == os.path.join(str(repo), "../shared")
+
+
+def test_a_checkout_path_with_the_path_separator_stays_in_the_checkout(env):
+    """codex-1: a relative PATH entry can't be anchored to a checkout whose path has the PATH
+    separator, so its turns stay in the checkout, as Claude's do."""
+    from types import SimpleNamespace
+    me = SimpleNamespace(config=cfg.Config.load())
+    full = snapshot.Snapshot(head="a" * 40, path="/snap", mode="full")
+    assert Worker.in_snapshot(me, "codex", full, "/work/review")
+    assert not Worker.in_snapshot(me, "codex", full, f"/work/review{os.pathsep}branch")
+    assert not Worker.in_snapshot(me, "claude", full, "/work/review")
+    assert not Worker.in_snapshot(me, "codex", snapshot.Snapshot(head="a" * 40, path="/snap", mode="sparse"),
+                                  "/work/review")
 
 
 def test_over_cap_review_says_there_is_no_snapshot(env, no_spawn, monkeypatch):
@@ -236,8 +319,9 @@ def test_follow_up_names_the_new_heads_snapshot(env, no_spawn, monkeypatch):
     claude.request_review("antigravity", str(repo), base, h2, prev_head_commit_id=h1)
     Worker(bus, bus.jobs(tid)[-1]["id"]).run()
     second = calls(env)[-1]
-    assert "--conversation" in second["argv"]  # a resumed follow-up
-    assert f"exactly head {h2}" in second["prompt"] and str(snapshot.root() / tid / h2) in second["argv"]
+    assert "--conversation" in second["argv"]  # a resumed follow-up, in the new head's copy (#249)
+    assert calls(env)[0]["cwd"] == os.path.realpath(snapshot.root() / tid / h1)
+    assert f"exactly head {h2}" in second["prompt"] and second["cwd"] == os.path.realpath(snapshot.root() / tid / h2)
     first = calls(env)[0]["prompt"]
     assert "Files in the copy (1)" in first and "\na.txt\n" in first
     # The resumed session has the earlier list: only what was added or removed (#126).
@@ -273,11 +357,18 @@ def test_delta_needs_a_baseline_the_session_was_given(env, no_spawn):
     tid = claude.request_review("antigravity", str(repo), base, h1)["thread"]["id"]
     Worker(bus, bus.jobs(tid)[-1]["id"]).run()  # asks for changes, on a sparse copy
     assert "big/blob.txt" not in calls(env)[-1]["prompt"]
+    # A sparse copy is only added: the turn stays in the checkout (#249).
+    sparse = str(snapshot.root() / tid / h1)
+    assert calls(env)[-1]["cwd"] == os.path.realpath(repo) and sparse in calls(env)[-1]["argv"]
+    assert "It is also your working directory" not in calls(env)[-1]["prompt"]
     path.write_text(json.dumps({**conf, "max_snapshot_bytes": 10**9}))
     claude.send("Not a bug, see the spec.", thread=tid)
     claude.request_review("antigravity", str(repo), base, h1, prev_head_commit_id=h1)
     Worker(bus, bus.jobs(tid)[-1]["id"]).run()  # a resumed pushback on a full copy: no list
     assert "has not changed the code" in calls(env)[-1]["prompt"]
+    # Now full: the same session resumes in the copy, and is told so.
+    assert "--conversation" in calls(env)[-1]["argv"] and calls(env)[-1]["cwd"] == os.path.realpath(sparse)
+    assert "It is also your working directory" in calls(env)[-1]["prompt"]
     h2 = commit("two\n")
     claude.request_review("antigravity", str(repo), base, h2, prev_head_commit_id=h1)
     Worker(bus, bus.jobs(tid)[-1]["id"]).run()

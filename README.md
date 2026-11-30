@@ -273,8 +273,13 @@ same things in parallel:
   the commits were pinned, so every reviewer also gets a **read-only snapshot of the head**:
   the worker writes the head commit's files (exactly as committed, without untracked or ignored
   files such as `node_modules`) under `~/.local/state/agent-bus/snapshots/<bus db>/<thread>/<head>`, and
-  the prompt says files there are exactly that head. Claude, Antigravity and Copilot get it as
-  an added directory (`--add-dir`); Codex reads it in its read-only sandbox. Antigravity, which
+  the prompt says files there are exactly that head. Codex and Antigravity run in a full
+  snapshot (it is their working directory, so relative reads and searches land on the head, and
+  the checkout isn't one of Antigravity's workspace directories); they resume a session by its
+  id wherever it runs, and the CLI is still found from the checkout. Claude and Copilot (whose
+  resume may depend on the directory), and every reviewer on a partial snapshot, run in the
+  checkout and get it as an added directory (`--add-dir`; Codex reads it in its read-only
+  sandbox). Discussions and debriefs run in the checkout. Antigravity, which
   can't list directories or search, also gets the snapshot's file list (capped). A pass's
   later turns on the same head reuse the snapshot; it is removed once no job is running on the
   thread (the next pass makes it again), and each worker sweeps stale ones when it starts. A
@@ -714,7 +719,7 @@ codex 0.171.0 and 0.172.0, and agy 1.5.13:
   agy loads a workspace's own `hooks.json`, `mcp_config.json` and `plugins/`
   from its `.agents` (or `.agent`, `_agents`, `_agent`) directories, from the turn's directory
   up to the repository root and from every added directory, a review's snapshot of the head
-  and any `--add-dir` in `peers.antigravity.args` included. In print mode they load whatever the folder trust list says, and `--settings` has no
+  (its working directory on a full one) and any `--add-dir` in `peers.antigravity.args` included. In print mode they load whatever the folder trust list says, and `--settings` has no
   key that turns them off (live probes of 1.5.13). So a turn fails before it starts when any of
   them defines a hook without `"enabled": false`, an MCP server without `"disabled": true`, or a
   non-empty `plugins.json`. Rules, skills and `AGENTS.md` are only text, and still load.
