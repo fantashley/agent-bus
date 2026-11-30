@@ -95,7 +95,7 @@ def test_findings_get_stable_ids_and_follow_ups_settle_them(env, no_spawn, monke
     claude.request_review("codex", str(repo), base, h2, prev_head_commit_id=h1)
     run_job(bus, tid)
     p = calls(env)[-1]["prompt"]
-    assert "- codex-1 [high] a.txt:1: typo" in p and "- codex-2 [medium] b.txt:1: typo" in p
+    assert "- codex-1 [high] a.txt:1 (changed on this head, near 1): typo" in p and "- codex-2 [medium] b.txt:1: typo" in p
     # The resumed confirmation pass leads with them (#159), before the interdiff.
     assert p.index("Your open blocking findings") < p.index("- codex-1 [high]") < p.index("```diff")
     # One complete follow-up verdict example (#126, #159): valid JSON, with "earlier" and a

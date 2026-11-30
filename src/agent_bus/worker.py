@@ -1806,9 +1806,7 @@ class Worker:
         fresh = self.review_prompt(t, refs, full_diff, heading,
                                    notes(everything), earlier, framing=framing, pushback=pushback, snap=snap,
                                    earlier_note=earlier_note, prior=prior, mention=mention, labels=labels)
-        replies = "\n\n".join(prompts.render_message(m, labels.get(m["id"])) for m in notes([m for m in everything
-                                                                                           if m["id"] > since])) \
-            or "(no replies)"
+        replies = render_replies(notes([m for m in everything if m["id"] > since]), labels)
         if resume and pushback:
             prompt = prompts.REVIEW_PUSHBACK.format(head=refs["head_commit_id"], replies=replies,
                                                     reading=self.reading_note(refs, snap, listing=False,
@@ -1834,10 +1832,22 @@ class Worker:
             kept = {e.get("id") for e in mine["data"].get("earlier") or []
                     if isinstance(e, dict) and e.get("status") == "still_blocking"
                     and (prior.get(e.get("id")) or {}).get("comment") != before.get(e.get("id"))}
-            lead = confirm_lead(reviewer, mine["data"].get("head_commit_id") or refs["prev_head_commit_id"], prior,
-                                [m for m in everything if m["id"] > mine["id"] and m["kind"] in ("message", "status")
-                                 and m["sender"] not in reviewers and m["sender"] != SYSTEM],
-                                labels, kept) if prior else ""
+            lead = ""
+            if prior:
+                # One entry per open id (#234): the parts of the notes since that name it move up
+                # under it, once; the other reviewers' verdicts and the human user's notes stay
+                # whole below, and the entry points at them.
+                said = [m for m in everything if m["id"] > mine["id"] and m["sender"] != SYSTEM
+                        and (m["kind"] in ("message", "status") and m["sender"] not in reviewers
+                             or m["kind"] == "review_verdict" and m["sender"] != reviewer)]
+                splits = {m["id"]: split_note(m, list(prior)) for m in said}
+                # Lines on the new head, from the same-base interdiff, whose old side is the head
+                # of the last verdict (interdiff_from); a rebase-aware one's isn't (#234).
+                raw = None if rebased else getattr(inter, "raw", None)
+                lead = confirm_lead(reviewer, mine["data"].get("head_commit_id") or refs["prev_head_commit_id"],
+                                    prior, said, labels, kept, splits, line_maps(raw) if raw else None,
+                                    {fid for fid in prior if fid not in before}, refs["head_commit_id"])
+                replies = render_replies(notes([m for m in everything if m["id"] > since]), labels, splits, list(prior))
             # The copy's path goes up by the findings, where a reviewer starts reading (#186),
             # with the verdict format's version (#212).
             where = prompts.SNAPSHOT_BRIEF.format(path=snap.path, head=snap.head) if snap.path else ""
@@ -3088,10 +3098,11 @@ def earlier_findings_note(reviewer: str, mine: dict | None, prior: dict[str, dic
                                            findings=prompts.wrap_peer(reviewer, finding_rows(prior)))
 
 
-# A resumed follow-up's lead (#212): how much of each open finding's text, and of the author's
-# line about it, it quotes.
+# A resumed follow-up's lead (#212): how much of each open finding's text it quotes.
 LEAD_SUMMARY = 200
-LEAD_NOTE = 300
+# The longest part of an author's note that moves under a finding's entry (#234): a longer one
+# stays in the note, which the entry points to.
+LEAD_BLOCK_MAX = 1_500
 
 
 def first_sentence(text: str, cap: int = LEAD_SUMMARY) -> str:
@@ -3109,109 +3120,276 @@ def id_pattern(fid: str) -> re.Pattern:
     return re.compile(rf"(?<![\w-]){re.escape(fid)}(?![\w-])")
 
 
-def note_line(body: str, fid: str) -> str | None:
-    """The line of ``body`` about ``fid`` (#212): the first headed by its id, else the first
-    that names it, on one line within LEAD_NOTE characters, or None.  A line that only heads
-    what follows (``codex-1 (@login, author):``, as a relayed PR reply has it) takes the lines
-    after it too, fences skipped."""
-    pat = id_pattern(fid)
-    # Leading list markup, and bold around the id itself, but no other text, is dropped (codex-6).
-    lines = [re.sub(rf"^\*\*({re.escape(fid)})\*\*", r"\1", re.sub(r"^(?:[-*•>]\s+)+", "", ln.strip()))
-             for ln in body.splitlines()]
-    i = next((i for i, ln in enumerate(lines) if pat.match(ln)), None)  # antigravity-2
-    if i is None:
-        i = next((i for i, ln in enumerate(lines) if pat.search(ln)), None)
-    if i is None:
-        return None
-    line = lines[i]
-    if line.endswith(":"):
-        more = []
-        for ln in lines[i + 1:]:
-            if ln.strip().startswith("```"):
-                if more:
-                    break
-                continue
-            if not ln.strip():
-                if more:
-                    break
-                continue
-            more.append(ln.strip())
-            if sum(map(len, more)) > LEAD_NOTE:
-                break
-        line = " ".join([line, *more])
-    line = " ".join(line.split())
-    if len(line) > LEAD_NOTE:
-        line = line[:LEAD_NOTE].rsplit(" ", 1)[0] + " …"
-    return line if pat.match(line) else f"{fid}: {line}"
-
-
 # A reply in a relayed batch of PR replies (prbridge.replies_note): its finding ids (several, joined
 # by ", ", on a comment findings share: #151), who wrote it, and its text, fenced (the bridge turns
 # ``` in the text into ''', so no reply can fake a header).
 RELAYED = re.compile(r"^(\S+(?:, \S+)*) \((@[^\n]*?)\):\n```text\n(.*?)\n```$", re.M | re.S)
+# A list item's markup at the start of a line of a note (#234).
+_ITEM = re.compile(r"^\s*(?:[-*•+>]|\d{1,3}[.)])\s+")
+_FENCE = ("```", "~~~")
+# A line headed by a finding id (``codex-1: ...``, ``**codex-1** ...``), list markup aside.
+FINDING_HEAD = re.compile(r"^\s*(?:\*\*)?[A-Za-z][\w.]{0,79}-[0-9]{1,6}(?![\w-])")
 
 
-def relay_line(body: str, fid: str) -> str | None:
-    """The newest reply to ``fid`` in a relayed batch of PR replies, matched by the id the bridge
-    gave it, never by text inside a reply (codex-4), on one line within LEAD_NOTE characters."""
-    found = [m for m in RELAYED.finditer(body) if fid in m.group(1).split(", ")]
-    if not found:
-        return None
-    line = " ".join(f"{found[-1].group(1)} ({found[-1].group(2)}): {found[-1].group(3)}".split())
-    return line[:LEAD_NOTE].rsplit(" ", 1)[0] + " …" if len(line) > LEAD_NOTE else line
+def note_blocks(body: str) -> list[tuple[str, bool]]:
+    """``body`` cut into blocks (#234): a list item (or a line headed by a finding id) with its
+    indented lines, and when its first line ends in ':' the lines after it up to a blank line
+    or the next item; else a paragraph.  A code fence stays in the block it opens in.  Each
+    as (text, fenced); a blank line is ("", False)."""
+    blocks: list[list] = []  # [lines, fenced, is_item]
+    cur: list | None = None
+    in_fence = False
+    for line in body.split("\n"):
+        if in_fence:
+            cur[0].append(line)
+            in_fence = not line.lstrip().startswith(_FENCE)
+            continue
+        if line.lstrip().startswith(_FENCE):
+            if cur is None:
+                cur = [[], True, False]
+                blocks.append(cur)
+            cur[0].append(line)
+            cur[1] = in_fence = True
+            continue
+        if not line.strip():
+            cur = None
+            blocks.append([[""], False, False])
+            continue
+        item = bool(_ITEM.match(line)) or bool(FINDING_HEAD.match(line))
+        if cur is not None and not item and (not cur[2] or line[:1].isspace() or cur[0][0].rstrip().endswith(":")):
+            cur[0].append(line)
+            continue
+        cur = [[line], False, item]
+        blocks.append(cur)
+    return [("\n".join(lines).rstrip(), fenced) for lines, fenced, _ in blocks]
 
 
-def note_lines(prior: dict[str, dict], notes: list[dict]) -> dict[str, tuple[dict, str]]:
-    """For each earlier finding, the newest of ``notes`` that names it by id and its line about
-    it (see note_line); ids no note names are left out (#212)."""
-    out: dict[str, tuple[dict, str]] = {}
-    for m in reversed(notes):
-        for fid in prior:
-            if fid not in out:
-                line = relay_line(m["body"], fid) if m.get("sender") == PR_RELAY else note_line(m["body"], fid)
-                if line is not None:
-                    out[fid] = (m, line)
+class NoteSplit:
+    """How a note since the reviewer's last verdict sits in its follow-up's lead (#234):
+    ``moved``, its parts shown under the entries of the open ids they name, as (text, ids);
+    ``named``, the open ids its other parts name (each entry points at it); ``rest``, what the
+    replies section still shows of it."""
+
+    def __init__(self, moved: list[tuple[str, list[str]]], named: list[str], rest: str):
+        self.moved, self.named, self.rest = moved, named, rest
+
+
+def split_note(m: dict, ids: list[str]) -> NoteSplit:
+    """Split note ``m`` by the open finding ``ids`` it names (#234).  An agent's note: each
+    block (note_blocks) naming one of them moves, once, unless it holds a code fence or is
+    over LEAD_BLOCK_MAX.  A relayed batch of PR replies: each reply, matched by the bridge's
+    ids only.  The human user's notes and the reviewers' verdicts stay whole."""
+    pats = [(fid, id_pattern(fid)) for fid in ids]
+
+    def naming(text: str) -> list[str]:
+        return [fid for fid, pat in pats if pat.search(text)]
+
+    if m.get("sender") == PR_RELAY:
+        moved, rest = [], m["body"]
+        for r in RELAYED.finditer(m["body"]):
+            own = [fid for fid in ids if fid in r.group(1).split(", ")]
+            if own:
+                moved.append((r.group(0), own))
+                rest = rest.replace(r.group(0), "", 1)
+        if moved and not RELAYED.search(rest):
+            rest = ""  # only the batch's intro was left
+        return NoteSplit(moved, [], re.sub(r"\n{3,}", "\n\n", rest).strip())
+    if m.get("sender") == HUMAN or m.get("kind") == "review_verdict":
+        return NoteSplit([], naming(m["body"]), m["body"])
+    moved, named, kept = [], [], []
+    for text, fenced in note_blocks(m["body"]):
+        # A fence's own text names nothing: only the lines outside it count.
+        plain = text if not fenced else "\n".join(_unfenced(text))
+        own = naming(plain)
+        if own and not fenced and len(text) <= LEAD_BLOCK_MAX:
+            moved.append((text, own))
+        else:
+            named += [fid for fid in own if fid not in named]
+            kept.append(text)
+    if not moved:
+        return NoteSplit([], named, m["body"])
+    return NoteSplit(moved, named, re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip())
+
+
+def _unfenced(text: str) -> Iterator[str]:
+    """The lines of ``text`` outside its code fences."""
+    inside = False
+    for line in text.split("\n"):
+        if line.lstrip().startswith(_FENCE):
+            inside = not inside
+        elif not inside:
+            yield line
+
+
+class FileMap:
+    """How a file of a diff maps its old lines to its new ones (#234): its new path, whether
+    the diff deletes it, and its hunks as (first old line, first new line, ops), ops a string
+    of ' ', '-' and '+'."""
+
+    def __init__(self, new: str):
+        self.new, self.deleted, self.hunks = new, False, []
+
+
+def line_maps(diff: str) -> dict[str, FileMap]:
+    """The files of a git-format ``diff`` by old path, for head_note (#234): only from the
+    whole (uncapped) diff, which has every hunk."""
+    out: dict[str, FileMap] = {}
+    f: FileMap | None = None
+    old = ""
+    left = [0, 0]  # the current hunk's old and new lines still to come
+    for line in diff.split("\n"):
+        if line.startswith("diff --git "):
+            old, new = _header_paths(line[len("diff --git "):]) or ("", "")
+            f = FileMap(new) if old else None
+            if f is not None:
+                out[old] = f
+            left = [0, 0]
+            continue
+        if f is None:
+            continue
+        if left == [0, 0]:
+            if line.startswith("deleted file mode"):
+                f.deleted = True
+            m = usages._HUNK.match(line)
+            if m:
+                os_, oc, ns, nc = int(m.group(1)), int(m.group(2) or 1), int(m.group(3)), int(m.group(4) or 1)
+                f.hunks.append([os_ if oc else os_ + 1, ns if nc else ns + 1, ""])
+                left = [oc, nc]
+            elif line.startswith("+++ "):
+                _, new, null = usages._header(line, old, f.new)
+                f.deleted, f.new = f.deleted or null, new
+            continue
+        op = line[:1] if line else " "  # a blank context line without its space (diff.suppressBlankEmpty)
+        if op == "\\":
+            continue  # \ No newline at end of file
+        if op not in " -+":
+            left = [0, 0]
+            continue
+        f.hunks[-1][2] += op
+        left[0] -= op != "+"
+        left[1] -= op != "-"
+        left = [max(left[0], 0), max(left[1], 0)]
     return out
 
 
+def head_note(file: str, line: int | None, maps: dict[str, FileMap]) -> str | None:
+    """Where ``file``:``line`` of the head a reviewer last reviewed is on the new head, by the
+    same-base interdiff's ``maps`` (#234), or None when that says nothing new: the file is
+    untouched, or the line didn't move."""
+    f = maps.get(file)
+    if f is None:
+        return None
+    if f.deleted:
+        return "deleted on this head"
+    path = f"{f.new}:" if f.new != file else ""
+    if line is None:
+        return f"now {f.new}" if path else None
+    delta = 0
+    for o, n, ops in f.hunks:
+        if line < o:
+            break
+        for op in ops:
+            if op != "+" and o == line:
+                return f"now {path}{n}" if op == " " else f"changed on this head, near {path}{n}"
+            o += op != "+"
+            n += op != "-"
+        delta = n - o
+    return f"now {path}{line + delta}" if (path or delta) else None
+
+
+def head_location(f: dict, maps: dict[str, FileMap] | None, also: bool) -> str:
+    """A finding's ``location`` with where it is on the new head (#234): ``maps`` from the
+    same-base interdiff, or None when there is none to go by (a rebase).  A finding carried
+    over unchanged has its location from an earlier head, so it is marked so, not mapped; its
+    second location is mapped only when ``also`` (the finding is new in that verdict: an
+    updated one may keep an older one)."""
+    if maps is None:
+        return location(f)
+    if f.get("carried"):
+        return location(f) + " (as reported on an earlier head)"
+
+    def at(loc: dict, mapped: bool) -> str:
+        where = f"{loc.get('file')}:{loc['line']}" if loc.get("line") else str(loc.get("file"))
+        note = head_note(str(loc.get("file")), valid_line(loc.get("line")), maps) if mapped else None
+        return where + (f" ({note})" if note else "")
+    second = f.get("also")
+    return at(f, True) + (f" (also {at(second, also)})" if isinstance(second, dict) and second.get("file") else "")
+
+
 def confirm_lead(reviewer: str, prev: str, prior: dict[str, dict], notes: list[dict] | None = None,
-                 labels: dict[int, str] | None = None, kept: frozenset[str] | set[str] = frozenset()) -> str:
-    """The lead of a resumed follow-up that has blocking findings to settle (#159): the ids
-    awaiting a decision, then each with its ``path:line`` and first sentence, since the session
-    has the full text in its own verdict, and the line of the notes since its last verdict
-    (``notes``: the author's, the human user's, relayed PR replies) that names it, with the
-    head the note was sent for (``labels``, see note_heads) (#212: reviewers asked for a short
-    per-id list over the repeated text).  ``kept``: the ids that verdict kept as still
-    blocking with new text, in full, since a repair turn's fresh session may not have written
-    it (codex-3)."""
+                 labels: dict[int, str] | None = None, kept: frozenset[str] | set[str] = frozenset(),
+                 splits: dict[int, NoteSplit] | None = None, maps: dict[str, FileMap] | None = None,
+                 new_ids: frozenset[str] | set[str] = frozenset(), head: str | None = None) -> str:
+    """The lead of a resumed follow-up that has blocking findings to settle (#159): one entry
+    per open id (#234), with its ``path:line`` and where the same-base interdiff (``maps``)
+    moved it, and its first sentence, since the session has the full text in its own verdict
+    (``kept``: the ids that verdict kept as still blocking with new text, in full, since a
+    repair turn's fresh session may not have written it: codex-3); then the parts of the
+    notes since that name it (``notes``, split by split_note: the author's, relayed PR
+    replies), each once, with the head it was sent for (``labels``, see note_heads), and a
+    pointer to each note or other reviewer's verdict that names it but stays whole below."""
+    notes = notes or []
+    splits = splits if splits is not None else {m["id"]: split_note(m, list(prior)) for m in notes}
+    labels = labels or {}
+
+    def who(m: dict) -> str:
+        if m["sender"] == HUMAN:
+            flag = provenance.peer_note(m["provenance"], m.get("provenance_records", 1)) if "provenance" in m else ""
+            return f"the human user's note #{m['id']}" + (f" ({flag})" if flag else "")
+        if m["kind"] == "review_verdict":
+            on = str(m["data"].get("head_commit_id") or "")
+            return f"{m['sender']}'s verdict #{m['id']}" + (
+                " on this head" if on and on == head else f" on head {on[:12]}" if on else "")
+        return f"{m['sender']} #{m['id']}"
+
+    def sent(m: dict) -> str:
+        h = labels.get(m["id"])
+        return f"{who(m)}, for head {h[:12]}" if h and m["kind"] != "review_verdict" else who(m)
+
+    parts: dict[str, list[str]] = {fid: [] for fid in prior}
+    for m in notes:
+        s = splits.get(m["id"])
+        if s is None:
+            continue
+        for text, ids in s.moved:
+            first = ids[0]
+            parts[first].append(f"  {sent(m)}:\n" + prompts.wrap_peer(m["sender"], text))
+            for fid in ids[1:]:
+                parts[fid].append(prompts.LEAD_SHARED.format(who=who(m), first=first))
+        for fid in s.named:
+            parts[fid].append(prompts.LEAD_POINTER.format(what=sent(m)))
+
     def text_of(fid, f):
         comment = " ".join(str(f.get("comment") or "").split())
         return comment if fid in kept else first_sentence(comment)
-    rows = "\n".join(f"- {fid} [{f.get('severity')}] {location(f)}: {text_of(fid, f)}" for fid, f in prior.items())
     full = [fid for fid in prior if fid in kept]
     text = prompts.LEAD_IDS.format(ids=", ".join(prior),
-                                   kept=prompts.LEAD_KEPT.format(ids=", ".join(full)) if full else "") \
-        + "\n" + prompts.wrap_peer(reviewer, rows)
-    said = note_lines(prior, notes or [])
-    by_sender: dict[str, list[str]] = {}
-    for fid in prior:
-        if fid in said:
-            m, line = said[fid]
-            head = (labels or {}).get(m["id"])
-            # A human note keeps its provenance warning, as render_message gives it (antigravity-1).
-            flag = (provenance.peer_note(m["provenance"], m.get("provenance_records", 1))
-                    if m["sender"] == HUMAN and "provenance" in m else "")
-            by_sender.setdefault(m["sender"], []).append(
-                f"- [#{m['id']}{f', for head {head[:12]}' if head else ''}{f'; {flag}' if flag else ''}] {line}")
-    if by_sender:
-        text += "\n" + prompts.LEAD_NOTES
-        for sender, lines in by_sender.items():
-            text += "\n" + (prompts.LEAD_HUMAN + "\n" + "\n".join(lines) if sender == HUMAN
-                           else prompts.wrap_peer(sender, "\n".join(lines)))
-    unsaid = [fid for fid in prior if fid not in said]
+                                   kept=prompts.LEAD_KEPT.format(ids=", ".join(full)) if full else "")
+    if maps is not None:
+        text += "\n" + prompts.LEAD_MAPPED
+    for fid, f in prior.items():
+        row = f"- {fid} [{f.get('severity')}] {head_location(f, maps, fid in new_ids)}: {text_of(fid, f)}"
+        text += "\n" + "\n".join([prompts.wrap_peer(reviewer, row), *parts[fid]])
+    unsaid = [fid for fid in prior if not parts[fid]]
     if unsaid:
         text += "\n" + prompts.LEAD_NO_NOTE.format(ids=", ".join(unsaid))
     return prompts.CONFIRM_LEAD.format(prev=prev, findings=text)
+
+
+def render_replies(msgs: list[dict], labels: dict[int, str], splits: dict[int, NoteSplit] | None = None,
+                   order: list[str] = ()) -> str:
+    """A follow-up's replies since the reviewer's last pass, each with the head it was sent for
+    (#186); a note whose parts moved to the lead's entries (``splits``, #234) with what is left
+    of it, and which of the open ids (in ``order``) the moved parts are under."""
+    out = []
+    for m in msgs:
+        s = (splits or {}).get(m["id"])
+        if s is not None and s.moved:
+            moved = [fid for fid in order if any(fid in ids for _, ids in s.moved)]
+            out.append(prompts.render_message({**m, "body": s.rest}, labels.get(m["id"]), moved))
+        else:
+            out.append(prompts.render_message(m, labels.get(m["id"])))
+    return "\n\n".join(out) or "(no replies)"
 
 
 def copy_gone(mine: dict | None, refs: dict) -> bool:

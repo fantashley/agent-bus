@@ -386,15 +386,20 @@ under the finding's id in `data.findings`. The older form, the finding listed ag
 by its id, is still accepted (it wins over the entry's update), as are older verdicts.
 
 After a reviewer's first verdict, its later passes converge: they settle each earlier blocking
-finding (fixed, withdrawn or still blocking), and a new blocking finding must come from behavior
+finding (fixed, withdrawn or still blocking: `withdrawn` when the feature that introduced it was
+removed from the change, `fixed` when it ships with a correction), and a new blocking finding must come from behavior
 the latest changes introduced or exposed, unless it is a newly substantiated `high`, and say why
 it wasn't visible on the earlier head. A resumed pass with findings to settle is a lighter
 confirmation pass (#159): its prompt leads with the path of the head's read-only copy (saying the
 earlier pass's copy is gone), the verdict format's version, and the ids still awaiting the
-reviewer's decision, each with its `path:line` and first sentence (the session has the full text
-in its own verdict; one it kept blocking with new text is quoted whole) and the first line of the
-newest note since that names it: yours, the human user's or a relayed PR reply, with the head it
-was sent for (#212). Then come the interdiff, your notes in full and `testing`. It doesn't repeat
+reviewer's decision, one entry each (#234): its `path:line` and first sentence (the session has the
+full text in its own verdict; one it kept blocking with new text is quoted whole), where the
+same-base interdiff moved that line on the new head (`now 214`; not after a rebase, nor for a
+finding carried over from an earlier head), then the parts of your notes since that name it (a
+list item or paragraph naming its id, moved there once, under the first id it names) and of
+relayed PR replies to it, each with the head it was sent for, and a pointer to any note from the
+human user or other reviewer's verdict that names it. Then come the interdiff, the rest of your
+notes (what wasn't moved) and `testing`. It doesn't repeat
 what the session already has: the read commands from the reviewer's first pass are named rather
 than listed, with how to read the head it last reviewed, and the commit messages are only named
 when they read the same as the ones that session was given (a `commits` event records them). In every review prompt, each of your notes on the thread is labelled with the head of
