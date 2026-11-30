@@ -95,7 +95,7 @@ def test_the_worker_records_updates_in_the_finding_and_shows_both_locations(env,
     monkeypatch.setenv("FAKE_REPAIR_CODEX", verdict("request_changes", prose=""))
     claude.request_review("codex", str(repo), base, h2, prev_head_commit_id=h1)
     run_job(bus, tid)
-    assert "- codex-1 [high] a.txt:1 (also b.txt:4): typo" in calls(env)[-2]["prompt"]
+    assert "- codex-1 [high] a.txt:1 (changed on this head, near 1) (also b.txt:4): typo" in calls(env)[-2]["prompt"]
     v2 = bus.last_verdict(tid, "codex")
     assert v2["data"]["verdict"] == "request_changes"
     assert v2["data"]["earlier"] == [{"id": "codex-1", "status": "still_blocking", "note": "moved"}]

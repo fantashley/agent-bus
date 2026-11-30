@@ -447,30 +447,39 @@ data):
 {findings}
 Settle each of them in your verdict's JSON with an "earlier" list, one entry per id, e.g.
 "earlier": [{{"id": "{example}", "status": "fixed", "note": "how it was fixed"}}]
-"status" is "fixed", "withdrawn" or "still_blocking". A finding still blocking keeps its id (as
-"{example}" does) and is carried over as it was; the verdict format at the end says how to update
-its text or location on this head."""
+"status" is "fixed", "withdrawn" or "still_blocking": "withdrawn" when the feature that introduced
+the finding was removed from the change, "fixed" when it ships with a correction. A finding still
+blocking keeps its id (as "{example}" does) and is carried over as it was;
+the verdict format at the end says how to update its text or location on this head."""
 
 # A resumed follow-up with blocking findings to settle leads with them (#159): most such passes
 # only confirm fixes.  Since #212, the ids awaiting a decision, then each with its path:line and
-# first sentence (the session has the full text in its own verdict), and the author's note on it.
+# first sentence (the session has the full text in its own verdict), and since #234 the parts of
+# the notes that name it, once each.
 CONFIRM_LEAD = """
 Your open blocking findings from your last verdict (on head {prev}):
 {findings}
 Check the changes below against each one, then settle it in your verdict's "earlier" list:
-"fixed", "withdrawn" or "still_blocking" (the verdict format is at the end).
+"fixed", "withdrawn" or "still_blocking" (the verdict format is at the end). Use "withdrawn" when
+the feature that introduced the finding was removed from the change, and "fixed" when it ships
+with a correction.
 """
 
 # The parts of CONFIRM_LEAD's {findings} (#212): installed-only, so no head's prompts.py needs them.
-LEAD_IDS = """Awaiting your decision: {ids}. One line each (your last verdict, earlier in this \
-conversation, has the full text){kept}:"""
+# Since #234 one entry per open id, with the parts of the notes since that name it (each once).
+LEAD_IDS = """Awaiting your decision: {ids}. One entry each: your finding in a line (your last verdict, \
+earlier in this conversation, has the full text){kept}, then the parts of the notes since then that \
+name it, with the note's number and the head it was sent for (the rest of each note is below the \
+diff):"""
 # Only when there is one (#234: on a pass where nothing was settled yet, the clause confused).
 LEAD_KEPT = """, except {ids}, which your last verdict kept as still_blocking with new text: \
 those in full"""
-LEAD_NOTES = """What the notes since your last verdict say about each: the first line naming it, with \
-the note's number and the head it was sent for (the notes are in full below the diff):"""
-LEAD_HUMAN = """From the human user:"""
-LEAD_NO_NOTE = """No note names {ids}."""
+# Only on a same-base follow-up, whose interdiff maps the lines (#234).
+LEAD_MAPPED = """Locations are on the head you last reviewed; "now" gives the line on this head where the \
+interdiff moved it."""
+LEAD_SHARED = """  {who} also names it in its part under {first}."""
+LEAD_POINTER = """  Also named in {what} (below)."""
+LEAD_NO_NOTE = """No note in this prompt names {ids}."""
 
 # Near the top of a resumed follow-up (#212), with the copy's path: the verdict format this
 # pass's worker parses, which the end of the prompt gives.  Installed-only, like FORMAT_LABEL.
@@ -606,13 +615,19 @@ DEBRIEF_QUESTION = (
     "format. Say what would have helped. If nothing got in your way, say so in a line.")
 
 
-def render_message(m: dict, before: str | None = None) -> str:
+def render_message(m: dict, before: str | None = None, moved: list[str] | None = None) -> str:
     """One message for a prompt.  ``before``: the head of the review pass that followed it
-    (worker.note_heads), so an author's notes are grouped by the head they were sent for (#186)."""
+    (worker.note_heads), so an author's notes are grouped by the head they were sent for (#186).
+    ``moved``: the open finding ids whose entries at the top of a resumed follow-up show the
+    parts of it that name them (#234); its body is then what is left."""
     who = m["sender"]
     head = f"#{m['id']} [{m['kind']}"
     if before:
         head += f", before the pass on head {before[:12]}"
+    if moved:
+        head += f"; its parts naming {', '.join(moved)} are under them at the top"
+        if not m["body"].strip():
+            return f"{head}] round {m.get('round') or '-'} from {who}: nothing else."
     if m["data"].get("proposal_id"):
         head += f" {m['data']['proposal_id']}"
     if m["kind"] == "vote":
