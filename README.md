@@ -64,10 +64,15 @@ agent-bus ask "SQLite or a JSON file for a small CLI?" --with claude,codex,antig
 
 1. Round 1 is blind: each participant proposes without seeing the others (`P1`, `P2`, …).
 2. Later rounds run peers in turn; each votes `agree`/`object` on a proposal id or revises one.
-   Authoring a proposal counts as agreeing with it.
+   Authoring a proposal counts as agreeing with it; each participant holds one stance, so a later
+   vote replaces it.
 3. Consensus = every participant agrees on the same proposal. The bus posts a `final` message and
    marks the thread `resolved`.
-4. Out of rounds or past the deadline → `needs_human`, with who backs what and who objects.
+4. Out of rounds or past the deadline → `needs_human`, with who backs what and who objects. If the
+   last round ends with everyone agreeing with some proposal but split across several, the peers
+   off one of them (the one backed by peers that can't vote again, else the initiator's choice,
+   else the most backed) first get one extra turn to vote on it; it doesn't count as a round and
+   runs at most once per thread.
 
 An agent can start one from its own chat with the `start_discussion` tool; it takes part with
 `send` + `wait`. If its turn ends, it's marked absent, and if the peers agree without it the thread

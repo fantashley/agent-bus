@@ -77,6 +77,8 @@ Current proposals and where each participant stands:
 Consensus needs every participant ({participants}) to agree on the same proposal.
 Either agree with an existing proposal, object to one, or put forward a revised proposal that
 addresses the objections. Prefer agreeing with a proposal you can live with over adding a new one.
+Authoring a proposal counts as agreeing with it. Each participant holds one stance at a time, so a
+vote replaces your earlier stance, including the agreement that authoring your own proposal gave it.
 
 End your reply with a single JSON object, and nothing after it. Only its fields are posted to the
 thread: text before it is not shown to the others. One of:
@@ -87,6 +89,30 @@ An agree vote may add "caveats": "<concerns that don't block your agreement, or 
 A long "proposal" (or a vote's long "reasons") can go in a block instead, so it needs no JSON
 escaping: leave the field out of the JSON and put the text just before the JSON object, between a
 line ~~~~body and a line ~~~~ (four tildes each).
+"""
+
+# One extra turn after the last round (#234): every participant agrees with a proposal, but
+# not the same one, so the peers off one named target are asked to settle on it.  A vote on
+# that target only (REPAIR_VOTE says so too).
+RECONCILE = """\
+Round {round} of {max_rounds}, the last, has ended. {since}
+
+{transcript}
+
+Current proposals and where each participant stands:
+{standings}
+
+The last round ended with every participant agreeing with a proposal, but not the same one, and
+consensus needs every participant ({participants}) to agree on the same proposal. This is one extra
+turn to settle that split (it isn't a round, and there won't be another). Please vote on {target} ({why}): agree if you
+can live with it, as you would with a proposal close to the one you back; object only if a real
+difference keeps you from agreeing, and say what it is. Your vote replaces your current stance.
+This turn takes a vote only, not a new proposal.
+
+End your reply with a single JSON object, and nothing after it. Only its fields are posted to the
+thread: text before it is not shown to the others. One of:
+{{"action": "vote", "on": "{target}", "stance": "agree", "reasons": "<brief>"}}
+{{"action": "vote", "on": "{target}", "stance": "object", "reasons": "<the difference that blocks it>"}}
 """
 
 # The start of every headless turn on every harness, resumed ones included (#110).  Each
@@ -148,6 +174,14 @@ one). Valid shapes:
 {"action": "propose", "proposal": "...", "reasons": "..."}
 {"action": "vote", "on": "P1", "stance": "agree", "reasons": "...", "caveats": "... (optional)"}
 {"action": "vote", "on": "P1", "stance": "object", "reasons": "..."}
+"""
+
+REPAIR_VOTE = """\
+Your last reply did not end with a vote the protocol can count. This reconcile turn takes only a
+vote on {target}, not a new proposal or a vote on another one. Reply again with only that JSON
+object (no other text but a ~~~~body block before it, if you use one). Valid shapes:
+{{"action": "vote", "on": "{target}", "stance": "agree", "reasons": "..."}}
+{{"action": "vote", "on": "{target}", "stance": "object", "reasons": "..."}}
 """
 
 REPAIR_BLIND = """\
