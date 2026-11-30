@@ -65,6 +65,9 @@ def test_the_lead_takes_every_non_reviewer_sender_with_its_head():
     assert both.count("- [#11] codex-1, codex-3 (@octo, PR author): Both.\n") == 2
     # codex-3: one the last verdict kept as still_blocking is quoted in full.
     assert "- codex-1 [high] a.py:1: Bad. …\n" in text and "- codex-3 [medium] c.py:3: Kept. With detail.\n" in text
+    assert "except codex-3, which your last verdict kept as still_blocking" in text
+    # #234: with nothing kept, the lead doesn't speak of one kept as still_blocking.
+    assert "still_blocking" not in both.split("[peer_data")[0] and "has the full text):" in both
 
 
 def _two_passes(env, monkeypatch, note):

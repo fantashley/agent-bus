@@ -711,7 +711,8 @@ codex 0.171.0 and 0.172.0, and agy 1.5.13:
   sessions, and that only the final message is posted (earlier text can still show in the
   live progress view). Copilot's also says to post no progress
   updates and not to cut the reply short (its harness asks for both, and no flag drops that).
-  Antigravity's says not to call agent-bus tools and to name files by path, not `file://` links.
+  Antigravity's says not to call agent-bus tools and to name files by path, not `file://` links,
+  overriding its harness's rule to make clickable links (agy has no flag or setting that drops it).
 
 What a checkout under review can still change (issue #98): the switches above keep its own
 hooks, MCP servers, rules and command-running settings out of a peer turn, or refuse the turn.

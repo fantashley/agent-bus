@@ -281,8 +281,10 @@ def _no_schema_changes(tables: set[str]) -> Callable[..., int]:
     A head's build may define a table the installed build doesn't, which nothing creates;
     if another build creates one of that name meanwhile, in whatever shape, the head's
     worker fails on it rather than reading or writing it.  SQLite's own tables (``json_each``
-    and the like, which no database lists) and the connection's own temporary tables stay
-    readable."""
+    and the like, which no database lists; ``sqlite_master``) and the connection's own temporary
+    tables stay readable.  No ``pragma_*`` name is exempt (#221): a PRAGMA statement is authorized
+    as SQLITE_PRAGMA, not as a read, and the code uses no table-valued pragma function, so an
+    exemption would only let in an ordinary table of that name that another build created."""
     built_in = ("json_each", "json_tree", "jsonb_each", "jsonb_tree", "dbstat", "generate_series", "carray")
 
     def authorize(action: int, table: str | None, _column: str | None, db: str | None, *_args) -> int:
@@ -290,7 +292,7 @@ def _no_schema_changes(tables: set[str]) -> Callable[..., int]:
             return sqlite3.SQLITE_DENY
         if action in (sqlite3.SQLITE_READ, sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE) \
                 and table is not None and db != "temp" and table.lower() not in tables and table.lower() not in built_in \
-                and not table.lower().startswith(("sqlite_", "pragma_")):
+                and not table.lower().startswith("sqlite_"):
             return sqlite3.SQLITE_DENY
         return sqlite3.SQLITE_OK
 

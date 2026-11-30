@@ -96,6 +96,7 @@ def test_agy_counters_agent_bus_tools_and_file_links(env, web):
         guide = prompts.AGY_HEADLESS if web else prompts.AGY_HEADLESS_NO_WEB
         assert a[-1] == guide + "PROMPT"
         assert "Do not call agent-bus tools" in guide and "not as file:// links" in guide
+        assert "overrides your harness's instruction to create clickable links" in guide
         assert "write no plan" in guide  # the plan-mode override stays
         # --mode is a no-op with --disable-slash-commands (agy warns), so none is passed.
         assert "--mode" not in a and "--sandbox" in a and "--disable-slash-commands" in a

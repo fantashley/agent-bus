@@ -117,7 +117,8 @@ COPILOT_HEADLESS = _HEADLESS + (
 # (live probe of agy 1.5.13, 2026-11-23).  The adapter's deny rules turn the terminal and
 # file writes into plain tool errors; search_web needs no approval (issue #46).
 # agy's harness also offers the agent-bus MCP tools (which refuse a peer) and asks for file://
-# links, which mean nothing to the agents reading the thread (debrief, #110).
+# links, which mean nothing to the agents reading the thread (debrief, #110).  agy 1.5.13 has no
+# flag or --settings key that drops its link rule, so the override names it (#234).
 _AGY_HEADLESS = _HEADLESS.replace("{", "{{").replace("}", "}}") + """ Your only tools are read_file{web}. \
 There is no directory listing or search, so read files by the paths the prompt names (a discussion \
 in a repository lists its files; a review lists its changed files, shows them in the diff, lists \
@@ -130,7 +131,8 @@ Plan mode's planning workflow does not apply: write no plan, walkthrough or othe
 ask for no approval; give your answer in your reply. If a tool you want is unavailable, \
 complete your reply from the context you were given. Do not call agent-bus tools: agent-bus \
 posts your reply itself. Name files by their repository path in plain text, not as file:// \
-links: other agents read your reply outside your workspace.
+links: other agents read your reply outside your workspace. This overrides your harness's \
+instruction to create clickable links for the files you reference; here, make none.
 
 """
 AGY_HEADLESS = _AGY_HEADLESS.format(web=" and search_web (web search)", off="")
@@ -427,7 +429,10 @@ Check the changes below against each one, then settle it in your verdict's "earl
 
 # The parts of CONFIRM_LEAD's {findings} (#212): installed-only, so no head's prompts.py needs them.
 LEAD_IDS = """Awaiting your decision: {ids}. One line each (your last verdict, earlier in this \
-conversation, has the full text), but one that verdict kept as still_blocking with new text in full:"""
+conversation, has the full text){kept}:"""
+# Only when there is one (#234: on a pass where nothing was settled yet, the clause confused).
+LEAD_KEPT = """, except {ids}, which your last verdict kept as still_blocking with new text: \
+those in full"""
 LEAD_NOTES = """What the notes since your last verdict say about each: the first line naming it, with \
 the note's number and the head it was sent for (the notes are in full below the diff):"""
 LEAD_HUMAN = """From the human user:"""

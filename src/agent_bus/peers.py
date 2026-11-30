@@ -1576,7 +1576,9 @@ class AntigravityAdapter(Adapter):
     # rules say the agent-bus skills don't apply to a peer (#154).
     # 14: part files are sized as read_file counts them, line numbers included, with headroom
     # (#227).
-    recipe = "14"
+    # 15: the guidance says naming files by path in plain text overrides the harness's rule
+    # to create clickable file links (#234).
+    recipe = "15"
     # agy 1.5.13 declares search_web (Google-grounded search, run server side) but no page
     # fetch.  `search_web(*)` and `read_url(*)` deny rules are ignored, but a custom
     # agent's `tools` list removes it (live probes, 2026-11-23): see peer_agent.
