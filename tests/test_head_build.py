@@ -143,6 +143,30 @@ def test_the_guards_actions_wrappers_and_bases_are_named_too(tmp_path):
             headbuild.check(snap_of(tmp_path / str(i), {"flake.nix": "{}", headbuild.DB_PATH: head}))
 
 
+def test_the_suffix_and_a_bases_difference_go_by_structure(tmp_path):
+    """#243: SQL quoting the guard's or the wrapper's phrase still gets the never-migrated
+    suffix (codex-1), and a base's comment-only SCHEMA edit beside a guard edit still names
+    the guard (codex-2)."""
+    view = with_schema(f'CREATE VIEW IF NOT EXISTS "{headbuild.CHANGES["_LockedConn"]}" AS SELECT 1;\n')
+    why = headbuild.schema_change(DB_SOURCE, view)[0]
+    assert headbuild.CHANGES["_LockedConn"] in why and why.startswith("it changes the database schema")
+    with pytest.raises(headbuild.Unusable, match="isn't a new table or an index on one, and the shared database "
+                                                 "is never migrated by a head$"):
+        headbuild.check(snap_of(tmp_path / "view", {"flake.nix": "{}", headbuild.DB_PATH: view}))
+    guard = DB_SOURCE.replace('"generate_series", "carray")', '"generate_series", "carray", "x")')
+    commented = guard.replace(ANCHOR, ANCHOR + "-- a note, no SQL\n")
+    assert commented != guard
+    assert headbuild.refusal(commented, lambda: commented)[0] == (
+        "the head worker's database guard in this base already differs from the installed build's, and this "
+        "head doesn't change it")
+    with pytest.raises(headbuild.Unusable, match="head doesn't change it$"):
+        headbuild.check(snap_of(tmp_path / "base", {"flake.nix": "{}", headbuild.DB_PATH: commented}),
+                        base=lambda: commented)
+    # A real SCHEMA difference beside the guard's is still said as one.
+    added = with_schema(NEW_TABLE, guard)
+    assert headbuild.refusal(added, lambda: added)[0].startswith("this base's database schema or migrations")
+
+
 def test_a_new_table_and_its_indexes_keep_the_heads_build():
     assert headbuild.schema_change(DB_SOURCE, DB_SOURCE) == (None, set())
     assert headbuild.schema_change(DB_SOURCE, with_schema(NEW_TABLE)) == (None, {"widgets", "widgets_name"})

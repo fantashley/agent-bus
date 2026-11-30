@@ -4,7 +4,6 @@ for a several-reviewer review and a finished one."""
 import pytest
 
 from agent_bus import mcp_server
-from agent_bus.service import Service
 
 from test_git import git_repo
 from test_review_rounds import run_job
