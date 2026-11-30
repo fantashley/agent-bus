@@ -1827,25 +1827,35 @@ class Worker:
             reviewers = {reviewer, *(refs.get("reviewers") or [])}
             # In full: one that verdict kept blocking with new text, which a repair turn's fresh
             # session may never have written (codex-3); the session had the others in full.
-            before = {f.get("id"): f.get("comment") for m in earlier if m["id"] < mine["id"]
+            before = {f.get("id"): f for m in earlier if m["id"] < mine["id"]
                       for f in m["data"].get("findings") or [] if isinstance(f, dict)}
             kept = {e.get("id") for e in mine["data"].get("earlier") or []
                     if isinstance(e, dict) and e.get("status") == "still_blocking"
-                    and (prior.get(e.get("id")) or {}).get("comment") != before.get(e.get("id"))}
+                    and (prior.get(e.get("id")) or {}).get("comment") != (before.get(e.get("id")) or {}).get("comment")}
             lead = ""
             if prior:
                 # One entry per open id (#234): the parts of the notes since that name it move up
                 # under it, once; the other reviewers' verdicts and the human user's notes stay
                 # whole below, and the entry points at them.
-                said = [m for m in everything if m["id"] > mine["id"] and m["sender"] != SYSTEM
+                # The same messages as the replies below (codex-5): after a pass that got them
+                # but gave no verdict, those are in its prompt, not this one.
+                said = [m for m in everything if m["id"] > max(mine["id"], since) and m["sender"] != SYSTEM
                         and (m["kind"] in ("message", "status") and m["sender"] not in reviewers
                              or m["kind"] == "review_verdict" and m["sender"] != reviewer)]
                 splits = {m["id"]: split_note(m, list(prior)) for m in said}
                 # Lines on the new head, from the same-base interdiff, whose old side is the head
-                # of the last verdict (interdiff_from); a rebase-aware one's isn't (#234).
+                # of the last verdict (interdiff_from); a rebase-aware one's isn't (#234).  Only
+                # for a location that verdict gave: one it carried over (with the marker, or the
+                # same as before from a build without it) is from an earlier head (codex-3).
+                at = lambda f: (f.get("file"), f.get("line"))  # noqa: E731
+                placed = {fid for fid, f in prior.items()
+                          if not f.get("carried") and (fid not in before or at(before[fid]) != at(f))}
                 raw = None if rebased else getattr(inter, "raw", None)
+                paths = {str(f.get("file")) for f in prior.values()} | {
+                    str(f["also"].get("file")) for f in prior.values() if isinstance(f.get("also"), dict)}
+                maps = line_maps(raw, paths) if raw else None
                 lead = confirm_lead(reviewer, mine["data"].get("head_commit_id") or refs["prev_head_commit_id"],
-                                    prior, said, labels, kept, splits, line_maps(raw) if raw else None,
+                                    prior, said, labels, kept, splits, maps, placed,
                                     {fid for fid in prior if fid not in before}, refs["head_commit_id"])
                 replies = render_replies(notes([m for m in everything if m["id"] > since]), labels, splits, list(prior))
             # The copy's path goes up by the findings, where a reviewer starts reading (#186),
@@ -3124,44 +3134,37 @@ def id_pattern(fid: str) -> re.Pattern:
 # by ", ", on a comment findings share: #151), who wrote it, and its text, fenced (the bridge turns
 # ``` in the text into ''', so no reply can fake a header).
 RELAYED = re.compile(r"^(\S+(?:, \S+)*) \((@[^\n]*?)\):\n```text\n(.*?)\n```$", re.M | re.S)
-# A list item's markup at the start of a line of a note (#234).
+# A list item's markup at the start of a line of a note, after its indentation (#234).
 _ITEM = re.compile(r"^\s*(?:[-*•+>]|\d{1,3}[.)])\s+")
-_FENCE = ("```", "~~~")
-# A line headed by a finding id (``codex-1: ...``, ``**codex-1** ...``), list markup aside.
+# A line headed by a finding id (``codex-1: ...``, ``**codex-1** ...``).
 FINDING_HEAD = re.compile(r"^\s*(?:\*\*)?[A-Za-z][\w.]{0,79}-[0-9]{1,6}(?![\w-])")
+# A code fence anywhere in a note (in a quote too): its blocks' bounds are then uncertain (codex-2).
+_FENCE = re.compile(r"```|~~~")
 
 
-def note_blocks(body: str) -> list[tuple[str, bool]]:
-    """``body`` cut into blocks (#234): a list item (or a line headed by a finding id) with its
-    indented lines, and when its first line ends in ':' the lines after it up to a blank line
-    or the next item; else a paragraph.  A code fence stays in the block it opens in.  Each
-    as (text, fenced); a blank line is ("", False)."""
-    blocks: list[list] = []  # [lines, fenced, is_item]
-    cur: list | None = None
-    in_fence = False
+def note_blocks(body: str) -> list[list[str]]:
+    """``body``'s lines in blocks (#234): a list item (or a line headed by a finding id) with
+    the lines indented under it (nested items too), and when its first line ends in ':' the
+    lines after it up to a blank line or the next item; else a paragraph.  A blank line is a
+    block of its own.  For a note with no code fence (split_note)."""
+    blocks: list[list[str]] = []
+    cur: list[str] | None = None
+    indent = None  # the current block's item indentation, None for a paragraph
     for line in body.split("\n"):
-        if in_fence:
-            cur[0].append(line)
-            in_fence = not line.lstrip().startswith(_FENCE)
-            continue
-        if line.lstrip().startswith(_FENCE):
-            if cur is None:
-                cur = [[], True, False]
-                blocks.append(cur)
-            cur[0].append(line)
-            cur[1] = in_fence = True
-            continue
         if not line.strip():
+            blocks.append([line])
             cur = None
-            blocks.append([[""], False, False])
             continue
-        item = bool(_ITEM.match(line)) or bool(FINDING_HEAD.match(line))
-        if cur is not None and not item and (not cur[2] or line[:1].isspace() or cur[0][0].rstrip().endswith(":")):
-            cur[0].append(line)
+        ind = len(line) - len(line.lstrip())
+        item = bool(_ITEM.match(line) or FINDING_HEAD.match(line))
+        if cur is not None and (not item if indent is None else
+                                ind > indent or (not item and cur[0].rstrip().endswith(":"))):
+            cur.append(line)
             continue
-        cur = [[line], False, item]
+        cur = [line]
+        indent = ind if item else None
         blocks.append(cur)
-    return [("\n".join(lines).rstrip(), fenced) for lines, fenced, _ in blocks]
+    return blocks
 
 
 class NoteSplit:
@@ -3175,89 +3178,101 @@ class NoteSplit:
 
 
 def split_note(m: dict, ids: list[str]) -> NoteSplit:
-    """Split note ``m`` by the open finding ``ids`` it names (#234).  An agent's note: each
-    block (note_blocks) naming one of them moves, once, unless it holds a code fence or is
-    over LEAD_BLOCK_MAX.  A relayed batch of PR replies: each reply, matched by the bridge's
-    ids only.  The human user's notes and the reviewers' verdicts stay whole."""
+    """Split note ``m`` by the open finding ``ids`` it names (#234).  An agent's note with no
+    code fence: each block (note_blocks) naming one of them moves, once, unless it is over
+    LEAD_BLOCK_MAX.  A relayed batch of PR replies: each reply, matched by the bridge's ids
+    only.  Anything else, the human user's notes and the reviewers' verdicts stay whole.
+    What stays is the note's own text: only the blank lines a moved part leaves are dropped."""
     pats = [(fid, id_pattern(fid)) for fid in ids]
 
     def naming(text: str) -> list[str]:
-        return [fid for fid, pat in pats if pat.search(text)]
+        # In the order the text names them (codex-7): the part goes under the first.
+        found = [(p.search(text), fid) for fid, p in pats]
+        return [fid for at, fid in sorted((at.start(), fid) for at, fid in found if at)]
 
     if m.get("sender") == PR_RELAY:
         moved, rest = [], m["body"]
-        for r in RELAYED.finditer(m["body"]):
-            own = [fid for fid in ids if fid in r.group(1).split(", ")]
+        for r in reversed(list(RELAYED.finditer(m["body"]))):
+            own = [fid for fid in r.group(1).split(", ") if fid in ids]
             if own:
-                moved.append((r.group(0), own))
-                rest = rest.replace(r.group(0), "", 1)
+                moved.insert(0, (r.group(0), own))
+                # With the blank line replies_note put before it.
+                start = r.start() - 2 if rest[r.start() - 2:r.start()] == "\n\n" else r.start()
+                rest = rest[:start] + rest[r.end():]
         if moved and not RELAYED.search(rest):
             rest = ""  # only the batch's intro was left
-        return NoteSplit(moved, [], re.sub(r"\n{3,}", "\n\n", rest).strip())
-    if m.get("sender") == HUMAN or m.get("kind") == "review_verdict":
+        return NoteSplit(moved, [], rest)
+    if m.get("sender") == HUMAN or m.get("kind") == "review_verdict" or _FENCE.search(m["body"]):
         return NoteSplit([], naming(m["body"]), m["body"])
-    moved, named, kept = [], [], []
-    for text, fenced in note_blocks(m["body"]):
-        # A fence's own text names nothing: only the lines outside it count.
-        plain = text if not fenced else "\n".join(_unfenced(text))
-        own = naming(plain)
-        if own and not fenced and len(text) <= LEAD_BLOCK_MAX:
+    moved, named, out = [], [], []
+    gap = False  # a part moved just before: a blank line after it would double the one before it
+    for lines in note_blocks(m["body"]):
+        text = "\n".join(lines)
+        own = naming(text) if text.strip() else []
+        if own and len(text) <= LEAD_BLOCK_MAX:
             moved.append((text, own))
-        else:
-            named += [fid for fid in own if fid not in named]
-            kept.append(text)
+            gap = not out or not out[-1].strip()
+            continue
+        if gap and not text.strip():
+            gap = False
+            continue
+        gap = False
+        named += [fid for fid in own if fid not in named]
+        out += lines
     if not moved:
         return NoteSplit([], named, m["body"])
-    return NoteSplit(moved, named, re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip())
-
-
-def _unfenced(text: str) -> Iterator[str]:
-    """The lines of ``text`` outside its code fences."""
-    inside = False
-    for line in text.split("\n"):
-        if line.lstrip().startswith(_FENCE):
-            inside = not inside
-        elif not inside:
-            yield line
+    while out and not out[0].strip():
+        out.pop(0)
+    while out and not out[-1].strip():
+        out.pop()
+    return NoteSplit(moved, named, "\n".join(out))
 
 
 class FileMap:
     """How a file of a diff maps its old lines to its new ones (#234): its new path, whether
-    the diff deletes it, and its hunks as (first old line, first new line, ops), ops a string
-    of ' ', '-' and '+'."""
+    the diff deletes it, and its hunks as [first old line, first new line, ops], ops a list of
+    ' ', '-' and '+'."""
 
-    def __init__(self, new: str):
-        self.new, self.deleted, self.hunks = new, False, []
+    def __init__(self, old: str, new: str):
+        self.old, self.new, self.deleted, self.added, self.copied, self.hunks = old, new, False, False, False, []
 
 
-def line_maps(diff: str) -> dict[str, FileMap]:
-    """The files of a git-format ``diff`` by old path, for head_note (#234): only from the
-    whole (uncapped) diff, which has every hunk."""
-    out: dict[str, FileMap] = {}
+def line_maps(diff: str, paths: set[str]) -> dict[str, FileMap]:
+    """The files of a git-format ``diff`` among ``paths``, by old path, for head_note (#234):
+    only from the whole (uncapped) diff, which has every hunk.  A section that adds a file
+    (the new half of a type change) or copies one doesn't map the old path, and a path two
+    other sections map is left out as ambiguous (codex-4)."""
+    files: list[FileMap] = []
     f: FileMap | None = None
-    old = ""
     left = [0, 0]  # the current hunk's old and new lines still to come
     for line in diff.split("\n"):
         if line.startswith("diff --git "):
             old, new = _header_paths(line[len("diff --git "):]) or ("", "")
-            f = FileMap(new) if old else None
+            f = FileMap(old, new) if old in paths else None
             if f is not None:
-                out[old] = f
+                files.append(f)
             left = [0, 0]
             continue
         if f is None:
             continue
         if left == [0, 0]:
-            if line.startswith("deleted file mode"):
-                f.deleted = True
             m = usages._HUNK.match(line)
             if m:
                 os_, oc, ns, nc = int(m.group(1)), int(m.group(2) or 1), int(m.group(3)), int(m.group(4) or 1)
-                f.hunks.append([os_ if oc else os_ + 1, ns if nc else ns + 1, ""])
+                f.hunks.append([os_ if oc else os_ + 1, ns if nc else ns + 1, []])
                 left = [oc, nc]
-            elif line.startswith("+++ "):
-                _, new, null = usages._header(line, old, f.new)
-                f.deleted, f.new = f.deleted or null, new
+            elif line.startswith("deleted file mode"):
+                f.deleted = True
+            elif line.startswith("new file mode"):
+                f.added = True
+            elif line.startswith("copy from "):
+                f.copied = True
+            elif line.startswith(("--- ", "+++ ")):
+                _, new, null = usages._header(line, f.old, f.new)
+                if line[0] == "+":
+                    f.deleted, f.new = f.deleted or null, new
+                else:
+                    f.added = f.added or null
             continue
         op = line[:1] if line else " "  # a blank context line without its space (diff.suppressBlankEmpty)
         if op == "\\":
@@ -3265,11 +3280,13 @@ def line_maps(diff: str) -> dict[str, FileMap]:
         if op not in " -+":
             left = [0, 0]
             continue
-        f.hunks[-1][2] += op
-        left[0] -= op != "+"
-        left[1] -= op != "-"
-        left = [max(left[0], 0), max(left[1], 0)]
-    return out
+        f.hunks[-1][2].append(op)
+        left = [max(left[0] - (op != "+"), 0), max(left[1] - (op != "-"), 0)]
+    out: dict[str, FileMap | None] = {}
+    for f in files:
+        if not (f.added or f.copied):
+            out[f.old] = None if f.old in out else f
+    return {k: v for k, v in out.items() if v is not None}
 
 
 def head_note(file: str, line: int | None, maps: dict[str, FileMap]) -> str | None:
@@ -3290,23 +3307,26 @@ def head_note(file: str, line: int | None, maps: dict[str, FileMap]) -> str | No
             break
         for op in ops:
             if op != "+" and o == line:
-                return f"now {path}{n}" if op == " " else f"changed on this head, near {path}{n}"
+                if op == "-":
+                    return f"changed on this head, near {path}{n}"
+                return f"now {path}{n}" if path or n != line else None  # codex-8
             o += op != "+"
             n += op != "-"
         delta = n - o
     return f"now {path}{line + delta}" if (path or delta) else None
 
 
-def head_location(f: dict, maps: dict[str, FileMap] | None, also: bool) -> str:
-    """A finding's ``location`` with where it is on the new head (#234): ``maps`` from the
-    same-base interdiff, or None when there is none to go by (a rebase).  A finding carried
-    over unchanged has its location from an earlier head, so it is marked so, not mapped; its
+def head_location(f: dict, maps: dict[str, FileMap] | None, placed: bool = True, also: bool = True) -> str:
+    """A finding's ``location`` with where it is on the new head (#234), by ``maps`` from the
+    same-base interdiff (None when there is none to go by: a rebase).  ``placed``: its location
+    is known to be on the head its verdict was given on; one carried over from an earlier head
+    (or by a build from before the ``carried`` marker: codex-3) is marked so, not mapped.  Its
     second location is mapped only when ``also`` (the finding is new in that verdict: an
     updated one may keep an older one)."""
+    if not placed:
+        return location(f) + " (as reported on an earlier head)"
     if maps is None:
         return location(f)
-    if f.get("carried"):
-        return location(f) + " (as reported on an earlier head)"
 
     def at(loc: dict, mapped: bool) -> str:
         where = f"{loc.get('file')}:{loc['line']}" if loc.get("line") else str(loc.get("file"))
@@ -3319,10 +3339,11 @@ def head_location(f: dict, maps: dict[str, FileMap] | None, also: bool) -> str:
 def confirm_lead(reviewer: str, prev: str, prior: dict[str, dict], notes: list[dict] | None = None,
                  labels: dict[int, str] | None = None, kept: frozenset[str] | set[str] = frozenset(),
                  splits: dict[int, NoteSplit] | None = None, maps: dict[str, FileMap] | None = None,
-                 new_ids: frozenset[str] | set[str] = frozenset(), head: str | None = None) -> str:
+                 placed: set[str] | None = None, new_ids: set[str] | None = None, head: str | None = None) -> str:
     """The lead of a resumed follow-up that has blocking findings to settle (#159): one entry
     per open id (#234), with its ``path:line`` and where the same-base interdiff (``maps``)
-    moved it, and its first sentence, since the session has the full text in its own verdict
+    moved it (see head_location: ``placed`` and ``new_ids``, all of them when None), and its
+    first sentence, since the session has the full text in its own verdict
     (``kept``: the ids that verdict kept as still blocking with new text, in full, since a
     repair turn's fresh session may not have written it: codex-3); then the parts of the
     notes since that name it (``notes``, split by split_note: the author's, relayed PR
@@ -3368,7 +3389,8 @@ def confirm_lead(reviewer: str, prev: str, prior: dict[str, dict], notes: list[d
     if maps is not None:
         text += "\n" + prompts.LEAD_MAPPED
     for fid, f in prior.items():
-        row = f"- {fid} [{f.get('severity')}] {head_location(f, maps, fid in new_ids)}: {text_of(fid, f)}"
+        loc = head_location(f, maps, placed is None or fid in placed, new_ids is None or fid in new_ids)
+        row = f"- {fid} [{f.get('severity')}] {loc}: {text_of(fid, f)}"
         text += "\n" + "\n".join([prompts.wrap_peer(reviewer, row), *parts[fid]])
     unsaid = [fid for fid in prior if not parts[fid]]
     if unsaid:

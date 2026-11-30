@@ -477,9 +477,9 @@ those in full"""
 # Only on a same-base follow-up, whose interdiff maps the lines (#234).
 LEAD_MAPPED = """Locations are on the head you last reviewed; "now" gives the line on this head where the \
 interdiff moved it."""
-LEAD_SHARED = """  {who} also names it in its part under {first} above."""
+LEAD_SHARED = """  {who} also names it in its part under {first}."""
 LEAD_POINTER = """  Also named in {what} (below)."""
-LEAD_NO_NOTE = """No note names {ids}."""
+LEAD_NO_NOTE = """No note in this prompt names {ids}."""
 
 # Near the top of a resumed follow-up (#212), with the copy's path: the verdict format this
 # pass's worker parses, which the end of the prompt gives.  Installed-only, like FORMAT_LABEL.

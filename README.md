@@ -395,8 +395,9 @@ earlier pass's copy is gone), the verdict format's version, and the ids still aw
 reviewer's decision, one entry each (#234): its `path:line` and first sentence (the session has the
 full text in its own verdict; one it kept blocking with new text is quoted whole), where the
 same-base interdiff moved that line on the new head (`now 214`; not after a rebase, nor for a
-finding carried over from an earlier head), then the parts of your notes since that name it (a
-list item or paragraph naming its id, moved there once, under the first id it names) and of
+finding carried over from an earlier head, which is labelled so), then the parts of your notes
+since that name it (a list item or paragraph naming its id, moved there once, under the first id
+it names; a note with a code fence stays whole) and of
 relayed PR replies to it, each with the head it was sent for, and a pointer to any note from the
 human user or other reviewer's verdict that names it. Then come the interdiff, the rest of your
 notes (what wasn't moved) and `testing`. It doesn't repeat
