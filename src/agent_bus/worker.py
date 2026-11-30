@@ -2926,8 +2926,12 @@ def entry_update(e: dict) -> dict:
         up["line"] = valid_line(e.get("line"))
     elif "line" in e and (e["line"] is None or valid_line(e["line"]) is not None):
         up["line"] = e["line"]
-    if "also" in e:
-        up["also"] = e["also"]  # checked against the finding's location once it is known
+    also = e.get("also")
+    # Only null or a location with a file (#219): anything else is ignored, like a malformed
+    # "file", rather than dropping the finding's earlier second location.
+    if "also" in e and (also is None or (isinstance(also, dict) and isinstance(also.get("file"), str)
+                                         and also["file"].strip())):
+        up["also"] = also  # checked against the finding's location once it is known
     return up
 
 
@@ -3080,7 +3084,10 @@ def confirm_lead(reviewer: str, prev: str, prior: dict[str, dict], notes: list[d
         comment = " ".join(str(f.get("comment") or "").split())
         return comment if fid in kept else first_sentence(comment)
     rows = "\n".join(f"- {fid} [{f.get('severity')}] {location(f)}: {text_of(fid, f)}" for fid, f in prior.items())
-    text = prompts.LEAD_IDS.format(ids=", ".join(prior)) + "\n" + prompts.wrap_peer(reviewer, rows)
+    full = [fid for fid in prior if fid in kept]
+    text = prompts.LEAD_IDS.format(ids=", ".join(prior),
+                                   kept=prompts.LEAD_KEPT.format(ids=", ".join(full)) if full else "") \
+        + "\n" + prompts.wrap_peer(reviewer, rows)
     said = note_lines(prior, notes or [])
     by_sender: dict[str, list[str]] = {}
     for fid in prior:

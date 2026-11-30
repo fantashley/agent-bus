@@ -306,7 +306,7 @@ def test_update_replies_and_resolves_instead_of_duplicating():
     assert d["resolve"] == [{"finding": "codex-1", "comment_id": 101, "node_id": "C_101"}]
     body = d["review"]["body"]
     assert "**Settled since the last review:**\n- **[codex-2]** withdrawn (codex)" in body
-    assert "**Still open from the last review:**\n- **[codex-4]** still open (codex)" in body
+    assert "**Still open from the last review:**\n- still open: **codex-4** (codex)" in body
     assert d["settled_in_body"] == {"codex-2": "withdrawn"}
     state = posted_state()
     state["findings"]["codex-1"]["status"] = "fixed"  # settled on GitHub already: never again
@@ -764,7 +764,10 @@ def test_a_finding_fixed_while_its_reopening_is_pending_gets_resolved(tmp_path, 
     h = history(H2, verdict("codex", H2, "approve", earlier=[{"id": "codex-1", "status": "fixed", "note": ""}]))
     d = pb.build_draft(state, h, DIFF)
     out = tmp_path / "d"
+    # #216: listed only where `post` acts on it, among the threads to resolve.
+    assert d["unresolve"] == [] and [r["finding"] for r in d["resolve"]] == ["codex-1"]
     res = post(path, out, pb.write_draft(out, d), h)
+    assert "Threads to unresolve" not in (out / "draft.md").read_text()
     assert res["resolved"] == ["codex-1"]
     mutations = [a for c in calls(log) for a in c["args"] if "ReviewThread(" in a]
     assert mutations and all("unresolveReviewThread" not in m for m in mutations)

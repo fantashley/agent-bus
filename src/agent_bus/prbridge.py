@@ -386,9 +386,14 @@ def merged_body(fs: list[dict]) -> str:
     return "\n\n".join(parts) + "\n\n" + "\n".join(MARKER.format(f["id"]) for f in fs)
 
 
+LINE_BREAK = re.compile("[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]")
+
+
 def where(f: dict) -> str:
-    """A location as inline code: `` `a.py:3` `` (just the path for a whole-file finding)."""
-    return "`" + (f"{f['file']}:{f['line']}" if f.get("line") else str(f.get("file") or "?")) + "`"
+    """A location as inline code: `` `a.py:3` `` (just the path for a whole-file finding).
+    Line breaks in a path are shown escaped (#219), so a one-line body entry stays one line."""
+    path = LINE_BREAK.sub(lambda m: m.group().encode("unicode_escape").decode(), str(f.get("file") or "?"))
+    return "`" + (f"{path}:{f['line']}" if f.get("line") else path) + "`"
 
 
 def where_all(f: dict) -> str:
@@ -435,7 +440,8 @@ def build_draft(state: dict, history: dict, diff: str, ai_label: str | None = No
             replies.append(reply(fid, "still_open", f"**[{fid}]** still open at `{short}` ({f['reviewer']}), {where_all(f)}: "
                                                     f"{f.get('comment', '').strip()}"))
         elif fid in posted:
-            open_in_body.append(f"- **[{fid}]** still open ({f['reviewer']}) {where_all(f)}: "
+            # The status first (#219), as for a reopened one: a `- **[id]**` entry is a new finding.
+            open_in_body.append(f"- still open: **{fid}** ({f['reviewer']}) {where_all(f)}: "
                                 f"{one_line(f.get('comment'))}")
         elif fid in rv["anchored"] and f.get("line") and f["line"] in lines.get(f.get("file"), set()):
             # Only a location given on this head: a carried one may point at moved code.
@@ -497,6 +503,10 @@ def build_draft(state: dict, history: dict, diff: str, ai_label: str | None = No
                if e.get("unresolve") and e.get("node_id") and e.get("status") not in SETTLED]
     pending += [r["finding"] for r in replies if r["status"] == "reopened"
                 and tracked[r["finding"]].get("node_id") and r["finding"] not in pending]
+    # One this draft settles again isn't unresolved: `post` drops its pending unresolve with the
+    # settling reply (#216), so it is listed only among the threads to resolve.
+    settling = {r["finding"] for r in replies if r["status"] in SETTLED}
+    pending = [fid for fid in pending if fid not in settling]
     unresolve = [{"finding": fid, "comment_id": tracked[fid]["comment_id"], "node_id": tracked[fid]["node_id"]}
                  for fid in pending]
     return {"host": state["host"], "repo": state["repo"], "pr": state["pr"], "thread": state["thread"],

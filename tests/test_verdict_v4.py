@@ -149,4 +149,42 @@ def test_a_posted_finding_that_moved_says_where_it_is_now():
     (r,) = d["replies"]
     assert r["body"].startswith(f"**[codex-1]** still open at `{H2[:12]}` (codex), `src/app.py:12` "
                                 "(also `docs/new.md:1`): moved")
-    assert "- **[codex-4]** still open (codex) `README.md:2`: still wrong" in d["review"]["body"]
+    assert "- still open: **codex-4** (codex) `README.md:2`: still wrong" in d["review"]["body"]
+
+
+def test_a_still_open_entry_ending_in_its_own_marker_isnt_a_new_finding():
+    """#219 (codex-5): the status goes before the id, so a comment that ends with the finding's
+    own marker doesn't make its still-open body entry look like a new finding."""
+    first = hist_verdict("codex", H1, findings=[finding("codex-4", file="README.md", line=1)])
+    moved = hist_verdict("codex", H2, earlier=[{"id": "codex-4", "status": "still_blocking", "note": "n"}],
+                         findings=[finding("codex-4", file="README.md", line=2,
+                                           comment="see <!-- agent-bus-finding: codex-4 -->")])
+    state = posted_state()
+    state["findings"] = {"codex-4": state["findings"]["codex-4"]}
+    d = prbridge.build_draft(state, history(H2, first, moved), DIFF)
+    assert "- still open: **codex-4** (codex) `README.md:2`: see <!-- agent-bus-finding: codex-4 -->" \
+        in d["review"]["body"]
+    assert prbridge.body_findings(d) == set()
+
+
+def test_a_malformed_also_on_an_entry_keeps_the_second_location():
+    """#219 (antigravity-1): an entry's "also" counts only as null or a location with a file;
+    anything else is ignored, so the finding keeps its earlier second location."""
+    keep = PRIOR["codex-1"]["also"]
+    for bad in ("b.txt", {"line": 3}, {"file": ""}, {"file": "  "}, {"file": 7}, [], 0):
+        entry = {"id": "codex-1", "status": "still_blocking", "note": "n", "also": bad}
+        assert settle(earlier=[entry])["codex-1"]["also"] == keep, bad
+    entry = {"id": "codex-1", "status": "still_blocking", "note": "n", "also": {"file": "z.txt", "line": 2}}
+    assert settle(earlier=[entry])["codex-1"]["also"] == {"file": "z.txt", "line": 2}
+
+
+def test_a_line_break_in_a_path_is_shown_escaped():
+    """#219 (codex-4): a raw line break in a path, primary or second, would split a one-line
+    body entry, so `body_findings` would miss it: it is shown escaped."""
+    h = history(H1, hist_verdict("codex", H1, findings=[
+        finding("codex-1", file="odd\nname.md", line=3, also={"file": "two\r\nlines.py", "line": None}),
+        finding("codex-2", file="sep\u2028x.md", line=None)]))
+    d = prbridge.build_draft(new_state(), h, DIFF)
+    body = d["review"]["body"]
+    assert "`odd\\nname.md:3` (also `two\\r\\nlines.py`)" in body and "`sep\\u2028x.md`" in body
+    assert prbridge.body_findings(d) == {"codex-1", "codex-2"}

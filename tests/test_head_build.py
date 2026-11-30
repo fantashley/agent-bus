@@ -662,6 +662,23 @@ def test_the_head_worker_never_touches_a_table_it_didnt_open_with(env):
     Bus(env["bus"].path, migrate=False).conn.execute("SELECT * FROM widgets")  # there when it opens: fine
 
 
+def test_the_head_worker_refuses_a_later_pragma_named_table(env):
+    """#221: no blanket ``pragma_`` exemption: an ordinary ``pragma_report`` table created by
+    another build after the head's worker opened the database is refused like any other,
+    while PRAGMA statements still run."""
+    b = Bus(env["bus"].path, migrate=False)
+    other = sqlite3.connect(env["bus"].path)
+    other.execute("CREATE TABLE pragma_report (a TEXT)")
+    other.commit()
+    other.close()
+    for sql in ("SELECT * FROM pragma_report", "INSERT INTO pragma_report VALUES ('x')",
+                "UPDATE pragma_report SET a='y'", "DELETE FROM pragma_report"):
+        with pytest.raises(sqlite3.DatabaseError, match="not authorized|is prohibited"):
+            b.conn.execute(sql)
+    assert {r["name"] for r in b._all("PRAGMA table_info(events)")} >= {"kind"}
+    b.close()
+
+
 def test_the_head_worker_never_touches_what_its_head_adds(env, monkeypatch):
     """antigravity-3: named by its supervisor, a table the head adds is refused even if
     another build created it before the head's worker opened the database."""
