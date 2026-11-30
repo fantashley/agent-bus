@@ -63,6 +63,9 @@ BUS_NAMES = ("SESSION_COLUMNS", "__init__", "_needs_migration", "_migrate")
 # though an edit still counts.
 GUARD = "the head worker's database guard"
 CHANGES = {"_SCHEMA_ACTIONS": GUARD, "_no_schema_changes": GUARD, "_LockedConn": "the database connection wrapper"}
+# How a reason naming only the guard or the wrapper starts, before any SQL text it may quote
+# (#243's codex-1): a head's (``schema_change``) or a base's (``refusal``).
+_NOT_MIGRATIONS = (*(f"it changes {c}:" for c in dict.fromkeys(CHANGES.values())), *dict.fromkeys(CHANGES.values()))
 PROBE_TIMEOUT_S = 30
 KEEP_S = 7 * 24 * 3600  # an unused head build's cache entry (a GC root) is dropped after this
 
@@ -249,6 +252,17 @@ def schema_change(installed: str, head: str) -> tuple[str | None, set[str]]:
     return None, added
 
 
+def _same(name: str, a: ast.AST, b: ast.AST) -> bool:
+    """Whether ``name``'s two bindings match: as code, or for ``SCHEMA`` as SQL statements,
+    so a comment or whitespace edit to it doesn't count (#243's codex-2)."""
+    if name == "SCHEMA" and all(isinstance(x, ast.Constant) and isinstance(x.value, str) for x in (a, b)):
+        try:
+            return _statements(a.value) == _statements(b.value)
+        except Unusable:
+            pass
+    return ast.dump(a) == ast.dump(b)
+
+
 def refusal(head: str, base: Callable[[], str | None] | None = None) -> tuple[str | None, set[str]]:
     """``schema_change`` from the installed build's ``db.py`` to the head's ``head``.  When
     it refuses and ``base()`` (the base's ``db.py``, or None) has the head's schema and
@@ -268,7 +282,7 @@ def refusal(head: str, base: Callable[[], str | None] | None = None) -> tuple[st
     guess = " (the installed build has tables the base doesn't: is it newer than the base?)" if newer else ""
     # Only the guard or the wrapper differing is named as such (#241), as for a head's change.
     mine, theirs = _parts(installed), _parts(source)
-    differ = [n for n in (*SCHEMA_NAMES, *BUS_NAMES) if ast.dump(mine[n]) != ast.dump(theirs[n])]
+    differ = [n for n in (*SCHEMA_NAMES, *BUS_NAMES) if not _same(n, mine[n], theirs[n])]
     what = list(dict.fromkeys(CHANGES.get(n) for n in differ))
     if what and None not in what:
         return (f"{' and '.join(what)} in this base already differ{'s' if len(what) == 1 else ''} from the "
@@ -325,7 +339,7 @@ def check(snap, live: Callable[[], set[str]] | None = None, base: Callable[[], s
     if why:
         # Why that matters, after a schema or migration reason only: an edit to the guard or
         # the wrapper migrates nothing (#241).
-        raise Unusable(why if any(c in why for c in CHANGES.values())
+        raise Unusable(why if why.startswith(_NOT_MIGRATIONS)
                        else f"{why}, and the shared database is never migrated by a head")
     if live:
         check_live(source, live)
