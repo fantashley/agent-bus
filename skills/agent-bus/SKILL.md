@@ -118,7 +118,10 @@ deadline_minutes?, peer_settings?, watch?)`
    proposal instead.
 5. **Consensus** is every participant agreeing on the same proposal id: the bus posts a `final`
    message and the thread is `resolved`.
-6. Out of rounds, or past the deadline, the thread goes to `needs_human` with who backs what.
+6. Out of rounds, or past the deadline, the thread goes to `needs_human` with who backs what. If the
+   last round ends with every participant agreeing with some proposal but split across several, the
+   peers off one target (usually your current choice, as initiator) first get one vote-only reconcile turn
+   (not a round, once per thread); a later vote of yours also replaces your stance.
    Report the dissent to the user; don't start another discussion on the same question.
 7. `advance_discussion(thread)` runs one more round (initiator only, bounded by `max_rounds`,
    default 4).

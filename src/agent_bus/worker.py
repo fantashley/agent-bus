@@ -520,7 +520,8 @@ class Worker:
                    for e in self.bus.events(self.thread_id, agent=agent))
 
     def turn(self, agent: str, prompt: str, resume: bool = True, fresh_prompt: str | None = None,
-             resume_only: bool = False, read_dirs: list[str] | None = None, purpose: str = "pass") -> TurnResult:
+             resume_only: bool = False, read_dirs: list[str] | None = None, purpose: str = "pass",
+             stage: str | None = None) -> TurnResult:
         """Run one headless turn, resuming the peer's conversation when possible.
 
         If the resume fails, the turn is retried in a fresh session with
@@ -531,7 +532,8 @@ class Worker:
         the scratch directory.  ``purpose`` (#161): why the turn runs, recorded on its
         turn_start event: "pass" (a review pass or discussion round), "repair" (asking again
         for a usable reply), "retry" (a pass or round run again: a review's retry, or one whose
-        earlier turn gave nothing) or "debrief".
+        earlier turn gave nothing) or "debrief".  ``stage`` names an extra turn within a
+        discussion round (#234's "reconcile"), so it isn't taken for a retry of that round.
         """
         self.check()
         self.config.require_available(agent, "peer")
@@ -571,7 +573,7 @@ class Worker:
                                  " AND kind='review_verdict'", self.thread_id, agent)["n"]
             label = f"pass {done + 1}"
         else:
-            label = f"round {t['round']}"
+            label = f"round {t['round']}" + (f" {stage}" if stage else "")
         if purpose == "pass" and t["kind"] != "review" and self.ran_before(agent, label):
             # This round already started a turn of this peer: say, a resumed blind round 1.  (A
             # review's retry comes from its job's mode: a pass on a new head with no verdict
@@ -941,16 +943,7 @@ class Worker:
             self.set_thread(blind=0)
             # An explicit resume gets at least one peer round: the peers it let back in
             # (quota or format drift cleared) may move to the absent initiator's proposal.
-            retry = mode == "start_later" and not first
-            while not self.done():
-                t = self.thread()
-                if t["round"] >= t["max_rounds"] or self.deadline_left() <= 0:
-                    break
-                if not retry and self.only_absent_initiator_missing():
-                    break  # more peer rounds can't help; the initiator has to vote
-                retry = False
-                if not self.later_round():
-                    break  # no peer can move; wrap_up hands over to the initiator or the human
+            self.run_rounds(retry=mode == "start_later" and not first)
         elif (not self.done() and self.thread()["round"] < self.thread()["max_rounds"]
               and self.deadline_left() > 0):
             self.set_thread(blind=0)
@@ -964,6 +957,18 @@ class Worker:
         if self.deadline_left() > 0 and self.close_on_stalemate():
             return
         self.wrap_up()
+
+    def run_rounds(self, retry: bool = False) -> None:
+        """Later rounds while the thread has rounds and time left."""
+        while not self.done():
+            t = self.thread()
+            if t["round"] >= t["max_rounds"] or self.deadline_left() <= 0:
+                break
+            if not retry and self.only_absent_initiator_missing():
+                break  # more peer rounds can't help; the initiator has to vote
+            retry = False
+            if not self.later_round():
+                break  # no peer can move; wrap_up hands over to the initiator or the human
 
     def standstill(self) -> unvotable.Standing:
         """Which peers can't vote again and what that leaves possible.  Their reasons may
@@ -1079,8 +1084,9 @@ class Worker:
             self.wait_for_initiator(round_no=t["round"])
         return True
 
-    def later_prompt(self, agent: str) -> tuple[str, str, int]:
+    def later_prompt(self, agent: str, reconcile: dict | None = None) -> tuple[str, str, int]:
         """(resumed prompt, self-contained fresh prompt, highest message id included).
+        ``reconcile`` ({target, why}): the reconcile turn's prompt (#234) instead of a round's.
 
         The resumed prompt carries everything posted since the last prompt this peer
         was actually given, tracked by an explicit per-peer watermark, so proposals
@@ -1101,9 +1107,10 @@ class Worker:
 
         def body(msgs: list[dict], heading: str) -> str:
             transcript = "\n\n".join(prompts.render_message(m) for m in msgs) or "(nothing new)"
-            return prompts.LATER.format(round=t["round"], max_rounds=t["max_rounds"], since=heading,
-                                        transcript=transcript, standings=standings,
-                                        participants=", ".join(t["participants"]))
+            template = prompts.RECONCILE if reconcile else prompts.LATER
+            return template.format(round=t["round"], max_rounds=t["max_rounds"], since=heading,
+                                   transcript=transcript, standings=standings,
+                                   participants=", ".join(t["participants"]), **(reconcile or {}))
 
         fresh = (self.preamble(agent, t) + "\n" + self.question(t) + "\n"
                  + body(everything, "Thread so far:"))
@@ -1113,9 +1120,11 @@ class Worker:
         return ev.unchanged(t) + body(new, "Messages since your last turn:"), fresh, upto
 
     def contribute(self, agent: str, prompt: str, resume: bool = True, blind: bool = False,
-                   fresh_prompt: str | None = None, delivered_upto: int | None = None) -> None:
-        """Run one turn for ``agent`` and post its proposal or vote."""
-        res = self.turn(agent, prompt, resume=resume, fresh_prompt=fresh_prompt)
+                   fresh_prompt: str | None = None, delivered_upto: int | None = None,
+                   target: str | None = None, stage: str | None = None) -> None:
+        """Run one turn for ``agent`` and post its proposal or vote (only a vote on ``target``,
+        when given: the reconcile turn, #234)."""
+        res = self.turn(agent, prompt, resume=resume, fresh_prompt=fresh_prompt, stage=stage)
         if res.quota or res.format_changed or res.config_error:
             return  # noticed in turn(); no cursor move, no repair, no partial vote
         if res.incomplete:
@@ -1128,26 +1137,31 @@ class Worker:
             self.system(f"{agent} could not take its turn: {res.error}")
             return
         action = extract_reply(res.text, move_field)
-        if not self.valid_action(action, blind) and self.deadline_left() > 0:  # no repair turn past it (#74)
+        wanted = "proposal" if blind else f"vote on {target}" if target else "proposal or vote"
+        # No repair turn past the deadline (#74), nor one whose vote the message cap would refuse.
+        if (not self.valid_action(action, blind, target) and self.deadline_left() > 0
+                and not (target and self.thread()["limit_reached"])):  # no repair turn past it (#74)
             self.event("repair", "asking again for the move: " + (
                 "the reply was a refusal, with no JSON object" if action is None and is_refusal(res.text) else
                 "no JSON object in the reply" if action is None else
-                f"the JSON object is not a valid {'proposal' if blind else 'proposal or vote'}"), agent)
+                f"the JSON object is not a valid {wanted}"), agent)
             # The repair turn resumes the same session; a fresh fallback gets only the
             # blind-safe prompt it already had, never the others' proposals.
-            repair = prompts.REPAIR_BLIND if blind else prompts.REPAIR
-            res2 = self.turn(agent, repair, fresh_prompt=(fresh_prompt or prompt) + "\n\n" + repair, purpose="repair")
+            repair = (prompts.REPAIR_BLIND if blind else prompts.REPAIR_VOTE.format(target=target) if target
+                      else prompts.REPAIR)
+            res2 = self.turn(agent, repair, fresh_prompt=(fresh_prompt or prompt) + "\n\n" + repair, purpose="repair",
+                             stage=stage)
             if res2.quota or res2.format_changed or res2.config_error:
                 return  # out of usage or format drift mid-repair: post nothing from either attempt
             if res2.incomplete:
                 self.system(f"{agent} could not repair its reply: {res2.error}")
                 return
             action = extract_reply(res2.text, move_field) if res2.text else None
-        if not self.valid_action(action, blind):
+        if not self.valid_action(action, blind, target):
             self.safe_post(agent, res.text.strip()[:20000] or "(empty reply)", kind="message",
                            session_id=f"job:{self.job['id']}")
             refused = " was a refusal and" if is_refusal(res.text) else ""
-            self.safe_post(SYSTEM, f"{agent}'s reply{refused} had no valid {'proposal' if blind else 'proposal or vote'}, "
+            self.safe_post(SYSTEM, f"{agent}'s reply{refused} had no valid {wanted}, "
                         "so it was posted as a plain message.", kind="status")
             return
         prose = strip_trailing_json(fenced_body(res.text)[1])
@@ -1176,15 +1190,17 @@ class Worker:
             self.system(f"{agent}'s {action['action']} was rejected: {e.message}")
 
     @staticmethod
-    def valid_action(a: object, blind: bool = False) -> bool:
+    def valid_action(a: object, blind: bool = False, target: str | None = None) -> bool:
+        """A proposal or vote; with ``target``, only a vote on it."""
         if not isinstance(a, dict):
             return False
         if any(a.get(k) is not None and not isinstance(a.get(k), str) for k in ("reasons", "caveats")):
             return False
-        if a.get("action") == "propose":
+        if a.get("action") == "propose" and target is None:
             return isinstance(a.get("proposal"), str) and bool(a["proposal"].strip())
         if a.get("action") == "vote" and not blind:  # nothing to vote on in a blind round
-            return a.get("stance") in ("agree", "object") and isinstance(a.get("on"), str)
+            return (a.get("stance") in ("agree", "object") and isinstance(a.get("on"), str)
+                    and target in (None, a["on"]))
         return False
 
     def initiator_posted(self, init: str, round_no: int) -> bool:
@@ -1236,7 +1252,8 @@ class Worker:
             # vote can settle it (with one peer, dissent may count the initiator's own
             # proposal as the leader).
             leader = s.backs
-        if init != HUMAN and leader:
+        # At the message cap the initiator's vote would be refused too: no point asking for it.
+        if init != HUMAN and leader and not t["limit_reached"]:
             self.system(
                 f"All peers agree on {leader}. Waiting for {init} (initiator) to vote on it: "
                 f"send kind=vote, on={leader}, stance=agree|object.",
@@ -1245,9 +1262,81 @@ class Worker:
         if not out_of_budget:
             self.system(f"Round {t['round']} finished without consensus.\n{format_dissent(d)}", recipient=to)
             return
+        if self.reconcile():
+            # A human resume while it ran was deduplicated onto this job: run its rounds, with
+            # the explicit resume's retry (the peers it let back in get a round even when only
+            # an absent initiator is off their proposal), as its own start_later job would.
+            if self.thread()["max_rounds"] > t["max_rounds"]:
+                self.run_rounds(retry=True)
+            # Its votes may have settled it, or left one more case above (the initiator alone
+            # off the proposal the peers back); it never runs twice (refs.reconciled).
+            if self.deadline_left() > 0 and self.close_on_stalemate():
+                return
+            self.wrap_up()
+            return
         if self.finish_thread("needs_human"):
             self.system(f"No consensus ({t['max_rounds']} rounds used). Needs the human user.\n{format_dissent(d)}",
                         recipient=to)
+
+    def reconcile_plan(self, t: dict) -> dict | None:
+        """The reconcile turn's plan (#234), or None when it doesn't apply: the last round is
+        over (and wasn't the blind first), every participant's stance agrees with a proposal
+        but not the same one, a headless peer off the target can move, and the thread hasn't
+        had one.  ``refs.reconciled`` is unknown to older builds, which just never run it."""
+        if (t["status"] != "open" or t["round"] < max(2, t["max_rounds"]) or t["limit_reached"]
+                or (t["refs"] or {}).get("reconciled") or self.deadline_left() <= 0):
+            return None
+        d = self.bus.dissent(self.thread_id)
+        if d["objections"] or d["missing"] or len(d["backing"]) < 2:
+            return None
+        s = unvotable.assess(self.bus, self.config, t)
+        if s.stalemate or s.everyone:
+            return None
+        st = self.bus.standings(self.thread_id)
+        init = t["initiator"]
+        # One named target: what the peers that can't vote again back (the only reachable
+        # consensus), else the initiator's choice (so an absent initiator needn't move), else
+        # the proposal most participants back, the earliest of any tie.
+        if s.backs:
+            target, why = s.backs, f"backed by {', '.join(s.stuck)}, who can't vote again"
+        elif init != HUMAN and init in st:
+            target, why = st[init]["proposal_id"], f"the choice of {init}, the initiator"
+        else:
+            top = max(len(v) for v in d["backing"].values())
+            target = min((p for p, v in d["backing"].items() if len(v) == top), key=lambda p: int(p[1:]))
+            why = "backed by the most participants"
+        movers = [p for p in self.peers(t) if p not in s.stuck and st[p]["proposal_id"] != target]
+        return {"target": target, "why": why, "movers": movers, "dissent": d} if movers else None
+
+    def reconcile(self) -> bool:
+        """One extra vote-only turn inside the last round (#234), for the headless peers off
+        one target when every participant agrees with some proposal but they are split.
+        Returns whether it ran.  At most once per thread: claimed in ``refs.reconciled``,
+        decided again under the lease."""
+        if not self.reconcile_plan(self.thread()):
+            return False
+        with self.fenced():
+            t = self.thread()
+            plan = self.reconcile_plan(t)
+            if not plan:
+                return False
+            self.bus.set_thread(self.thread_id, refs=json.dumps({**(t["refs"] or {}), "reconciled": t["round"]}))
+        init = t["initiator"]
+        target = plan["target"]
+        self.system(f"Round {t['round']} ended with every participant agreeing with a proposal, but not the same "
+                    f"one:\n{format_dissent(plan['dissent'])}\nOne reconcile turn, not counted as a round: asking "
+                    f"{', '.join(plan['movers'])} to vote on {target} ({plan['why']}).",
+                    recipient=None if init == HUMAN else init)
+        for agent in plan["movers"]:
+            self.check()
+            now = self.thread()
+            if (self.done() or self.deadline_left() <= 0 or now["limit_reached"]
+                    or now["max_rounds"] > t["max_rounds"] or self.stalemate()):
+                break  # (a resume meanwhile: wrap_up runs its rounds instead)
+            prompt, fresh, upto = self.later_prompt(agent, reconcile={"target": target, "why": plan["why"]})
+            self.contribute(agent, prompt, fresh_prompt=fresh, delivered_upto=upto, target=target,
+                            stage="reconcile")
+        return True
 
     # -------------------------------------------------------------------- review
 
