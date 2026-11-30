@@ -454,14 +454,16 @@ def build_draft(state: dict, history: dict, diff: str, ai_label: str | None = No
         st, note, who = rv["status"].get(fid, (None, "", ""))
         if fid in rv["open"] or st not in SETTLED:
             continue
-        note = f": {note}" if note else ""
         if p.get("comment_id"):
-            replies.append(reply(fid, st, f"**[{fid}]** {st} at `{short}` ({who}){note}"))
+            replies.append(reply(fid, st, f"**[{fid}]** {st} at `{short}` ({who})" + (f": {note}" if note else "")))
             # A comment several findings share is resolved once none of them is open (#151).
             if not any(o in rv["open"] for o, v in tracked.items() if v.get("comment_id") == p["comment_id"]):
                 resolve.append({"finding": fid, "comment_id": p["comment_id"], "node_id": p.get("node_id")})
         else:
-            settled_in_body.append((fid, st, f"- **[{fid}]** {st} ({who}){note}"))
+            # The status first and the note on one line (#236), as for a still-open one: a
+            # `- **[id]**` line ending in its marker would read as a new finding.
+            text = one_line(note)
+            settled_in_body.append((fid, st, f"- {st}: **{fid}** ({who})" + (f": {text}" if text else "")))
     # A shared thread left open for a finding that has since been dropped without a settlement
     # (a low note no longer listed): resolve it now, for the finding settled there earlier.
     resolving = {r["finding"] for r in resolve}

@@ -58,6 +58,9 @@ MAX_BYTES = 512 * 1024
 # to one counts).
 SCHEMA_NAMES = ("SCHEMA", "CLI_VERSION_TIMEOUTS", "_SCHEMA_ACTIONS", "_no_schema_changes", "_LockedConn")
 BUS_NAMES = ("SESSION_COLUMNS", "__init__", "_needs_migration", "_migrate")
+# What a fallback says an edit to one of those names changes, when not the schema or its
+# migrations (#237): the guard and the wrapper change neither, though an edit still counts.
+CHANGES = {"_no_schema_changes": "the head worker's database guard", "_LockedConn": "the database connection wrapper"}
 PROBE_TIMEOUT_S = 30
 KEEP_S = 7 * 24 * 3600  # an unused head build's cache entry (a GC root) is dropped after this
 
@@ -212,7 +215,7 @@ def schema_change(installed: str, head: str) -> tuple[str | None, set[str]]:
     mine, theirs = _parts(installed), _parts(head)
     for n in (*SCHEMA_NAMES, *BUS_NAMES):
         if n != "SCHEMA" and ast.dump(mine[n]) != ast.dump(theirs[n]):
-            return f"it changes the database schema or its migrations: {n}", set()
+            return f"it changes {CHANGES.get(n, 'the database schema or its migrations')}: {n}", set()
     if ast.dump(mine["SCHEMA"]) == ast.dump(theirs["SCHEMA"]):
         return None, set()
     sql = [p["SCHEMA"].value if isinstance(p["SCHEMA"], ast.Constant) and isinstance(p["SCHEMA"].value, str)

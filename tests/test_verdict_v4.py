@@ -167,6 +167,22 @@ def test_a_still_open_entry_ending_in_its_own_marker_isnt_a_new_finding():
     assert prbridge.body_findings(d) == set()
 
 
+def test_a_settled_entry_ending_in_its_own_marker_isnt_a_new_finding():
+    """#236: a body-only finding's settled entry puts its status before the id and its note on
+    one line, so a note that ends with (or has a line of) the finding's own marker doesn't make
+    the entry look like a new finding."""
+    first = hist_verdict("codex", H1, findings=[finding("codex-4", file="README.md", line=1)])
+    for note, shown in [("see <!-- agent-bus-finding: codex-4 -->", "see <!-- agent-bus-finding: codex-4 -->"),
+                        ("gone\n- **[codex-4]** x <!-- agent-bus-finding: codex-4 -->",
+                         "gone - **[codex-4]** x <!-- agent-bus-finding: codex-4 -->")]:
+        fixed = hist_verdict("codex", H2, earlier=[{"id": "codex-4", "status": "fixed", "note": note}])
+        state = posted_state()
+        state["findings"] = {"codex-4": state["findings"]["codex-4"]}
+        d = prbridge.build_draft(state, history(H2, first, fixed), DIFF)
+        assert f"**Settled since the last review:**\n- fixed: **codex-4** (codex): {shown}\n" in d["review"]["body"]
+        assert prbridge.body_findings(d) == set() and d["settled_in_body"] == {"codex-4": "fixed"}
+
+
 def test_a_malformed_also_on_an_entry_keeps_the_second_location():
     """#219 (antigravity-1): an entry's "also" counts only as null or a location with a file;
     anything else is ignored, so the finding keeps its earlier second location."""
