@@ -67,6 +67,7 @@ def test_crossed_votes_reconcile_on_the_initiators_choice(env, no_spawn, monkeyp
     assert "{" + '"action": "propose"' not in prompt
     notice = next(m for m in bus.history(tid)["messages"] if "reconcile turn" in m["body"])
     assert "P4 backed by antigravity" in notice["body"] and "asking antigravity to vote on P5" in notice["body"]
+    assert notice["data"]["quiet"]  # #239: nothing for the initiator to do yet, so its wait sleeps on
     # Labelled as the reconcile turn, not a retry of round 3.
     start = next(e for e in bus.events(tid, agent="antigravity") if e["kind"] == "turn_start")
     assert start["text"].startswith("round 3 reconcile") and start["purpose"] == "pass"
@@ -285,3 +286,78 @@ def test_no_request_for_the_initiators_vote_at_the_message_cap(env, no_spawn):
     t = bus.thread(tid)
     assert t["status"] == "needs_human"
     assert not any(m["body"].startswith("All peers agree") for m in bus.history(tid)["messages"])
+
+
+def test_a_plain_message_the_cap_refuses_is_not_said_to_be_posted(env, no_spawn, monkeypatch):
+    """#239 (codex-6): the cap fills during the turn, so no repair, and the cap refuses the
+    plain-message fallback too: the notice says so instead of "it was posted"."""
+    bus = env["bus"]
+    _, tid = crossed(bus)
+
+    def turn(self, agent, prompt, **kw):
+        bus.set_thread(tid, max_messages=bus.agent_messages(tid))
+        return TurnResult(ok=True, text="I can't decide.", external_id=f"s-{agent}")
+
+    monkeypatch.setattr(Worker, "turn", turn)
+    advance(bus, tid)
+    msgs = bus.history(tid)["messages"]
+    assert not any(m["sender"] == "antigravity" and m["kind"] == "message" for m in msgs)
+    bodies = "\n".join(m["body"] for m in msgs)
+    assert ("antigravity's reply had no valid vote on P5, and the message cap refused it as a plain "
+            "message too.") in bodies
+    assert "posted as a plain message" not in bodies
+
+
+def test_a_mover_stuck_off_the_target_ends_the_reconcile_turn(env, no_spawn, monkeypatch):
+    """#239 (antigravity-1): the first mover gets stuck backing another proposal, so no
+    consensus on the target is reachable: the target isn't chosen again, and the second
+    mover isn't asked to vote on it."""
+    bus = env["bus"]
+    sid = bus.register_session("claude")
+    tid = Service(bus, "claude", sid).start_discussion("Q?", peers=["codex", "antigravity"],
+                                                       max_rounds=2)["thread"]["id"]
+    bus.conn.execute("UPDATE jobs SET status='done' WHERE thread_id=?", (tid,))
+    for sender in ("claude", "codex", "antigravity"):  # P1 (the target: the initiator's), P2, P3
+        bus.post(tid, sender, f"{sender}'s plan", kind="proposal")
+    bus.set_thread(tid, round=2, blind=0)
+    bus.conn.execute("UPDATE sessions SET last_seen=0 WHERE id=?", (sid,))  # the initiator is absent
+    assert plan(bus, tid)["movers"] == ["codex", "antigravity"]
+    asked = []
+
+    def turn(self, agent, prompt, **kw):
+        asked.append(agent)
+        bus.set_peer_drift(tid, agent, "v", "without a reply")  # stuck, still backing its own
+        return TurnResult(ok=False, format_changed=True, error="drift")
+
+    monkeypatch.setattr(Worker, "turn", turn)
+    advance(bus, tid)
+    assert asked == ["codex"]
+    t = bus.thread(tid)
+    assert t["status"] == "needs_human" and t["refs"]["reconciled"] == 2
+
+
+def test_a_mover_blocked_by_another_job_is_explained(env, no_spawn, monkeypatch):
+    """antigravity-1 on #239: the second mover is out of usage (a shared block another job
+    recorded) while still backing its own proposal: the turn stops and says why."""
+    bus = env["bus"]
+    sid = bus.register_session("claude")
+    tid = Service(bus, "claude", sid).start_discussion("Q?", peers=["codex", "antigravity"],
+                                                       max_rounds=2)["thread"]["id"]
+    bus.conn.execute("UPDATE jobs SET status='done' WHERE thread_id=?", (tid,))
+    for sender in ("claude", "codex", "antigravity"):
+        bus.post(tid, sender, f"{sender}'s plan", kind="proposal")
+    bus.set_thread(tid, round=2, blind=0)
+    bus.conn.execute("UPDATE sessions SET last_seen=0 WHERE id=?", (sid,))
+    asked = []
+
+    def turn(self, agent, prompt, **kw):
+        asked.append(agent)
+        bus.set_quota_block("antigravity", time.time() + 3600, "structured")  # from another job
+        return TurnResult(ok=True, text=vote("P1"), external_id=f"s-{agent}")
+
+    monkeypatch.setattr(Worker, "turn", turn)
+    advance(bus, tid)
+    assert asked == ["codex"]
+    bodies = [m["body"] for m in bus.history(tid)["messages"]]
+    assert any("antigravity" in b and "out of usage" in b for b in bodies), bodies
+    assert bus.thread(tid)["status"] == "needs_human"
