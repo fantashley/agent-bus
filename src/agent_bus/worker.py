@@ -3143,8 +3143,10 @@ RELAYED = re.compile(r"^(\S+(?:, \S+)*) \((@[^\n]*?)\):\n```text\n(.*?)\n```$", 
 _ITEM = re.compile(r"^\s*(?:[-*•+]|\d{1,3}[.)])\s+")
 # A line headed by a finding id (``codex-1: ...``, ``**codex-1** ...``).
 FINDING_HEAD = re.compile(r"^\s*(?:\*\*)?[A-Za-z][\w.]{0,79}-[0-9]{1,6}(?![\w-])")
-# A code fence anywhere in a note (in a quote too): its blocks' bounds are then uncertain (codex-2).
-_FENCE = re.compile(r"```|~~~")
+# A code fence in a note, at the start of a line after its indentation, quote and list markup
+# (codex-2 of #234): its blocks' bounds are then uncertain.  Only there (#247): a fence named in
+# a sentence (in `inline code`) leaves the note's blocks as they are.
+_FENCE = re.compile(r"^[ \t]*(?:>[ \t]*|(?:[-*+]|\d{1,9}[.)])[ \t]+)*(?:```|~~~)", re.M)
 
 
 def note_blocks(body: str) -> list[list[str]]:
@@ -3196,8 +3198,8 @@ class NoteSplit:
 
 def split_note(m: dict, ids: list[str]) -> NoteSplit:
     """Split note ``m`` by the open finding ``ids`` it names (#234).  An agent's note with no
-    code fence: each block (note_blocks) naming one of them moves, once, unless it is over
-    LEAD_BLOCK_MAX.  A relayed batch of PR replies: each reply, matched by the bridge's ids
+    code fence (_FENCE: at a line's start, #247): each block (note_blocks) naming one of them
+    moves, once, unless it is over LEAD_BLOCK_MAX.  A relayed batch of PR replies: each reply, matched by the bridge's ids
     only.  Anything else, the human user's notes and the reviewers' verdicts stay whole.
     What stays is the note's own text: only the blank lines a moved part leaves are dropped."""
     pats = [(fid, id_pattern(fid)) for fid in ids]
@@ -3389,11 +3391,16 @@ def confirm_lead(reviewer: str, prev: str, prior: dict[str, dict], notes: list[d
         s = splits.get(m["id"])
         if s is None:
             continue
+        # A note's parts under an id share one fence (#247), its opener naming the note: only
+        # an agent's note or a relayed reply moves, so sent() is its sender, number and head.
+        texts: dict[str, list[str]] = {}
         for text, ids in s.moved:
-            first = ids[0]
-            parts[first].append(f"  {sent(m)}:\n" + prompts.wrap_peer(m["sender"], text))
-            for fid in ids[1:]:
-                parts[fid].append(prompts.LEAD_SHARED.format(who=who(m), first=first))
+            texts.setdefault(ids[0], []).append(text)
+        for first, said in texts.items():
+            parts[first].append(prompts.fence_peer(sent(m), "\n\n".join(said)))
+        shared = {(fid, ids[0]): None for _, ids in s.moved for fid in ids[1:]}
+        for fid, first in shared:
+            parts[fid].append(prompts.LEAD_SHARED.format(who=who(m), first=first))
         for fid in s.named:
             parts[fid].append(prompts.LEAD_POINTER.format(what=sent(m)))
 
@@ -3408,7 +3415,7 @@ def confirm_lead(reviewer: str, prev: str, prior: dict[str, dict], notes: list[d
     for fid, f in prior.items():
         loc = head_location(f, maps, placed is None or fid in placed, new_ids is None or fid in new_ids)
         row = f"- {fid} [{f.get('severity')}] {loc}: {text_of(fid, f)}"
-        text += "\n" + "\n".join([prompts.wrap_peer(reviewer, row), *parts[fid]])
+        text += "\n" + "\n".join([prompts.fence_peer(reviewer, row), *parts[fid]])
     unsaid = [fid for fid in prior if not parts[fid]]
     if unsaid:
         text += "\n" + prompts.LEAD_NO_NOTE.format(ids=", ".join(unsaid))
