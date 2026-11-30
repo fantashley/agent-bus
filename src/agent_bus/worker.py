@@ -3145,8 +3145,9 @@ _ITEM = re.compile(r"^\s*(?:[-*•+]|\d{1,3}[.)])\s+")
 FINDING_HEAD = re.compile(r"^\s*(?:\*\*)?[A-Za-z][\w.]{0,79}-[0-9]{1,6}(?![\w-])")
 # A code fence in a note, at the start of a line after its indentation, quote and list markup
 # (codex-2 of #234): its blocks' bounds are then uncertain.  Only there (#247): a fence named in
-# a sentence (in `inline code`) leaves the note's blocks as they are.
-_FENCE = re.compile(r"^[ \t]*(?:>[ \t]*|(?:[-*+]|\d{1,9}[.)])[ \t]+)*(?:```|~~~)", re.M)
+# a sentence (in `inline code`) leaves the note's blocks as they are, and so does a line that
+# starts with a code span: a backtick fence's opener has no backtick after its run (codex-1).
+_FENCE = re.compile(r"^[ \t]*(?:>[ \t]*|(?:[-*+]|\d{1,9}[.)])[ \t]+)*(?:`{3,}[^`\n]*$|~~~)", re.M)
 
 
 def note_blocks(body: str) -> list[list[str]]:
@@ -3221,7 +3222,7 @@ def split_note(m: dict, ids: list[str]) -> NoteSplit:
         if moved and not RELAYED.search(rest):
             rest = ""  # only the batch's intro was left
         return NoteSplit(moved, [], rest)
-    if m.get("sender") == HUMAN or m.get("kind") == "review_verdict" or _FENCE.search(m["body"]):
+    if m.get("sender") == HUMAN or m.get("kind") == "review_verdict" or _FENCE.search(m["body"].replace("\r", "\n")):
         return NoteSplit([], naming(m["body"]), m["body"])
     moved, named, out = [], [], []
     gap = False  # a part moved just before: a blank line after it would double the one before it

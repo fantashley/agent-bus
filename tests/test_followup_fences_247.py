@@ -26,13 +26,18 @@ def test_a_fence_named_inline_doesnt_keep_the_note_whole():
     s = split_note(msg(1, body), list(PRIOR))
     assert [ids for _, ids in s.moved] == [["codex-1"], ["codex-2"]]
     assert s.rest == "New head abc (same base def):\nFull suite: 12 passed."
+    # codex-1: a line that starts with a code span (a backtick after the run: no fence opener
+    # has one), also after quote or list markup.
+    for start in ("", "> ", "- ", "1. > "):
+        body = f"Intro.\n\n{start}```` ``` ```` is now escaped for codex-1.\n\n- codex-2: done."
+        assert [ids for _, ids in split_note(msg(1, body), list(PRIOR)).moved] == [["codex-1"], ["codex-2"]], start
 
 
 def test_a_fence_at_a_lines_start_still_keeps_the_note_whole():
     # After indentation, quote markup or a list item's marker, with backticks or tildes.
     for fenced in ("- codex-1: x\n```\n- codex-2: y\n```", "- codex-1: x\n    ~~~\n    codex-2\n    ~~~",
                    "> > ```\n> > codex-1: y\n> > ```", "- ```py\n  codex-1: y\n  ```", "1. ~~~\ncodex-2\n~~~",
-                   "codex-1:\n\t```\n\tx\n\t```"):
+                   "codex-1:\n\t```\n\tx\n\t```", "- codex-1: x\n````\n```\n````", "- codex-1: x\r```\rcodex-2\r```"):
         s = split_note(msg(2, fenced), list(PRIOR))
         assert s.moved == [] and s.rest == fenced and s.named, fenced
 
