@@ -66,7 +66,7 @@ def test_codex_ignores_rules_and_turns_hooks_off(env):
         configs = flag_values(a, "-c")
         assert configs[-1 - configs[::-1].index("features.hooks=false")] == "features.hooks=false"
         assert "features.hooks=true" not in configs
-    assert adapter("codex", cfg.Config.load()).recipe == "5"
+    assert adapter("codex", cfg.Config.load()).recipe == "6"
 
 
 def test_codex_turns_plugins_off_in_the_turn_and_its_mcp_listing(env, monkeypatch):
@@ -195,7 +195,7 @@ def test_agy_switched_off_or_empty_customizations_are_fine(env):
     write(env["repo"] / ".agents" / "rules" / "style.md", "# rules are only text")
     write(env["repo"] / ".agents" / "skills" / "s" / "SKILL.md", "---\nname: s\n---\n")
     a = invocation(env, "antigravity").argv
-    assert "--print" in a and adapter("antigravity", cfg.Config.load()).recipe == "15"
+    assert "--print" in a and adapter("antigravity", cfg.Config.load()).recipe == "16"
 
 
 @pytest.mark.parametrize("content", ["{not json", "[1]"])

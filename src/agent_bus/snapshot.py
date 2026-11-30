@@ -4,7 +4,8 @@ A reviewer reads files from the repository's working copy, which may have moved 
 commit under review.  Peers with a shell get git/jj commands for the pinned commits (#93,
 #76), but Antigravity has only read_file and Copilot only view/grep/glob.  So before a review
 turn the worker writes the head's tree into a directory of agent-bus's own state, which every
-peer can read (an added directory, or Codex's read-only sandbox, which reads everywhere):
+peer can read (the turn's working directory for Codex and agy when it is full, #249; else an
+added directory, or Codex's read-only sandbox, which reads everywhere):
 
     <state>/snapshots/<thread id>/<head commit id>/   the files, read-only
     <state>/snapshots/<thread id>/<head commit id>.json   what is in it

@@ -515,6 +515,20 @@ class Worker:
             return t["repo"], [str(scratch)]
         return str(scratch), []
 
+    def in_snapshot(self, reviewer: str, snap: snapshot.Snapshot | None, repo: str) -> bool:
+        """Whether ``reviewer``'s review turns run in ``snap`` itself (#249): a full copy of the
+        head, for a harness that resumes its sessions by id wherever it runs
+        (``Adapter.snapshot_cwd``).  Relative reads and searches then land on the pinned head,
+        not the live checkout.  A sparse copy misses most files, so those turns stay in the
+        checkout, with the copy added; so do turns on a checkout ``repo`` whose path has the PATH
+        separator, which a relative PATH entry can't be anchored to (``Adapter.anchored``)."""
+        try:
+            ad = ADAPTERS[self.config.harness_of(reviewer)]
+        except (KeyError, ValueError):
+            return False
+        return bool(ad.snapshot_cwd and snap is not None and snap.path and snap.mode == "full"
+                    and os.pathsep not in repo)
+
     def ran_before(self, agent: str, label: str) -> bool:
         """Whether ``agent`` already started a pass or retry turn labelled ``label`` (``round 1``)
         on this discussion: one whose round is being run again, so this one retries it."""
@@ -523,7 +537,7 @@ class Worker:
                    for e in self.bus.events(self.thread_id, agent=agent))
 
     def turn(self, agent: str, prompt: str, resume: bool = True, fresh_prompt: str | None = None,
-             resume_only: bool = False, read_dirs: list[str] | None = None, purpose: str = "pass",
+             resume_only: bool = False, snap: snapshot.Snapshot | None = None, purpose: str = "pass",
              stage: str | None = None) -> TurnResult:
         """Run one headless turn, resuming the peer's conversation when possible.
 
@@ -531,8 +545,9 @@ class Worker:
         ``fresh_prompt`` (a self-contained prompt that restates the rules), or the
         same prompt when the caller passes none.  ``resume_only`` (a debrief, #91): never
         a fresh session; with no stored session, or a resume that fails, the turn fails.
-        ``read_dirs``: more directories the peer may read (a review's snapshot, #111), after
-        the scratch directory.  ``purpose`` (#161): why the turn runs, recorded on its
+        ``snap``: a review's snapshot of its head (#111): the turn's working directory when
+        ``in_snapshot`` says so (#249), else another directory the peer may read, after the
+        scratch directory.  ``purpose`` (#161): why the turn runs, recorded on its
         turn_start event: "pass" (a review pass or discussion round), "repair" (asking again
         for a usable reply), "retry" (a pass or round run again: a review's retry, or one whose
         earlier turn gave nothing) or "debrief".  ``stage`` names an extra turn within a
@@ -542,7 +557,7 @@ class Worker:
         self.config.require_available(agent, "peer")
         t = self.thread()
         cwd, add_dirs = self.workdir(t)
-        add_dirs = add_dirs + list(read_dirs or [])
+        launch_dir = cwd  # where the CLI is found: never the reviewed copy (#249)
         settings = self.config.peer_settings(agent, ((t["refs"] or {}).get("peer_settings") or {}).get(agent))
         model = quota.effective_model(self.config, agent, settings)
         # Out of usage: don't spend a turn finding that out again.  Blocks belong to the
@@ -556,12 +571,18 @@ class Worker:
         if drift:
             return self.drifted(agent, drift)
         ad = adapter(agent, self.config, settings, repo=t["repo"])
+        if self.in_snapshot(agent, snap, launch_dir):
+            # The CLI, and what it runs by a relative path, are still found from the checkout.
+            # The scratch directory stays the first added one, for agy's spilled prompt parts.
+            ad.launch_dir, cwd = launch_dir, snap.path
+        if snap is not None and snap.path and cwd != snap.path:
+            add_dirs = add_dirs + [snap.path]
         resume_id = self.bus.peer_session(self.thread_id, agent) if resume else None
         if resume_only and resume_id is None:
             return TurnResult(ok=False, error=f"{agent} has no stored session on this thread to resume")
         shown = "".join(f" · {k} {v}" for k, v in settings.items())
         # Which CLI build and adapter recipe ran this turn, so drift can be tied to an upgrade (#32).
-        version = cli_version(self.bus, ad.agent, ad.command, cwd=cwd)
+        version = cli_version(self.bus, ad.agent, ad.command, cwd=launch_dir)
         # Close to its usage limit, by the last reading its CLI gave: worth knowing before
         # the turn spends more (issue #26).
         near = quota.near_limit(self.bus, self.config, agent)
@@ -1862,7 +1883,8 @@ class Worker:
                 replies = render_replies(notes([m for m in everything if m["id"] > since]), labels, splits, list(prior))
             # The copy's path goes up by the findings, where a reviewer starts reading (#186),
             # with the verdict format's version (#212).
-            where = prompts.SNAPSHOT_BRIEF.format(path=snap.path, head=snap.head) if snap.path else ""
+            where = (prompts.SNAPSHOT_BRIEF.format(path=snap.path, head=snap.head)
+                     + self.cwd_note(reviewer, snap, refs["repo"]) if snap.path else "")
             if copy_gone(mine, refs):
                 where += prompts.SNAPSHOT_GONE
             where += prompts.FORMAT_TOP.format(version=prompts.VERDICT_FORMAT_VERSION)
@@ -1885,9 +1907,8 @@ class Worker:
         what = "pushback " if pushback else "follow-up " if followup or mode == "followup" else ""
         self.system(f"Review {what}{'(retry) ' if mode == 'retry' else ''}"
                     f"requested from {reviewer} at head {refs['head_commit_id'][:12]}.{fallback}", quiet=True)
-        read_dirs = [snap.path] if snap.path else []
         self.turn_fresh = None
-        res = self.turn(reviewer, prompt, resume=resume, fresh_prompt=fresh, read_dirs=read_dirs,
+        res = self.turn(reviewer, prompt, resume=resume, fresh_prompt=fresh, snap=snap,
                         purpose="retry" if mode == "retry" else "pass")
         if res.quota or res.format_changed or res.config_error:
             # Head, reviewer and session stay pinned for `agent-bus resume` after the reset
@@ -1912,7 +1933,7 @@ class Worker:
                    "verdict object described above (and its body block, if you use one)." if problem else
                    "Reply again with only the JSON verdict object described above (and its body block, if "
                    "you use one).")
-            res2 = self.turn(reviewer, ask, fresh_prompt=fresh + "\n\n" + ask, read_dirs=read_dirs, purpose="repair")
+            res2 = self.turn(reviewer, ask, fresh_prompt=fresh + "\n\n" + ask, snap=snap, purpose="repair")
             fresh_turn = fresh_turn or bool(getattr(self, "turn_fresh", None))
             if res2.quota or res2.format_changed or res2.config_error:
                 self.park_human_only(reviewer, res2.quota)
@@ -2315,9 +2336,11 @@ class Worker:
                 return out + prompts.READ_HEAD_FILES
             return out + prompts.READ_HEAD_SHELL.format(commands=commands.format(**ids))
         if brief:
-            out = prompts.SNAPSHOT_BRIEF.format(path=snap.path, head=snap.head) if path_note else ""
+            out = (prompts.SNAPSHOT_BRIEF.format(path=snap.path, head=snap.head)
+                   + self.cwd_note(refs["reviewer"], snap, refs["repo"]) if path_note else "")
         else:
-            out = prompts.SNAPSHOT.format(path=snap.path, head=snap.head)
+            out = (prompts.SNAPSHOT.format(path=snap.path, head=snap.head)
+                   + self.cwd_note(refs["reviewer"], snap, refs["repo"]))
         if shell and not brief:
             out += prompts.SNAPSHOT_SHELL.format(path=shlex.quote(snap.path))
         if snap.mode == "sparse":
@@ -2345,6 +2368,10 @@ class Worker:
         elif shell and commands:
             out += prompts.SNAPSHOT_HISTORY.format(commands=commands.format(**ids))
         return out
+
+    def cwd_note(self, reviewer: str, snap: snapshot.Snapshot, repo: str) -> str:
+        """After the copy's path: that it is the turn's working directory, when it is (#249)."""
+        return prompts.SNAPSHOT_CWD if self.in_snapshot(reviewer, snap, repo) else ""
 
     def review_overview(self, t: dict, refs: dict, diff: str, what: str, given: dict | None = None) -> str:
         """What comes before the diff (#93): the changed files, the change's commit messages

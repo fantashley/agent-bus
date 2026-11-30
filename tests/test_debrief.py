@@ -1,6 +1,7 @@
 """#91: debrief a finished thread's peers in their own resumed sessions."""
 import asyncio
 import json
+import os
 import subprocess
 
 import pytest
@@ -89,6 +90,8 @@ def test_debrief_resumes_the_review_session_with_the_same_hardening(env, no_spaw
     assert debrief["codex_home"] == review["codex_home"] and debrief["peer_env"] and review["peer_env"]
     resume_flag = {"claude": "--resume", "codex": "resume", "antigravity": "--conversation"}[reviewer]
     assert resume_flag in debrief["argv"] and before[2] in debrief["argv"]
+    # A debrief has no snapshot: it runs in the checkout, whichever directory the review ran in (#249).
+    assert debrief["cwd"] == os.path.realpath(env["repo"])
     hardening = {"claude": ["--permission-mode", "dontAsk", "--strict-mcp-config"],
                  "codex": ['sandbox_mode="read-only"', 'approval_policy="never"', "mcp_servers.github.enabled=false"],
                  "antigravity": ["--sandbox", "--disable-slash-commands", "--agent"]}[reviewer]

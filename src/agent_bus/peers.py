@@ -139,6 +139,15 @@ class Adapter:
     # The turn can list directories or search, so a review prompt need not list the files of
     # its pinned head's snapshot (#111).
     lists_files: bool = True
+    # A full snapshot of a review's head is the turn's working directory, not just an added one
+    # (#249).  Only for a CLI that resumes a session by its id wherever it runs: each head has a
+    # copy of its own, and debriefs run in the checkout.  Claude Code keeps sessions per
+    # project directory; Copilot's resume from another directory is untested.
+    snapshot_cwd: bool = False
+    # Set by the worker on a turn that runs somewhere other than the checkout it would otherwise
+    # run in (a review's snapshot, #249): the command, a relative or empty PATH entry and a
+    # configured relative directory still resolve from here, never from the reviewed tree.
+    launch_dir: str | None = None
     # Starts every turn's prompt, resumed ones included: agent-bus's rules for a headless turn
     # outrank the harness's own interactive-mode instructions (#110).  agy's is longer, and
     # its adapter adds it itself.
@@ -190,6 +199,23 @@ class Adapter:
         """Environment variables the participant's launch settings give its CLI: its
         configured ``env`` (#36), on top of the worker's own."""
         return self.config.peer_env(self.participant)
+
+    def executable(self) -> str:
+        """The command a subprocess of this turn launches: a relative path to it resolved from
+        ``launch_dir`` (a bare name is looked up on ``anchored``'s PATH)."""
+        if self.launch_dir and os.path.sep in self.command:
+            return os.path.join(self.launch_dir, self.command)
+        return self.command
+
+    def anchored(self, env: dict[str, str]) -> dict[str, str]:
+        """``env`` with its relative and empty PATH entries resolved from ``launch_dir``: the
+        CLI, an env shebang or a helper it runs by name never comes from the reviewed tree.  The
+        worker sets no ``launch_dir`` whose path has the PATH separator (``Worker.in_snapshot``)."""
+        if not self.launch_dir or "PATH" not in env:
+            return env
+        path = os.pathsep.join(e if os.path.isabs(e) else os.path.join(self.launch_dir, e or ".")
+                               for e in env["PATH"].split(os.pathsep))
+        return {**env, "PATH": path}
 
     def setting_args(self) -> list[str]:
         """This CLI's flags for the configured model and effort (none: its defaults)."""
@@ -271,11 +297,11 @@ class Adapter:
         # Any agent-bus MCP server the peer CLI launches sees this and refuses every tool,
         # so a headless peer can't post, start jobs, or read blind proposals.
         # drop_env goes last: a participant's configured env can't put one of them back.
-        env = {k: v for k, v in {**os.environ, **self.child_env()}.items() if k not in self.drop_env}
+        env = self.anchored({k: v for k, v in {**os.environ, **self.child_env()}.items() if k not in self.drop_env})
         env["AGENT_BUS_PEER"] = peer_tag
         try:
             proc = subprocess.Popen(
-                inv.argv, cwd=cwd, stdin=subprocess.PIPE if inv.stdin is not None else subprocess.DEVNULL,
+                [self.executable(), *inv.argv[1:]] if self.launch_dir else inv.argv, cwd=cwd, stdin=subprocess.PIPE if inv.stdin is not None else subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True, env=env)
         except OSError as e:
             return TurnResult(ok=False, error=f"could not start {inv.argv[0]}: {e}", launched=False)
@@ -1162,7 +1188,10 @@ class CodexAdapter(Adapter):
     # 4: --ignore-rules, hooks off, and a checkout whose config moves codex's state is refused
     # (#98).
     # 5: plugins off, in the turn and in its MCP listing (#124).
-    recipe = "5"
+    # 6: a review turn runs in its head's full snapshot, its CLI and PATH still resolved from
+    # the checkout (launch_dir); `exec resume` looks the session up by id and takes the new directory (live probe, codex
+    # 0.172.0, 2026-11-23: a session resumed from another directory ran there; #249).
+    recipe = "6"
     known_events = frozenset({"thread.started", "turn.started", "item.started", "item.updated", "item.completed",
                               "turn.completed", "turn.failed", "error"})
     default_command = cfg.AGENT_INFO["codex"]["cli"]
@@ -1171,6 +1200,7 @@ class CodexAdapter(Adapter):
     session_usage = True
     # Commands run in codex's read-only sandbox.
     shell = True
+    snapshot_cwd = True
 
     def mcp_servers(self, cwd: str) -> list[str]:
         """Live MCP servers as codex would load them in ``cwd`` (project config included).
@@ -1181,11 +1211,11 @@ class CodexAdapter(Adapter):
         # Listed with the same config the turn runs with: every override and profile spelling,
         # then the switched-off features (plugins bring their own MCP servers; #124).
         off = [arg for feature in CODEX_FEATURES_OFF for arg in ("-c", f"features.{feature}=false")]
-        argv = [self.command, *_codex_config_args(self.extra_args()), *off, "mcp", "list", "--json"]
+        argv = [self.executable(), *_codex_config_args(self.extra_args()), *off, "mcp", "list", "--json"]
         try:
             # With the turn's CODEX_HOME too: another home has its own config.toml (#66).
             out = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=30,
-                                 env={**os.environ, **self.child_env()})
+                                 env=self.anchored({**os.environ, **self.child_env()}))
             if out.returncode != 0:
                 raise PeerSetupError(f"`codex mcp list` failed: {out.stderr.strip()[:300]}")
             data = json.loads(out.stdout)
@@ -1399,6 +1429,22 @@ def _agy_flag_values(args: list[str], flags: set[str]) -> list[str]:
     return out
 
 
+def _agy_anchor_dirs(args: list[str], base: str) -> list[str]:
+    """``args`` with each relative ``--add-dir`` value (as ``_agy_flag_values`` reads them)
+    resolved from ``base``."""
+    flags = {"--add-dir", "-add-dir"}
+    out = list(args)
+    for i, a in enumerate(args):
+        if a == "--":
+            break
+        if a in flags and i + 1 < len(args):
+            out[i + 1] = os.path.join(base, args[i + 1])
+        elif "=" in a and a.split("=", 1)[0] in flags:
+            flag, value = a.split("=", 1)
+            out[i] = f"{flag}={os.path.join(base, value)}"
+    return out
+
+
 def _agy_workspace_check(dirs: list[str]) -> None:
     """Refuse a workspace that defines hooks or MCP servers agy would run.
 
@@ -1578,7 +1624,12 @@ class AntigravityAdapter(Adapter):
     # (#227).
     # 15: the guidance says naming files by path in plain text overrides the harness's rule
     # to create clickable file links (#234).
-    recipe = "15"
+    # 16: a review turn runs in its head's full snapshot (the first workspace directory), without
+    # the checkout; its CLI, PATH and configured relative --add-dir still resolve from the
+    # checkout (#249).  agy looks a conversation up by id in its
+    # own store and takes the turn's workspace directories afresh (agy 1.5.13 logs).
+    recipe = "16"
+    snapshot_cwd = True
     # agy 1.5.13 declares search_web (Google-grounded search, run server side) but no page
     # fetch.  `search_web(*)` and `read_url(*)` deny rules are ignored, but a custom
     # agent's `tools` list removes it (live probes, 2026-11-23): see peer_agent.
@@ -1666,10 +1717,15 @@ class AntigravityAdapter(Adapter):
 
     def workspace_dirs(self, cwd: str, add_dirs: list[str] = ()) -> list[str]:
         """The turn's workspace directories: its own, the added ones, and any in the configured
-        args.  A relative one there is relative to the turn's directory, where agy runs, not
-        the worker's."""
-        configured = [os.path.join(cwd, d) for d in _agy_flag_values(self.extra_args(), {"--add-dir", "-add-dir"})]
+        args (``configured_args``)."""
+        configured = _agy_flag_values(self.configured_args(cwd), {"--add-dir", "-add-dir"})
         return [cwd, *add_dirs, *configured]
+
+    def configured_args(self, cwd: str) -> list[str]:
+        """The configured args, with a relative --add-dir resolved as the turn passes it: from
+        the checkout (``launch_dir``) when the turn runs in a review's snapshot (#249), else
+        from the turn's directory, where agy runs, not the worker's."""
+        return _agy_anchor_dirs(self.extra_args(), self.launch_dir or cwd)
 
     def peer_agent_name(self) -> str:
         return f"agent-bus-peer-{'web' if self.web_search else 'noweb'}"
@@ -1725,7 +1781,7 @@ class AntigravityAdapter(Adapter):
         # Our --settings carries the deny rules, and our --agent the tool list: one in the
         # configured args could replace them.  agy parses flags Go-style, so a single dash works
         # as well as two (`-agent x`, `-settings=...`).
-        argv += _strip_flags(self.extra_args(), {"--settings", "-settings", "--agent", "-agent"})
+        argv += _strip_flags(self.configured_args(cwd), {"--settings", "-settings", "--agent", "-agent"})
         # Every turn, resumed or not, says which tools work unattended (recipe 2).
         guide = AGY_HEADLESS if self.web_search else AGY_HEADLESS_NO_WEB
         prompt = guide + prompt
