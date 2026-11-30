@@ -312,7 +312,8 @@ same things in parallel:
   whatever its shape), so its code that queries one fails rather than reading or writing
   anything. When the base
   already differs from the installed build (say, the installed build is older than the base)
-  and the head doesn't change that, the reason says so rather than blaming the head. The installed build also runs the job, and says
+  and the head doesn't change that, the reason says so rather than blaming the head (naming the
+  database guard or the connection wrapper when only they differ). The installed build also runs the job, and says
   why, when the head has no full snapshot or `flake.nix`, `nix` isn't on PATH, the build
   fails or takes over `self_hosted_build_timeout_s` (600 s, capped by the thread's deadline;
   set it to 0 to turn the builds off), the build doesn't speak the hand-off protocol

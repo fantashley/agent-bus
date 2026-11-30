@@ -109,6 +109,40 @@ def test_the_fallback_names_what_the_head_changes():
         "it changes the database schema or its migrations: _migrate", set())
 
 
+
+def test_the_guards_actions_wrappers_and_bases_are_named_too(tmp_path):
+    """#241: the actions the guard refuses belong to the guard; a base's difference names the
+    guard or the wrapper when only they differ; and only a schema or migration reason says
+    the shared database is never migrated by a head."""
+    actions = DB_SOURCE.replace('"SQLITE_CREATE_", "SQLITE_DROP_"', '"SQLITE_DROP_"')
+    guard = DB_SOURCE.replace('"generate_series", "carray")', '"generate_series", "carray", "x")')
+    wrapper = DB_SOURCE.replace("        self._conn = conn\n", "        self._conn = conn\n        self.n = 0\n")
+    both = wrapper.replace('"generate_series", "carray")', '"generate_series", "carray", "x")')
+    assert DB_SOURCE not in (actions, guard, wrapper, both) and both != wrapper
+    assert headbuild.schema_change(DB_SOURCE, actions) == (
+        "it changes the head worker's database guard: _SCHEMA_ACTIONS", set())
+    assert headbuild.refusal(actions, lambda: actions)[0] == (
+        "the head worker's database guard in this base already differs from the installed build's, and this "
+        "head doesn't change it")
+    assert headbuild.refusal(wrapper, lambda: wrapper)[0] == (
+        "the database connection wrapper in this base already differs from the installed build's, and this "
+        "head doesn't change it")
+    assert headbuild.refusal(both, lambda: both)[0] == (
+        "the head worker's database guard and the database connection wrapper in this base already differ from "
+        "the installed build's, and this head doesn't change them")
+    # With the schema or migrations too, the base's difference is said as before.
+    mixed = guard.replace("blind INTEGER", "blinded INTEGER")
+    assert headbuild.refusal(mixed, lambda: mixed)[0] == (
+        "this base's database schema or migrations already differ from the installed build's, and this head "
+        "doesn't change them")
+    for i, (head, why) in enumerate([
+            (guard, "it changes the head worker's database guard: _no_schema_changes$"),
+            (wrapper, "it changes the database connection wrapper: _LockedConn$"),
+            (OLDER, "migrations: _migrate, and the shared database is never migrated by a head$")]):
+        with pytest.raises(headbuild.Unusable, match=why):
+            headbuild.check(snap_of(tmp_path / str(i), {"flake.nix": "{}", headbuild.DB_PATH: head}))
+
+
 def test_a_new_table_and_its_indexes_keep_the_heads_build():
     assert headbuild.schema_change(DB_SOURCE, DB_SOURCE) == (None, set())
     assert headbuild.schema_change(DB_SOURCE, with_schema(NEW_TABLE)) == (None, {"widgets", "widgets_name"})
@@ -131,7 +165,7 @@ def test_a_new_table_and_its_indexes_keep_the_heads_build():
     (DB_SOURCE.replace('ADD COLUMN purpose TEXT"', 'ADD COLUMN purpose BLOB"'), "migrations: _migrate$"),
     (DB_SOURCE.replace("        if migrate:\n", "        self.conn.execute('CREATE TABLE IF NOT EXISTS x (a)')\n"
                        "        if migrate:\n"), "migrations: __init__$"),
-    (DB_SOURCE.replace('"SQLITE_CREATE_", "SQLITE_DROP_"', '"SQLITE_DROP_"'), "migrations: _SCHEMA_ACTIONS$"),
+    (DB_SOURCE.replace('"SQLITE_CREATE_", "SQLITE_DROP_"', '"SQLITE_DROP_"'), "database guard: _SCHEMA_ACTIONS$"),
     # A table the installed build has, gone: an older head.
     (DB_SOURCE.replace("CREATE INDEX IF NOT EXISTS jobs_dedupe ON jobs(dedupe_key);", ""),
      "has no jobs_dedupe, which the installed build's has"),

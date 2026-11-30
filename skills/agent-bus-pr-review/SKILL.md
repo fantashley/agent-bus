@@ -127,7 +127,7 @@ while a reviewer has no verdict on the head yet (`wait`). The draft holds:
   unresolve, judged over the whole thread. A finding is never commented on twice. Every change a
   post makes on GitHub is in the draft, so the digest covers it.
 
-`--ai-label` adds a line saying the review was AI-assisted. `--event REQUEST_CHANGES` or
+`--ai-label` adds a line saying the review was AI-assisted (your own wording goes in on one line; wording shaped like a finding entry is refused). `--event REQUEST_CHANGES` or
 `--event APPROVE` changes the review's type from the default `COMMENT`, and `--no-resolve`
 replies on settled threads without resolving them. Use these only when the user asks.
 

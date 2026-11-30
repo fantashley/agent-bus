@@ -59,8 +59,10 @@ MAX_BYTES = 512 * 1024
 SCHEMA_NAMES = ("SCHEMA", "CLI_VERSION_TIMEOUTS", "_SCHEMA_ACTIONS", "_no_schema_changes", "_LockedConn")
 BUS_NAMES = ("SESSION_COLUMNS", "__init__", "_needs_migration", "_migrate")
 # What a fallback says an edit to one of those names changes, when not the schema or its
-# migrations (#237): the guard and the wrapper change neither, though an edit still counts.
-CHANGES = {"_no_schema_changes": "the head worker's database guard", "_LockedConn": "the database connection wrapper"}
+# migrations (#237): the guard (with the actions it refuses) and the wrapper change neither,
+# though an edit still counts.
+GUARD = "the head worker's database guard"
+CHANGES = {"_SCHEMA_ACTIONS": GUARD, "_no_schema_changes": GUARD, "_LockedConn": "the database connection wrapper"}
 PROBE_TIMEOUT_S = 30
 KEEP_S = 7 * 24 * 3600  # an unused head build's cache entry (a GC root) is dropped after this
 
@@ -264,6 +266,13 @@ def refusal(head: str, base: Callable[[], str | None] | None = None) -> tuple[st
         return why, added
     # Only an installed build that adds tables to the base's tells a direction (codex-3).
     guess = " (the installed build has tables the base doesn't: is it newer than the base?)" if newer else ""
+    # Only the guard or the wrapper differing is named as such (#241), as for a head's change.
+    mine, theirs = _parts(installed), _parts(source)
+    differ = [n for n in (*SCHEMA_NAMES, *BUS_NAMES) if ast.dump(mine[n]) != ast.dump(theirs[n])]
+    what = list(dict.fromkeys(CHANGES.get(n) for n in differ))
+    if what and None not in what:
+        return (f"{' and '.join(what)} in this base already differ{'s' if len(what) == 1 else ''} from the "
+                f"installed build's, and this head doesn't change {'it' if len(what) == 1 else 'them'}"), set()
     return (f"this base's database schema or migrations already differ from the installed build's{guess}, "
             "and this head doesn't change them"), set()
 
@@ -314,7 +323,10 @@ def check(snap, live: Callable[[], set[str]] | None = None, base: Callable[[], s
     source = _read(snap, DB_PATH)
     why, _ = refusal(source, base)
     if why:
-        raise Unusable(f"{why}, and the shared database is never migrated by a head")
+        # Why that matters, after a schema or migration reason only: an edit to the guard or
+        # the wrapper migrates nothing (#241).
+        raise Unusable(why if any(c in why for c in CHANGES.values())
+                       else f"{why}, and the shared database is never migrated by a head")
     if live:
         check_live(source, live)
     return source

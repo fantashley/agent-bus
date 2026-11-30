@@ -233,6 +233,22 @@ def test_first_draft_has_inline_comments_body_findings_and_markers():
     assert "AI-assisted" not in pb.build_draft(new_state(), h, DIFF)["review"]["body"]
 
 
+
+def test_a_custom_ai_label_is_one_line_and_never_a_finding_entry():
+    """#241 (codex-3): a custom --ai-label goes in on one line, and one with the form of a
+    finding entry is refused rather than counted by `body_findings`."""
+    h = history(H1, verdict("codex", H1, "approve"))
+    d = pb.build_draft(new_state(), h, DIFF, ai_label="AI-assisted,\n  checked by me.")
+    assert "\nAI-assisted, checked by me.\n" in d["review"]["body"] and pb.body_findings(d) == set()
+    entry = "- **[codex-9]** (low) x <!-- agent-bus-finding: codex-9 -->"
+    # An entry on a line of its own is folded into the line before it: no longer an entry.
+    d = pb.build_draft(new_state(), h, DIFF, ai_label=f"Drafted with AI.\n{entry}")
+    assert f"\nDrafted with AI. {entry}\n" in d["review"]["body"] and pb.body_findings(d) == set()
+    for label in (entry, f"\n  {entry}\n"):
+        with pytest.raises(pb.Fail, match="has the form of a finding entry"):
+            pb.build_draft(new_state(), h, DIFF, ai_label=label)
+
+
 def test_draft_uses_current_verdicts_of_every_reviewer():
     old = verdict("codex", "f" * 40, findings=[finding("codex-9")])
     with pytest.raises(pb.Fail, match="no reviewer"):
