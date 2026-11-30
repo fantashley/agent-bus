@@ -1839,17 +1839,19 @@ class Worker:
                 # whole below, and the entry points at them.
                 # The same messages as the replies below (codex-5): after a pass that got them
                 # but gave no verdict, those are in its prompt, not this one.
-                said = [m for m in everything if m["id"] > max(mine["id"], since) and m["sender"] != SYSTEM
+                said = [m for m in everything if m["id"] > since and m["sender"] != SYSTEM
                         and (m["kind"] in ("message", "status") and m["sender"] not in reviewers
                              or m["kind"] == "review_verdict" and m["sender"] != reviewer)]
                 splits = {m["id"]: split_note(m, list(prior)) for m in said}
                 # Lines on the new head, from the same-base interdiff, whose old side is the head
                 # of the last verdict (interdiff_from); a rebase-aware one's isn't (#234).  Only
-                # for a location that verdict gave: one it carried over (with the marker, or the
-                # same as before from a build without it) is from an earlier head (codex-3).
+                # for a location that verdict gave: one it carried over is from an earlier head.
+                # A verdict from before ``marks_carried`` may have carried one without the
+                # marker: there only a location unlike the one before counts as given (codex-3,
+                # codex-9).
                 at = lambda f: (f.get("file"), f.get("line"))  # noqa: E731
-                placed = {fid for fid, f in prior.items()
-                          if not f.get("carried") and (fid not in before or at(before[fid]) != at(f))}
+                placed = {fid for fid, f in prior.items() if not f.get("carried") and (
+                    mine["data"].get("marks_carried") or fid not in before or at(before[fid]) != at(f))}
                 raw = None if rebased else getattr(inter, "raw", None)
                 paths = {str(f.get("file")) for f in prior.values()} | {
                     str(f["also"].get("file")) for f in prior.values() if isinstance(f.get("also"), dict)}
@@ -1978,7 +1980,10 @@ class Worker:
                                 "earlier": [{k: e[k] for k in ("id", "status", "note")} for e in verdict["earlier"]],
                                 "head_commit_id": refs["head_commit_id"],
                                 "base_commit_id": refs["base_commit_id"], "revision": refs.get("revision", 0),
-                                "request_id": t["id"], "session": gave.external_id})
+                                "request_id": t["id"], "session": gave.external_id,
+                                # Every location this verdict carried over is marked "carried"
+                                # (#234): one without the mark is this head's.
+                                "marks_carried": True})
             if new_blocker:
                 now = self.bus.thread(self.thread_id)["refs"] or {}
                 used = int(now.get("follow_ups") or 0)
@@ -3135,7 +3140,7 @@ def id_pattern(fid: str) -> re.Pattern:
 # ``` in the text into ''', so no reply can fake a header).
 RELAYED = re.compile(r"^(\S+(?:, \S+)*) \((@[^\n]*?)\):\n```text\n(.*?)\n```$", re.M | re.S)
 # A list item's markup at the start of a line of a note, after its indentation (#234).
-_ITEM = re.compile(r"^\s*(?:[-*•+>]|\d{1,3}[.)])\s+")
+_ITEM = re.compile(r"^\s*(?:[-*•+]|\d{1,3}[.)])\s+")
 # A line headed by a finding id (``codex-1: ...``, ``**codex-1** ...``).
 FINDING_HEAD = re.compile(r"^\s*(?:\*\*)?[A-Za-z][\w.]{0,79}-[0-9]{1,6}(?![\w-])")
 # A code fence anywhere in a note (in a quote too): its blocks' bounds are then uncertain (codex-2).
@@ -3144,19 +3149,31 @@ _FENCE = re.compile(r"```|~~~")
 
 def note_blocks(body: str) -> list[list[str]]:
     """``body``'s lines in blocks (#234): a list item (or a line headed by a finding id) with
-    the lines indented under it (nested items too), and when its first line ends in ':' the
-    lines after it up to a blank line or the next item; else a paragraph.  A blank line is a
-    block of its own.  For a note with no code fence (split_note)."""
+    the lines indented under it (nested items too, across blank lines: codex-2), and when its
+    first line ends in ':' the lines after it up to a blank line or the next item; else a
+    paragraph.  A blank line between blocks is a block of its own.  For a note with no code
+    fence (split_note)."""
     blocks: list[list[str]] = []
     cur: list[str] | None = None
     indent = None  # the current block's item indentation, None for a paragraph
+    blanks: list[str] = []  # blank lines after an item, until a line says whose they are
     for line in body.split("\n"):
         if not line.strip():
-            blocks.append([line])
-            cur = None
+            if cur is not None and indent is not None:
+                blanks.append(line)
+            else:
+                blocks.append([line])
+                cur = None
             continue
         ind = len(line) - len(line.lstrip())
         item = bool(_ITEM.match(line) or FINDING_HEAD.match(line))
+        if blanks:
+            if ind > indent:  # still the item's: an indented line after a blank one
+                cur += blanks + [line]
+                blanks = []
+                continue
+            blocks += [[b] for b in blanks]
+            blanks, cur = [], None
         if cur is not None and (not item if indent is None else
                                 ind > indent or (not item and cur[0].rstrip().endswith(":"))):
             cur.append(line)
@@ -3164,7 +3181,7 @@ def note_blocks(body: str) -> list[list[str]]:
         cur = [line]
         indent = ind if item else None
         blocks.append(cur)
-    return blocks
+    return blocks + [[b] for b in blanks]
 
 
 class NoteSplit:

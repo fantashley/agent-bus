@@ -4,6 +4,8 @@ finding, where the same-base interdiff moved it, the parts of the notes since th
 that name it but stay whole.  The settlement instructions say when to use "withdrawn"."""
 import json
 
+import pytest
+
 from agent_bus import prompts
 from agent_bus.db import HUMAN, PR_RELAY
 from agent_bus.prbridge import replies_note
@@ -57,6 +59,12 @@ def test_blocks_keep_their_continuation_and_nested_lines():
     s = split_note(msg(1, body), list(PRIOR))
     assert [ids for _, ids in s.moved] == [["codex-1"], ["codex-2"], ["codex-3"], ["codex-3"]]
     assert s.rest == "Notes by id:"
+    # codex-2: an item's indented lines stay with it across a blank line; an unindented one doesn't.
+    body2 = "- codex-1: two fixes\n\n  - the lock\n  - the retry\n\nTail."
+    assert note_blocks(body2) == [["- codex-1: two fixes", "", "  - the lock", "  - the retry"], [""], ["Tail."]]
+    assert split_note(msg(5, body2), list(PRIOR)).rest == "Tail."
+    # antigravity-2: a quote is one paragraph, not an item per line.
+    assert note_blocks("> codex-1 was\n> quoted") == [["> codex-1 was", "> quoted"]]
     # A list item without a ':' ends at an unindented line, which starts a paragraph.
     assert note_blocks("- codex-1 fixed\nThen more.") == [["- codex-1 fixed"], ["Then more."]]
     # A long block stays whole, and its entry points at the note.
@@ -225,24 +233,33 @@ def _first_pass(env, monkeypatch, findings):
     return bus, repo, base, commit, claude, tid, h1
 
 
-def test_a_location_listed_again_unchanged_is_from_an_earlier_head(env, no_spawn, monkeypatch):
-    """codex-3: a build from before the `carried` marker copied a still-blocking location
-    forward without it; the same location as before is labelled, never mapped."""
+@pytest.mark.parametrize("legacy", [False, True])
+def test_a_location_confirmed_unchanged_is_mapped_unless_the_verdict_predates_the_marker(env, no_spawn, monkeypatch,
+                                                                                        legacy):
+    """codex-9: a still_blocking entry that confirms the same line is this head's, and maps.
+    codex-3: a verdict from a build without ``marks_carried`` may have carried a location
+    without the marker, so there the same location as before is labelled, never mapped."""
     from test_review_rounds import calls, run_job
     bus, repo, base, commit, claude, tid, h1 = _first_pass(env, monkeypatch, [
         {"file": "a.txt", "line": 3, "severity": "high", "comment": "Bad."}])
     h2 = commit("zero\none\ntwo\nthree\n")
-    # The older form: listed again by id, with its old location.
-    monkeypatch.setenv("FAKE_REPLY_CODEX", json.dumps({"verdict": "request_changes", "summary": "s", "findings": [
-        {"id": "codex-1", "file": "a.txt", "line": 3, "severity": "high", "comment": "Bad."}]}))
+    monkeypatch.setenv("FAKE_REPLY_CODEX", json.dumps({"verdict": "request_changes", "summary": "s", "findings": [],
+                                                       "earlier": [{"id": "codex-1", "status": "still_blocking",
+                                                                    "note": "n", "line": 3}]}))
     claude.request_review("codex", str(repo), base, h2, prev_head_commit_id=h1)
     run_job(bus, tid)
+    v = bus.last_verdict(tid, "codex")
+    assert v["data"]["marks_carried"] is True and "carried" not in v["data"]["findings"][0]
+    if legacy:
+        data = {k: x for k, x in v["data"].items() if k != "marks_carried"}
+        bus.conn.execute("UPDATE messages SET data=? WHERE id=?", (json.dumps(data), v["id"]))
     h3 = commit("new\nzero\none\ntwo\nthree\n")
     claude.request_review("codex", str(repo), base, h3, prev_head_commit_id=h2)
     run_job(bus, tid)
     p = calls(env)[-1]["prompt"]
     assert "Awaiting your decision: codex-1." in p and prompts.LEAD_MAPPED in p
-    assert "- codex-1 [high] a.txt:3 (as reported on an earlier head): Bad.\n" in p
+    assert ("- codex-1 [high] a.txt:3 (as reported on an earlier head): Bad.\n" if legacy else
+            "- codex-1 [high] a.txt:3 (now 4): Bad.\n") in p
 
 
 def test_a_retried_pass_names_only_the_notes_in_its_prompt(env, no_spawn, monkeypatch):
