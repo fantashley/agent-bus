@@ -1,5 +1,62 @@
 # Changelog
 
+## [0.4.0](https://github.com/fantashley/agent-bus/compare/v0.3.0...v0.4.0) (2026-11-30)
+
+
+### Features
+
+* agent-bus pr CLI for reviewing GitHub pull requests ([#151](https://github.com/fantashley/agent-bus/issues/151) stage 1) ([#215](https://github.com/fantashley/agent-bus/issues/215)) ([e72d248](https://github.com/fantashley/agent-bus/commit/e72d24822f6aded0b305ad0713c7e8971c5aa092))
+* agent-bus-pr-review skill drives the agent-bus pr CLI; retire pr_review.py ([#151](https://github.com/fantashley/agent-bus/issues/151) stage 4) ([#226](https://github.com/fantashley/agent-bus/issues/226)) ([37d9b00](https://github.com/fantashley/agent-bus/commit/37d9b0063c0bcf01f23955bd5c2a20f4604c237e))
+* **discussions:** one vote-only reconcile turn when the last round's agreement is split ([#238](https://github.com/fantashley/agent-bus/issues/238)) ([ffb71d0](https://github.com/fantashley/agent-bus/commit/ffb71d069087297978ed7817237994e717cb01b5))
+* follow-up prompts lead with each open finding's full text, say earlier copies are gone, and search deleted calls ([#207](https://github.com/fantashley/agent-bus/issues/207)) ([57af737](https://github.com/fantashley/agent-bus/commit/57af73743dbb01d380016ab8e4b5f9fa1e5c1398))
+* follower view in wait for reviews someone else requested ([#230](https://github.com/fantashley/agent-bus/issues/230)) ([9408f60](https://github.com/fantashley/agent-bus/commit/9408f602ae111ee87f816838dc70df5ebde4d24b))
+* lead resumed follow-ups with the open finding ids, and stop repeating context ([#222](https://github.com/fantashley/agent-bus/issues/222)) ([108fb6a](https://github.com/fantashley/agent-bus/commit/108fb6ab17bcbf47ea44f9b5297e141fd349939c))
+* let a review's initiator retry a pass that gave no verdict once ([#182](https://github.com/fantashley/agent-bus/issues/182)) ([8b2908c](https://github.com/fantashley/agent-bus/commit/8b2908ca833317dfaa7bc007af146d4f531c1036))
+* lighter confirmation passes and review prompt polish ([#160](https://github.com/fantashley/agent-bus/issues/160)) ([c3e1753](https://github.com/fantashley/agent-bus/commit/c3e17534e280806534beca67a3575b77f921eb42))
+* list where the functions changed lines call are defined, line numbers in a name's tail ([#195](https://github.com/fantashley/agent-bus/issues/195)) ([73fa5b9](https://github.com/fantashley/agent-bus/commit/73fa5b9d54d879d67c337194c1e7669d4fbfc7b5))
+* move MCP servers onto the installed build without a client reload ([#162](https://github.com/fantashley/agent-bus/issues/162)) ([fb41029](https://github.com/fantashley/agent-bus/commit/fb41029d20f2f7d598c4fa7223ba3af8efd0b109))
+* opt-in push watching for agent-bus pr reviews ([#151](https://github.com/fantashley/agent-bus/issues/151) stage 3) ([#223](https://github.com/fantashley/agent-bus/issues/223)) ([53ad83c](https://github.com/fantashley/agent-bus/commit/53ad83c84919a5cb00087cf8c8326b4137b5894c))
+* opt-in review prompts from the head under review ([#178](https://github.com/fantashley/agent-bus/issues/178)) ([b8491cc](https://github.com/fantashley/agent-bus/commit/b8491cc8134c0578c00cf97abc0d3ba9fdd88ab1))
+* outline long changed files, usages for discussions, shorter follow-ups ([#211](https://github.com/fantashley/agent-bus/issues/211)) ([46c63b5](https://github.com/fantashley/agent-bus/commit/46c63b5fc7c5d49945983aceb0ae61d5325f6844))
+* passive agent-bus doctor (issue [#32](https://github.com/fantashley/agent-bus/issues/32) stage 2A) ([#214](https://github.com/fantashley/agent-bus/issues/214)) ([40d7a1b](https://github.com/fantashley/agent-bus/commit/40d7a1b614fb10753bd76987cfa3aa1629d8b9d7))
+* peer prompts list a discussion's files, place left-out usage names and label notes by head ([#189](https://github.com/fantashley/agent-bus/issues/189)) ([5809a87](https://github.com/fantashley/agent-bus/commit/5809a87b1306e47faa3a1f7852272bb2bde3c29f))
+* **pr-review:** GitHub-ready review-only findings, one comment per shared line ([#170](https://github.com/fantashley/agent-bus/issues/170)) ([36b6d6e](https://github.com/fantashley/agent-bus/commit/36b6d6ea97796f331cafd12d1c023a8aa1170020))
+* **review:** one entry per open finding in follow-ups, with head lines and the withdrawn rule ([#246](https://github.com/fantashley/agent-bus/issues/246)) ([d8c751a](https://github.com/fantashley/agent-bus/commit/d8c751a2cb256576653657ea88248c10776a4042))
+* **review:** run codex and antigravity reviews in the pinned snapshot ([#251](https://github.com/fantashley/agent-bus/issues/251)) ([82909ca](https://github.com/fantashley/agent-bus/commit/82909ca0a3ac789278af1b7dcde4730964dcdd3d))
+* run an opted-in review job from the head's own build ([#184](https://github.com/fantashley/agent-bus/issues/184)) ([8ae87e3](https://github.com/fantashley/agent-bus/commit/8ae87e37c6b4425a83692f84c3b8da7e863eadd9))
+* say which build will run a self-hosted review, and show the head's nix build ([#197](https://github.com/fantashley/agent-bus/issues/197)) ([99ab2f1](https://github.com/fantashley/agent-bus/commit/99ab2f10988bc135f28899ab6e166618d6319c26))
+* send only outline changes on resumed follow-ups ([#213](https://github.com/fantashley/agent-bus/issues/213)) ([380659c](https://github.com/fantashley/agent-bus/commit/380659cb884f32cf039c7df42d4796531f27451d))
+* sharper usage search and summarized data files in reviewers' diffs ([#173](https://github.com/fantashley/agent-bus/issues/173)) ([c19dacc](https://github.com/fantashley/agent-bus/commit/c19daccf2098b290aeff93cbc0d60df564ada4c9))
+* the follow-up budget counts only follow-ups that draw new blockers ([#158](https://github.com/fantashley/agent-bus/issues/158)) ([468d44f](https://github.com/fantashley/agent-bus/commit/468d44f32c36edc4b3c8648811a344713f4ad980))
+* turn purposes, failed tool calls and a per-pass usage view ([#172](https://github.com/fantashley/agent-bus/issues/172)) ([8730f08](https://github.com/fantashley/agent-bus/commit/8730f08c643454ed749ff7d8924a0ba4c39df21c))
+* **usages:** line ranges for listed definitions, mentioned and read names looked up ([#231](https://github.com/fantashley/agent-bus/issues/231)) ([14112ae](https://github.com/fantashley/agent-bus/commit/14112ae3d908455440f8e99000213f3047887ccd))
+* **usages:** say which function each usage hit sits in, with its lines ([#233](https://github.com/fantashley/agent-bus/issues/233)) ([cf10020](https://github.com/fantashley/agent-bus/commit/cf1002081e9d3dd0a6305cc1218f380bff2d91b3))
+* verdict format v4 with updates on still-blocking entries and a second location ([#218](https://github.com/fantashley/agent-bus/issues/218)) ([2beb460](https://github.com/fantashley/agent-bus/commit/2beb4607c7b4961c0839989b5316cf716c374c4e))
+
+
+### Bug Fixes
+
+* build only the head's out output and attribute worker posts to their job ([#187](https://github.com/fantashley/agent-bus/issues/187)) ([2c97ace](https://github.com/fantashley/agent-bus/commit/2c97ace0b5bf7c156e0e434220520bff3567a829))
+* cap the dead-worker retry of a several-reviewer review's first request ([#203](https://github.com/fantashley/agent-bus/issues/203)) ([dd62e31](https://github.com/fantashley/agent-bus/commit/dd62e31c6ac7afcf0cba05c48ca89223512a7788))
+* check the previous head before self-hosted setup, pair head builds per attempt, match missing-commit parks exactly ([#205](https://github.com/fantashley/agent-bus/issues/205)) ([f00707a](https://github.com/fantashley/agent-bus/commit/f00707a7015178f2d1aa8210a0fdfeabae74e4e9))
+* count a later reviewer's first-pass blockers and check a follow-up's previous head before the snapshot ([#200](https://github.com/fantashley/agent-bus/issues/200)) ([cd58609](https://github.com/fantashley/agent-bus/commit/cd58609501e621add9cf618638566d3563640ebc))
+* **discussions:** reconcile-turn follow-ups from [#238](https://github.com/fantashley/agent-bus/issues/238) ([#244](https://github.com/fantashley/agent-bus/issues/244)) ([cd241ec](https://github.com/fantashley/agent-bus/commit/cd241ecc8c1ebb5862e6c0b62d74e6ab24c5bf80))
+* **headbuild:** match fallback reasons by prefix, compare a base's SCHEMA as SQL ([#245](https://github.com/fantashley/agent-bus/issues/245)) ([c50d1e4](https://github.com/fantashley/agent-bus/commit/c50d1e42f08de014f1683f090b7ed89b689b0cdb))
+* keep a review's snapshot while its job runs; clearer run-long and follow-up prompts ([#165](https://github.com/fantashley/agent-bus/issues/165)) ([e75c87d](https://github.com/fantashley/agent-bus/commit/e75c87d1da11afa5891564017b9e20cf00598e8e))
+* keep agy prompt parts under read_file's line cap; review polish from [#154](https://github.com/fantashley/agent-bus/issues/154) ([#155](https://github.com/fantashley/agent-bus/issues/155)) ([702075a](https://github.com/fantashley/agent-bus/commit/702075a99cd91a488a2d1c35172e513ebf7276d0))
+* keep held snapshots, scope the shim failure cache, [#161](https://github.com/fantashley/agent-bus/issues/161) leftovers ([#169](https://github.com/fantashley/agent-bus/issues/169)) ([df80960](https://github.com/fantashley/agent-bus/commit/df80960192ceb497604a0ad07d95a127347cd15d))
+* let a head that only adds tables keep its own build, and say when the base's schema is the difference ([#220](https://github.com/fantashley/agent-bus/issues/220)) ([c428bd0](https://github.com/fantashley/agent-bus/commit/c428bd0e5f17bb3923a0d6c051d32c346fb6eb50))
+* move Claude Code's MCP session onto a new build (MCP 2026-07-28) ([#167](https://github.com/fantashley/agent-bus/issues/167)) ([497f2bd](https://github.com/fantashley/agent-bus/commit/497f2bd1ec232f91008edd87f426dd591b5e8ee9))
+* name the guard in base-difference fallbacks; one-line --ai-label ([#242](https://github.com/fantashley/agent-bus/issues/242)) ([583a9eb](https://github.com/fantashley/agent-bus/commit/583a9eb8fa672f5c3de63a3cf086fa6d2634b0a3))
+* place changed Python definitions with ast and ignore prose in the usage search ([#176](https://github.com/fantashley/agent-bus/issues/176)) ([7535196](https://github.com/fantashley/agent-bus/commit/75351969d1fbb6da809f0acedf863544feaa669f))
+* **review:** split notes that name a fence inline; short fences in follow-up entries ([#248](https://github.com/fantashley/agent-bus/issues/248)) ([aec1768](https://github.com/fantashley/agent-bus/commit/aec1768151c91850d9fb253398158ac23231ba1b))
+* settled body entries lead with their status; name the guard in head-build fallbacks ([#240](https://github.com/fantashley/agent-bus/issues/240)) ([441fd6e](https://github.com/fantashley/agent-bus/commit/441fd6e805a0fb98a71e071c46427311420736af))
+* show every event kind in tail, check pinned commits before the snapshot ([#180](https://github.com/fantashley/agent-bus/issues/180)) ([a6456f6](https://github.com/fantashley/agent-bus/commit/a6456f6a538d49c604eee9da2cdb6f2d0754f6ef))
+* size agy prompt parts as read_file counts them, line numbers included ([#229](https://github.com/fantashley/agent-bus/issues/229)) ([d8172f7](https://github.com/fantashley/agent-bus/commit/d8172f7e335c0c18198d0c3a3c4409ab90957e96))
+* small leftovers from the PR bridge, head guard, follow-up prompt and agy preamble ([#235](https://github.com/fantashley/agent-bus/issues/235)) ([22a71f0](https://github.com/fantashley/agent-bus/commit/22a71f0af74eb354d9065de72f2ac503beb1c0a7))
+* usage search polish: busiest-file samples, skip keywords, distinguishable escapes ([#192](https://github.com/fantashley/agent-bus/issues/192)) ([195411b](https://github.com/fantashley/agent-bus/commit/195411bf1798cbf2e423c0c56e6d0b2be10a7988))
+* wait returns at once when nothing can arrive; [#206](https://github.com/fantashley/agent-bus/issues/206) leftovers ([#209](https://github.com/fantashley/agent-bus/issues/209)) ([fd43b92](https://github.com/fantashley/agent-bus/commit/fd43b9209b0a397cd94f73beea38d0597bb3b79f))
+
 ## [0.3.0](https://github.com/fantashley/agent-bus/compare/v0.2.1...v0.3.0) (2026-11-25)
 
 ### Behaviour changes
