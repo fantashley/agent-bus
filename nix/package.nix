@@ -1,4 +1,4 @@
-{ lib, python3Packages, git, jujutsu, withJujutsu ? true }:
+{ lib, python3Packages, git, jujutsu, ps, withJujutsu ? true }:
 
 python3Packages.buildPythonApplication {
   pname = "agent-bus";
@@ -34,7 +34,9 @@ python3Packages.buildPythonApplication {
   '';
 
   # PyYAML: the skill tests parse SKILL.md's frontmatter as real YAML (#161); not a runtime dependency.
-  nativeCheckInputs = [ python3Packages.pytestCheckHook python3Packages.pyyaml git ]
+  # ps: without /proc (macOS) procinfo reads process parents and start times from ps, and a
+  # Nix build's PATH has no /bin, so the session-reattach and mail-notice tests need one.
+  nativeCheckInputs = [ python3Packages.pytestCheckHook python3Packages.pyyaml git ps ]
     ++ lib.optional withJujutsu jujutsu;
   # The review tests make throwaway git (and jj) repos, which want a user and a writable home.
   preCheck = ''
