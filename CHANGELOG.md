@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.5.0](https://github.com/fantashley/agent-bus/compare/v0.4.1...v0.5.0) (2026-12-02)
+
+
+### Features
+
+* **debrief:** let agents run agent-bus debrief, as pr:agent ([#262](https://github.com/fantashley/agent-bus/issues/262)) ([0c54491](https://github.com/fantashley/agent-bus/commit/0c54491fb32aca48f44643b1d65c68e20d3f8db2))
+* **pr:** let agents run the agent-bus pr flow, as pr:agent ([#259](https://github.com/fantashley/agent-bus/issues/259)) ([fe152c5](https://github.com/fantashley/agent-bus/commit/fe152c5034dfaf4c166d7f8d4f4c9edbb92a6cac))
+
+
+### Bug Fixes
+
+* word the snapshot working-directory note per reviewer, and say when it moved ([#257](https://github.com/fantashley/agent-bus/issues/257)) ([24c002e](https://github.com/fantashley/agent-bus/commit/24c002ec34bc06bffc2137ff4d63a59224a283d4))
+
 ## [0.4.1](https://github.com/fantashley/agent-bus/compare/v0.4.0...v0.4.1) (2026-12-02)
 
 
