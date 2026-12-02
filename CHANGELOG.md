@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.1](https://github.com/fantashley/agent-bus/compare/v0.4.0...v0.4.1) (2026-12-02)
+
+
+### Bug Fixes
+
+* **nix:** let the test suite pass in darwin builds ([#255](https://github.com/fantashley/agent-bus/issues/255)) ([89e18df](https://github.com/fantashley/agent-bus/commit/89e18df863b1e8a3a2b948afbea8dd693fa8efe0))
+
 ## [0.4.0](https://github.com/fantashley/agent-bus/compare/v0.3.0...v0.4.0) (2026-11-30)
 
 
