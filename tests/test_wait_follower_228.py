@@ -144,7 +144,7 @@ def test_a_pr_review_follower_is_told_the_humans_command(env, no_spawn, monkeypa
     map_pr(bus, tid, repo)
     run_job(bus, tid)
     nxt = Service(bus, "claude", bus.register_session("claude")).thread_state(tid)["next_action"]
-    assert f"the human user runs `agent-bus pr update {url}`" in nxt
+    assert f"`agent-bus pr update {url}` requests the follow-up" in nxt
     assert f"`agent-bus pr finish {url} --reason ...`" in nxt
     assert not any(w in nxt for w in INITIATOR_ONLY), nxt
 

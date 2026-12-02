@@ -62,9 +62,12 @@ def provenance_lines(rec: dict | None, records: int, color: bool) -> tuple[list[
 def format_action(a: dict, color: bool) -> str:
     """A recorded human action that posted no message (#108), e.g. a resume or a cancel."""
     when = time.strftime("%H:%M:%S", time.localtime(a["created_at"]))
-    detail = ", ".join(f"{k} {v}" for k, v in a["detail"].items() if k in ("rounds", "peers", "job", "agent")
+    detail = ", ".join(f"{k} {v}" for k, v in a["detail"].items()
+                       if k in ("rounds", "peers", "job", "agent", "pr", "step", "digest", "watch", "head")
                        and v not in (None, [], ""))
-    head = _color(HUMAN, provenance.printable(f"[{when}] human action: {a['command']}"
+    # An `agent-bus pr` action run from anywhere but the human's own terminal (#151) says so.
+    who = a["detail"].get("actor") if a["detail"].get("actor") not in (None, HUMAN) else "human"
+    head = _color(HUMAN, provenance.printable(f"[{when}] {who} action: {a['command']}"
                                               + (f" ({detail})" if detail else "")), color)
     warn, info = provenance_lines(a["provenance"], 1, color)
     return "\n".join([head, *warn, *info])
@@ -552,9 +555,18 @@ HARNESS_ENV = provenance.HARNESS_ENV
 
 
 def acts_as_human(args: argparse.Namespace) -> bool:
-    from .prbridge import HUMAN_COMMANDS
-    return (args.cmd in HUMAN_ONLY or (args.cmd == "agents" and bool(args.clear_quota))
-            or (args.cmd == "pr" and args.pr_cmd in HUMAN_COMMANDS))  # #151: `pr post` writes to GitHub
+    """Whether the command records where it came from (#108): the human's commands, and the
+    `agent-bus pr` commands that change a review, which pick their actor from it (#151)."""
+    from .prbridge import PROVENANCE_COMMANDS
+    return (human_only(args)
+            or (args.cmd == "pr" and args.pr_cmd in PROVENANCE_COMMANDS))
+
+
+def human_only(args: argparse.Namespace) -> bool:
+    """Whether the command acts as the human user, so the guard keeps agents off it.  Not the
+    `agent-bus pr` commands: an agent may run them for the human (#151, the owner's decision of
+    2026-12-02), as `pr:agent`, and posts only a draft the human approved by its digest."""
+    return args.cmd in HUMAN_ONLY or (args.cmd == "agents" and bool(args.clear_quota))
 
 
 def agent_shell() -> str | None:
@@ -583,7 +595,7 @@ def guard(args: argparse.Namespace) -> str | None:
         # history and tail would show a peer the blind proposals its MCP tools hide.
         return ("PEER_READ_ONLY: you are running as a headless agent-bus peer; your reply is posted for you. "
                 "The agent-bus CLI is disabled in this session.")
-    if acts_as_human(args) and os.environ.get("AGENT_BUS_ALLOW_HUMAN") != "1":
+    if human_only(args) and os.environ.get("AGENT_BUS_ALLOW_HUMAN") != "1":
         why = agent_shell()
         if why:
             return (f"HUMAN_ONLY: `agent-bus {args.cmd}` acts as the human user, and this looks like an agent's "

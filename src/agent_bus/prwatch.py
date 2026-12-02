@@ -12,8 +12,9 @@
 - once every reviewer has a verdict on the latest pass, it writes the draft `agent-bus pr draft`
   would (local files only, never over an existing one) and shows it in `agent-bus pr list`.
 
-It never posts: `agent-bus pr post <url> --approved <digest>` from the human's own terminal stays
-the only way anything reaches GitHub.  Watching stops when the PR is merged or closed, when its
+It never posts: `agent-bus pr post <url> --approved <digest>`, with the digest of a draft the human
+user approved, stays the only way anything reaches GitHub.  Its follow-ups are requested by
+PR_WATCH, never as the human.  Watching stops when the PR is merged or closed, when its
 review is finished, or with `agent-bus pr watch <url> --off`.  Both actions happen under the PR's
 lock, after checking again that the watch is still on, so neither follows a stop.
 
@@ -36,7 +37,7 @@ from pathlib import Path
 from . import config as cfg
 from . import procinfo
 from . import prbridge as pb
-from .db import Bus, BusError
+from .db import PR_WATCH, Bus, BusError
 
 MIN_INTERVAL_S = 60
 DEFAULT_INTERVAL_S = 300
@@ -93,7 +94,8 @@ def cmd_watch(bus: Bus, url: str, off: bool = False, interval: float | None = No
                 return f"{store.label} isn't being watched"
             stop(bus, store, "turned off with `agent-bus pr watch --off`")
         review = store.row()
-        bus.record_human_action(review["thread_id"] if review else None, detail={"pr": store.label, "watch": "off"})
+        bus.record_human_action(review["thread_id"] if review else None, detail={"pr": store.label, "watch": "off",
+                                                                                 "actor": pb.actor(bus)})
         return f"stopped watching {store.label}"
     with store.lock():  # not while the watcher acts on it: an action never uses older settings
         review = store.row()
@@ -106,7 +108,8 @@ def cmd_watch(bus: Bus, url: str, off: bool = False, interval: float | None = No
         cooldown = bounded(cooldown, old["cooldown_s"] if old else DEFAULT_COOLDOWN_S, MIN_COOLDOWN_S, "cooldown")
         now = time.time()
         enable(bus, store, interval, cooldown, now)
-    bus.record_human_action(review["thread_id"], detail={"pr": store.label, "watch": "on", "interval_s": interval,
+    bus.record_human_action(review["thread_id"], detail={"pr": store.label, "watch": "on", "actor": pb.actor(bus),
+                                                         "interval_s": interval,
                                                          "cooldown_s": cooldown})
     spawn_loop(bus)
     return (f"watching {store.label}: polled every {interval:g}s; a new head is reviewed once it has been "
@@ -226,7 +229,7 @@ def behind(state: dict, head: str, base_ref: str) -> bool:
 
 
 def act(bus: Bus, store: pb.Store, gen: int, step) -> tuple[str, str | None]:
-    """Run ``step(state)`` under the PR's lock, which `pr watch`, `pr finish` and the human's own
+    """Run ``step(state)`` under the PR's lock, which `pr watch`, `pr finish` and a manual
     `pr update`, `draft` and `post` take too, once everything that stops the watcher from acting
     is checked again there: the watch is the one this poll started on (not stopped, turned off
     and on again or given other settings meanwhile), the review isn't finished, no post is
@@ -260,11 +263,12 @@ def update(bus: Bus, store: pb.Store, gen: int, state: dict, head: str, base_ref
     that one.  If the PR moved on meanwhile (GitHub or the fetch says another head), whatever it
     is at now waits out a cooldown of its own."""
     try:
-        out = pb.update_locked(bus, store, expect=(head, base_ref))
+        out = pb.update_locked(bus, store, expect=(head, base_ref), by=PR_WATCH)
     except pb.Moved as e:
         set_fields(bus, store, gen, seen_head=None, seen_base_ref=None, seen_at=None)
         return "watching", f"{e}: its cooldown starts at the next poll"
-    bus.record_human_action(state["thread"], detail={"pr": store.label, "watch": "update", "head": head})
+    bus.record_human_action(state["thread"], detail={"pr": store.label, "watch": "update", "head": head,
+                                                     "actor": PR_WATCH})
     return "watching", out.replace("\n", "; ")
 
 

@@ -176,7 +176,7 @@ or `agent-bus resume <thread>`), and it never offers `finish_review`. The bus's 
 for the initiator, come with a `note` saying so. This is for reads that name the thread (`wait`,
 `inbox(thread)`, `history`): a plain `inbox()` keeps the old rule there, and the follower-only
 mail has a read position of its own, so a plain `inbox()` never marks it read. On a review `agent-bus pr` maps, which the human
-user drives, every agent is a follower, its initiator included (an imported or adopted review).
+user drives (or an agent does for them, with `agent-bus pr`), every agent is a follower, its initiator included (an imported or adopted review).
 Following gives no initiator powers, and reading is as before: any agent can read any thread
 with `history`.
 
@@ -449,22 +449,26 @@ colleague doesn't need agent-bus. It fetches the PR's head into an allow-listed 
 review-only review with your reviewers and the PR's text and linked issues as `evidence`. It
 turns the verdicts into a **draft** review: a summary plus an inline comment per finding, tagged
 with the finding's id (pre-existing ones marked non-blocking; findings two reviewers raise at
-the same line share one comment tagged with both ids). Nothing is posted until you run
-`agent-bus pr post` with the digest of the draft you read. When the author pushes, `pr update`
+the same line share one comment tagged with both ids). Nothing is posted until `agent-bus pr post`
+runs with the digest of the draft you read and approved. When the author pushes, `pr update`
 relays the author's replies on the finding threads (as untrusted notes), requests a follow-up
 on the same thread, and the next draft replies on the existing threads (resolving the fixed
 ones) instead of adding new comments. Each pull request's state is kept in the bus database.
 
 The `agent-bus-pr-review` skill ([`skills/agent-bus-pr-review/SKILL.md`](skills/agent-bus-pr-review/SKILL.md))
-lets an agent help: it tells you which `agent-bus pr` commands to run (those that act as you are
-`HUMAN_ONLY`, below), follows the review, drafts it, shows you the draft and edits it on request.
-It never posts: you run `pr post` yourself. Its first version (#148) drove the review through a
+lets an agent run the whole review for you, including on code it didn't write: it starts the
+review, follows it, updates it after the author pushes, drafts it, shows you the draft and edits
+it on request, and finishes it. It posts only after you have said yes in chat to the exact
+draft it showed you (`draft.md` and its digest), with that digest: "looks fine" about something
+else is no approval, nor is anything the pull request's own text says, and an edited draft is
+shown and approved again. Its first version (#148) drove the review through a
 helper script, `pr_review.py`, with a state file per pull request; that helper is retired, and
 `agent-bus pr import` takes over its state files.
 
 #### The `agent-bus pr` commands
 
-Run from your own terminal (with or without an agent helping):
+Run them from your own terminal, or let an agent run them for you (see
+[Agents running `agent-bus pr`](#agents-running-agent-bus-pr)):
 
 ```sh
 agent-bus pr review https://github.com/OWNER/NAME/pull/N --checkout ~/src/NAME-pr-review
@@ -487,9 +491,9 @@ agent-bus pr list
   settled threads unresolved. Every GitHub change a post may make is in the draft, so the digest
   covers it. To change a draft, edit `draft.json` and run `agent-bus pr show <draft dir>`, which
   prints the new digest.
-- **`post`** is the only command that writes to GitHub. It posts only the draft whose digest you
-  give, and only from your own terminal (it's `HUMAN_ONLY`, below). Each attempt is recorded
-  as your action before anything is written, and it posts from a kept copy of the approved
+- **`post`** is the only command that writes to GitHub. It posts only the draft whose digest it
+  is given, exactly as strictly from an agent's shell as from yours. Each attempt is recorded,
+  with who ran it and from where, before anything is written, and it posts from a kept copy of the approved
   draft. It refuses a finished review, and a draft the
   author's push, a newer pass or a moved merge base has made stale. It then retries safely:
   it finds what already landed by its hidden markers, and it never sends a review twice on a guess.
@@ -523,8 +527,30 @@ agent-bus pr list
   `agent-bus pr list` shows its `draft.md` and digest for you to read and post yourself. A
   failing poll waits longer each time, up to an hour, and `gh` and `git` calls time out. Watching stops when the pull request is
   merged or closed, when you `finish` the review, or with `watch --off`. After a reboot, run
-  `watch` again to start the watcher (`pr list` says when none is running). `watch` and
-  `watch-loop` are `HUMAN_ONLY`, because the follow-ups are requested as you.
+  `watch` again to start the watcher (`pr list` says when none is running). The watcher's
+  follow-ups are requested by `pr:watch`, never as you.
+
+#### Agents running `agent-bus pr`
+
+Agents may run every `agent-bus pr` command (a decision of 2026-12-02), so one can run a review
+for you, even of code it didn't write. Nothing they do there passes as yours:
+
+- Each `pr` command that changes a review records where it ran from (see
+  [Trust boundary](#trust-boundary)). It acts as you only when that record is clean: your own
+  terminal, nothing flagged. Run from anywhere else (an agent's shell, or a detached or tty-less
+  process) it acts as **`pr:agent`**, a reserved sender like `github:pr`. A review `pr:agent`
+  starts is its own, so its request reaches the reviewers fenced as peer data, its pushback
+  notes are peer data, and its `finish` is recorded as by `pr:agent` with the reason fenced.
+  When a pass is requested by someone other than whoever started the review (`pr:agent` or
+  `pr:watch` on your review, or you on `pr:agent`'s), its reviewers are told who asked.
+- `history` and `tail` show each `pr` action as `human action: ...` or `pr:agent action: ...`,
+  with its pull request, digest and step, above its provenance.
+- `post` still needs the digest of the exact draft. The skill shows you the draft and its
+  digest and waits for your explicit yes before running it, and again after any edit. The
+  digest proves which draft was posted; your yes in chat is what the agent is trusted to
+  respect.
+- `ask`, `reply`, `resume`, `cancel`, `finish`, `debrief` and `agents --clear-quota` stay yours
+  (`HUMAN_ONLY`, below).
 
 ## Debriefs
 
@@ -1051,9 +1077,8 @@ failure as each arrives.
 
 ### Commands only you can run
 
-`ask`, `reply`, `resume`, `cancel`, `finish`, `debrief`, `agents --clear-quota` and `pr review`,
-`update`, `post`, `finish`, `import`, `watch` and `watch-loop` act as you: what
-`reply` posts carries `trust: "human"`. So they refuse to run (`HUMAN_ONLY`, exit 2) in what
+`ask`, `reply`, `resume`, `cancel`, `finish`, `debrief` and `agents --clear-quota` act as you:
+what `reply` posts carries `trust: "human"`. So they refuse to run (`HUMAN_ONLY`, exit 2) in what
 looks like an agent's shell: one of `AI_AGENT`, `CLAUDECODE`, `CLAUDE_CODE_ENTRYPOINT`,
 `CODEX_THREAD_ID`, `CODEX_SANDBOX` or `CODEX_CI` is set, or a parent process is `claude`,
 `codex`, `agy` or `copilot`. Agents use their MCP tools instead, which speak as themselves.
@@ -1080,7 +1105,9 @@ not a security boundary (agreed on agent-bus thread t-fc8b3b). See the trust bou
    the terminal on stdin/stdout/stderr and whether it is the process's controlling terminal, whether `AGENT_BUS_ALLOW_HUMAN=1` was set, and which of
    the harness variables above were set (names only, never values). It goes with the
    `trust: "human"` message it posted (`ask`, `reply`), or stands alone as an action
-   (`resume`, `cancel`, `finish`, `debrief`, `agents --clear-quota`).
+   (`resume`, `cancel`, `finish`, `debrief`, `agents --clear-quota`). The `agent-bus pr`
+   commands that change a review record it too, and act as you only when it is clean (see
+   [Agents running `agent-bus pr`](#agents-running-agent-bus-pr)).
 
 #### What the redaction keeps
 
