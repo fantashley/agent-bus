@@ -549,9 +549,12 @@ def test_agy_headless_guidance_on_every_turn(env, no_spawn, monkeypatch):
         rest.append(text.split("\n", 1)[1].rsplit("\n[end of part", 1)[0])
     assert first + "".join(rest) == big
     # The limits hold with a long scratch path too: the sizes count the real paths (codex-6).
+    # As deep as the platform allows, up to 12 levels: macOS caps a path at 1024 bytes, Linux at 4096.
+    room = os.pathconf(scratch, "PC_PATH_MAX") - len(str(scratch).encode()) - 128  # for the part files' names
     deep = scratch
-    for k in range(12):
+    for k in range(min(12, room // 245)):
         deep = deep / (f"d{k}" + "p" * 240)
+    assert deep != scratch
     deep.mkdir(parents=True)
     inline = ad.invocation(big, "conv-1", str(env["repo"]), [str(deep)]).argv[-1]
     deep_parts = list(deep.glob("prompt-*-part*-of-*.md"))
