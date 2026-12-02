@@ -548,17 +548,19 @@ self-host-info, auto-resume, stream, rex-check) are left out of this list: see
 # headless peer may still reach them: `mcp` refuses its calls itself, `hook` stays quiet.
 INTERNAL = ("mcp", "hook", "run-job", "self-host-info")
 # Commands that act as the human user: posting with trust "human", or changing a thread
-# or an agent's state on their behalf (also `agents --clear-quota`, see acts_as_human).
-HUMAN_ONLY = ("ask", "reply", "resume", "cancel", "debrief", "finish")
+# or an agent's state on their behalf (also `agents --clear-quota`, see human_only).  Not
+# `debrief`: it changes no status or verdict, so an agent may run it, as `pr:agent` (#261).
+HUMAN_ONLY = ("ask", "reply", "resume", "cancel", "finish")
 # Set in the shells agent harnesses run commands in (see provenance.HARNESS_ENV).
 HARNESS_ENV = provenance.HARNESS_ENV
 
 
 def acts_as_human(args: argparse.Namespace) -> bool:
     """Whether the command records where it came from (#108): the human's commands, and the
-    `agent-bus pr` commands that change a review, which pick their actor from it (#151)."""
+    ones that pick their actor from it (prbridge.actor): `debrief` (#261) and the `agent-bus pr`
+    commands that change a review (#151)."""
     from .prbridge import PROVENANCE_COMMANDS
-    return (human_only(args)
+    return (human_only(args) or args.cmd == "debrief"
             or (args.cmd == "pr" and args.pr_cmd in PROVENANCE_COMMANDS))
 
 
@@ -1082,7 +1084,10 @@ def _dispatch(bus: Bus, args: argparse.Namespace) -> int:
               + f"; `agent-bus debrief {args.thread}` to ask the reviewers what got in their way")
         return 0
     if args.cmd == "debrief":
-        res = svc.debrief(args.thread, question=args.question, peers=args.peers)
+        # As the human only from their own terminal, else as PR_AGENT (#261): an agent may
+        # debrief the reviews it ran with `agent-bus pr`, never another agent's thread.
+        from .prbridge import actor
+        res = Service(bus, actor(bus)).debrief(args.thread, question=args.question, peers=args.peers)
         for p, why in (res.get("skipped_peers") or {}).items():
             print(f"skipped {p}: {why}")
         print(f"debriefing {', '.join(res['peers'])} on {args.thread} (job {res['job']['id']}); "

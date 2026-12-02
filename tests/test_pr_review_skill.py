@@ -116,8 +116,11 @@ def test_the_skill_has_the_agent_run_the_flow_and_hands_over_only_the_humans_com
     flow = text[text.index("## You run the flow"):text.index("## Approval before posting")]
     for cmd in set(pb.PROVENANCE_COMMANDS) - {"watch-loop"} | {"draft", "show", "list"}:
         assert f"`{cmd}`" in flow, cmd
-    for human in ("resume", "debrief"):
-        assert human in cli.HUMAN_ONLY and f"agent-bus {human} <thread>" in flow
+    assert "resume" in cli.HUMAN_ONLY and "agent-bus resume <thread>" in flow
+    # #261: the agent debriefs the reviews it ran itself.
+    assert "debrief" not in cli.HUMAN_ONLY and "agent-bus debrief <thread>" in flow
+    finish = text[text.index("## 6. Finish and debrief"):text.index("## Troubleshooting")]
+    assert "run `agent-bus debrief <thread>`\n  yourself" in finish and "NOT_INITIATOR" in finish
     # The MCP tools it names exist; it never has the agent start, continue or end the review
     # through them (the CLI does).
     tools = {t.name for t in asyncio.run(mcp_server.build("claude", bus=env["bus"]).list_tools())}
@@ -207,8 +210,11 @@ def test_an_agent_can_follow_the_humans_review_and_run_the_pr_commands(env, no_s
                  ["watch", url], ["import"]):
         cli.main(["pr", *argv])
         assert "HUMAN_ONLY" not in capsys.readouterr().err, argv
-    for argv in (["resume", tid], ["debrief", tid]):
-        assert cli.main(argv) == 2 and "HUMAN_ONLY" in capsys.readouterr().err, argv
+    assert cli.main(["resume", tid]) == 2 and "HUMAN_ONLY" in capsys.readouterr().err
+    # #261: debrief isn't the human's alone, but as pr:agent it can't debrief the human's review.
+    assert cli.main(["debrief", tid]) == 2
+    err = capsys.readouterr().err
+    assert "HUMAN_ONLY" not in err and "NOT_INITIATOR" in err and "acts as pr:agent" in err
 
 
 # ------------------------------------------------------------------ engine: drafts
