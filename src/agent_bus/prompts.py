@@ -337,11 +337,24 @@ Keep command output small: a command whose output is very long is cut short, and
 to read it again. Read a few files per command, or a line range of a long file
 (nl -ba <file> | sed -n '100,220p'), rather than several whole files at once."""
 
-# After SNAPSHOT or SNAPSHOT_BRIEF, when the turn runs in the copy itself (#249).  Installed
-# only (not in headprompts.NAMES): a head from before it has no such constant.
+# After SNAPSHOT or SNAPSHOT_BRIEF, when the turn runs in the copy itself (#249): for a peer
+# that can search (Codex).  Installed only, like the two below (not in headprompts.NAMES): a
+# head from before them has no such constants.
 SNAPSHOT_CWD = """
 It is also your working directory, so relative paths, searches and globs read the pinned head;
 the live checkout is not in your workspace."""
+
+# The same for a peer that reads files only by absolute path and can't search (Antigravity's
+# read_file, #253): the copy's path, not relative paths.
+SNAPSHOT_CWD_PATHS = """
+It is also your working directory, and the live checkout is not in your workspace. Read files
+by their absolute paths in the copy: {path}/<path>"""
+
+# On a resumed pass in a copy its session didn't run in before (#253): codex's shell kept the
+# earlier directory as its default, and its first command failed with "No such file or directory".
+SNAPSHOT_CWD_MOVED = """
+Your working directory has moved: for this pass it is the copy above, not the directory your
+earlier pass ran in. Run commands there (or give that path as the command's working directory)."""
 
 # A resumed session had SNAPSHOT and the read commands on its first pass: the new path, and
 # the ids to use, are what it needs (#159).

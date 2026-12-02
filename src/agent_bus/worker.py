@@ -1883,8 +1883,10 @@ class Worker:
                 replies = render_replies(notes([m for m in everything if m["id"] > since]), labels, splits, list(prior))
             # The copy's path goes up by the findings, where a reviewer starts reading (#186),
             # with the verdict format's version (#212).
+            # A pass of another head ran in another directory: its copy's, or the checkout (#253).
             where = (prompts.SNAPSHOT_BRIEF.format(path=snap.path, head=snap.head)
-                     + self.cwd_note(reviewer, snap, refs["repo"]) if snap.path else "")
+                     + self.cwd_note(reviewer, snap, refs["repo"], moved=copy_gone(mine, refs))
+                     if snap.path else "")
             if copy_gone(mine, refs):
                 where += prompts.SNAPSHOT_GONE
             where += prompts.FORMAT_TOP.format(version=prompts.VERDICT_FORMAT_VERSION)
@@ -2369,9 +2371,17 @@ class Worker:
             out += prompts.SNAPSHOT_HISTORY.format(commands=commands.format(**ids))
         return out
 
-    def cwd_note(self, reviewer: str, snap: snapshot.Snapshot, repo: str) -> str:
-        """After the copy's path: that it is the turn's working directory, when it is (#249)."""
-        return prompts.SNAPSHOT_CWD if self.in_snapshot(reviewer, snap, repo) else ""
+    def cwd_note(self, reviewer: str, snap: snapshot.Snapshot, repo: str, moved: bool = False) -> str:
+        """After the copy's path: that it is the turn's working directory, when it is (#249).
+        Relative paths and searches only for a peer that can search; one that can't (agy) is
+        told to read by absolute path (#253).  ``moved``: a resumed pass whose earlier pass ran
+        elsewhere, so a peer with a shell is told its working directory moved (#253)."""
+        if not self.in_snapshot(reviewer, snap, repo):
+            return ""
+        ad = ADAPTERS[self.config.harness_of(reviewer)]
+        if not ad.lists_files:
+            return prompts.SNAPSHOT_CWD_PATHS.format(path=snap.path)
+        return prompts.SNAPSHOT_CWD + (prompts.SNAPSHOT_CWD_MOVED if moved and ad.shell else "")
 
     def review_overview(self, t: dict, refs: dict, diff: str, what: str, given: dict | None = None) -> str:
         """What comes before the diff (#93): the changed files, the change's commit messages
