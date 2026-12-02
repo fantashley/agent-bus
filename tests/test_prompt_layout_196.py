@@ -1,9 +1,10 @@
 """#193, #196, #202: escaped file names explained, the follow-up prompt's layout, deleted calls
 searched, and the headless preamble's wording."""
 import json
+import os
 import subprocess
 
-from agent_bus import prompts, usages
+from agent_bus import prompts, snapshot, usages
 from agent_bus.db import HUMAN
 from agent_bus.service import Service
 from agent_bus.worker import copy_gone, escaped_note, verdict_format
@@ -53,6 +54,9 @@ def test_a_confirmation_pass_says_the_earlier_copy_is_gone_and_how_to_read_the_o
     assert f"(you last reviewed {h1})" in p
     assert "- codex-1 [high] a.txt:1 (changed on this head, near 1): Broken. …\n" in p  # its first sentence since #212
     assert "The read-only copy from your earlier pass was deleted when that pass ended" in p
+    # Its shell kept the earlier copy as its default directory (#253).
+    assert calls(env)[-1]["cwd"] == os.path.realpath(snapshot.root() / tid / h2)
+    assert prompts.SNAPSHOT_CWD + prompts.SNAPSHOT_CWD_MOVED in p
     assert "for the head you last reviewed, use its id (at the top of\nthis prompt) in place of the head's" in p
     # How to update a carried-over finding: on its "earlier" entry since v4 (#151); one example (#196 again).
     assert 'not a "findings" entry: it is carried over as it was, or with what the entry updates' in p
@@ -124,7 +128,7 @@ def test_a_same_head_pushback_doesnt_call_its_copy_gone(env, no_spawn, monkeypat
     claude.request_review("codex", str(repo), base, h1, prev_head_commit_id=h1)
     run_job(bus, tid)
     p = calls(env)[-1]["prompt"]
-    assert "push back" in p and prompts.SNAPSHOT_GONE not in p
+    assert "push back" in p and prompts.SNAPSHOT_GONE not in p and prompts.SNAPSHOT_CWD_MOVED not in p
 
 
 def test_a_call_on_a_variable_named_like_a_builtin_still_counts():

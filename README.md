@@ -274,11 +274,15 @@ same things in parallel:
   the worker writes the head commit's files (exactly as committed, without untracked or ignored
   files such as `node_modules`) under `~/.local/state/agent-bus/snapshots/<bus db>/<thread>/<head>`, and
   the prompt says files there are exactly that head. Codex and Antigravity run in a full
-  snapshot (it is their working directory, so relative reads and searches land on the head, and
-  the checkout isn't one of Antigravity's workspace directories); they resume a session by its
-  id wherever it runs, and the CLI is still found from the checkout. Claude and Copilot (whose
-  resume may depend on the directory), and every reviewer on a partial snapshot, run in the
-  checkout and get it as an added directory (`--add-dir`; Codex reads it in its read-only
+  snapshot (it is their working directory, so Codex's relative reads and searches land on the
+  head, and the checkout isn't one of Antigravity's workspace directories; Antigravity, whose
+  `read_file` takes absolute paths, is told to read by the snapshot's path). They resume a
+  session by its id wherever it runs, and the CLI is still found from the checkout. A resumed
+  Codex pass on a new head is told its working directory moved to that head's snapshot. Claude
+  and Copilot (whose resume may depend on the directory), every reviewer on a partial snapshot,
+  and every reviewer of a checkout whose path contains the PATH separator (`:`, which a
+  relative PATH entry can't be anchored to), run in the checkout and get the snapshot as an
+  added directory (`--add-dir`; Codex reads it in its read-only
   sandbox). Discussions and debriefs run in the checkout. Antigravity, which
   can't list directories or search, also gets the snapshot's file list (capped). A pass's
   later turns on the same head reuse the snapshot; it is removed once no job is running on the
