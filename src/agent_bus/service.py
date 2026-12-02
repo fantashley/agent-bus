@@ -15,7 +15,7 @@ from typing import Any
 from . import config as cfg
 from . import autoresume, evidence as ev, headbuild, provenance, quota
 from . import rex, unvotable, worker
-from .db import (HUMAN, PR_ACTORS, PR_RELAY, SYSTEM, Bus, BusError, deadline_message, head_build_attempt, is_quiet,
+from .db import (HUMAN, PR_ACTORS, PR_AGENT, PR_RELAY, SYSTEM, Bus, BusError, deadline_message, head_build_attempt, is_quiet,
                  over_followup_limit, overdue, past_deadline, review_progress, wrap_peer)
 
 # A pinned commit id: the full 40 hex digits, or a prefix of at least 7 that request_review
@@ -1734,7 +1734,10 @@ class Service:
         if t["kind"] not in ("review", "discussion"):
             raise ValueError(f"{thread} is a {t['kind']} thread; only reviews and discussions can be debriefed")
         if self.agent not in (t["initiator"], HUMAN):
-            raise BusError("NOT_INITIATOR", "only the thread's initiator (or the human user) can debrief it")
+            raise BusError("NOT_INITIATOR", "only the thread's initiator (or the human user) can debrief it"
+                           + ("; `agent-bus debrief` run from an agent's shell acts as pr:agent, the initiator of "
+                              "the reviews agents run with `agent-bus pr` (#261): debrief your own threads with "
+                              "the debrief MCP tool" if self.agent == PR_AGENT else ""))
         if question is not None and not question.strip():
             raise ValueError("question is empty; leave it out for the default question")
         headless = [p for p in t["participants"] if p != t["initiator"]]
@@ -1795,8 +1798,8 @@ class Service:
                                "no peer can be debriefed: " + " ".join(m + "." for _, m in skipped.values()))
             params = {"peers": chosen, "question": question.strip() if question else None, "asker": self.agent}
             job, created = self.bus.create_job(thread, "debrief", params, None)
-            if self.agent == HUMAN:  # before its worker starts, which reads it (#108)
-                self.bus.record_human_action(thread, detail={"job": job["id"], "peers": chosen})
+            if self.agent in (HUMAN, *PR_ACTORS):  # before its worker starts, which reads it (#108)
+                self.bus.record_human_action(thread, detail={"job": job["id"], "peers": chosen, "actor": self.agent})
         if created:
             worker.launch(self.bus, job["id"])
         res: dict[str, Any] = {"thread": thread_summary(self.bus.thread(thread)), "job": self._job_info(job, created),

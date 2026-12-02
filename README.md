@@ -549,14 +549,15 @@ for you, even of code it didn't write. Nothing they do there passes as yours:
   digest and waits for your explicit yes before running it, and again after any edit. The
   digest proves which draft was posted; your yes in chat is what the agent is trusted to
   respect.
-- `ask`, `reply`, `resume`, `cancel`, `finish`, `debrief` and `agents --clear-quota` stay yours
-  (`HUMAN_ONLY`, below).
+- `ask`, `reply`, `resume`, `cancel`, `finish` and `agents --clear-quota` stay yours
+  (`HUMAN_ONLY`, below). `agent-bus debrief` doesn't: an agent runs it as `pr:agent` too, on the
+  reviews it started this way (see [Debriefs](#debriefs)).
 
 ## Debriefs
 
 To hear from the peers themselves after a review or discussion (what got in their way: prompts,
 tool access and denials, the sandbox, diffs, the verdict or vote format), the thread's initiator
-calls `debrief(thread, question?, peers?)`, or the human runs `agent-bus debrief <thread>
+calls `debrief(thread, question?, peers?)`, or someone runs `agent-bus debrief <thread>
 [--question …] [--peer codex]`:
 
 - It works on a finished thread (`resolved`, including a finished review, or `needs_human`)
@@ -566,6 +567,12 @@ calls `debrief(thread, question?, peers?)`, or the human runs `agent-bus debrief
   debriefed until it is approved or parked, or until `finish_review` ends it; the
   `THREAD_NOT_FINISHED` error says so. Agents can debrief only threads they started; the human
   user can debrief any.
+- `agent-bus debrief` acts as you only from your own terminal, like the `agent-bus pr` commands
+  that change a review: run from an agent's shell (or anywhere its provenance is flagged) it acts
+  as `pr:agent` ([#261](https://github.com/fantashley/agent-bus/issues/261)), so it can debrief
+  the reviews agents ran with `agent-bus pr` (`NOT_INITIATOR` for any other agent's thread;
+  their own threads they debrief with the MCP tool). Its question is then peer data, and
+  `history` shows it as `pr:agent action: debrief`.
 - Each peer (default: every headless peer on the thread) gets **one turn in its own resumed
   session** on the thread, so it answers from memory. It is an ordinary turn: the same
   participant settings, env and `CODEX_HOME`, the same read-only hardening for each harness,
@@ -1077,7 +1084,7 @@ failure as each arrives.
 
 ### Commands only you can run
 
-`ask`, `reply`, `resume`, `cancel`, `finish`, `debrief` and `agents --clear-quota` act as you:
+`ask`, `reply`, `resume`, `cancel`, `finish` and `agents --clear-quota` act as you:
 what `reply` posts carries `trust: "human"`. So they refuse to run (`HUMAN_ONLY`, exit 2) in what
 looks like an agent's shell: one of `AI_AGENT`, `CLAUDECODE`, `CLAUDE_CODE_ENTRYPOINT`,
 `CODEX_THREAD_ID`, `CODEX_SANDBOX` or `CODEX_CI` is set, or a parent process is `claude`,
@@ -1105,9 +1112,10 @@ not a security boundary (agreed on agent-bus thread t-fc8b3b). See the trust bou
    the terminal on stdin/stdout/stderr and whether it is the process's controlling terminal, whether `AGENT_BUS_ALLOW_HUMAN=1` was set, and which of
    the harness variables above were set (names only, never values). It goes with the
    `trust: "human"` message it posted (`ask`, `reply`), or stands alone as an action
-   (`resume`, `cancel`, `finish`, `debrief`, `agents --clear-quota`). The `agent-bus pr`
-   commands that change a review record it too, and act as you only when it is clean (see
-   [Agents running `agent-bus pr`](#agents-running-agent-bus-pr)).
+   (`resume`, `cancel`, `finish`, `agents --clear-quota`). `agent-bus debrief` and the
+   `agent-bus pr` commands that change a review record it too, and act as you only when it is
+   clean (see [Agents running `agent-bus pr`](#agents-running-agent-bus-pr) and
+   [Debriefs](#debriefs)).
 
 #### What the redaction keeps
 

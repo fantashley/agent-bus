@@ -70,7 +70,7 @@ def test_harness_ancestor_refuses_too(env, capsys, monkeypatch):
     assert env["bus"].thread(t["id"])["status"] == "open"
 
 
-@pytest.mark.parametrize("argv", [["ask", "q"], ["resume", "t-x"], ["cancel", "t-x"], ["debrief", "t-x"],
+@pytest.mark.parametrize("argv", [["ask", "q"], ["resume", "t-x"], ["cancel", "t-x"], ["finish", "t-x", "--reason", "r"],
                                   ["agents", "--clear-quota", "codex"]])
 def test_every_human_command_is_guarded(env, capsys, monkeypatch, argv):
     _marker(monkeypatch)

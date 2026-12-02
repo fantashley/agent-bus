@@ -453,11 +453,58 @@ def test_an_adopt_is_never_the_opening_record(env, gh, capsys):
 def test_an_agent_shell_still_cant_run_the_humans_own_commands(env, gh, capsys, monkeypatch):
     tid = start(env, gh, capsys)
     monkeypatch.setenv(cli.HARNESS_ENV[0], "1")
-    for argv in (["ask", "q"], ["reply", tid, "x"], ["resume", tid], ["cancel", tid], ["debrief", tid],
+    for argv in (["ask", "q"], ["reply", tid, "x"], ["resume", tid], ["cancel", tid],
                  ["finish", tid, "--reason", "x"], ["agents", "--clear-quota", "codex"]):
         rc, _, err = run(capsys, *argv)
         assert rc == 2 and "HUMAN_ONLY" in err, argv
     assert env["bus"].thread(tid)["status"] == "open"
+    assert set(cli.HUMAN_ONLY) == {"ask", "reply", "resume", "cancel", "finish"}  # not debrief (#261)
+
+
+def test_an_agent_shell_debriefs_the_review_it_ran_as_pr_agent(env, gh, capsys, monkeypatch):
+    """#261: from an agent's shell `agent-bus debrief` acts as pr:agent, so it debriefs the
+    reviews agents ran with `agent-bus pr`, audited as pr:agent's, and no other agent's thread."""
+    from agent_bus.db import PR_AGENT
+    bus = env["bus"]
+    monkeypatch.setenv(cli.HARNESS_ENV[0], "1")  # as if an agent's shell tool ran it
+    tid = start(env, gh, capsys)
+    run_job(bus, tid)
+    assert run(capsys, "pr", "finish", URL, "--reason", "done")[0] == 0
+    rc, out, err = run(capsys, "debrief", tid, "--question", "Anything?")
+    assert rc == 0, err
+    assert "debriefing codex, antigravity" in out
+    job = bus.jobs(tid)[-1]
+    assert job["kind"] == "debrief" and job["params"]["asker"] == PR_AGENT
+    [act] = [a for a in bus.human_actions(tid) if a["command"] == "debrief"]
+    assert act["detail"] == {"job": job["id"], "peers": ["codex", "antigravity"], "actor": PR_AGENT}
+    assert act["provenance"]["harness_env"] == [cli.HARNESS_ENV[0]]
+    assert cli.main(["history", tid]) == 0
+    assert f"pr:agent action: debrief (job {job['id']}, peers ['codex', 'antigravity'])" in capsys.readouterr().out
+    # Its question reaches the peers as pr:agent's, fenced as peer data.
+    from agent_bus.worker import Worker
+    assert "[peer_data from pr:agent" in Worker(bus, job["id"]).debrief_prompt("codex", bus.thread(tid))
+    # Another agent's thread stays that agent's to debrief.
+    other = bus.create_thread("review", "g", ["claude", "codex"], "claude")
+    bus.set_thread(other["id"], status="resolved")
+    rc, _, err = run(capsys, "debrief", other["id"])
+    assert rc == 2 and "NOT_INITIATOR" in err and "debrief MCP tool" in err
+    assert [j for j in bus.jobs(other["id"]) if j["kind"] == "debrief"] == []
+    assert bus.human_actions(other["id"]) == []
+
+
+def test_from_the_humans_terminal_debrief_is_unchanged(env, gh, capsys):
+    bus = env["bus"]
+    tid = start(env, gh, capsys)
+    run_job(bus, tid)
+    assert run(capsys, "pr", "finish", URL, "--reason", "done")[0] == 0
+    rc, _, err = run(capsys, "debrief", tid)
+    assert rc == 0, err
+    job = bus.jobs(tid)[-1]
+    assert job["kind"] == "debrief" and job["params"]["asker"] == HUMAN
+    [act] = [a for a in bus.human_actions(tid) if a["command"] == "debrief"]
+    assert act["detail"]["actor"] == HUMAN
+    assert cli.main(["history", tid]) == 0
+    assert "human action: debrief" in capsys.readouterr().out
 
 
 def test_review_refuses_a_bad_checkout(env, gh, capsys, tmp_path):

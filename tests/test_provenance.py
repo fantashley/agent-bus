@@ -292,11 +292,20 @@ def test_clear_quota_is_recorded_and_shown_by_agents(env, capsys, monkeypatch):
 
 
 def test_debrief_is_recorded_before_its_worker_reads_it(env, capsys, no_spawn, monkeypatch):
+    from agent_bus.service import Service
     from test_debrief import stubborn
     bus = env["bus"]
     tid = stubborn(env, monkeypatch, peers=("codex",))
     monkeypatch.setattr(provenance, "terminal", lambda: (None, False))
-    assert cli.main(["debrief", tid, "--question", "Anything?"]) == 0
+    # #261: a flagged run of `agent-bus debrief` acts as pr:agent, not the human, so it can't
+    # debrief the human's thread, and records nothing.
+    jobs = len(bus.jobs(tid))
+    assert cli.main(["debrief", tid, "--question", "Anything?"]) == 2
+    assert "NOT_INITIATOR" in capsys.readouterr().err
+    assert len(bus.jobs(tid)) == jobs and bus.human_actions(tid) == []
+    # A flagged record the human's debrief made (an older build's, say) still reaches its peers.
+    bus.human_provenance = provenance.collect("debrief")
+    Service(bus, HUMAN).debrief(tid, question="Anything?")
     job = bus.jobs(tid)[-1]
     rec, n = bus._provenance(job_id=job["id"])
     assert n == 1 and rec["command"] == "debrief"
