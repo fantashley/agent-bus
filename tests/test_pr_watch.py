@@ -66,13 +66,15 @@ def test_watch_needs_a_review_and_sane_bounds(env, gh, capsys, loops):
     assert [a["watch"] for a in acts] == ["on", "on", "off"]
 
 
-def test_watch_commands_are_the_humans_only(env, gh, capsys, loops, monkeypatch):
-    start(env, gh, capsys)
+def test_an_agent_shell_can_watch_and_the_watcher_acts_as_pr_watch(env, gh, capsys, loops, monkeypatch):
+    from agent_bus.db import PR_AGENT
+    tid = start(env, gh, capsys)
     monkeypatch.setenv(cli.HARNESS_ENV[0], "1")  # as if an agent's shell tool ran it
-    for argv in (["watch", URL], ["watch", URL, "--off"], ["watch-loop"]):
+    for argv in (["watch", URL], ["watch", URL, "--off"]):
         rc, _, err = run(capsys, "pr", *argv)
-        assert rc == 2 and "HUMAN_ONLY" in err, argv
-    assert loops == [] and env["bus"]._one("SELECT 1 FROM pr_watches") is None
+        assert rc == 0 and "HUMAN_ONLY" not in err, argv
+    acts = [a["detail"] for a in env["bus"].human_actions(tid) if a["command"] == "pr watch"]
+    assert [(a["watch"], a["actor"]) for a in acts] == [("on", PR_AGENT), ("off", PR_AGENT)]
 
 
 def test_cooldown_coalesces_pushes_then_reviews_and_drafts_never_posts(env, gh, capsys, loops):
@@ -109,6 +111,7 @@ def test_cooldown_coalesces_pushes_then_reviews_and_drafts_never_posts(env, gh, 
     [line] = prwatch.tick(bus, now=T0 + 840)
     assert "follow-up" in line
     assert bus.thread(tid)["refs"]["head_commit_id"] == h3
+    assert bus.thread(tid)["refs"]["requested_by"] == "pr:watch"  # never as the human (#151)
     assert state(bus)["last_reviewed_head"] == h3 and state(bus)["revision"] == 1
     acts = [a["detail"] for a in bus.human_actions(tid) if a["command"] == "pr watch-loop"]
     assert acts == [] or acts[-1]["watch"] == "update"  # recorded with the loop's provenance (CLI only)

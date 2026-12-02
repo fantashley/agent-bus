@@ -1,5 +1,6 @@
-"""`agent-bus pr` (#151, stage 1): review a GitHub pull request with agent-bus reviewers from
-the human user's own terminal, keeping each pull request's state in the bus database.
+"""`agent-bus pr` (#151, stage 1): review a GitHub pull request with agent-bus reviewers, keeping
+each pull request's state in the bus database.  The human user runs it, or an agent does for
+them (the owner's decision of 2026-12-02): an agent's run acts as PR_AGENT, never as the human.
 
 The draft and post engine is the one the agent-bus-pr-review skill's v1 helper (pr_review.py,
 #148) ran on a JSON state file, here on a database row: the same markers, draft, digest,
@@ -11,8 +12,9 @@ t-be30c1):
   when drafting, and the threads to unresolve are listed in the draft;
 - replies from the pull request are relayed by the reserved sender ``github:pr``, so reviewers
   get them fenced as peer data, never with the human's trust;
-- `post` runs only from the human's own terminal (HUMAN_ONLY), with the digest of the draft;
-  nothing in agent-bus ever posts by itself;
+- `post` sends only the draft whose digest it is given, which the human user read and approved
+  (an agent runs it only after the user said yes to that exact draft and digest); nothing in
+  agent-bus ever posts by itself;
 - a checkout listed for self-hosted reviews or prompts is refused: that would build or read the
   pull request's own agent-bus code.
 
@@ -37,7 +39,8 @@ from pathlib import Path
 
 from . import config as cfg
 from . import evidence as ev
-from .db import HUMAN, PR_RELAY, Bus, BusError
+from . import provenance
+from .db import HUMAN, PR_AGENT, PR_RELAY, Bus, BusError
 
 FINDING = r"\S{1,80}-[0-9]{1,6}"
 MARKER = "<!-- agent-bus-finding: {} -->"
@@ -54,11 +57,24 @@ GIT_TIMEOUT_S = 600
 MAX_BODY = 60000
 BLOCKING = ("high", "medium")
 SETTLED = ("fixed", "withdrawn")
-DEFAULT_AI_LABEL = "_AI-assisted: drafted from agent-bus reviewers ({}), checked and posted by a human._"
-# The commands that act as the human user (cli.acts_as_human): they start, continue or finish a
-# review as the human, write to GitHub, take over a v1 state file, or have a watcher request
-# follow-ups as the human (#151 stage 3).
-HUMAN_COMMANDS = ("review", "update", "post", "finish", "import", "watch", "watch-loop")
+DEFAULT_AI_LABEL = "_AI-assisted: drafted from agent-bus reviewers ({}), checked and approved by a human._"
+# The commands that change a review (start, continue or finish it, write to GitHub, take over a
+# v1 state file, or watch for pushes): they record where they came from (cli.acts_as_human, #108),
+# and act as the human user only from the human's own terminal, else as PR_AGENT (see actor).
+PROVENANCE_COMMANDS = ("review", "update", "post", "finish", "import", "watch", "watch-loop")
+
+
+def actor(bus: Bus) -> str:
+    """Who this `agent-bus pr` run acts as on the review's thread (#151): the human user only
+    from their own terminal, a provenance record (#108) with nothing flagged; anything else (an
+    agent's shell, a detached or tty-less process, no record) is PR_AGENT, whose words are peer
+    data.  A record whose parent chain was cut short is no proof either, so the guard's own
+    check (cli.agent_shell, which reads the whole chain) must find no harness too.  The push
+    watcher acts as PR_WATCH (see update_locked)."""
+    from .cli import agent_shell
+    rec = bus.human_provenance
+    clean = rec is not None and not provenance.flags(rec) and not rec.get("ancestry_truncated")
+    return HUMAN if clean and agent_shell() is None else PR_AGENT
 
 
 class Fail(ValueError):
@@ -560,8 +576,8 @@ def render_markdown(draft: dict) -> str:
     """What the human reads before approving, rendered from the payload `post` sends."""
     url = f"https://{draft['host']}/{draft['repo']}/pull/{draft['pr']}"
     out = [f"# Draft review for {draft['host']}/{draft['repo']}#{draft['pr']} at {draft['head'][:12]}",
-           "", f"Nothing has been posted. Digest: `{digest(draft)}`. To post exactly this, the human user runs "
-           f"`agent-bus pr post {url} --approved {digest(draft)}` in their own terminal.", "",
+           "", f"Nothing has been posted. Digest: `{digest(draft)}`. Only once the human user has read and "
+           f"approved exactly this draft is it posted, with `agent-bus pr post {url} --approved {digest(draft)}`.", "",
            f"## Review ({draft['review']['event']})", "", draft["review"]["body"], ""]
     if draft["review"]["comments"]:
         out += ["## Inline comments", ""]
@@ -870,8 +886,13 @@ def post(store: Store, draft_dir: Path, approved: str, forget_attempt: bool = Fa
             if review_id:
                 raise Fail(f"the review of the earlier attempt landed (review {review_id}): it can't be forgotten; "
                            "rerun that same draft as that account to finish it")
+            forgotten = posting
             posting = state["posting"] = None  # the user checked GitHub: nothing of it landed
-            store.save(state)
+            with bus.tx():  # dropping it and who did, together (#151)
+                store.save(state)
+                bus.record_human_action(state["thread"], detail={
+                    "pr": store.label, "digest": approved, "step": "forget_attempt", "actor": actor(bus),
+                    "forgot": forgotten.get("digest"), "key": forgotten.get("key")})
         if posting and (posting["digest"], posting["login"]) != (approved, me):
             # An earlier attempt landed, or may have (its outcome is unknown): finish it as it was.
             raise Fail(f"an earlier attempt to post this review used draft {posting['digest']} as "
@@ -885,7 +906,7 @@ def post(store: Store, draft_dir: Path, approved: str, forget_attempt: bool = Fa
         if review_id:
             # Recovering a landed review: recorded as the human's before it writes anything more.
             bus.record_human_action(state["thread"], detail={"pr": store.label, "digest": approved, "key": key,
-                                                              "login": me, "step": "retry"})
+                                                              "login": me, "step": "retry", "actor": actor(bus)})
             readback(review_id)  # recover what landed before anything else, stale or not
         else:
             fresh()
@@ -897,7 +918,8 @@ def post(store: Store, draft_dir: Path, approved: str, forget_attempt: bool = Fa
             with bus.tx():  # the attempt and the human's approval of it, before anything is written
                 store.save(state)
                 bus.record_human_action(state["thread"], detail={"pr": store.label, "digest": approved,
-                                                                  "key": key, "login": me, "step": "attempt"})
+                                                                  "key": key, "login": me, "step": "attempt",
+                                                                  "actor": actor(bus)})
             try:
                 review_id = json.loads(api(["api", "--method", "POST", f"{base}/reviews", "--input", "-"],
                                            json.dumps(draft["review"])))["id"]
@@ -987,7 +1009,7 @@ def post(store: Store, draft_dir: Path, approved: str, forget_attempt: bool = Fa
         with bus.tx():
             store.save(state)
             bus.record_human_action(state["thread"], detail={"pr": store.label, "digest": approved, "key": key,
-                                                              "step": "posted", **res})
+                                                              "step": "posted", "actor": actor(bus), **res})
         return res
 
 
@@ -1068,7 +1090,7 @@ def cmd_review(bus: Bus, url: str, checkout: str, reviewers: list[str] | None = 
                 raise Fail(f"a pull request review needs at least two reviewers; available: {', '.join(reviewers) or 'none'}")
             head = info["headRefOid"]
             base = pin(co, store.pr, info["baseRefName"], head)
-            res = Service(bus, HUMAN).request_review(
+            res = Service(bus, actor(bus)).request_review(
                 None, co, base, head, change_id=f"PR #{store.pr}", reviewers=reviewers, review_only=True,
                 focus=focus_for(store.repo, store.pr), evidence=pr_evidence(store.repo, store.pr, info))
             thread = res["thread"]["id"]
@@ -1078,6 +1100,8 @@ def cmd_review(bus: Bus, url: str, checkout: str, reviewers: list[str] | None = 
         except Exception as e:
             raise Fail(f"{note}, but recording it failed ({e}): map it with `agent-bus pr review {store.url} "
                        f"--checkout {shlex.quote(co)} --adopt {thread}`") from e
+        if adopt:  # (a new review's opening is recorded with its thread, see Service._fresh_reviews)
+            bus.record_human_action(thread, detail={"pr": store.label, "actor": actor(bus), "adopt": adopt})
     return (f"{note}\nnext: `agent-bus tail {thread}`; once every reviewer has a verdict, "
             f"`agent-bus pr draft {store.url}`")
 
@@ -1092,16 +1116,20 @@ def cmd_update(bus: Bus, url: str, abandon_unfinished: bool = False) -> str:
 
 
 def update_locked(bus: Bus, store: Store, abandon_unfinished: bool = False,
-                  expect: tuple[str, str] | None = None) -> str:
+                  expect: tuple[str, str] | None = None, by: str | None = None) -> str:
     """`update`, under the PR's lock.  ``expect`` (the push watcher's (head, base branch), which
     it waited out the cooldown on) never asks for a pushback (on the same diff it does nothing),
-    and does nothing at all if the PR has moved on meanwhile (raises Moved)."""
+    and does nothing at all if the PR has moved on meanwhile (raises Moved).  ``by``: who requests
+    the follow-up (the watcher's PR_WATCH), else this run's actor."""
     from .service import Service
     config = cfg.Config.load()
     row = store.row()
     state = store.load()
     if row["finished_at"]:
         raise Fail(f"the review of {store.label} was finished")
+    if by is None:  # (the watcher records its own) before anything below changes the review
+        bus.record_human_action(row["thread_id"], detail={"pr": store.label, "actor": actor(bus),
+                                                          **({"abandon_unfinished": True} if abandon_unfinished else {})})
     if state.get("posting") and not abandon_unfinished:
         # Before anything changes the revision or the pass, which would leave its draft stale.
         raise Fail(f"a post of {state['posting']['key']} didn't finish: rerun that `agent-bus pr post` first (or, "
@@ -1180,7 +1208,7 @@ def update_locked(bus: Bus, store: Store, abandon_unfinished: bool = False,
             store.save(state)
         out.append(f"relayed {len(new)} repl{'y' if len(new) == 1 else 'ies'} from the PR")
     roster = list((bus.thread(thread)["refs"] or {}).get("reviewers") or [])
-    res = Service(bus, HUMAN).request_review(
+    res = Service(bus, by or actor(bus)).request_review(
         None, co, base, head, prev_head_commit_id=state["last_reviewed_head"], change_id=f"PR #{store.pr}",
         reviewers=roster, thread=thread, focus=focus)
     if not same:
@@ -1246,10 +1274,13 @@ def cmd_finish(bus: Bus, url: str, reason: str) -> str:
             raise Fail(f"the review of {store.label} is already finished")
         t = bus.thread(state["thread"])
         if t["status"] in ("open", "needs_human"):
-            f = Service(bus, HUMAN).finish_review(state["thread"], reason)["thread"].get("finished")
+            # Recorded there, with the reason (fenced as peer data when PR_AGENT gave it).
+            f = Service(bus, actor(bus)).finish_review(state["thread"], reason)["thread"].get("finished")
             note = finished_line(f) if f else "every reviewer approved"
         else:
             note = f"its thread was already {t['status']}"
+            bus.record_human_action(state["thread"], detail={"pr": store.label, "finish": reason,
+                                                             "actor": actor(bus)})
         with bus.tx():
             bus.conn.execute("UPDATE pr_reviews SET finished_at=?, updated_at=? WHERE host=? AND repo=? AND pr=?",
                              (time.time(), time.time(), store.host, store.repo, store.pr))
@@ -1376,7 +1407,10 @@ def import_file(bus: Bus, path: Path, config: cfg.Config) -> str:
             for m in made:
                 m.touch()
             try:
-                store.insert(state)
+                with bus.tx():  # the takeover and who ran it (#151), together
+                    store.insert(state)
+                    bus.record_human_action(s["thread"], detail={"pr": store.label, "import": path.name,
+                                                                 "actor": actor(bus)})
             except Exception:
                 for m in made:
                     m.unlink(missing_ok=True)
@@ -1454,7 +1488,7 @@ def run(bus: Bus, a: argparse.Namespace) -> int:
         print(cmd_update(bus, a.url, a.abandon_unfinished))
     elif a.pr_cmd == "draft":
         out, dig = cmd_draft(bus, a.url, a.ai_label, a.event, not a.no_resolve)
-        print(f"{out / 'draft.md'}\ndigest {dig}\nread it; to post exactly this, run in your own terminal:\n"
+        print(f"{out / 'draft.md'}\ndigest {dig}\nshow it to the user; only once they approve exactly this draft, post it with:\n"
               f"  agent-bus pr post {Store.of(bus, a.url).url} --approved {dig}")
     elif a.pr_cmd == "show":
         out = Path(a.draft)

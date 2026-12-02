@@ -353,7 +353,7 @@ def test_a_human_finish_is_recorded_on_either_path_and_flagged_when_unsure(env, 
     bus.conn.execute("UPDATE jobs SET status='failed' WHERE id=?", (bus.jobs(tid)[-1]["id"],))
     assert cli.main(["finish", tid, "--reason", "all in"]) == 0
     assert bus.thread(tid)["status"] == "resolved"
-    assert [a["detail"] for a in bus.human_actions(tid)] == [{"finish": "all in"}]
+    assert [a["detail"] for a in bus.human_actions(tid)] == [{"finish": "all in", "actor": "human"}]
     # A human finish with no provenance recorded is flagged to agents, like a human message.
     h2 = commit("two\n")
     other = claude.request_review("codex", str(repo), base, h2)["thread"]["id"]

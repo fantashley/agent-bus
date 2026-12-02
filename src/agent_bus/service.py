@@ -15,7 +15,7 @@ from typing import Any
 from . import config as cfg
 from . import autoresume, evidence as ev, headbuild, provenance, quota
 from . import rex, unvotable, worker
-from .db import (HUMAN, PR_RELAY, SYSTEM, Bus, BusError, deadline_message, head_build_attempt, is_quiet,
+from .db import (HUMAN, PR_ACTORS, PR_RELAY, SYSTEM, Bus, BusError, deadline_message, head_build_attempt, is_quiet,
                  over_followup_limit, overdue, past_deadline, review_progress, wrap_peer)
 
 # A pinned commit id: the full 40 hex digits, or a prefix of at least 7 that request_review
@@ -179,7 +179,8 @@ def review_next_action(t: dict, st: dict, job: dict | None, last_failed: bool = 
         if not review_only:
             return (f"await_head: {who} asked for changes on head {head}; {owner} addresses them and requests "
                     "the next head, not you: stop waiting until it does")
-        nxt = (f"the human user runs `agent-bus pr update {pr_url}`" if pr_url else
+        nxt = (f"`agent-bus pr update {pr_url}` requests the follow-up (the human user runs it, or an agent "
+               "does when they ask)" if pr_url else
                f"{owner} requests the follow-up")
         end = (f"`agent-bus pr finish {pr_url} --reason ...`" if pr_url else
                f"`agent-bus finish {tid} --reason ...`" if by_human else f"{owner} or the human user")
@@ -1329,6 +1330,9 @@ class Service:
         t = self.bus.create_thread("review", goal, [self.agent, *order], initiator=self.agent,
                                    initiator_session=self.session_id, max_rounds=1,
                                    max_messages=self.config.max_messages, repo=repo_path, refs=refs)
+        if self.agent in (HUMAN, *PR_ACTORS):
+            # `agent-bus pr review` opening it (#151): its provenance (#108), with the thread.
+            self.bus.record_human_action(t["id"], detail={"open": True, "actor": self.agent})
         self.bus.set_thread(t["id"], round=1)
         # No dedupe inside create_job: its lookup can't tell whether a thread has moved on.
         job_row, created = self.bus.create_job(t["id"], "review", {"mode": "first"}, None)
@@ -1392,6 +1396,11 @@ class Service:
                 "change_id": change_id if change_id is not None else old.get("change_id"),
                 "revision": revision, "request": request,
                 "heads": heads if head in heads else [*heads, head]}
+        # Who asked for this pass, when not the initiator (#151): the human, PR_AGENT or PR_WATCH
+        # continuing a pull request's review someone else started.  Its reviewers are told.
+        refs.pop("requested_by", None)
+        if self.agent != t["initiator"]:
+            refs["requested_by"] = self.agent
         refs.pop("peer_settings", None)
         refs.pop("retryable", None)  # this request's pass replaces the failed one
         if new_revision:
@@ -1603,9 +1612,10 @@ class Service:
         return found[0] if found else None
 
     def _mapped_pr(self, t: dict) -> bool:
-        """The human user continuing a pull request's review-only review that `agent-bus pr`
-        maps (#151), whoever started it (a review the v1 skill started is imported as is)."""
-        return (self.agent == HUMAN and bool((t["refs"] or {}).get("review_only"))
+        """`agent-bus pr` (the human user, or PR_AGENT or PR_WATCH acting for them) continuing or
+        finishing a pull request's review-only review that it maps (#151), whoever started it (a
+        review the v1 skill started is imported as is)."""
+        return (self.agent in (HUMAN, *PR_ACTORS) and bool((t["refs"] or {}).get("review_only"))
                 and self.bus._has_table("pr_reviews")
                 and self.bus._one("SELECT 1 FROM pr_reviews WHERE thread_id=?", t["id"]) is not None)
 
@@ -1653,7 +1663,7 @@ class Service:
         t = self.bus.thread(thread)
         if t["kind"] != "review":
             raise ValueError(f"{thread} is a {t['kind']} thread; only reviews can be finished")
-        if self.agent not in (t["initiator"], HUMAN):
+        if self.agent not in (t["initiator"], HUMAN) and not self._mapped_pr(t):
             raise BusError("NOT_INITIATOR", "only the review's initiator (or the human user) can finish it")
         self.bus.reap()
         with self.bus.tx():
@@ -1674,8 +1684,8 @@ class Service:
                 self._finish_complete(t, refs.get("head_commit_id") or "")
             else:
                 self._record_finish(t, st, reason)
-            if self.agent == HUMAN:  # in the same transaction, on either path (#108)
-                self.bus.record_human_action(thread, detail={"finish": reason})
+            if self.agent in (HUMAN, *PR_ACTORS):  # in the same transaction, on either path (#108)
+                self.bus.record_human_action(thread, detail={"finish": reason, "actor": self.agent})
         t = self.bus.thread(thread)
         return {"thread": thread_summary(t), **self.review_state(t),
                 "next": f"Call debrief(\"{thread}\") to ask the reviewers what got in their way."}

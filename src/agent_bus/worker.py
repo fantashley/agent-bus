@@ -32,7 +32,7 @@ from . import config as cfg
 from . import evidence as ev
 from . import autoresume, headbuild, headprompts, procinfo, provenance, quota, snapshot, unvotable, usages
 from .headprompts import view as prompts  # the head's review prompt text, when opted in (#138)
-from .db import HUMAN, PR_RELAY, SYSTEM, Bus, BusError, format_dissent, over_followup_limit, review_progress
+from .db import HUMAN, PR_ACTORS, PR_RELAY, SYSTEM, Bus, BusError, format_dissent, over_followup_limit, review_progress
 from .peers import (ADAPTERS, Adapter, TurnResult, adapter, cli_version, extract_reply, fenced_body,
                     format_usage)
 
@@ -1904,6 +1904,8 @@ class Worker:
                 verdict_format=verdict_format(prior, bool(refs.get("review_only")), brief=True))
         else:
             prompt = fresh
+        asked = requested_note(t, refs)
+        prompt, fresh = prompt + asked, fresh + asked
         # The author's follow-up request is one, even for a reviewer seeing the change for the
         # first time (#89); a handoff is one only for a reviewer that has reviewed before.
         what = "pushback " if pushback else "follow-up " if followup or mode == "followup" else ""
@@ -3458,6 +3460,17 @@ def confirm_lead(reviewer: str, prev: str, prior: dict[str, dict], notes: list[d
     if unsaid:
         text += "\n" + prompts.LEAD_NO_NOTE.format(ids=", ".join(unsaid))
     return prompts.CONFIRM_LEAD.format(prev=prev, findings=text)
+
+
+def requested_note(t: dict, refs: dict) -> str:
+    """Who asked for this pass, when not the review's initiator (#151): an agent or the watcher
+    running `agent-bus pr` on a review the human user started, say, or the human on one
+    `pr:agent` started; or what `pr:agent` is, on a review it started.  Empty otherwise."""
+    by = refs.get("requested_by") or t["initiator"]
+    if by == t["initiator"]:
+        return prompts.STARTED_BY.format(who=prompts.REQUESTERS[by]) if by in PR_ACTORS else ""
+    name = lambda a: "the human user" if a == HUMAN else str(a)  # noqa: E731
+    return prompts.REQUESTED_BY.format(who=prompts.REQUESTERS.get(by, name(by)), initiator=name(t["initiator"]))
 
 
 def render_replies(msgs: list[dict], labels: dict[int, str], splits: dict[int, NoteSplit] | None = None,

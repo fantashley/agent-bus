@@ -29,6 +29,12 @@ SYSTEM = "system"
 # The sender of replies `agent-bus pr update` relays from a pull request (#151): text from GitHub,
 # fenced as peer data like an agent's (":" never appears in a participant's name).
 PR_RELAY = "github:pr"
+# Who acts when `agent-bus pr` isn't run from the human's own terminal (#151): a run whose
+# provenance (#108) is flagged, an agent's shell say, and the push watcher.  Like PR_RELAY they
+# are never participants, and what they post is peer data, never the human's words.
+PR_AGENT = "pr:agent"
+PR_WATCH = "pr:watch"
+PR_ACTORS = (PR_AGENT, PR_WATCH)
 
 KINDS = ("message", "proposal", "vote", "final", "status", "review_verdict", "debrief")
 # A peer's answer to a debrief of a finished thread (#91): bounded by its own one-per-peer
@@ -688,7 +694,14 @@ class Bus:
                               tid, HUMAN)
             if first and first["body"] != t["goal"]:
                 first = None  # not the question: no record of it
-            rec, n = self._provenance(message_id=first["id"]) if first else (None, 0)
+            if first:
+                rec, n = self._provenance(message_id=first["id"])
+            elif t["kind"] == "review":
+                # A review `agent-bus pr review` started posts no question: its record is the
+                # one made with the thread (#151), never a later `--adopt` of it.
+                rec, n = self._provenance(opening_of=tid)
+            else:
+                rec, n = None, 0
             t["opening_provenance"] = {"record": rec, "records": n}
         return t
 
@@ -834,11 +847,17 @@ class Bus:
                 " VALUES (?,?,?,?,?,?)", (rec.get("command") or "?", thread_id, message_id,
                                           json.dumps(detail) if detail else None, json.dumps(rec), _now()))
 
-    def _provenance(self, message_id: int | None = None, job_id: str | None = None) -> tuple[Any, int]:
+    def _provenance(self, message_id: int | None = None, job_id: str | None = None,
+                    opening_of: str | None = None) -> tuple[Any, int]:
         """The first provenance record of a human message (or of the debrief that started
-        ``job_id``), and how many there are.  An unparsable record comes back as {}."""
+        ``job_id``, or of the action that opened review ``opening_of``), and how many there are.
+        An unparsable record comes back as {}."""
         if message_id is not None:
             rows = self._all("SELECT provenance FROM human_actions WHERE message_id=? ORDER BY id", message_id)
+        elif opening_of is not None:
+            rows = self._all("SELECT provenance FROM human_actions WHERE thread_id=? AND message_id IS NULL"
+                             " AND CASE WHEN json_valid(detail) THEN json_extract(detail, '$.open') END=1"
+                             " ORDER BY id", opening_of)
         else:
             rows = self._all("SELECT provenance FROM human_actions WHERE command='debrief'"
                              " AND CASE WHEN json_valid(detail) THEN json_extract(detail, '$.job') END=? ORDER BY id", job_id)
