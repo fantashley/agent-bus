@@ -90,6 +90,9 @@ Peers start cold: they know only what you give them and what they find in the re
   `evidence` holds the facts. `context_refs` and `send(refs=...)` only point at things a peer may
   not be able to read. Only the request that starts a review takes `evidence`; on a follow-up
   it's refused (adding to it isn't supported yet), so `send` new facts as a note.
+- **Backtick code names** (`request_review`, `MAX_CHARS`) in a question, `focus`, `testing` and
+  notes (and a discussion's evidence): a peer that can't search (Antigravity) is told where the
+  backticked ones are used and defined, and only those.
 - **For a review, state what the change must do.** Put a one-to-three line summary of the
   issue's acceptance criteria in `focus`, so the reviewer can check the change against them.
 - **Keep the requested output short.** Ask for a few concrete points, not an essay: a peer's

@@ -80,6 +80,11 @@ definitions too, after the calls.  A usage hit in a Python file says what it sit
 ``path:line (in name first-last)``, from the file parsed at the head: the outermost function
 or method, or failing that the class.  Most of Antigravity's guessed reads were slices around
 a hit, walking back to where its function starts (t-5008fe).
+#266: a changed class attribute, annotated or not (an adapter's ``recipe = ...``), is searched
+as a field, and a private module constant (``_TICKED = re.compile(...)``) as a definition.
+Noise: a path or URL (``../pyproject.toml``, ``../skills``) holds no attribute reads and adds no
+names, nor does a prose file, and `earlier` and `building` are generic words (t-92b45b: `toml`
+and `lock`, and `skills` ranked as new, took the room of the `HOME` the author's checklist named).
 """
 
 from __future__ import annotations
@@ -163,13 +168,27 @@ _STRING_RS = re.compile(r"""(["`])(?:\\.|(?!\1).)*(?:\1|$)""")
 # A test file: under a tests/ (test/, __tests__/, spec/) directory, or named like one.
 _TEST_PATH = re.compile(r"(?:^|/)(?:tests?|__tests__|spec)/|(?:^|/)(?:test_[^/]*|[^/]*_test\.[^/]+"
                         r"|[^/]*\.(?:test|spec)\.[^/]+|conftest\.py)$")
-# A module-level constant (FOO_BAR = ..., FOO: int = ...), assigned at the start of the line.
-_CONST = re.compile(r"^([A-Z][A-Z0-9_]+)\s*(?::[^=]*)?=(?!=)")
-_UPPER = re.compile(r"[A-Z][A-Z0-9_]+")
+# A module-level constant (FOO_BAR = ..., FOO: int = ...), assigned at the start of the line; a
+# private one too (``_TICKED = re.compile(...)``, #266).
+_CONST = re.compile(r"^(_*[A-Z][A-Z0-9_]+)\s*(?::[^=]*)?=(?!=)")
+_UPPER = re.compile(r"_*[A-Z][A-Z0-9_]+")
 # A name that looks like a constant or an environment variable (#186): AGENT_BUS_BIN, MAX_2.
 _CONSTANT = re.compile(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+")
 # A word on a diff's line, for which names it adds (#186).
 _WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# A path or URL on a line (#266): ``../skills``, ``./x``, ``~/x``, ``https://...`` (its query
+# too), from a start no word, dot or slash runs into to the next space, quote or bracket.  Not a
+# bare ``/x``: that is as often a division (``a/b``, ``len(x)/n``, antigravity-1).  Its words are
+# no names the change adds, nor its ``.toml`` an attribute read.  Each start is tried in constant
+# time but for a scheme, whose letters can't start another try (codex-1).
+_PATH = re.compile(r"(?<![\w.~/-])(?:\.{1,2}/|~/|[A-Za-z][\w.-]*://)[^\s\"'`<>()\[\]{},;]*")
+
+
+def _unpath(text: str) -> str:
+    """``text`` with its paths and URLs (_PATH) blanked out, its other columns kept."""
+    return _PATH.sub(lambda m: " " * len(m.group()), text)
+
+
 # The function or class git names in a hunk header, failing a definition: the first call-like name.
 _HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@ ?(.*)$")
 _CALL = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*\(")
@@ -194,7 +213,11 @@ _GENERIC = frozenset({"repo", "path", "paths", "line", "lines", "file", "files",
                       "wait", "kill", "exists", "flush", "run", "get", "pop", "add", "sort", "sorted", "group",
                       "match", "search", "sub", "findall", "finditer", "fullmatch", "now", "sleep", "exit",
                       # A builtin type's methods (#196): a removed `.rstrip()` used a MAX_REMOVED slot.
-                      "lstrip", "rstrip", "setdefault", "fromkeys"})
+                      "lstrip", "rstrip", "setdefault", "fromkeys",
+                      # Words authors backtick as words (#266): the verdict's `earlier`, a quoted
+                      # log's `building`.  (Not `cache`: in a CI cache's review, its hits were
+                      # where the reviewer read.)
+                      "earlier", "building"})
 # Common standard-library modules: an attribute read off one (``os.O_RDWR``) is the module's
 # own.  Not every name in sys.stdlib_module_names: `queue.claim_next_job()` may well be a
 # project's own object (codex-11).
@@ -265,16 +288,25 @@ def _defs(text: str, path: str) -> list[str]:
 
 
 def _added(diff: str) -> set[str]:
-    """The words on ``diff``'s added lines that are on none of its removed ones (#186)."""
+    """The words on ``diff``'s added lines that are on none of its removed ones (#186).  Not
+    the words of a prose file or of a path (#266): ``../skills`` in a Nix list made ``skills``
+    rank like the change's own new names, ahead of a name the author asked about."""
     plus: set[str] = set()
     minus: set[str] = set()
+    old = new = ""
+    in_hunk = False
     for line in diff.split("\n"):
-        if line.startswith(("+++ ", "--- ")):
+        if line.startswith("diff --git ") or (not in_hunk and line.startswith(("+++ ", "--- "))):
+            if line.startswith("diff --git "):
+                in_hunk = False
+            old, new, _ = _header(line, old, new)
             continue
-        if line.startswith("+"):
-            plus.update(_WORD.findall(line, 1))
-        elif line.startswith("-"):
-            minus.update(_WORD.findall(line, 1))
+        if line.startswith("@@"):
+            in_hunk = True
+            continue
+        if not line.startswith(("+", "-")) or (new if line[0] == "+" else old).endswith(_PROSE):
+            continue
+        (plus if line[0] == "+" else minus).update(_WORD.findall(_unpath(line[1:])))
     return plus - minus
 
 
@@ -300,7 +332,7 @@ class PyScopes:
     """Where one side of a Python file defines what (#174), by line number: the ``def``,
     ``class`` and ``type`` lines of the definitions outside any function (line -> name,
     whether it is a method), what each line sits in (``at[line]``: the outermost function,
-    with whether it is a method, or failing that the innermost class), class-level annotated
+    with whether it is a method, or failing that the innermost class), class-level assigned
     names (line -> (name, class) ...) and module-level constants (line -> names).  For #191:
     the calls on each line (line -> (name, receiver): "" for a bare call, the name before
     the dot, or "." for any other expression), and every ``def`` and ``class`` line, local
@@ -395,9 +427,13 @@ def py_scopes(source: str) -> PyScopes | None:
                 walk(n.body, n.name)  # after its own span: a nested class's lines are its own
             elif alias and isinstance(n, alias) and isinstance(n.name, ast.Name):
                 defs.setdefault(n.lineno, []).append((n.name.id, False))
-            elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and cls is not None:
-                for ln in range(n.lineno, end + 1):
-                    fields.setdefault(ln, []).append((n.target.id, cls))
+            elif isinstance(n, (ast.Assign, ast.AnnAssign)) and cls is not None:
+                # A class attribute, annotated or not (``recipe = ...``, #266): a field, if it is
+                # one worth a search; else the line touches its class (codex-4).
+                targets = n.targets if isinstance(n, ast.Assign) else [n.target]
+                names = tuple(t.id for t in targets if isinstance(t, ast.Name) and _ok(t.id))
+                for ln in range(n.lineno, end + 1) if names else ():
+                    fields.setdefault(ln, []).extend((name, cls) for name in names)
             elif isinstance(n, (ast.Assign, ast.AnnAssign)) and cls is None:
                 targets = n.targets if isinstance(n, ast.Assign) else [n.target]
                 names = tuple(t.id for t in targets if isinstance(t, ast.Name) and _UPPER.fullmatch(t.id))
@@ -705,9 +741,12 @@ def _scan(diff: str, scopes: dict[tuple[str, str], PyScopes] | None = None
         if line[0] == "+" and not body.lstrip().startswith(("#", "//")):
             # An attribute a Python line reads off a standard-library module is the module's (#161).
             py = path.endswith(_PY)
+            code = _unpath(body)  # a path's ``.toml`` is no attribute (#266)
             read = [k.group(1) for k in _KEY.finditer(body)], [
-                a.group(1) for a in _ATTR.finditer(body)
-                if not (py and (r := _RECEIVER.search(body[:a.start()])) and r.group(1) in _STDLIB)]
+                a.group(1) for a in _ATTR.finditer(code)
+                # Only what is just before the name: a long line is scanned once (as _calls does).
+                if not (py and (r := _RECEIVER.search(code[max(0, a.start() - 80):a.start()]))
+                        and r.group(1) in _STDLIB)]
             keys.update(dict.fromkeys(read[0]))
             attrs.update(dict.fromkeys(read[1]))
             touched += read[0] + read[1]
