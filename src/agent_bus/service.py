@@ -1735,9 +1735,12 @@ class Service:
             raise ValueError(f"{thread} is a {t['kind']} thread; only reviews and discussions can be debriefed")
         if self.agent not in (t["initiator"], HUMAN):
             raise BusError("NOT_INITIATOR", "only the thread's initiator (or the human user) can debrief it"
-                           + ("; `agent-bus debrief` run from an agent's shell acts as pr:agent, the initiator of "
-                              "the reviews agents run with `agent-bus pr` (#261): debrief your own threads with "
-                              "the debrief MCP tool" if self.agent == PR_AGENT else ""))
+                           + ("; `agent-bus debrief` run from an agent's shell (or any shell whose provenance is "
+                              "flagged, such as one with no terminal or with the guard overridden) acts as pr:agent, "
+                              "the initiator of the reviews agents run with `agent-bus pr` (#261). Agents: debrief "
+                              "your own threads with the debrief MCP tool. Humans: rerun it from your own terminal, "
+                              "with no guard override set"
+                              if self.agent == PR_AGENT else ""))
         if question is not None and not question.strip():
             raise ValueError("question is empty; leave it out for the default question")
         headless = [p for p in t["participants"] if p != t["initiator"]]

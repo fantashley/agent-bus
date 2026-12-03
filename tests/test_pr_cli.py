@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from agent_bus import cli, prbridge
-from agent_bus.db import HUMAN, PR_RELAY
+from agent_bus.db import HUMAN, PR_RELAY, Bus
 from agent_bus.service import Service
 from test_review_rounds import run_job
 
@@ -434,6 +434,11 @@ def test_only_a_complete_clean_record_acts_as_the_human(env, monkeypatch):
     bus.human_provenance = None
     monkeypatch.setattr(cli, "harness_ancestor", lambda: None)
     assert prbridge.actor(bus) == PR_AGENT
+    # #260 (antigravity-2): an ancestor whose command line couldn't be read may be the harness.
+    rec = provenance.collect("pr finish")
+    rec["ancestry"] = [*rec["ancestry"], {"pid": 4242, "argv": None}]
+    bus.human_provenance = rec
+    assert not provenance.flags(rec) and prbridge.actor(bus) == PR_AGENT
 
 
 def test_an_adopt_is_never_the_opening_record(env, gh, capsys):
@@ -488,6 +493,7 @@ def test_an_agent_shell_debriefs_the_review_it_ran_as_pr_agent(env, gh, capsys, 
     bus.set_thread(other["id"], status="resolved")
     rc, _, err = run(capsys, "debrief", other["id"])
     assert rc == 2 and "NOT_INITIATOR" in err and "debrief MCP tool" in err
+    assert "Humans: rerun it from your own terminal, with no guard override set" in err  # #263
     assert [j for j in bus.jobs(other["id"]) if j["kind"] == "debrief"] == []
     assert bus.human_actions(other["id"]) == []
 
@@ -755,6 +761,23 @@ def test_adopt_maps_an_existing_thread(env, gh, capsys):
     assert rc == 0, err
     assert f"mapped github.com/octo/widgets#7 to {tid}" in out
     assert env["bus"]._one("SELECT thread_id FROM pr_reviews")["thread_id"] == tid
+
+
+def test_an_adopt_and_its_record_are_one_transaction(env, gh, capsys, monkeypatch):
+    """#260 (antigravity-3): if recording the adopt fails, the mapping isn't left behind unaudited."""
+    bus = env["bus"]
+    tid = v1_review(env, gh)
+
+    def broken(*a, **kw):
+        raise RuntimeError("disk full")
+    with monkeypatch.context() as m:
+        m.setattr(Bus, "record_human_action", broken)
+        rc, _, err = run(capsys, "pr", "review", URL, "--checkout", str(gh["checkout"]), "--adopt", tid)
+    assert rc == 2 and "recording it failed (disk full)" in err and f"--adopt {tid}" in err
+    assert bus._one("SELECT 1 FROM pr_reviews") is None
+    rc, _, err = run(capsys, "pr", "review", URL, "--checkout", str(gh["checkout"]), "--adopt", tid)
+    assert rc == 0, err
+    assert [a["detail"].get("adopt") for a in bus.human_actions(tid)] == [tid]
 
 
 def test_parse_url():

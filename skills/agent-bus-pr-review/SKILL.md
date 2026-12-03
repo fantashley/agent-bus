@@ -236,6 +236,7 @@ keeps its edits; only if it doesn't, run `pr draft`. For any draft you edited, `
 | Problem | What to do |
 |---|---|
 | `HUMAN_ONLY` | the command (`resume`, `cancel`, ...) acts as the user: give it to them to run in their own terminal |
+| `NOT_INITIATOR` from `agent-bus debrief` | from your shell it acts as `pr:agent`, which debriefs only the reviews you started with `pr review`: debrief your own MCP threads with the `debrief` tool, and give the user the command line for theirs, to run in their own terminal |
 | `REPO_NOT_ALLOWED`, or `pr review` refuses the checkout | use a clone on the allowlist whose `origin` is the PR's repository, not listed for self-hosted reviews; ask the user |
 | `a v1 state file exists` | `agent-bus pr import`, once the user agrees to take over every v1 state file |
 | `import` skips a file: `a post didn't finish` | a v1 post of that PR is in flight: the user finishes it with the helper's last version (the README says where), or, if the author has pushed since, reruns that post and then the helper's `reviewed --abandon-unfinished`; then imports again |

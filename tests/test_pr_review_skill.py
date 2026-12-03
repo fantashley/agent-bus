@@ -121,6 +121,8 @@ def test_the_skill_has_the_agent_run_the_flow_and_hands_over_only_the_humans_com
     assert "debrief" not in cli.HUMAN_ONLY and "agent-bus debrief <thread>" in flow
     finish = text[text.index("## 6. Finish and debrief"):text.index("## Troubleshooting")]
     assert "run `agent-bus debrief <thread>`\n  yourself" in finish and "NOT_INITIATOR" in finish
+    trouble = text[text.index("## Troubleshooting"):]
+    assert "| `NOT_INITIATOR` from `agent-bus debrief` |" in trouble and "their own terminal" in trouble  # #263
     # The MCP tools it names exist; it never has the agent start, continue or end the review
     # through them (the CLI does).
     tools = {t.name for t in asyncio.run(mcp_server.build("claude", bus=env["bus"]).list_tools())}
