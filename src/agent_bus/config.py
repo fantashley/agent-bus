@@ -562,9 +562,9 @@ class Config:
         return self.effective_env(agent, "AWS_PROFILE") or None
 
     def _repo_entries(self) -> list[dict]:
-        """``repos`` as {"path", "web_search"?} entries: a bare string is a path."""
+        """``repos`` as {"path", "web_search"?, "peer_commands"?} entries: a bare string is a path."""
         if not isinstance(self.repos, list):
-            raise ValueError("config `repos` must be a list of paths or {path, web_search} objects")
+            raise ValueError("config `repos` must be a list of paths or {path, web_search, peer_commands} objects")
         out = []
         for i, entry in enumerate(self.repos):
             if isinstance(entry, str):
@@ -572,13 +572,15 @@ class Config:
             where = f"repos[{i}]"
             if not isinstance(entry, dict):
                 raise ValueError(f"{where} must be a path or an object with `path` (and `web_search`)")
-            extra = set(entry) - {"path", "web_search"}
+            extra = set(entry) - {"path", "web_search", "peer_commands"}
             if extra:
-                raise ValueError(f"unknown key(s) in {where}: {', '.join(sorted(extra))} (expected path, web_search)")
+                raise ValueError(f"unknown key(s) in {where}: {', '.join(sorted(extra))} "
+                                 "(expected path, web_search, peer_commands)")
             if not isinstance(entry.get("path"), str) or not entry["path"]:
                 raise ValueError(f"{where}.path must be a non-empty string")
-            if not isinstance(entry.get("web_search", True), bool):
-                raise ValueError(f"{where}.web_search must be true or false")
+            for key in ("web_search", "peer_commands"):
+                if not isinstance(entry.get(key, True), bool):
+                    raise ValueError(f"{where}.{key} must be true or false")
             out.append(entry)
         return out
 
@@ -593,6 +595,18 @@ class Config:
         """False when any allow-listed entry covering ``repo`` turns peer web search off:
         an entry can only turn it off, so the most restrictive one wins (issue #54)."""
         return all(e.get("web_search", True) for e in self._covering(repo))
+
+    def peer_commands(self, repo: str | os.PathLike) -> bool:
+        """Whether a review's peers in ``repo`` may run commands in a disposable writable copy of
+        its pinned head (#17): only when an entry covering it says ``peer_commands: true`` and
+        none says false.  Off by default."""
+        values = [e["peer_commands"] for e in self._covering(repo) if "peer_commands" in e]
+        return bool(values) and all(values)
+
+    def uses_peer_commands(self) -> bool:
+        """Whether any ``repos`` entry sets ``peer_commands``: a worker from before #17 can't load
+        such a config (it refuses unknown keys), so a head build must know the key."""
+        return any("peer_commands" in e for e in self._repo_entries())
 
     def self_hosted(self, repo: str | os.PathLike) -> bool:
         """Whether a review in ``repo`` takes its prompt text from the head (#138), at least:

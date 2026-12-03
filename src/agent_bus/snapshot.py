@@ -461,6 +461,32 @@ def remove(path: Path) -> None:
         pass
 
 
+def work_copy(snap: Snapshot, thread_id: str) -> str:
+    """A new disposable, writable copy of ``snap`` (a full one) for one peer CLI run that may run
+    commands (#17): ``<root>/<thread>/.work/<random>``, in agent-bus's state, never the system
+    temp directory.  The snapshot's own symlinks (all inside it, see _write) are kept as links.
+    The caller removes it with ``remove`` once the run's processes are gone; a crashed worker's
+    copy goes with the thread's other snapshots in ``sweep``, which skips a thread a worker still
+    holds (``hold``).  Raises OSError if it can't be made."""
+    if not (snap.path and _ID.fullmatch(thread_id)):
+        raise OSError("no snapshot to copy")
+    work = root() / thread_id / ".work"
+    work.mkdir(parents=True, exist_ok=True, mode=0o700)
+    dest = work / uuid.uuid4().hex
+    try:
+        shutil.copytree(snap.path, dest, symlinks=True)
+        for d, dirs, files in os.walk(dest):
+            os.chmod(d, 0o700)
+            for f in files:
+                p = os.path.join(d, f)
+                if not os.path.islink(p):
+                    os.chmod(p, 0o700 if os.stat(p).st_mode & 0o100 else 0o600)
+    except (OSError, shutil.Error) as e:
+        remove(dest)
+        raise OSError(f"the writable copy could not be made: {e}") from e
+    return str(dest)
+
+
 def stale(bus, thread_id: str) -> bool:
     """A thread's snapshots are no longer needed: the thread is gone, or no job of it is
     queued or running.  A review waiting for the author's fix stays open (#143), maybe for

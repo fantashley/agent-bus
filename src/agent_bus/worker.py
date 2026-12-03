@@ -25,6 +25,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Iterator
 
 from . import __version__
@@ -611,6 +612,38 @@ class Worker:
         return bool(ad.snapshot_cwd and snap is not None and snap.path and snap.mode == "full"
                     and os.pathsep not in repo)
 
+    def commands_on(self, reviewer: str, snap: snapshot.Snapshot | None, repo: str) -> bool:
+        """Whether ``reviewer``'s review turns run commands in a disposable writable copy of the
+        head (#17): the thread's repo opts in (``peer_commands``), its harness can confine them
+        (``Adapter.runs_commands``), and the turn would run in a full copy (``in_snapshot``).
+        Never a debrief, nor a discussion."""
+        t = self.thread()
+        if t["kind"] != "review" or self.debriefing:
+            return False
+        try:
+            ad = ADAPTERS[self.config.harness_of(reviewer)]
+        except (KeyError, ValueError):
+            return False
+        return bool(ad.runs_commands and self.config.peer_commands(t["repo"]) and self.in_snapshot(reviewer, snap, repo))
+
+    def run_cli(self, ad, commands: bool, snap: snapshot.Snapshot | None, prompt: str, cwd: str, timeout: float,
+                emit, **kw) -> TurnResult:
+        """One run of the peer's CLI.  One that may run commands (#17) gets a new writable copy of
+        the head as its working directory, removed once the CLI and everything it started are
+        gone (``Adapter.run`` ends the process group); the read-only snapshot stays as it is."""
+        if not commands:
+            return ad.run(prompt, cwd, timeout, emit, **kw)
+        try:
+            copy = snapshot.work_copy(snap, self.thread_id)
+        except OSError as e:
+            return TurnResult(ok=False, error=str(e), refused=True, launched=False)
+        ad.commands = {"copy": copy, "read": str(snapshot.root() / self.thread_id), "network": ad.web_search}
+        try:
+            return ad.run(prompt, copy, timeout, emit, **kw)
+        finally:
+            ad.commands = None
+            snapshot.remove(Path(copy))
+
     def ran_before(self, agent: str, label: str) -> bool:
         """Whether ``agent`` already started a pass or retry turn labelled ``label`` (``round 1``)
         on this discussion: one whose round is being run again, so this one retries it."""
@@ -654,6 +687,7 @@ class Worker:
             return self.drifted(agent, drift)
         read = self.read_copies(t)
         ad = adapter(agent, self.config, settings, repo=t["repo"], read_repos=self.read_repo_paths(t))
+        commands = self.commands_on(agent, snap, launch_dir)
         if self.in_snapshot(agent, snap, launch_dir):
             # The CLI, and what it runs by a relative path, are still found from the checkout.
             # The scratch directory stays the first added one, for agy's spilled prompt parts.
@@ -707,8 +741,8 @@ class Worker:
             self.drop_usage(row)
             self.event("turn_end", "failed: the discussion's deadline passed before the turn started", agent)
             return TurnResult(ok=False, error="the discussion's deadline passed before the turn started")
-        res = ad.run(prompt, cwd, max(30.0, min(self.config.turn_timeout_s, left)), emit, resume_id=resume_id,
-                     add_dirs=add_dirs, cancelled=self.cancelled, peer_tag=tag)
+        res = self.run_cli(ad, commands, snap, prompt, cwd, max(30.0, min(self.config.turn_timeout_s, left)), emit,
+                           resume_id=resume_id, add_dirs=add_dirs, cancelled=self.cancelled, peer_tag=tag)
         self.settle_usage(ad, model, res, resumed=bool(resume_id), row=row)
         # A fresh session can't fix running out of usage; it would only spend more.  Check
         # again first: another worker may have found this agent out of usage meanwhile.
@@ -728,8 +762,9 @@ class Worker:
             row = self.begin_usage(ad, model, None)
             left = self.deadline_left()  # again just before the hand-off (#74)
             if left > 0:
-                res = ad.run(fresh_prompt or prompt, cwd, max(30.0, min(self.config.turn_timeout_s, left)), emit,
-                             add_dirs=add_dirs, cancelled=self.cancelled, peer_tag=tag)
+                res = self.run_cli(ad, commands, snap, fresh_prompt or prompt, cwd,
+                                   max(30.0, min(self.config.turn_timeout_s, left)), emit,
+                                   add_dirs=add_dirs, cancelled=self.cancelled, peer_tag=tag)
                 self.settle_usage(ad, model, res, resumed=False, row=row)
                 fresh = True
             else:
@@ -1520,8 +1555,12 @@ class Worker:
                 raise
             built("ready")
             headbuild.check_package(out, source)
-            if refs.get("read_repos"):  # an older head's worker would ignore them (#118)
-                headbuild.probe(out, ("read_repos",))
+            # An older head's worker would ignore read repos (#118), and can't load a config that
+            # sets peer_commands anywhere (#17).
+            needs = (("read_repos",) if refs.get("read_repos") else ()) + (
+                ("peer_commands",) if self.config.uses_peer_commands() else ())
+            if needs:
+                headbuild.probe(out, needs)
             else:
                 headbuild.probe(out)
             adds = headbuild.check_live(source, live)  # again: the build took minutes (codex-2)
@@ -2475,6 +2514,11 @@ class Worker:
         elsewhere, so a peer with a shell is told its working directory moved (#253)."""
         if not self.in_snapshot(reviewer, snap, repo):
             return ""
+        if self.commands_on(reviewer, snap, repo):
+            t = self.thread()
+            ad = adapter(reviewer, self.config, repo=t["repo"], read_repos=self.read_repo_paths(t))
+            return prompts.PEER_COMMANDS.format(
+                network=prompts.PEER_COMMANDS_NET if ad.web_search else prompts.PEER_COMMANDS_NO_NET)
         ad = ADAPTERS[self.config.harness_of(reviewer)]
         if not ad.lists_files:
             return prompts.SNAPSHOT_CWD_PATHS.format(path=snap.path)
