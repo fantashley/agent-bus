@@ -286,7 +286,8 @@ def test_the_hand_off_is_read_once_and_only_for_its_job(monkeypatch):
 def test_self_host_info_speaks_the_protocol(capsys, monkeypatch):
     monkeypatch.setenv("AGENT_BUS_DB", "/nonexistent/dir/bus.db")  # never opened
     assert cli.main(["self-host-info"]) == 0
-    assert json.loads(capsys.readouterr().out) == {"protocol": headbuild.PROTOCOL}
+    assert json.loads(capsys.readouterr().out) == {"protocol": headbuild.PROTOCOL,
+                                                   "features": list(headbuild.FEATURES)}
 
 
 # ------------------------------------------------------------ the build and its cache

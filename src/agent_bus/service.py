@@ -13,7 +13,7 @@ import time
 from typing import Any
 
 from . import config as cfg
-from . import autoresume, evidence as ev, headbuild, provenance, quota
+from . import autoresume, evidence as ev, headbuild, provenance, quota, snapshot
 from . import rex, unvotable, worker
 from .db import (HUMAN, PR_ACTORS, PR_AGENT, PR_RELAY, SYSTEM, Bus, BusError, deadline_message, head_build_attempt, is_quiet,
                  over_followup_limit, overdue, past_deadline, review_progress, wrap_peer)
@@ -558,11 +558,15 @@ class Service:
     def start_discussion(self, question: str, peers: list[str] | None = None, repo: str | None = None,
                          context_refs: list[str] | None = None, max_rounds: int | None = None,
                          deadline_minutes: int | None = None, watch: bool = False,
-                         peer_settings: dict | None = None, evidence: list | None = None) -> dict:
+                         peer_settings: dict | None = None, evidence: list | None = None,
+                         read_repos: list | None = None) -> dict:
         """``peer_settings``: optional per-peer model/effort for this discussion's headless
         turns, e.g. {"codex": {"effort": "high"}}, on top of the config's.
 
-        ``evidence``: read-only {"title", "text"} items every peer gets with the question (#114)."""
+        ``evidence``: read-only {"title", "text"} items every peer gets with the question (#114).
+
+        ``read_repos``: other allow-listed repositories the peers may read, as read-only copies
+        of one commit each (#118; see _read_repos)."""
         if not question or not question.strip():
             raise ValueError("question is empty")
         evidence = ev.check(evidence)
@@ -601,6 +605,7 @@ class Service:
                 raise ValueError(f"a discussion needs at least one peer ({which} is available on this machine)")
             raise ValueError("a discussion needs at least one peer")
         repo_path = self._allowed_repo(repo) if repo else None
+        read = self._read_repos(read_repos, repo_path)
         rounds = max(1, min(int(max_rounds or self.config.max_rounds), 10))
         minutes = max(1, min(int(deadline_minutes or self.config.deadline_minutes), 240))
         participants = list(peers) if self.agent == HUMAN else [self.agent, *peers]
@@ -613,7 +618,7 @@ class Service:
                 max_messages=max(self.config.max_messages, rounds * len(participants) * 3),
                 deadline=time.time() + minutes * 60, repo=repo_path,
                 refs={k: v for k, v in (("context_refs", context_refs), ("peer_settings", settings),
-                                         ("evidence", evidence)) if v} or None)
+                                         ("evidence", evidence), ("read_repos", read)) if v} or None)
             if self.agent == HUMAN:
                 self.bus.post(t["id"], HUMAN, question.strip())
             else:
@@ -697,7 +702,8 @@ class Service:
                        focus: str | None = None, model: str | None = None, effort: str | None = None,
                        reviewers: list[str] | None = None, peer_settings: dict | None = None,
                        thread: str | None = None, testing: str | None = None,
-                       evidence: list | None = None, review_only: bool | None = None) -> dict:
+                       evidence: list | None = None, review_only: bool | None = None,
+                       read_repos: list | None = None) -> dict:
         """``model``/``effort`` override the config for this reviewer on this thread; a
         follow-up pass keeps the thread's settings unless it gives new ones.
 
@@ -711,7 +717,11 @@ class Service:
         ``review_only`` marks a review whose initiator isn't the change's author (#145), say a
         colleague's pull request: a request for changes waits for the author's next head (which
         the initiator requests as a follow-up) or for finish_review, not for the initiator's
-        fix.  It is set when the review starts and kept by its follow-ups."""
+        fix.  It is set when the review starts and kept by its follow-ups.
+
+        ``read_repos``: other allow-listed repositories the reviewers may read, as read-only
+        copies of one commit each (#118; see _read_repos).  Only the request that starts a
+        review takes them; its follow-ups keep them."""
         if review_only is not None and not isinstance(review_only, bool):
             raise ValueError("review_only must be true or false")
         if testing is not None and (not isinstance(testing, str) or len(testing) > MAX_TESTING_NOTE):
@@ -737,7 +747,7 @@ class Service:
             else:
                 return self._request_reviews(reviewers, repo, base_commit_id, head_commit_id, change_id,
                                              prev_head_commit_id, focus, peer_settings, thread, testing,
-                                             evidence, review_only)
+                                             evidence, review_only, read_repos)
         elif peer_settings:
             raise ValueError("peer_settings goes with `reviewers`; use model/effort with a single `reviewer`")
         if not self.config.is_participant(reviewer) or reviewer == self.agent:
@@ -746,13 +756,14 @@ class Service:
             # With one reviewer, `thread` only names a parked review to retry (#154); a single
             # reviewer's review is otherwise found by its heads.
             return self._single_retry(thread, reviewer, repo, base_commit_id, head_commit_id, prev_head_commit_id,
-                                      evidence, review_only)
+                                      evidence, review_only, read_repos)
         override = self.config.check_settings(reviewer, {"model": model, "effort": effort})
         self.config.require_available(reviewer, "reviewer")
         self._check_review_ids(base_commit_id, head_commit_id, prev_head_commit_id, change_id)
         repo_path = self._allowed_repo(repo)
         base_commit_id, head_commit_id, prev_head_commit_id = self._resolve_review_ids(
             repo_path, base_commit_id, head_commit_id, prev_head_commit_id)
+        read = self._read_repos(read_repos, repo_path)
         request = [base_commit_id, prev_head_commit_id, head_commit_id]
         refs = {"reviewer": reviewer, "repo": repo_path, "change_id": change_id,
                 "base_commit_id": base_commit_id, "head_commit_id": head_commit_id,
@@ -761,6 +772,8 @@ class Service:
                 **self._budget_refs()}
         if evidence:
             refs["evidence"] = evidence
+        if read:
+            refs["read_repos"] = read
         if review_only:
             refs["review_only"] = True
         if override:
@@ -776,10 +789,14 @@ class Service:
                 t = previous
                 old = t["refs"] or {}
                 self._no_followup_evidence(t, evidence)
+                self._no_followup_read(t, read)
                 self._same_review_only(t, review_only)
                 refs.pop("evidence", None)
                 if old.get("evidence"):
                     refs["evidence"] = old["evidence"]  # kept for every later pass and fresh session
+                refs.pop("read_repos", None)
+                if old.get("read_repos"):
+                    refs["read_repos"] = old["read_repos"]  # pinned when the review started (#118)
                 refs.pop("review_only", None)
                 if old.get("review_only"):
                     refs["review_only"] = True  # set when the review started (#145)
@@ -980,6 +997,7 @@ class Service:
             # Checked whatever its pass's state: a failed one stays resumable, so a retry with
             # other evidence on a new thread would leave two reviews of this head.
             self._same_evidence(t, refs.get("evidence"))
+            self._same_read(t, refs.get("read_repos"))
             if review_only is None:
                 # Left out: the newest matching review's mode, kept by a retry of it, and older
                 # reviews of the other mode aren't this one (#145).
@@ -1224,7 +1242,7 @@ class Service:
                          change_id: str | None, prev_head_commit_id: str | None, focus: str | None,
                          peer_settings: dict | None, thread: str | None = None,
                          testing: str | None = None, evidence: list | None = None,
-                         review_only: bool | None = None) -> dict:
+                         review_only: bool | None = None, read_repos: list | None = None) -> dict:
         """Several required reviewers on one thread, one per round (#47).
 
         The first request starts the first reviewer in the list.  Each approval hands the
@@ -1257,6 +1275,7 @@ class Service:
         repo_path = self._allowed_repo(repo)
         base_commit_id, head_commit_id, prev_head_commit_id = self._resolve_review_ids(
             repo_path, base_commit_id, head_commit_id, prev_head_commit_id)
+        read = self._read_repos(read_repos, repo_path)
         goal = f"Review {change_id or head_commit_id[:12]} in {os.path.basename(repo_path)} by {', '.join(order)}"
         request = [base_commit_id, prev_head_commit_id, head_commit_id]
         self.bus.reap()
@@ -1266,15 +1285,16 @@ class Service:
                                               change_id, thread, review_only)
                 if t:
                     self._no_followup_evidence(t, evidence)
+                    self._no_followup_read(t, read)
                     self._same_review_only(t, review_only)
                     job_row, created = self._followup_reviews(t, order, request, settings, focus, goal, change_id,
                                                               testing)
                 else:  # no lineage: a fresh review that happens to name a previous head
                     t, job_row, created = self._fresh_reviews(order, repo_path, request, settings, focus, goal,
-                                                              change_id, testing, evidence, review_only)
+                                                              change_id, testing, evidence, review_only, read)
             else:
                 t, job_row, created = self._fresh_reviews(order, repo_path, request, settings, focus, goal,
-                                                          change_id, testing, evidence, review_only)
+                                                          change_id, testing, evidence, review_only, read)
             t = self.bus.thread(t["id"])
             st = self.bus.review_standings(t["id"])
         if created:
@@ -1291,7 +1311,7 @@ class Service:
     def _fresh_reviews(self, order: list[str], repo_path: str, request: list, settings: dict,
                        focus: str | None, goal: str, change_id: str | None,
                        testing: str | None = None, evidence: list | None = None,
-                       review_only: bool | None = None) -> tuple[dict, dict | None, bool]:
+                       review_only: bool | None = None, read: list | None = None) -> tuple[dict, dict | None, bool]:
         """Start a several-reviewer thread, or return the one this exact request started while
         it is still pinned to this diff (retrying its pass if that failed)."""
         base, prev, head = request
@@ -1303,6 +1323,7 @@ class Service:
                     or (t["refs"] or {}).get("change_id") != change_id or self._other_mode(t, review_only)):
                 continue  # moved on to another diff, another change's or kind of review, or ended: new work
             self._same_evidence(t, evidence)
+            self._same_read(t, read)
             latest = self._revision_job(t)
             if latest and latest["status"] in ("queued", "running", "done"):
                 return t, latest, False  # idempotent, including a pass `agent-bus resume` restarted
@@ -1325,6 +1346,8 @@ class Service:
             refs["peer_settings"] = settings
         if evidence:
             refs["evidence"] = evidence
+        if read:
+            refs["read_repos"] = read
         if review_only:
             refs["review_only"] = True
         t = self.bus.create_thread("review", goal, [self.agent, *order], initiator=self.agent,
@@ -1443,7 +1466,7 @@ class Service:
         return job_row, created
 
     def _single_retry(self, thread: str, reviewer: str, repo: str, base: str, head: str, prev: str | None,
-                      evidence: list | None, review_only: bool | None) -> dict:
+                      evidence: list | None, review_only: bool | None, read_repos: list | None = None) -> dict:
         """The retry call (#154): ``reviewer`` with ``thread``, which names the parked review,
         so the retry never lands on another review of the same head, and ``reviewer`` the one
         whose pass failed, so it never spends another reviewer's offer (on a review with
@@ -1463,6 +1486,7 @@ class Service:
                                  "failed, to retry it at the same head (prev_head_commit_id = head_commit_id; see "
                                  "its next_action)")
             self._no_followup_evidence(t, evidence)
+            self._no_followup_read(t, read_repos)
             self._same_review_only(t, review_only)
             active = self.bus._one("SELECT * FROM jobs WHERE thread_id=? AND status IN ('queued','running')", t["id"])
             retry = self._initiator_retry(t, reviewer, [base, prev, head], active)
@@ -1753,8 +1777,7 @@ class Service:
                     raise ValueError(f"{p!r} is not a headless peer on {thread} ({', '.join(headless)})")
             if len(set(peers)) != len(peers):
                 raise ValueError("a peer is listed twice")
-        if t["repo"]:
-            self._allowed_repo(t["repo"])  # still allow-listed: the peers run there
+        self._still_allowed(t)  # the peers run there, and read the read repos (#118)
         self.bus.reap()
         with self.bus.tx():
             t = self.bus.thread(thread)  # decided again inside the transaction
@@ -1913,8 +1936,7 @@ class Service:
         transaction that claims the planned resume)."""
         t = self.bus.thread(thread)
         self._resume_peers(t)  # each must still be available
-        if t["repo"]:
-            self._allowed_repo(t["repo"])  # and its repo still allow-listed
+        self._still_allowed(t)  # and its repos still allow-listed
         n = int((t["refs"] or {}).get("auto_resumes") or 0) + 1
         note = (f"Resumed automatically: the usage limit that stopped {', '.join(agents)} has reset "
                 f"(automatic resume {n} of {self.config.auto_resume_max}"
@@ -2017,6 +2039,80 @@ class Service:
         return {"thread": thread_summary(self.bus.thread(thread)), "signalled": killed}
 
     # ------------------------------------------------------------------ helpers
+
+    def _read_repos(self, entries: list | None, repo_path: str | None) -> list[dict] | None:
+        """Check and pin a request's ``read_repos`` (#118): other allow-listed repositories its
+        peers may read, as read-only copies of one commit each.  An entry is a path, or
+        ``path@rev`` (the whole entry is taken as a path when it is a directory, else the
+        longest part before an ``@`` that is one, so a path may hold ``@`` and a jj revision
+        such as ``@-`` works too).  Without a rev, the checked-out commit (jj's ``@``, git's
+        ``HEAD``).  Each rev is resolved now, once, to a full commit id: follow-up passes,
+        resumes and debriefs read that same tree.  None when there are none."""
+        if entries is None:
+            return None
+        if not isinstance(entries, list) or not all(isinstance(e, str) and e.strip() for e in entries):
+            raise ValueError("read_repos must be a list of repository paths, each optionally `path@rev`")
+        if len(entries) > snapshot.MAX_READ_REPOS:
+            raise ValueError(f"{len(entries)} read_repos; at most {snapshot.MAX_READ_REPOS} are allowed")
+        out: list[dict] = []
+        for entry in entries:
+            path, rev = entry, None
+            if not os.path.isdir(os.path.expanduser(entry)):
+                cuts = [i for i, c in enumerate(entry) if c == "@" and os.path.isdir(os.path.expanduser(entry[:i]))]
+                if not cuts:
+                    raise ValueError(f"read_repos entry {entry!r} is not a directory (or `directory@rev`)")
+                path, rev = entry[:cuts[-1]], entry[cuts[-1] + 1:]
+                if not rev or rev.startswith("-") or any(c in rev for c in "\0\n\r"):
+                    raise ValueError(f"read_repos entry {entry!r} has no usable revision after its `@`")
+            root = self._allowed_repo(path)
+            for other in ([repo_path] if repo_path else []) + [r["repo"] for r in out]:
+                if cfg._within(root, other) or cfg._within(other, root):
+                    which = "the thread's own repo" if other == repo_path else "another read_repos entry"
+                    raise ValueError(f"read_repos entry {entry!r} ({root}) is, contains or is inside {which} "
+                                     f"({other}); list each other repository once")
+            state, ids = snapshot.resolve_rev(root, rev)
+            shown = rev or "its checked-out commit"
+            if state == "ambiguous":
+                raise BusError("REVISION_AMBIGUOUS", f"{shown} names more than one commit in {root} "
+                               f"({', '.join(i[:12] for i in ids[:5])}); pass one commit: {FULL_ID_HINT}")
+            if state == "partial_clone":
+                raise ValueError(f"read_repos entry {entry!r}: {root} may be a partial clone, whose missing "
+                                 "objects git would fetch from its remote; agent-bus reads only complete clones")
+            if state != "found":
+                raise BusError("REVISION_NOT_FOUND", f"could not resolve {shown} to a commit in {root} "
+                               f"(read_repos entry {entry!r}); nothing was created")
+            out.append({"repo": root, "rev": rev or "", "commit_id": ids[0]})
+        return out or None
+
+    @staticmethod
+    def _no_followup_read(t: dict, read: list | None) -> None:
+        """``read_repos`` are pinned when a thread starts (#118), like its evidence."""
+        if read:
+            raise ValueError(f"read_repos attach only to a new review; {t['id']} keeps the ones it started with "
+                             "(pinned to their commits then). Leave read_repos out of a follow-up, or start a new "
+                             "review (a request without prev_head_commit_id)")
+
+    @staticmethod
+    def _same_read(t: dict, read: list | None) -> None:
+        """A repeat of a request is idempotent only with the read_repos its review started with:
+        the same repos at the same commits, however the revs were spelled."""
+        pins = lambda rs: [(r["repo"], r["commit_id"]) for r in rs or []]  # noqa: E731
+        if pins((t["refs"] or {}).get("read_repos")) != pins(read):
+            raise ValueError(f"{t['id']} already reviews this request with "
+                             f"{'other' if (t['refs'] or {}).get('read_repos') else 'no'} read_repos (each pinned "
+                             "to a commit when it started), and they can't be changed on a review. Repeat the "
+                             "request with the same read_repos at the same commits, or start a new review")
+
+    def _still_allowed(self, t: dict) -> None:
+        """REPO_NOT_ALLOWED unless the thread's repo and its read repos (#118) are all still
+        allow-listed.  A read repo's checkout may be gone: its turns then say there is no copy
+        of it (codex-5), so only its path is checked."""
+        if t["repo"]:
+            self._allowed_repo(t["repo"])
+        for r in (t.get("refs") or {}).get("read_repos") or []:
+            if not self.config.repo_allowed(r["repo"]):
+                raise BusError("REPO_NOT_ALLOWED",
+                               f"{r['repo']} is not in the agent-bus repo allowlist ({cfg.config_path()})")
 
     def _allowed_repo(self, repo: str) -> str:
         if not os.path.isdir(os.path.expanduser(repo)):

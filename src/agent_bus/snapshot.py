@@ -651,3 +651,185 @@ def listing(snap: Snapshot, limit: int = MAX_LISTING) -> str:
     if dir_text:
         out += "\nDirectories, with the number of files directly in each:\n" + "\n".join(dir_text)
     return out
+
+
+# ----------------------------------------------------------------- other repositories (#118)
+#
+# A review or discussion may name other allow-listed repositories its peers may read
+# (``read_repos``), each pinned to one commit when the thread is requested.  Each gets a
+# read-only copy of that commit's tree under the thread's snapshot directory:
+#
+#     <state>/snapshots/<thread id>/.read/<slot>-<commit id>/        the files, read-only
+#     <state>/snapshots/<thread id>/.read/<slot>-<commit id>.json   what is in it
+#
+# A hidden name, so a head snapshot's build (which replaces every other head's copy) leaves it
+# alone; it goes with the thread's directory when ``sweep`` removes that.  Its lifetime is the
+# thread's: the worker holds the thread (``hold``) for any job whose turns read one, and only a
+# sweep removes it.  Unlike a head's copy it holds no tool configuration (CONFIG_DIRS and
+# CONFIG_FILES, at any depth, in any case), no symlinks and no submodules: a peer harness may
+# load instructions, skills, agents, hooks or MCP servers from a directory it is given (Copilot
+# CLI does from an added one), and a read repo is only something to read.
+
+# Directories and file names that a peer harness (or an editor) reads as configuration.
+CONFIG_DIRS = frozenset({".git", ".jj", ".github", ".githooks", ".copilot", ".claude", ".claude-plugin", ".codex",
+                         ".gemini", ".antigravity", ".agents", ".agent", "_agents", "_agent", ".vscode", ".cursor"})
+CONFIG_FILES = frozenset({".mcp.json", "agents.md", "agents.override.md", "claude.md", "claude.local.md",
+                          "gemini.md"})
+# Stored with a copy: one made under another exclusion list is made again.
+READ_POLICY = 1
+# The most read repos one thread may name.
+MAX_READ_REPOS = 4
+
+
+def tool_config(path: str) -> bool:
+    """Whether ``path`` (relative, /-separated) is, or is inside, tool configuration."""
+    parts = [p.lower() for p in path.split("/")]
+    return any(p in CONFIG_DIRS for p in parts[:-1]) or parts[-1] in CONFIG_DIRS or parts[-1] in CONFIG_FILES
+
+
+@dataclass
+class ReadCopy:
+    """A read repo's copy (``path``), or why there is none."""
+    repo: str
+    commit: str
+    rev: str = ""
+    path: str | None = None
+    files: list[str] = field(default_factory=list)
+    excluded: int = 0  # tool configuration files left out
+    skipped: int = 0  # symlinks and submodules left out
+    reason: str = ""
+    mode: str = "failed"  # "full", "over_cap" or "failed"
+
+
+def resolve_rev(repo: str, rev: str | None) -> tuple[str, list[str]]:
+    """``rev`` (None: the checked-out commit, jj's ``@`` or git's ``HEAD``) in ``repo`` as
+    ("found", [full id]), ("ambiguous", ids), ("missing", []), ("unknown", []) or, when git
+    would have to resolve it in what may be a partial clone, ("partial_clone", []).  In a jj
+    repository a jj revision (read with --ignore-working-copy, so nothing is snapshotted),
+    falling back to git in a colocated one; else a git revision.  Replacement objects ignored."""
+    kind = cfg.vcs(repo)
+    # Its messages in English, which "is ambiguous" is matched in (antigravity-3).
+    c_env = {k: v for k, v in os.environ.items() if k != "LANGUAGE"} | {"LC_ALL": "C"}
+    if kind == "jj":
+        try:
+            out = subprocess.run(["jj", "log", "--ignore-working-copy", "--no-graph", "--color=never", "-r",
+                                  rev or "@", "-T", 'commit_id ++ "\\n"', "--limit", "2"],
+                                 cwd=repo, env=c_env, capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired):
+            out = None
+        if out is not None and out.returncode == 0:
+            ids = out.stdout.split()
+            if len(ids) == 1 and re.fullmatch(r"[0-9a-f]{40,64}", ids[0]):
+                return "found", ids
+            if len(ids) > 1:
+                return "ambiguous", ids
+            return "missing", []
+        # An ambiguous prefix (codex-4), not a missing rev whose name holds the words (codex-6).
+        if out is not None and "is ambiguous" in out.stderr and "doesn't exist" not in out.stderr:
+            return "ambiguous", []
+        if rev is None or not os.path.exists(os.path.join(repo, ".git")):
+            return ("missing" if out is not None else "unknown"), []
+    env = _git_env(repo)
+    if env is None:
+        return "unknown", []
+    if partial_clone(repo):
+        # Resolving a rev may fetch a missing object, and a git older than 2.44 ignores
+        # GIT_NO_LAZY_FETCH (codex-1): never in a partial clone.
+        return "partial_clone", []
+    try:
+        # Not --quiet: git says on stderr when a prefix or a ref name is ambiguous, and still
+        # picks a ref by precedence (codex-4).  Never a lazy fetch (codex-1).
+        # Ambiguous ref names warned of whatever the config says (antigravity-3).
+        out = subprocess.run(["git", "-c", "core.warnAmbiguousRefs=true", "rev-parse", "--verify", "--end-of-options",
+                              f"{rev or 'HEAD'}^{{commit}}"], cwd=repo,
+                             env={k: v for k, v in env.items() if k != "LANGUAGE"} | {"GIT_NO_LAZY_FETCH": "1",
+                                                                                      "LC_ALL": "C"},
+                             capture_output=True, text=True,
+                             timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown", []
+    commit = out.stdout.strip()
+    if "is ambiguous" in out.stderr:
+        return "ambiguous", [commit] if commit else []
+    if out.returncode == 0 and re.fullmatch(r"[0-9a-f]{40,64}", commit):
+        return "found", [commit]
+    return "missing", []
+
+
+def ensure_read(repo: str, thread_id: str, slot: int, commit: str, max_bytes: int, rev: str = "",
+                cancelled: Callable[[], bool] | None = None) -> ReadCopy:
+    """The copy of read repo ``repo`` at ``commit`` for ``thread_id`` (its ``slot``-th read
+    repo), made now or reused.  Never raises for a repository problem: one without a path
+    says why there is none.  The caller holds the thread (``hold``) while its turns read it."""
+    copy = ReadCopy(repo=repo, commit=commit, rev=rev)
+    if not (_ID.fullmatch(commit) and _ID.fullmatch(thread_id)) or not isinstance(slot, int) or slot < 0:
+        copy.reason = "the commit or thread id can't name a directory"
+        return copy
+    if max_bytes <= 0:
+        copy.mode, copy.reason = "over_cap", "snapshots are turned off (max_snapshot_bytes is 0)"
+        return copy
+    with _locked(thread_id, cancelled=cancelled) as mine:
+        if not mine:
+            copy.reason = ("the job was cancelled" if cancelled is not None and cancelled()
+                           else "another worker is still writing it")
+            return copy
+        rdir = root() / thread_id / ".read"
+        rdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        # The exclusion policy is in the name: a copy made under another one is another copy.
+        name = f"{slot}-{commit}-p{READ_POLICY}"
+        final, meta = rdir / name, rdir / f"{name}.json"
+        if final.is_dir():
+            # Never removed or rebuilt here, only by a sweep once no job runs on the thread: another
+            # worker's turn may still read it (antigravity-1).
+            try:
+                data = json.loads(meta.read_text())
+                kept = ReadCopy(repo=repo, commit=commit, rev=rev, path=str(final), mode="full", files=data["files"],
+                                excluded=data["excluded"], skipped=data["skipped"])
+                fits = data["commit"] == commit and data["bytes"] <= max_bytes
+            except (OSError, ValueError, KeyError, TypeError):
+                copy.reason = "an earlier copy of it can't be read (it is made again once no job runs on the thread)"
+                return copy
+            if not fits:  # made under a larger cap than this worker's (codex-2)
+                copy.mode, copy.reason = "over_cap", "its copy is over agent-bus's snapshot size cap"
+                return copy
+            return kept
+        meta.unlink(missing_ok=True)
+        for p in rdir.iterdir():
+            if p.name.startswith(".tmp-"):
+                remove(p)
+        env = _git_env(repo)
+        # A partial clone's missing objects would be fetched from its remote, with the repo's
+        # own transport settings, outside any peer's sandbox (codex-1): no copy of one.
+        if env is not None and partial_clone(repo):
+            copy.reason = "it may be a partial clone, whose missing files git would fetch"
+            return copy
+        env = env and {**env, "GIT_NO_LAZY_FETCH": "1"}
+        entries = _tree(repo, env, commit) if env is not None else None
+        if entries is None:
+            copy.reason = "git could not read the commit's tree"
+            return copy
+        blobs = [e for e in entries if e.kind == "blob" and e.mode != "120000" and _safe(e.path)]
+        chosen = [e for e in blobs if not tool_config(e.path)]
+        copy.excluded = len(blobs) - len(chosen)
+        copy.skipped = sum(1 for e in entries if e.kind == "commit" or e.mode == "120000")
+        if len(chosen) > MAX_FILES or sum(e.size for e in chosen) > max_bytes:
+            copy.mode = "over_cap"
+            copy.reason = f"its tree ({len(chosen)} files) is over agent-bus's snapshot size cap"
+            return copy
+        tmp = rdir / f".tmp-{uuid.uuid4().hex}"
+        try:
+            _write(repo, env, tmp, chosen)
+            copy.files = sorted(e.path for e in chosen)
+            _read_only(tmp)
+            part = rdir / f".tmp-{uuid.uuid4().hex}.json"
+            part.write_text(json.dumps({"commit": commit, "policy": READ_POLICY, "files": copy.files,
+                                        "excluded": copy.excluded, "skipped": copy.skipped,
+                                        "bytes": sum(e.size for e in chosen)}))
+            os.replace(part, meta)
+            os.rename(tmp, final)
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            remove(tmp)
+            copy.files, copy.reason = [], f"the copy could not be written: {e}"
+            return copy
+        copy.path, copy.mode = str(final), "full"
+        return copy

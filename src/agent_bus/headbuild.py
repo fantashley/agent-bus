@@ -16,7 +16,8 @@ build doesn't speak ``PROTOCOL``, each with the reason in the prompt and in a ``
 
 The hand-off contract (protocol 2), between the installed build and the head's:
 - ``<head build>/bin/agent-bus self-host-info`` prints ``{"protocol": 2}`` without opening the
-  database or the config.
+  database or the config, with ``"features"``: what else its worker handles (``FEATURES``), so
+  a job that needs one it doesn't name runs on the installed build.
 - ``<head build>/bin/agent-bus run-job <job>`` with ``AGENT_BUS_HANDOFF="<job> <owner> <head>"``
   in its environment runs that job under the supervisor's lease ``owner`` instead of claiming
   it, opens the database without creating or migrating anything, and leaves a job it fails
@@ -46,6 +47,10 @@ from typing import Callable
 from . import config as cfg
 
 PROTOCOL = 2
+# What this build's worker handles beyond the protocol, named in ``self-host-info``: a job
+# that needs one runs on the installed build when the head's build doesn't name it (an older
+# build would ignore it).  "read_repos": a thread's other repositories to read (#118).
+FEATURES = ("read_repos",)
 ENV = "AGENT_BUS_HANDOFF"
 # What the head's schema adds to the installed build's (#217), for its worker's database guard
 # to refuse whatever another build may have created under those names since check_live.
@@ -675,8 +680,9 @@ def child_env(handoff: str | None = None, adds: set[str] | None = None) -> dict[
     return env
 
 
-def probe(out: str) -> None:
-    """Raise Unusable unless the build at ``out`` speaks hand-off ``PROTOCOL``."""
+def probe(out: str, needs: tuple[str, ...] = ()) -> None:
+    """Raise Unusable unless the build at ``out`` speaks hand-off ``PROTOCOL`` and names each
+    of the features in ``needs`` (see FEATURES)."""
     cfg.state_dir().mkdir(parents=True, exist_ok=True, mode=0o700)
     try:
         res = subprocess.run([os.path.join(out, "bin", "agent-bus"), "self-host-info"],
@@ -696,6 +702,10 @@ def probe(out: str) -> None:
                        f"{last_line(res.stderr[-8192:] or res.stdout[-8192:])})") from None
     if protocol != PROTOCOL:
         raise Unusable(f"it speaks hand-off protocol {protocol!r}, not {PROTOCOL}")
+    has = got.get("features")
+    missing = [n for n in needs if not (isinstance(has, list) and n in has)]
+    if missing:
+        raise Unusable(f"its worker doesn't handle {', '.join(missing)}, which this review uses")
 
 
 def take_handoff(job_id: str) -> tuple[str, str] | None:
@@ -709,4 +719,4 @@ def take_handoff(job_id: str) -> tuple[str, str] | None:
 
 
 def info() -> str:
-    return json.dumps({"protocol": PROTOCOL})
+    return json.dumps({"protocol": PROTOCOL, "features": list(FEATURES)})

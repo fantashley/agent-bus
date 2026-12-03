@@ -158,7 +158,7 @@ class Adapter:
         return t if isinstance(t, str) else None
 
     def __init__(self, config: Config, settings: dict | None = None, participant: str | None = None,
-                 repo: str | None = None):
+                 repo: str | None = None, read_repos: list[str] | tuple = ()):
         self.config = config
         self.participant = participant or self.agent
         if config.harness_of(self.participant) != self.agent:
@@ -167,8 +167,9 @@ class Adapter:
         self.command = config.peer_command(self.participant, self.default_command)
         self.extra = config.peer_args(self.participant)
         self.settings = settings or {}  # validated {model, effort}; see Config.peer_settings
-        # Off for the participant, or for the allow-listed repo the turn runs in (#46, #54).
-        self.web_search = config.web_search(self.participant, repo)
+        # Off for the participant, or for the allow-listed repo the turn runs in (#46, #54), or
+        # any other repo the thread's peers may read (#118).
+        self.web_search = config.web_search(self.participant, repo, read_repos)
 
     def launch_fingerprint(self, cwd: str | None = None) -> str | None:
         """What isolation evidence for a turn of this participant must match (#32, #43):
@@ -1239,8 +1240,8 @@ class CodexAdapter(Adapter):
                        if isinstance(d, dict) and isinstance(d.get("name"), str) and d.get("enabled", True)})
 
     def __init__(self, config: Config, settings: dict | None = None, participant: str | None = None,
-                 repo: str | None = None):
-        super().__init__(config, settings, participant, repo)
+                 repo: str | None = None, read_repos: list[str] | tuple = ()):
+        super().__init__(config, settings, participant, repo, read_repos)
         # A web_search="disabled" in peers.codex.args turns search off for the preamble and
         # the report too, so they say what the turn will really have.
         modes = [_codex_value(o) for o in _codex_overrides(self.extra) if _config_key(o) == "web_search"]
@@ -2297,11 +2298,13 @@ def _agy_hint(params) -> str:
 ADAPTERS = {a.agent: a for a in (ClaudeAdapter, CodexAdapter, AntigravityAdapter, CopilotAdapter)}
 
 
-def adapter(agent: str, config: Config, settings: dict | None = None, repo: str | None = None) -> Adapter:
+def adapter(agent: str, config: Config, settings: dict | None = None, repo: str | None = None,
+            read_repos: list[str] | tuple = ()) -> Adapter:
     """The adapter for a turn of participant ``agent``: its harness's, with its launch settings
-    (and the web search switch of the allow-listed ``repo`` it runs in, if any)."""
+    (and the web search switch of the allow-listed ``repo`` it runs in, if any, and of the
+    thread's ``read_repos``, #118)."""
     harness = config.participant(agent).harness
-    return ADAPTERS[harness](config, settings, participant=agent, repo=repo)
+    return ADAPTERS[harness](config, settings, participant=agent, repo=repo, read_repos=read_repos)
 
 
 def web_search_report(agent: str, config: Config) -> dict:

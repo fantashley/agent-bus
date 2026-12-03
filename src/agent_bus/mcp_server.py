@@ -262,7 +262,8 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
     def start_discussion(question: str, peers: list[str] | None = None, repo: str | None = None,
                          context_refs: list[str] | None = None, max_rounds: int | None = None,
                          deadline_minutes: int | None = None, watch: bool = False,
-                         peer_settings: dict | None = None, evidence: list[dict] | None = None) -> dict[str, Any]:
+                         peer_settings: dict | None = None, evidence: list[dict] | None = None,
+                         read_repos: list[str] | None = None) -> dict[str, Any]:
         """Start a discussion with other agents that ends in agreement or documented dissent.
 
         peers: participant names to include (default: every other available agent). repo: an allow-listed repo the
@@ -274,10 +275,13 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
         repo's code, an issue's text), as [{"title": ..., "text": ...}]: at most 8 items, 20,000
         characters each and 60,000 in all (over that is refused, never cut). Every peer gets them
         in full with the question, fenced as data from you. context_refs only point at things.
+        read_repos: optional other allow-listed repos the peers may read, as "path" or "path@rev"
+        (default: the checked-out commit), at most 4; see request_review.
         """
         return flag_stale(call(svc.start_discussion, question=question, peers=peers, repo=repo,
                                context_refs=context_refs, max_rounds=max_rounds, deadline_minutes=deadline_minutes,
-                               watch=watch, peer_settings=peer_settings, evidence=evidence))
+                               watch=watch, peer_settings=peer_settings, evidence=evidence,
+                               read_repos=read_repos))
 
     @mcp.tool()
     def advance_discussion(thread: str) -> dict[str, Any]:
@@ -291,7 +295,7 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
                        model: str | None = None, effort: str | None = None,
                        peer_settings: dict | None = None, thread: str | None = None,
                        testing: str | None = None, evidence: list[dict] | None = None,
-                       review_only: bool | None = None) -> dict[str, Any]:
+                       review_only: bool | None = None, read_repos: list[str] | None = None) -> dict[str, Any]:
         """Ask other agents for a read-only review of a pinned change in an allow-listed repo.
 
         Pin full commit ids (`git rev-parse HEAD`, or `jj log --no-graph -r @ -T commit_id` in a jj
@@ -344,12 +348,20 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
         says await_head), which you request as a follow-up with prev_head_commit_id, instead of
         your fix. It is set when the review starts; follow-ups keep it. End such a review (or any
         of yours) with finish_review.
+
+        `read_repos` lists other allow-listed repos the reviewers may read, e.g. a library the
+        change uses: "path" or "path@rev" (default: the checked-out commit), at most 4. Each rev
+        is pinned to its commit now, and the reviewers get a read-only copy of that commit's
+        tree, without tool configuration (.github/, .claude/, AGENTS.md, .mcp.json and the like)
+        or symlinks; a repo whose config turns web search off turns it off for them. Only the
+        request that starts a review takes them; follow-ups keep them.
         """
         return flag_stale(call(svc.request_review, reviewer=reviewer, repo=repo, change_id=change_id,
                                base_commit_id=base_commit_id, head_commit_id=head_commit_id,
                                prev_head_commit_id=prev_head_commit_id, focus=focus, model=model, effort=effort,
                                reviewers=reviewers, peer_settings=peer_settings, thread=thread,
-                               testing=testing, evidence=evidence, review_only=review_only))
+                               testing=testing, evidence=evidence, review_only=review_only,
+                               read_repos=read_repos))
 
     @mcp.tool()
     def finish_review(thread: str, reason: str) -> dict[str, Any]:

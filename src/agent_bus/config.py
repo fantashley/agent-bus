@@ -519,11 +519,13 @@ class Config:
         merged.update(self.check_settings(agent, override))
         return self.check_settings(agent, merged)
 
-    def web_search(self, agent: str, repo: str | os.PathLike | None = None) -> bool:
+    def web_search(self, agent: str, repo: str | os.PathLike | None = None,
+                   read_repos: list[str] | tuple = ()) -> bool:
         """Whether ``agent``'s headless turns may search the web (issue #46): on unless
         config sets ``web_search = false`` for it (or for its harness in ``peers``), or for
-        an allow-listed ``repos`` entry that covers ``repo`` (issue #54)."""
-        if repo is not None and not self.repo_web_search(repo):
+        an allow-listed ``repos`` entry that covers ``repo`` (issue #54) or any of the
+        thread's ``read_repos`` (#118)."""
+        if any(r is not None and not self.repo_web_search(r) for r in (repo, *read_repos)):
             return False
         return self.launch(agent).get("web_search", True) is not False
 
