@@ -406,6 +406,7 @@ def py_scopes(source: str) -> PyScopes | None:
         inside[start:last + 1] = [(what[1], start, end)] * max(0, last + 1 - start)
 
     outline: list[tuple[str, int, int, list[tuple[str, int, int]]]] = []
+    constants: list[tuple[str, int, int, list[tuple[str, int, int]]]] = []  # module-level, as outline's
     text = re.split(r"\r\n|\r|\n", source.removeprefix("\ufeff"))  # as ast numbers lines (antigravity-2)
 
     def first(n: ast.AST) -> int:
@@ -449,6 +450,8 @@ def py_scopes(source: str) -> PyScopes | None:
                 names = tuple(t.id for t in targets if isinstance(t, ast.Name) and _UPPER.fullmatch(t.id))
                 for ln in range(n.lineno, end + 1) if names else ():
                     consts.setdefault(ln, []).extend(names)
+                if names:
+                    constants.append((names[0], start, end, []))
             else:
                 # A compound statement (if, try, with, for, match ...): its blocks are still at this level.
                 for block in ("body", "orelse", "finalbody"):
@@ -473,6 +476,10 @@ def py_scopes(source: str) -> PyScopes | None:
                 calls.setdefault(n.func.end_lineno or n.func.lineno, []).append((n.func.attr, recv))
     except RecursionError:
         return None
+    # A file that is mostly module-level constants (``prompts.py``, #266) has them outlined too,
+    # in line order: its functions alone say little about where things are.
+    if sum(b - a + 1 for _, a, b, _ in constants) > sum(b - a + 1 for _, a, b, _ in outline):
+        outline = sorted(outline + constants, key=lambda d: d[1])
     return PyScopes({k: tuple(v) for k, v in defs.items()}, at, {k: tuple(v) for k, v in fields.items()},
                     {k: tuple(v) for k, v in consts.items()}, {k: tuple(v) for k, v in calls.items()},
                     {k: tuple(v) for k, v in def_lines.items()},
@@ -1161,19 +1168,49 @@ def enclosing(repo: str, head: str, paths: list[str], parsed: dict[str, PyScopes
     return lookup
 
 
-def _other_files(u: Usages, defs: dict[str, list[Span]], changed: set[str] | frozenset[str]) -> list[str]:
+# A Python file's name in a note (#266): ``src/agent_bus/service.py``, ``service.py``.
+_PY_FILE = re.compile(r"(?<![\w./-])((?:[\w.-]+/)*[\w-][\w.-]*\.pyi?)(?![\w-]|\.\w)")
+
+
+def named_files(texts: list[str]) -> list[str]:
+    """The Python file names in ``texts`` (the notes, focus and evidence), first named first,
+    as written (``./prompts.py`` stays a path, codex-3)."""
+    return list(dict.fromkeys(m.group(1) for t in texts for m in _PY_FILE.finditer(t or "")))
+
+
+def _paths(named: list[str] | tuple[str, ...]) -> list[str]:
+    """The repository paths among ``named`` (see named_files): those written with a ``/``."""
+    return [n.removeprefix("./") for n in named if "/" in n]
+
+
+def _rank(path: str, named: list[str] | tuple[str, ...]) -> int:
+    """0 if ``named`` (see named_files) names ``path`` by its path, 1 if by its end (a file
+    name, or a path a longer one ends with), else 2: an exact path goes first (codex-3)."""
+    if path in _paths(named):
+        return 0
+    return 1 if any(path == n or path.endswith("/" + n) for n in named) else 2  # ``./x`` only as a path
+
+
+def _other_files(u: Usages, defs: dict[str, list[Span]], changed: set[str] | frozenset[str],
+                 named: list[str] | tuple[str, ...] = ()) -> list[str]:
     """The Python files outside ``changed`` that define what ``defs`` lists (its first DEF_HITS
-    definitions each) or hold ``u``'s hits of a name that isn't too common to list (#266),
-    outside test files first, then those defining the most of them, then those with hits of the
-    most."""
+    definitions each) or hold ``u``'s hits of a name that isn't too common to list, or that
+    ``named`` names by its whole path (#266): those ``named`` (see named_files) first, by
+    their path before by their end (see _rank), then
+    outside test files first, then those defining the most of them, then those with hits of
+    the most."""
     defining = [p for where in defs.values() for p, _, _ in where[:DEF_HITS]]
     using = [p for hits in u.hits.values() if len(hits) <= GENERIC_HITS for p in dict.fromkeys(p for p, _, _ in hits)]
     count: dict[str, list[int]] = {}  # path -> [-definitions, -names with hits]
+    # A file named by its whole path counts even if it neither defines nor uses one (#283).
+    for p in _paths(named):
+        if p.endswith(_PY) and p not in changed:
+            count.setdefault(p, [0, 0])
     for i, ps in enumerate([defining, using]):
         for p in ps:
             if p.endswith(_PY) and p not in changed:
                 count.setdefault(p, [0, 0])[i] -= 1
-    return sorted(count, key=lambda p: (is_test(p), *count[p]))
+    return sorted(count, key=lambda p: (_rank(p, named), is_test(p), *count[p]))
 
 
 def long_python(repo: str, head: str, paths: list[str]) -> dict[tuple[str, str], PyScopes]:
@@ -1584,9 +1621,15 @@ def outline(diff: str, scopes: dict[tuple[str, str], PyScopes],
     return [heading + (OUTLINE_DELTA if given_legend else ""), *lines], done
 
 
+# The form of PyScopes.outline, kept in a session's "outline" record: an outline given in another
+# form isn't one this build's can be compared with (codex-2 of #266: 2 adds a constant-heavy
+# file's constants).
+OUTLINE_FORMAT = 2
+
+
 # The heading of the outline of the long files the diff doesn't change (#266).
-OTHER_HEADING = ("Outline of the other long files that define or use the names above (definitions outside functions,"
-                 " a class's methods in parentheses, first-last line):")
+OTHER_HEADING = ("Outline of the other long files that define or use the names above, or that the thread names"
+                 " (definitions outside functions, a class's methods in parentheses, first-last line):")
 
 
 # The legend for a file's line that lists only the changes since an earlier outline (#196).
@@ -1763,7 +1806,8 @@ def _lines_at(hits: list[tuple[str, int, str]], mark, limit: int = COMPACT, busi
 def note(repo: str, head: str, diff: str, readable: frozenset[str] | set[str] | None = None,
          mention: list[str] | None = None, mentioned_as: str | None = None,
          define: bool = False, seen: dict[str, str] | None = None,
-         known: dict[str, str] | None = None, legend: bool = True) -> tuple[str, bool, bool]:
+         known: dict[str, str] | None = None, legend: bool = True,
+         files: list[str] | None = None) -> tuple[str, bool, bool]:
     """(rendered hits, whether git grep's output was cut, whether a hit is outside
     ``readable``) for ``diff`` at ``head``, and for the names in ``mention`` (see
     mentioned()), with the outline of its long changed files; ("", False, False) when there
@@ -1772,7 +1816,8 @@ def note(repo: str, head: str, diff: str, readable: frozenset[str] | set[str] | 
     ``seen``: for a resumed follow-up, the head at which its session was last given each long
     file's whole outline (path -> head), so only what changed since is shown (see outline);
     ``known`` gets the paths whose whole outline at ``head`` this note gives, mapped to it.
-    ``legend``: see outline."""
+    ``legend``: see outline.  ``files``: the Python files the notes name (see named_files),
+    whose outlines come first among the other long files'."""
     # The Python files' scopes, from the full diff (a capped one keeps it as ``raw``), whose
     # hunks rebuild the old sides; the names come from the diff the reviewer sees.
     raw = getattr(diff, "raw", None) or diff
@@ -1802,7 +1847,8 @@ def note(repo: str, head: str, diff: str, readable: frozenset[str] | set[str] | 
                                        if side == "+" and sc.chars > LONG_FILE]) if seen else None
     full: set[str] = set()
     outlined, outlined_paths = outline(raw, scopes, readable, seen=given, known=full, legend=legend)
-    if not found and not called and not extra and not outlined:
+    # A file the notes name by its path is outlined even with nothing else to show (codex-1).
+    if not found and not called and not extra and not outlined and not _paths(files or ()):
         return "", False, False
     u = search(repo, head, [t.pattern for t in found])
     if u is None:
@@ -1816,7 +1862,7 @@ def note(repo: str, head: str, diff: str, readable: frozenset[str] | set[str] | 
     for n, q in qualifier.items():
         if n in defs:
             defs[n] = sorted(defs[n], key=lambda w: q not in w[0])
-    if not u.names and not defs and not defs_cut and not outlined:
+    if not u.names and not defs and not defs_cut and not outlined and not _paths(files or ()):
         return "", False, False
     shown = ([p for hs in u.hits.values() for p, _, _ in hs] + [p for ws in defs.values() for p, _, _ in ws[:DEF_HITS]]
              + outlined_paths)
@@ -1831,7 +1877,7 @@ def note(repo: str, head: str, diff: str, readable: frozenset[str] | set[str] | 
     # The outline of the long files the diff doesn't change but that define what it calls or
     # use its names (#266), after the changed files'; a resumed session given one before gets
     # it as for those.  Parsed once: their scopes serve the hits' lookup too.
-    others = long_python(repo, head, _other_files(u, defs, changed))
+    others = long_python(repo, head, _other_files(u, defs, changed, files or ()))
     for (_, p), sc in others.items():
         parsed.setdefault(p, sc)
     if others:
@@ -1843,6 +1889,8 @@ def note(repo: str, head: str, diff: str, readable: frozenset[str] | set[str] | 
                                                                                          for p in more_paths))
         if known is not None:
             known.update(dict.fromkeys(full, head))
+    if not u.names and not defs and not defs_cut and not outlined:
+        return "", False, False
     return (render(u, readable=readable, defs=defs, defs_cut=defs_cut, outlined=outlined, mentioned_as=mentioned_as,
                    defs_title="Where these names are defined (first-last line):" if define else None,
                    changed=changed, enclosing=inside),

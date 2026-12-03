@@ -1025,7 +1025,8 @@ class Worker:
         first turn waits for it (codex-2)."""
         texts = [t["goal"] or ""] + [f"{i['title']}\n{i['text']}" for i in ev.of(t)]
         mention = usages.mentioned(texts, limit=None)
-        if not mention:
+        named = usages.named_files(texts)
+        if not mention and not any("/" in n for n in named):  # a path named is outlined (codex-1 of #266)
             return ""
         # The whole search, its checks included, within the limit (codex-9): each git call is
         # killed once the time is up (codex-8), so none outlives it.
@@ -1042,7 +1043,8 @@ class Worker:
                     self.event("usages", "no usage search for the discussion: a partial clone, or its git "
                                          "configuration could not be read in time")
                     return ""
-                hits, cut, _ = usages.note(t["repo"], rev, "", None, mention, mentioned_as="", define=True)
+                hits, cut, _ = usages.note(t["repo"], rev, "", None, mention, mentioned_as="", define=True,
+                                           files=named)
         except Exception as e:  # noqa: BLE001 (never what fails a discussion)
             self.event("usages", f"no usage search for the discussion: {e!r}")
             return ""
@@ -1928,6 +1930,11 @@ class Worker:
             texts.append(refs.get("opening_focus") or "")
         # Uncapped here: usages.terms drops the diff's own names first, then caps (antigravity-1).
         mention = usages.mentioned(texts, limit=None)
+        # The Python files the thread names, whose outlines come first (#266): from every note,
+        # the opening focus and the evidence, which a fresh prompt shows too (codex-4).
+        self.named_files = usages.named_files(texts + [refs.get("opening_focus") or ""]
+                                              + [m["body"] for m in notes(everything)]
+                                              + [f"{i['title']}\n{i['text']}" for i in ev.of(t)])
         # The self-contained prompt (first pass, retry, or a follow-up whose session can't be
         # resumed) always has the full base..head diff, the reviewer's earlier verdicts and
         # every note on the thread, so a fresh session never reviews a partial view.
@@ -2330,7 +2337,8 @@ class Worker:
         if ad is not None and ad.shell and not brief:  # a resumed session had it (#212)
             out += prompts.READ_TIP_SHELL
         # A pushback (no listing, no new diff) still searches the names its replies give (codex-5).
-        if ad is not None and not ad.lists_files and ((diff and listing) or mention):
+        if ad is not None and not ad.lists_files and ((diff and listing) or mention
+                                                      or any("/" in n for n in getattr(self, "named_files", ()))):
             out += self.usages_note(refs, diff if listing and diff else "", snap, mention, outlines)
         return out
 
@@ -2346,7 +2354,8 @@ class Worker:
         readable = (None if snap is not None and snap.path and snap.mode == "full"
                     else frozenset(snap.files) if snap is not None and snap.path else frozenset())
         key = (refs["repo"], refs["head_commit_id"], hashlib.sha256(diff.encode("utf-8", "surrogateescape")).hexdigest(),
-               readable, tuple(mention or ()), None if outlines is None else tuple(sorted(outlines.items())))
+               readable, tuple(mention or ()), None if outlines is None else tuple(sorted(outlines.items())),
+               tuple(getattr(self, "named_files", ())))
         # A resumed session given the outline-changes legend before doesn't get it again (#212).
         legend = outlines is None or not getattr(self, "outline_legend", False)
         key += (legend,)
@@ -2355,7 +2364,8 @@ class Worker:
             known: dict[str, str] = {}
             try:
                 note = usages.note(refs["repo"], refs["head_commit_id"], diff, readable, mention,
-                                   seen=outlines, known=known, legend=legend)
+                                   seen=outlines, known=known, legend=legend,
+                                   files=list(getattr(self, "named_files", ())))
             except Exception as e:  # noqa: BLE001 (never what fails a review)
                 cache[key] = ("", False, False, {})
                 self.event("usages", f"no usage search: {e!r}")
@@ -2412,8 +2422,8 @@ class Worker:
             heads: dict[str, list[str]] = {}
             for p, h in sorted(now.items()):
                 heads.setdefault(h, []).append(p)
-            text = json.dumps({"session": session, "heads": heads, **({"legend": True} if legend else {})},
-                              sort_keys=True)
+            text = json.dumps({"session": session, "heads": heads, "format": usages.OUTLINE_FORMAT,
+                               **({"legend": True} if legend else {})}, sort_keys=True)
             if len(text) <= 2000 or not now:
                 break
             now.pop(max(now, key=len))
@@ -2464,8 +2474,10 @@ class Worker:
         except ValueError:
             return {}
         session = self.bus.peer_session(self.thread_id, reviewer)
+        # One recorded in another outline form (an older build's, codex-2 of #266) is none either:
+        # the session gets the whole outlines again.
         if not isinstance(rec, dict) or not session or rec.get("session") != session \
-                or not isinstance(rec.get("heads"), dict):
+                or not isinstance(rec.get("heads"), dict) or rec.get("format") != usages.OUTLINE_FORMAT:
             return {}
         self.outline_legend = rec.get("legend") is True
         return {p: h for h, ps in rec["heads"].items() if isinstance(h, str) and isinstance(ps, list)

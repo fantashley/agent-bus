@@ -777,13 +777,16 @@ codex 0.171.0 and 0.172.0, and agy 1.5.13:
   the `.toml` of `../pyproject.toml` an attribute it reads). Only the thread's backticked names
   are searched, so backtick every code name you mention. A changed Python file too long for one `read_file` call (over 40,000
   characters) also gets an outline: its definitions outside functions, a class's methods in
-  parentheses, each with its first and last line (at most 8,000 characters in all; a file with
+  parentheses, each with its first and last line, and in a file that is mostly module-level
+  constants (like `prompts.py`) those constants too (at most 8,000 characters in all; a file with
   more definitions than fit gets as many as fit, and a count of the rest). A resumed follow-up
   gets only what changed in an outline its session was given (`A..B +7` for a run of definitions that
   moved 7 lines down; the legend for those lines only once per session), or just the file's name if nothing did. The long
   Python files the diff doesn't change but that define what the changed lines call, or hold hits of the
-  names searched, get an outline in the same form after those (8,000 characters more; outside test files
-  first, then the files defining the most of the called names, then those with hits of the most names). In a discussion with a `repo`, agy's prompt
+  names searched, or that the thread's notes, focus or evidence name by path (`src/agent_bus/service.py`), get
+  an outline in the same form after those (8,000 characters more; the files the thread names by path or
+  by file name first, then outside test files, then the files defining the most of the called names,
+  then those with hits of the most names). In a discussion with a `repo`, agy's prompt
   lists the repository's files at its checked-out commit (capped, like a review's snapshot list),
   and where the names in backticks in the question and evidence appear and are defined at that
   commit (not in a partial clone, where `git grep` would fetch missing blobs, nor in a jj repo
