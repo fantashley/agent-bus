@@ -13,7 +13,7 @@ import pytest
 from agent_bus import config as cfg
 from agent_bus import headbuild, peers, prompts, snapshot
 from agent_bus.db import HUMAN
-from agent_bus.peers import CODEX_PROFILE, Invocation, adapter, credential_paths, scrubbed
+from agent_bus.peers import CODEX_PROFILE, Invocation, PeerSetupError, adapter, credential_paths, scrubbed
 from agent_bus.service import Service
 from agent_bus.worker import Worker
 
@@ -175,6 +175,45 @@ def test_credential_paths_follow_the_turns_environment(env, tmp_path):
     # The database is inside the state: only the outermost goes (codex can't mask nested paths).
     assert str(cfg.db_path()) not in paths
     assert all(not (q != p and p.startswith(q + os.sep)) for p in paths for q in paths)
+
+
+def test_keyrings_cargo_and_named_startup_files_are_masked(env, tmp_path):
+    zdot, rc = tmp_path / "zdot", tmp_path / "rc"
+    rc.mkdir()
+    (rc / "bash_env").write_text("export X=1")
+    paths = credential_paths({"XDG_DATA_HOME": str(tmp_path / "data"), "CARGO_HOME": str(tmp_path / "cargo"),
+                              "ZDOTDIR": str(zdot), "BASH_ENV": str(rc / "bash_env"), "ENV": str(tmp_path / "envrc")})
+    for p in (tmp_path / "data" / "keyrings", tmp_path / "cargo" / "credentials",
+              tmp_path / "cargo" / "credentials.toml", zdot / ".zshenv", zdot / ".zshrc", rc / "bash_env",
+              tmp_path / "envrc"):
+        assert str(p) in paths, p
+    assert str(zdot) not in paths and str(tmp_path / "cargo") not in paths
+    assert str(zdot / ".zshenv.zwc") in paths  # zsh reads a compiled startup file in its place
+    # A directory named as a startup file isn't masked (it could hold the copy itself), nor a
+    # device (a mask over /dev/null would break redirections).
+    got = credential_paths({"BASH_ENV": str(rc), "ENV": "/dev/null"})
+    assert str(rc) not in got and "/dev/null" not in got
+    # bash expands the value: $VAR and ${VAR} are followed, from the same environment.
+    got = credential_paths({"RCDIR": str(rc), "BASH_ENV": "${RCDIR}/bash_env", "ENV": "$RCDIR/sh_env"})
+    assert str(rc / "bash_env") in got and str(rc / "sh_env") in got
+
+
+def test_a_mask_codex_would_read_as_a_glob_refuses_the_commands_turn(env, tmp_path, monkeypatch):
+    commands = {"copy": str(snapshot.work_root() / "t-x" / "copy"), "network": False}
+    codex_argv(env, commands)  # no glob characters: runs
+    # Braces are literal to codex.
+    monkeypatch.setenv("BASH_ENV", str(tmp_path / "rc{1}"))
+    codex_argv(env, commands)
+    # A linked target found by the scan, or a path from the environment, with a glob character.
+    keyrings = tmp_path / "data" / "keyrings"
+    keyrings.mkdir(parents=True)
+    (tmp_path / "login[old].keyring").write_text("x")
+    os.symlink(tmp_path / "login[old].keyring", keyrings / "login.keyring")
+    for var, value in (("XDG_DATA_HOME", str(tmp_path / "data")), ("CARGO_HOME", str(tmp_path / "rust?"))):
+        with monkeypatch.context() as m:
+            m.setenv(var, value)
+            with pytest.raises(PeerSetupError, match="pattern"):
+                codex_argv(env, commands)
 
 
 def test_a_provider_named_in_args_keeps_its_key(env):

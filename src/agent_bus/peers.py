@@ -957,8 +957,9 @@ def credential_paths(env: dict[str, str] | None = None, extra: tuple[str, ...] =
     """Paths a turn's commands may not read (#17): the user's credential stores (at their default
     places under each home the turn may use, under ``XDG_CONFIG_HOME``, and wherever ``env``, the
     worker's own environment or any of ``also`` (other participants' environments) points a
-    tool, e.g. ``GH_CONFIG_DIR``), the agent CLIs' homes (their auth), the shells' startup
-    files (#17: one could export a credential), and agent-bus's config, state (its database,
+    tool, e.g. ``GH_CONFIG_DIR``, ``CARGO_HOME`` or ``XDG_DATA_HOME``), the agent CLIs' homes
+    (their auth), the shells' startup files (#17: one could export a credential), also where
+    ``ZDOTDIR``, ``BASH_ENV`` and ``ENV`` put them, and agent-bus's config, state (its database,
     every thread's snapshots) and writable copies (another turn's).  A symlink's target, and a
     path's real location, too.  Only the outermost of nested paths: codex can't mask a path
     inside one it already masked (codex 0.173.0: bwrap "Can't create file")."""
@@ -1012,13 +1013,33 @@ def _env_credential_paths(env: dict[str, str]) -> list[str]:
            ".config/github-copilot", ".config/agent-bus", ".aws", ".azure", ".kube", ".docker", ".netrc",
            ".git-credentials", ".npmrc", ".pypirc", ".cargo/credentials", ".cargo/credentials.toml", ".password-store",
            ".local/share/keyrings", ".codex", ".claude", ".claude.json", ".gemini", ".copilot",
-           ".config/fish", ".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".profile", ".zshenv",
-           ".zprofile", ".zshrc", ".zlogin", ".zlogout", ".kshrc", ".mkshrc", ".cshrc", ".tcshrc", ".login")
+           ".config/fish", ".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".profile", *_ZSH_STARTUP,
+           ".kshrc", ".mkshrc", ".cshrc", ".tcshrc", ".login")
     paths = [os.path.join(h, r) for h in homes for r in rel]
     xdg = env.get("XDG_CONFIG_HOME")
     if xdg and os.path.isabs(xdg):
         paths += [os.path.join(xdg, r) for r in ("gh", "git/credentials", "gcloud", "hub", "github-copilot",
                                                  "agent-bus", "fish")]
+    data = env.get("XDG_DATA_HOME")
+    if data and os.path.isabs(data):
+        paths.append(os.path.join(data, "keyrings"))
+    cargo = env.get("CARGO_HOME")
+    if cargo and os.path.isabs(cargo):
+        paths += [os.path.join(cargo, "credentials"), os.path.join(cargo, "credentials.toml")]
+    # Startup files at the places the environment names (#17): zsh reads them from $ZDOTDIR,
+    # bash -c from $BASH_ENV and sh from $ENV.  A file only: masking a directory named there
+    # could hide the copy itself.
+    zdot = env.get("ZDOTDIR")
+    if zdot and os.path.isabs(zdot):
+        paths += [os.path.join(zdot, f) for f in _ZSH_STARTUP]
+    for var in ("BASH_ENV", "ENV"):
+        # bash expands the value first; only plain $VAR and ${VAR} references are followed here,
+        # never a command substitution or other expansion.
+        path = _expand_vars(env.get(var) or "", env)
+        # Not a directory (it could hold the copy) or a device such as /dev/null (a mask over it
+        # would break redirections): a regular file, or one that doesn't exist yet.
+        if os.path.isabs(path) and (os.path.isfile(path) or not os.path.exists(path)):
+            paths.append(path)
     for var in ("GH_CONFIG_DIR", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "AGY_CONFIG_DIR", "COPILOT_HOME",
                 "AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE", "GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_CONFIG",
                 "AZURE_CONFIG_DIR", "DOCKER_CONFIG", "NETRC", "NPM_CONFIG_USERCONFIG", "GNUPGHOME", "PASSWORD_STORE_DIR"):
@@ -1026,6 +1047,17 @@ def _env_credential_paths(env: dict[str, str]) -> list[str]:
             paths.append(env[var])
     paths += [p for p in (env.get("KUBECONFIG") or "").split(os.pathsep) if os.path.isabs(p)]
     return paths
+
+
+# zsh's startup files, and the compiled forms (`zcompile`) it reads in their place.
+_ZSH_STARTUP = tuple(f + ext for f in (".zshenv", ".zprofile", ".zshrc", ".zlogin", ".zlogout") for ext in ("", ".zwc"))
+
+
+def _expand_vars(value: str, env: dict[str, str]) -> str:
+    """``value`` with its ``$NAME`` and ``${NAME}`` references taken from ``env`` (unset ones
+    empty), as a shell expands them; anything else, such as ``$(cmd)``, is left as written."""
+    return re.sub(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))",
+                  lambda m: env.get(m.group(1) or m.group(2), ""), value)
 
 
 def _within_path(path: str, top: str) -> bool:
@@ -1354,6 +1386,10 @@ def _codex_project_check(cwd: str) -> None:
             "sandbox (" + "; ".join(found) + "); refusing to run the turn. Remove them to review it with Codex.")
 
 
+# Characters that make a Codex permission path a glob pattern (codex 0.173.0).
+_GLOB_CHARS = re.compile(r"[*?\[\]]")
+
+
 class CodexAdapter(Adapter):
     agent = "codex"
     # 2: the `apps` feature (its codex_apps MCP server) is switched off, and web search can be
@@ -1607,7 +1643,15 @@ class CodexAdapter(Adapter):
         p = CODEX_PROFILE
         env = {**os.environ, **self.child_env()}  # the turn's CODEX_HOME, HOME and the rest
         fs = {":root": "read"}
-        fs.update({path: "none" for path in credential_paths(env, also=self.other_envs())})
+        masks = credential_paths(env, also=self.other_envs())
+        # Codex reads a path with a glob character as a pattern (codex 0.173.0), which may mask
+        # other paths and not this one, so such a path can't be masked as itself (#277).
+        if any(_GLOB_CHARS.search(m) for m in masks):
+            raise PeerSetupError(
+                "PEER_SETUP: a credential path to hide from the reviewer's commands has *, ?, [ or ] in it, which "
+                "Codex would read as a pattern; refusing to run the turn. Rename it, or turn peer_commands off "
+                "for this repo.")
+        fs.update({path: "none" for path in masks})
         # By its real location, as the masks are: a symlinked XDG_STATE_HOME would otherwise put
         # the grant and the work root's mask on unrelated paths (#17).
         fs[os.path.realpath(c["copy"])] = "write"

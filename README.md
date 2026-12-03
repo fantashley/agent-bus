@@ -873,13 +873,18 @@ pinned head (issue #17). It is off unless a `repos` entry covering the repo sets
   `~/.config/gcloud`, `~/.kube`, `~/.docker`, `~/.netrc`, git, npm, PyPI and cargo credentials,
   the password store and keyrings, under each home the turn may use and under
   `$XDG_CONFIG_HOME`, and wherever the turn's environment, the worker's or another configured
-  participant's points a tool (`GH_CONFIG_DIR`,
+  participant's points a tool (`GH_CONFIG_DIR`, `CARGO_HOME`, `XDG_DATA_HOME`'s keyrings,
   `AWS_SHARED_CREDENTIALS_FILE`, `GOOGLE_APPLICATION_CREDENTIALS`, `KUBECONFIG`, …), a symlink's
   target and a path's real location included, and the targets of symlinks inside those
-  directories (two levels deep, e.g. a linked `~/.aws/credentials`); the agent CLIs' homes (`CODEX_HOME` and every
-  participant's `codex_home`, `~/.claude`, `~/.gemini`, `~/.copilot`); the shells' startup files;
+  directories (two levels deep, e.g. a linked `~/.aws/credentials`; at most 2,000 entries
+  of each directory, in no set order, are looked at, so in a larger one, such as a busy
+  `~/.codex`, a linked target can stay readable); the agent CLIs' homes (`CODEX_HOME` and every
+  participant's `codex_home`, `~/.claude`, `~/.gemini`, `~/.copilot`); the shells' startup files,
+  also in `$ZDOTDIR` and at `$BASH_ENV` and `$ENV` (an absolute path, literal or with plain
+  `$NAME`/`${NAME}` references; no `~` or other shell expansion is followed);
   and agent-bus's config, its whole state (the database and every thread's snapshots) and every
-  other writable copy.
+  other writable copy. If one of these paths has `*`, `?`, `[` or `]` in it, the turn is refused
+  (`PEER_SETUP`): codex would take it for a pattern and might mask other paths instead.
 - **Network:** follows [web search](#web-search): with it off for the participant, the repo or
   any read repo, commands have no network. With it on, they go through codex's managed proxy
   with every public host allowed: loopback, private and link-local addresses (127.0.0.1,
