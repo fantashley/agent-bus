@@ -244,4 +244,4 @@ keeps its edits; only if it doesn't, run `pr draft`. For any draft you edited, `
 | `post` says the draft is stale or the PR moved on | run `pr update`; then wait, draft, show and get a new yes |
 | `gh` refuses a comment's line | the line moved or isn't in the diff: move that finding into the review body |
 | the PR was force-pushed | fine: the follow-up diff is rebase-aware, and old heads stay pinned |
-| `the review ... was finished` | a finished PR review can't be started again yet |
+| `the review ... was finished` | if the user wants it reviewed again, `pr review` starts a new review on a new thread; no draft of the finished one can be posted |

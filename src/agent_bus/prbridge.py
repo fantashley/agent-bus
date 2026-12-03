@@ -84,7 +84,11 @@ class Fail(ValueError):
 
 
 class Rejected(Fail):
-    """GitHub refused a request (HTTP 4xx): it wrote nothing."""
+    """GitHub refused a request (HTTP 4xx): it wrote nothing.  ``status``: the HTTP status."""
+
+    def __init__(self, message: str, status: int | None = None):
+        super().__init__(message)
+        self.status = status
 
 
 class Moved(Fail):
@@ -176,13 +180,36 @@ class Store:
             self.bus.conn.execute("UPDATE pr_reviews SET state=?, updated_at=? WHERE host=? AND repo=? AND pr=?",
                                   (json.dumps(state, sort_keys=True), time.time(), self.host, self.repo, self.pr))
 
+    def restart(self, state: dict, revision: int, earlier: list[str]) -> None:
+        """Map a finished review's PR to its new review (#216), inside the caller's transaction:
+        a new revision (drafts of the earlier reviews name another thread and an older revision,
+        and their directories never share a name with this one's), and the push watch, if any,
+        turned off with nothing of the earlier review left to show."""
+        if self.bus._one("SELECT 1 FROM pr_reviews WHERE host=? AND repo=? AND pr=? AND finished_at IS NOT NULL",
+                         self.host, self.repo, self.pr) is None:
+            raise Fail(f"{self.label} isn't a finished review any more")
+        if (state["thread"] in earlier or self.bus._one("SELECT 1 FROM pr_reviews WHERE thread_id=?", state["thread"])
+                or retired(self.bus, state["thread"])):
+            raise Fail(f"thread {state['thread']} already belongs to a review of a pull request")
+        state = {**state, "revision": revision, "earlier_threads": earlier}
+        now = time.time()
+        self.bus.conn.execute(
+            "UPDATE pr_reviews SET thread_id=?, checkout=?, state=?, updated_at=?, finished_at=NULL"
+            " WHERE host=? AND repo=? AND pr=?", (state["thread"], state["checkout"], json.dumps(state, sort_keys=True),
+                                                 now, self.host, self.repo, self.pr))
+        self.bus.conn.execute(
+            "UPDATE pr_watches SET enabled=0, gen=gen+1, seen_head=NULL, seen_base_ref=NULL, seen_at=NULL,"
+            " drafted=NULL, digest=NULL, errors=0, error=NULL, status='stopped: its review was restarted',"
+            " updated_at=? WHERE host=? AND repo=? AND pr=?", (now, self.host, self.repo, self.pr))
+
     def insert(self, state: dict) -> None:
         now = time.time()
         with self.bus.tx():
             if self.row() is not None:
                 raise Fail(f"{self.label} is already under review (thread {self.row()['thread_id']}): "
                            "use `agent-bus pr update`")
-            if self.bus._one("SELECT 1 FROM pr_reviews WHERE thread_id=?", state["thread"]):
+            if self.bus._one("SELECT 1 FROM pr_reviews WHERE thread_id=?", state["thread"]) or retired(
+                    self.bus, state["thread"]):
                 raise Fail(f"thread {state['thread']} already belongs to another pull request")
             self.bus.conn.execute(
                 "INSERT INTO pr_reviews (host, repo, pr, thread_id, checkout, state, created_at, updated_at)"
@@ -196,6 +223,13 @@ class Store:
         with open(path, "w") as f:
             fcntl.flock(f, fcntl.LOCK_EX)
             yield
+
+
+def retired(bus: Bus, thread: str) -> bool:
+    """Whether ``thread`` was a review of a pull request that has since been reviewed again (#216):
+    it belongs to that one for good, never to be mapped to any pull request again."""
+    return any(thread in (json.loads(r["state"]).get("earlier_threads") or [])
+               for r in bus._all("SELECT state FROM pr_reviews"))
 
 
 def new_state(host: str, repo: str, pr: int, thread: str, checkout: str, base_ref: str, base: str,
@@ -657,7 +691,9 @@ def gh(host: str, args: list[str], stdin: str | None = None) -> str:
         raise Fail(f"gh {' '.join(args[:4])} timed out after {GH_TIMEOUT_S}s") from e
     if res.returncode != 0:
         err = res.stderr.strip()
-        raise (Rejected if re.search(r"HTTP 4\d\d", err) else Fail)(f"gh {' '.join(args[:4])} failed: {err[:500]}")
+        msg = f"gh {' '.join(args[:4])} failed: {err[:500]}"
+        codes = re.findall(r"\bHTTP (4\d\d)\b", err)
+        raise Rejected(msg, int(codes[-1])) if codes else Fail(msg)
     return res.stdout
 
 
@@ -856,6 +892,25 @@ def post(store: Store, draft_dir: Path, approved: str, forget_attempt: bool = Fa
             if (cmp.get("merge_base_commit") or {}).get("sha") != draft["base"]:
                 raise Fail("the PR's merge base has changed since this draft: run `agent-bus pr update`")
 
+        def gone(comment_id: int) -> bool:
+            """Whether a reply's parent comment is gone for good (deleted): GitHub refused the reply
+            with a 404, the comment itself answers 404 or 410 too, and the PR's comments, listed
+            fine, no longer have it (a lost access answers 404 too, but lists nothing).  Anything
+            else (a rate limit, a permission, a validation error) may pass on a rerun (#216)."""
+            try:
+                api(["api", f"repos/{state['repo']}/pulls/comments/{comment_id}"])
+            except Rejected as e:
+                if e.status not in (404, 410):
+                    return False
+            except Fail:
+                return False
+            else:
+                return False
+            try:
+                return all(c.get("id") != comment_id for c in pages(f"{base}/comments"))
+            except Fail:
+                return False
+
         def readback(review_id: int) -> None:
             """Record the review's comments (only its own, only the findings it carries)."""
             mine = {fid for c in draft["review"]["comments"] for fid in own_markers(c["body"])}
@@ -942,11 +997,29 @@ def post(store: Store, draft_dir: Path, approved: str, forget_attempt: bool = Fa
                        if (c.get("user") or {}).get("login") == state["posting"]["login"]
                        and (m := re.search(rf"<!-- agent-bus-reply: ({FINDING}) {re.escape(key)} -->\s*$",
                                            c.get("body") or ""))}
+            refused = state["posting"].setdefault("refused", {})
             for r in draft["replies"]:
-                if (r["comment_id"], r["finding"]) not in already:
-                    api(["api", "--method", "POST", f"{base}/comments/{r['comment_id']}/replies", "--input", "-"],
-                        json.dumps({"body": r["body"]}))
-                done.append(r["finding"])
+                if r["finding"] in refused:
+                    continue  # refused for good by an earlier run of this post
+                if (r["comment_id"], r["finding"]) in already:
+                    pass  # posted by an earlier run
+                elif r["comment_id"] in {v["comment_id"] for v in refused.values()}:
+                    # A comment several findings share, found gone for another of them just now.
+                    refused[r["finding"]] = {"comment_id": r["comment_id"], "error": "its comment is gone"}
+                else:
+                    try:
+                        api(["api", "--method", "POST", f"{base}/comments/{r['comment_id']}/replies", "--input", "-"],
+                            json.dumps({"body": r["body"]}))
+                    except Rejected as e:
+                        if e.status != 404 or not gone(r["comment_id"]):
+                            raise  # the post stays unfinished: a rerun tries it again
+                        # Its comment was deleted: skipped, so the post can finish (#216).  It posts
+                        # less than approved, never more.
+                        refused[r["finding"]] = {"comment_id": r["comment_id"], "error": str(e)[:300]}
+                        print(f"agent-bus pr: skipped the reply on {r['finding']}: its comment {r['comment_id']} "
+                              "is gone from GitHub", file=sys.stderr)
+                if r["finding"] not in refused:
+                    done.append(r["finding"])
                 entry = findings[r["finding"]]
                 if r["status"] in SETTLED:
                     entry["status"] = r["status"]
@@ -959,6 +1032,13 @@ def post(store: Store, draft_dir: Path, approved: str, forget_attempt: bool = Fa
                     entry.pop("status", None)  # open (again)
                     entry.pop("resolve_later", None)  # its thread waits for it again
                     entry["still_open_at"] = draft["head"]
+                if r["finding"] in refused:
+                    # No thread to reply on, resolve or unresolve any more, for any finding it
+                    # carried: later drafts report them in the review body.
+                    for e in findings.values():
+                        if e.get("comment_id") == r["comment_id"]:
+                            for k in ("comment_id", "node_id", "unresolve", "resolve_later"):
+                                e.pop(k, None)
                 store.save(state)
         resolved, failed = [], []
         # Only the thread changes the approved draft lists (#151), and of its unresolves only those
@@ -1004,10 +1084,12 @@ def post(store: Store, draft_dir: Path, approved: str, forget_attempt: bool = Fa
         for e in findings.values():
             if e.get("comment_id") in covered:
                 e.pop("resolve_later", None)
+        refused = [{"finding": f, **v} for f, v in ((state["posting"] or {}).get("refused") or {}).items()]
         state.setdefault("posted", []).append(key)
         state["posted_pass"] = max(state.get("posted_pass", 0), draft["pass"])
         state["posting"] = None
-        res = {"review": review_id, "replies": done, "resolved": resolved, "resolve_failed": failed}
+        res = {"review": review_id, "replies": done, "replies_refused": refused, "resolved": resolved,
+               "resolve_failed": failed}
         with bus.tx():
             store.save(state)
             bus.record_human_action(state["thread"], detail={"pr": store.label, "digest": approved, "key": key,
@@ -1056,19 +1138,25 @@ def focus_for(repo: str, pr: int) -> str:
 
 def cmd_review(bus: Bus, url: str, checkout: str, reviewers: list[str] | None = None,
                adopt: str | None = None) -> str:
+    """Start reviewing a PR, or review a finished one again (#216): on a thread of its own, never
+    one of its earlier reviews', with a new revision, so no earlier draft or approved digest can be
+    posted any more."""
     from .service import Service
     store = Store.of(bus, url)
     config = cfg.Config.load()
     with store.lock():
         old = store.row()
-        if old is not None and old["finished_at"]:
-            raise Fail(f"the review of {store.label} ({old['thread_id']}) was finished; reviewing it again isn't "
-                       "supported yet")
-        if old is not None:
+        if old is not None and not old["finished_at"]:
             raise Fail(f"{store.label} is already under review (thread {old['thread_id']}): "
                        "use `agent-bus pr update`")
+        earlier: list[str] = []
+        revision = 0
+        if old is not None:
+            old_state = json.loads(old["state"])
+            earlier = [*(old_state.get("earlier_threads") or []), old["thread_id"]]
+            revision = old_state.get("revision", 0) + 1
         owner, name = store.repo.split("/")
-        for v1 in [v1_state_dir() / f"{store.key}.json"] + (
+        for v1 in [] if old is not None else [v1_state_dir() / f"{store.key}.json"] + (
                 [v1_state_dir() / f"{owner}__{name}__{store.pr}.json"] if store.host == "github.com" else []):
             if v1.exists():  # imported or not: no row means its import hasn't finished
                 raise Fail(f"a v1 state file exists for {store.label} ({v1}): `agent-bus pr import` it instead")
@@ -1077,6 +1165,9 @@ def cmd_review(bus: Bus, url: str, checkout: str, reviewers: list[str] | None = 
         if info.get("state") != "OPEN":
             raise Fail(f"{store.label} is {str(info.get('state')).lower()}")
         if adopt:
+            if adopt in earlier or retired(bus, adopt):
+                raise Fail(f"{adopt} is an earlier review of a pull request reviewed again since: a new review "
+                           "needs a thread of its own")
             t = bus.thread(adopt)
             refs = t["refs"] or {}
             why = continuable(t)
@@ -1092,17 +1183,29 @@ def cmd_review(bus: Bus, url: str, checkout: str, reviewers: list[str] | None = 
                 raise Fail(f"a pull request review needs at least two reviewers; available: {', '.join(reviewers) or 'none'}")
             head = info["headRefOid"]
             base = pin(co, store.pr, info["baseRefName"], head)
+            # Labelled after the finished review it follows, so the request can't be taken for a
+            # repeat of that one's (and get its thread back), while a retry finds this one's.
+            change_id = f"PR #{store.pr}" + (f" after {earlier[-1]}" if earlier else "")
             res = Service(bus, actor(bus)).request_review(
-                None, co, base, head, change_id=f"PR #{store.pr}", reviewers=reviewers, review_only=True,
+                None, co, base, head, change_id=change_id, reviewers=reviewers, review_only=True,
                 focus=focus_for(store.repo, store.pr), evidence=pr_evidence(store.repo, store.pr, info))
             thread = res["thread"]["id"]
-            note = f"started {thread}: {', '.join(reviewers)} review {store.label} at {head[:12]}"
-        by = actor(bus) if adopt else None
+            if thread in earlier:
+                raise Fail(f"the review request returned {thread}, an earlier review of {store.label}")
+            note = (f"started {thread}: {', '.join(reviewers)} review {store.label} at {head[:12]}"
+                    + (f" (again, after {earlier[-1]})" if earlier else ""))
+        by = actor(bus) if adopt or old is not None else None
+        state = new_state(store.host, store.repo, store.pr, thread, co, info["baseRefName"], base, head)
         try:
-            with bus.tx():  # an adopt's mapping and its record are one transaction
-                store.insert(new_state(store.host, store.repo, store.pr, thread, co, info["baseRefName"], base, head))
-                if adopt:  # (a new review's opening is recorded with its thread, see Service._fresh_reviews)
-                    bus.record_human_action(thread, detail={"pr": store.label, "actor": by, "adopt": adopt})
+            with bus.tx():  # the mapping and its record are one transaction
+                if old is None:
+                    store.insert(state)
+                else:
+                    store.restart(state, revision, earlier)
+                if by:  # (a new review's opening is recorded with its thread, see Service._fresh_reviews)
+                    bus.record_human_action(thread, detail={"pr": store.label, "actor": by,
+                                                            **({"adopt": adopt} if adopt else {}),
+                                                            **({"restart_from": earlier[-1]} if earlier else {})})
         except Exception as e:
             raise Fail(f"{note}, but recording it failed ({e}): map it with `agent-bus pr review {store.url} "
                        f"--checkout {shlex.quote(co)} --adopt {thread}`") from e
@@ -1130,7 +1233,8 @@ def update_locked(bus: Bus, store: Store, abandon_unfinished: bool = False,
     row = store.row()
     state = store.load()
     if row["finished_at"]:
-        raise Fail(f"the review of {store.label} was finished")
+        raise Fail(f"the review of {store.label} was finished: `agent-bus pr review {store.url} --checkout <clone>` "
+                   "reviews it again, on a new thread")
     if by is None:  # (the watcher records its own) before anything below changes the review
         bus.record_human_action(row["thread_id"], detail={"pr": store.label, "actor": actor(bus),
                                                           **({"abandon_unfinished": True} if abandon_unfinished else {})})
@@ -1213,7 +1317,8 @@ def update_locked(bus: Bus, store: Store, abandon_unfinished: bool = False,
         out.append(f"relayed {len(new)} repl{'y' if len(new) == 1 else 'ies'} from the PR")
     roster = list((bus.thread(thread)["refs"] or {}).get("reviewers") or [])
     res = Service(bus, by or actor(bus)).request_review(
-        None, co, base, head, prev_head_commit_id=state["last_reviewed_head"], change_id=f"PR #{store.pr}",
+        None, co, base, head, prev_head_commit_id=state["last_reviewed_head"],
+        change_id=(bus.thread(thread)["refs"] or {}).get("change_id") or f"PR #{store.pr}",  # a restart's (#216)
         reviewers=roster, thread=thread, focus=focus)
     if not same:
         # A new revision (A -> B -> A included): older drafts can't be posted any more.

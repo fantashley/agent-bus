@@ -207,11 +207,9 @@ def test_review_draft_post_update_lifecycle(env, gh, capsys, monkeypatch):
     assert json.loads(run(capsys, "pr", "list", "--json")[1])[0]["finished"] is True
     rc, _, err = run(capsys, "pr", "update", URL)
     assert rc == 2 and "finished" in err
-    # A finished review posts nothing more, and isn't started again (not in this version).
+    # A finished review posts nothing more (reviewing it again: see the restart test).
     rc, _, err = run(capsys, "pr", "post", URL, "--approved", dig2)
     assert rc == 2 and "finished" in err
-    rc, out, err = run(capsys, "pr", "review", URL, "--checkout", co, "--reviewers", "codex,antigravity")
-    assert rc == 2 and "isn't supported" in err
     assert bus._one("SELECT thread_id FROM pr_reviews")["thread_id"] == tid
     # GitHub was only ever asked about this PR on its own host.
     assert {c["host"] for c in gh["read"]()["calls"]} == {"github.com"}
@@ -867,3 +865,233 @@ def test_review_sends_an_unfinished_import_back_to_import(env, gh, capsys):
     assert rc == 2 and "pr import" in err
     rc, out, _ = run(capsys, "pr", "import")
     assert "imported as github.com/octo/widgets#7" in out
+
+
+# ------------------------------------------------------------------ #216: reviewing a finished PR again
+
+
+def state_of(bus) -> dict:
+    return json.loads(bus._one("SELECT state FROM pr_reviews")["state"])
+
+
+def test_a_finished_review_restarts_on_a_new_thread_and_no_earlier_digest_posts(env, gh, capsys, monkeypatch):
+    bus = env["bus"]
+    co = str(gh["checkout"])
+    tid = start(env, gh, capsys)
+    run_job(bus, tid)
+    d1, dig1 = draft(capsys)
+    assert run(capsys, "pr", "post", URL, "--approved", dig1)[0] == 0
+    # Every reviewer approves the same head: the thread is resolved, not finished, so the same
+    # request again would get it back from the service's dedupe.
+    monkeypatch.setenv("FAKE_APPROVE", "codex,antigravity")
+    s = gh["read"]()
+    s["comments"].append({"id": 5000, "body": "Intended", "user": {"login": "author"}, "in_reply_to_id": 1000})
+    gh["write"](comments=s["comments"])
+    assert run(capsys, "pr", "update", URL)[0] == 0
+    run_job(bus, tid)
+    assert run(capsys, "pr", "update", URL)[0] == 0
+    run_job(bus, tid)
+    assert bus.thread(tid)["status"] == "resolved"
+    d2, dig2 = draft(capsys)  # approved by nobody yet, or by the human: either way never posted now
+    assert run(capsys, "pr", "finish", URL, "--reason", "seen enough")[0] == 0
+    before = posts(gh)
+
+    rc, out, err = run(capsys, "pr", "review", URL, "--checkout", co, "--reviewers", "codex,antigravity")
+    assert rc == 0, err
+    tid2 = out.split()[1].rstrip(":")
+    assert tid2 != tid and f"again, after {tid}" in out
+    fresh = Bus()  # as a new process reads it
+    row = fresh._one("SELECT * FROM pr_reviews")
+    assert row["thread_id"] == tid2 and row["finished_at"] is None
+    st = json.loads(row["state"])
+    assert st["earlier_threads"] == [tid] and st["revision"] == json.loads(
+        (d2 / "draft.json").read_text())["revision"] + 1
+    assert (st["findings"], st["posted"], st["posting"], st["seen_replies"]) == ({}, [], None, [])
+    assert "posted_pass" not in st
+    assert fresh.thread(tid2)["refs"]["change_id"] == f"PR #7 after {tid}"
+    restarts = [a["detail"] for a in fresh.human_actions(tid2) if a["detail"].get("restart_from")]
+    assert restarts == [{"pr": "github.com/octo/widgets#7", "actor": HUMAN, "restart_from": tid}]
+
+    # No earlier digest posts: neither the one posted already (its kept copy under approved/) nor
+    # the one never posted, before or after the new review's own verdicts.
+    assert (d1.parent / "approved" / dig1 / "draft.json").exists()
+    for dig in (dig1, dig2):
+        rc, _, err = run(capsys, "pr", "post", URL, "--approved", dig)
+        assert rc == 2 and "another PR or review thread" in err
+    monkeypatch.setenv("FAKE_APPROVE", "")
+    run_job(bus, tid2)
+    for dig in (dig1, dig2):
+        rc, _, err = run(capsys, "pr", "post", URL, "--approved", dig)
+        assert rc == 2 and "another PR or review thread" in err
+    assert posts(gh) == before
+    # The new review drafts in a directory of its own and posts its findings afresh (codex-1 is
+    # this thread's finding, not the earlier one's).
+    d3, dig3 = draft(capsys)
+    assert d3 not in (d1, d2)
+    rc, out, err = run(capsys, "pr", "post", URL, "--approved", dig3)
+    assert rc == 0, err
+    assert len(gh["read"]()["reviews"]) == 2 and state_of(bus)["findings"]["codex-1"]["comment_id"] != 1000
+    # Its follow-ups keep its label.
+    gh["push"]("hello world\nline two\n", "fix")
+    assert run(capsys, "pr", "update", URL)[0] == 0
+    assert bus.thread(tid2)["refs"]["change_id"] == f"PR #7 after {tid}"
+    run_job(bus, tid2)
+
+    # Again: every earlier thread is kept, none can be adopted back.
+    rc, _, err = run(capsys, "pr", "finish", URL, "--reason", "merged")
+    assert rc == 0, err
+    for old in (tid, tid2):
+        rc, _, err = run(capsys, "pr", "review", URL, "--checkout", co, "--adopt", old)
+        assert rc == 2 and "earlier review" in err
+    rc, out, err = run(capsys, "pr", "review", URL, "--checkout", co, "--reviewers", "codex,antigravity")
+    assert rc == 0, err
+    tid3 = out.split()[1].rstrip(":")
+    assert tid3 not in (tid, tid2) and state_of(bus)["earlier_threads"] == [tid, tid2]
+    assert bus.thread(tid3)["refs"]["change_id"] == f"PR #7 after {tid2}"
+    rc, _, err = run(capsys, "pr", "review", URL, "--checkout", co)
+    assert rc == 2 and "already under review" in err
+
+
+def test_a_restart_turns_the_watch_off_and_forgets_its_draft(env, gh, capsys):
+    bus = env["bus"]
+    tid = start(env, gh, capsys)
+    assert run(capsys, "pr", "watch", URL)[0] == 0
+    with bus.tx():
+        bus.conn.execute("UPDATE pr_watches SET drafted='0-1-x', digest='0123456789abcdef', seen_head='h'")
+    gen = bus._one("SELECT gen FROM pr_watches")["gen"]
+    run_job(bus, tid)
+    rc, _, err = run(capsys, "pr", "finish", URL, "--reason", "merged")
+    assert rc == 0, err
+    rc, _, err = run(capsys, "pr", "review", URL, "--checkout", str(gh["checkout"]), "--reviewers", "codex,antigravity")
+    assert rc == 0, err
+    w = bus._one("SELECT * FROM pr_watches")
+    assert (w["enabled"], w["drafted"], w["digest"], w["seen_head"]) == (0, None, None, None)
+    assert w["gen"] > gen and "restarted" in w["status"]
+
+
+def test_restarting_an_imported_review_isnt_sent_back_to_import(env, gh, capsys):
+    """The v1 state file stays after its import: a finished imported review can still restart."""
+    tid = v1_review(env, gh)
+    v1 = env["tmp"] / "v1"
+    v1.mkdir()
+    (v1 / "github.com__octo__widgets__7.json").write_text(json.dumps({
+        "host": "github.com", "repo": "octo/widgets", "pr": 7, "thread": tid, "checkout": str(gh["checkout"]),
+        "base_ref": "main", "base": gh["base"], "last_reviewed_head": gh["h1"], "revision": 0, "findings": {},
+        "posted": [], "posting": None, "seen_replies": []}))
+    assert "imported as" in run(capsys, "pr", "import")[1]
+    if env["bus"].active_job(tid):
+        run_job(env["bus"], tid)
+    rc, _, err = run(capsys, "pr", "finish", URL, "--reason", "merged")
+    assert rc == 0, err
+    rc, out, err = run(capsys, "pr", "review", URL, "--checkout", str(gh["checkout"]), "--reviewers", "codex,antigravity")
+    assert rc == 0, err
+    assert state_of(env["bus"])["earlier_threads"] == [tid]
+
+
+# ------------------------------------------------------------------ #216: replies GitHub refuses for good
+
+
+def settle_both(env, gh, capsys, monkeypatch) -> tuple[str, str]:
+    """A posted review whose shared comment (1000) both findings' fixes then reply on."""
+    bus = env["bus"]
+    tid = start(env, gh, capsys)
+    run_job(bus, tid)
+    _, dig = draft(capsys)
+    assert run(capsys, "pr", "post", URL, "--approved", dig)[0] == 0
+    gh["push"]("hello world\nline two\n", "fix")
+    assert run(capsys, "pr", "update", URL)[0] == 0
+    monkeypatch.setenv("FAKE_APPROVE", "codex,antigravity")
+    run_job(bus, tid)
+    _, dig = draft(capsys)
+    return tid, dig
+
+
+def test_a_reply_whose_comment_was_deleted_is_skipped_and_the_post_finishes(env, gh, capsys, monkeypatch):
+    bus = env["bus"]
+    tid, dig = settle_both(env, gh, capsys, monkeypatch)
+    gh["write"](deleted=[1000])
+    rc, out, err = run(capsys, "pr", "post", URL, "--approved", dig)
+    assert rc == 0, err
+    res = json.loads(out)
+    assert res["replies"] == [] and sorted(r["finding"] for r in res["replies_refused"]) == ["antigravity-1", "codex-1"]
+    assert {r["comment_id"] for r in res["replies_refused"]} == {1000} and "is gone" in err
+    # One reply POST and one read of the comment: the other finding on it isn't tried again.
+    replies = [c for c in gh["read"]()["calls"] if c["endpoint"].endswith("/replies")]
+    assert len(replies) == 1
+    # Nothing to resolve on a thread that's gone; settled, and no longer tied to the comment.
+    assert res["resolved"] == res["resolve_failed"] == [] and not any("mutation" in c["query"]
+                                                                     for c in gh["read"]()["calls"])
+    st = state_of(bus)
+    for fid in ("codex-1", "antigravity-1"):
+        assert st["findings"][fid]["status"] == "fixed" and "comment_id" not in st["findings"][fid]
+    assert st["posting"] is None and len(st["posted"]) == 2
+    [posted] = [a["detail"] for a in bus.human_actions(tid) if a["detail"].get("step") == "posted"][-1:]
+    assert len(posted["replies_refused"]) == 2
+
+
+def test_only_a_confirmed_deleted_comment_skips_a_reply(env, gh, capsys, monkeypatch):
+    """A rate limit, a permission or a 404 for a comment GitHub still lists (as a lost access
+    may answer it): the post stays
+    unfinished, and its rerun with the same digest posts the reply once GitHub takes it."""
+    bus = env["bus"]
+    _, dig = settle_both(env, gh, capsys, monkeypatch)
+    for err_text in ("gh: API rate limit exceeded for user ID 1. (HTTP 403)", "gh: Too Many Requests (HTTP 429)",
+                     "gh: Validation Failed (HTTP 422)", "gh: Not Found (HTTP 404)", "gh: connection reset"):
+        gh["write"](fail_reply={"1000": err_text}, hidden=[1000] if "404" in err_text else [])
+        rc, _, err = run(capsys, "pr", "post", URL, "--approved", dig)
+        assert rc == 2 and err_text in err
+        st = state_of(bus)
+        assert st["posting"]["digest"] == dig and not st["posting"].get("refused")
+        assert st["findings"]["codex-1"]["comment_id"] == 1000
+    gh["write"](fail_reply={})
+    rc, out, err = run(capsys, "pr", "post", URL, "--approved", dig)
+    assert rc == 0, err
+    res = json.loads(out)
+    assert sorted(res["replies"]) == ["antigravity-1", "codex-1"] and res["replies_refused"] == [] and res["resolved"]
+
+
+def test_a_refusal_is_kept_for_the_posts_rerun(env, gh, capsys, monkeypatch):
+    """Stopped after the refusal (here: recording the outcome fails), the rerun of the same digest
+    doesn't try that reply again and still reports it."""
+    bus = env["bus"]
+    tid, dig = settle_both(env, gh, capsys, monkeypatch)
+    gh["write"](deleted=[1000])
+    real = Bus.record_human_action
+
+    def failing(self, thread, *a, detail=None, **kw):
+        if (detail or {}).get("step") == "posted":
+            raise RuntimeError("disk full")
+        return real(self, thread, *a, detail=detail, **kw)
+    monkeypatch.setattr(Bus, "record_human_action", failing)
+    with pytest.raises(RuntimeError):
+        run(capsys, "pr", "post", URL, "--approved", dig)
+    monkeypatch.setattr(Bus, "record_human_action", real)
+    st = state_of(bus)
+    assert sorted(st["posting"]["refused"]) == ["antigravity-1", "codex-1"]
+    rc, out, err = run(capsys, "pr", "post", URL, "--approved", dig)
+    assert rc == 0, err
+    assert len(json.loads(out)["replies_refused"]) == 2
+    assert len([c for c in gh["read"]()["calls"] if c["endpoint"].endswith("/replies")]) == 1
+
+
+def test_another_pr_cant_adopt_a_restarted_reviews_earlier_thread(env, gh, capsys, monkeypatch):
+    """codex-1: once PR 7 is reviewed again, its earlier (resolved, not finished) thread is still
+    its own: neither another PR's `--adopt` nor an import maps it."""
+    bus = env["bus"]
+    co = str(gh["checkout"])
+    monkeypatch.setenv("FAKE_APPROVE", "codex,antigravity")
+    tid = start(env, gh, capsys)
+    run_job(bus, tid)
+    assert bus.thread(tid)["status"] == "resolved" and prbridge.continuable(bus.thread(tid)) is None
+    assert run(capsys, "pr", "finish", URL, "--reason", "merged")[0] == 0
+    assert run(capsys, "pr", "review", URL, "--checkout", co, "--reviewers", "codex,antigravity")[0] == 0
+    s = gh["read"]()
+    s["pr"]["number"] = 8
+    gh["write"](pr=s["pr"])
+    sh(str(gh["work"]), "git", "push", "-qf", "origin", f"{gh['h1']}:refs/pull/8/head")
+    other = URL.replace("/7", "/8")
+    rc, _, err = run(capsys, "pr", "review", other, "--checkout", co, "--adopt", tid)
+    assert rc == 2 and "earlier review" in err
+    with pytest.raises(prbridge.Fail, match="another pull request"):
+        prbridge.Store.of(bus, other).insert(prbridge.new_state("github.com", "octo/widgets", 8, tid, co, "main",
+                                                                gh["base"], gh["h1"]))
