@@ -461,7 +461,10 @@ def remove(path: Path) -> bool:
         while todo:
             d = todo.pop()
             try:
-                os.chmod(d, 0o700, follow_symlinks=False)
+                try:
+                    os.chmod(d, 0o700, follow_symlinks=False)
+                except NotImplementedError:  # no fchmodat2 (Python < 3.13, or an older kernel)
+                    os.chmod(d, 0o700)  # d was a directory, not a symlink, when it was listed
                 with os.scandir(d) as it:
                     todo += [e.path for e in it if e.is_dir(follow_symlinks=False)]
             except OSError:

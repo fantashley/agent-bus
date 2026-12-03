@@ -287,3 +287,19 @@ def test_a_head_build_must_name_peer_commands_when_config_uses_it(tmp_path, monk
     with pytest.raises(headbuild.Unusable, match="peer_commands"):
         headbuild.probe(str(out), ("peer_commands",))
     assert "peer_commands" in headbuild.FEATURES
+
+
+def test_remove_works_without_chmod_on_a_symlink(env, monkeypatch):
+    # Python < 3.13 or a kernel without fchmodat2 refuses follow_symlinks=False on Linux.
+    real = os.chmod
+
+    def chmod(path, mode, *, follow_symlinks=True):
+        if not follow_symlinks:
+            raise NotImplementedError("chmod: follow_symlinks unavailable on this platform")
+        real(path, mode)
+
+    monkeypatch.setattr(snapshot.os, "chmod", chmod)
+    d = env["tmp"] / "locked"
+    (d / "a").mkdir(parents=True)
+    real(d / "a", 0)
+    assert snapshot.remove(d) and not d.exists()
