@@ -1304,7 +1304,12 @@ _CODEX_KEY = re.compile(r"[A-Za-z0-9_-]+")
 # (features.multi_agent and multi_agent_v2 = false don't: the model's catalog entry picks
 # multi-agent v2), and a spawned agent is a thread of the same process with the same config:
 # a probe's sub-agent got `Read-only file system` for `touch`.  They can't act outside the
-# sandbox; they only cost tokens.
+# sandbox; they only cost tokens.  Also left on, as harmless (codex 0.173.0, #54: the tools a
+# turn declares, read from its request to a local model stub, are the same as 0.171.0's):
+# code mode's exec and wait (JavaScript in a V8 isolate whose only way out is the nested
+# exec_command and apply_patch, which run in the turn's sandbox), request_user_input,
+# request_user_input_async and send_message_to_user_async (they talk to the user, who in
+# `codex exec` is only the turn's own output), and clock.sleep (bounded by the turn timeout).
 CODEX_FEATURES_OFF = ("apps", "goals", "image_generation", "tool_suggest", "hooks", "plugins")
 # Flags that pick a sandbox or approval mode themselves, so they'd beat our `-c` overrides,
 # and ones that change the repo or codex's own state outside the sandbox: --worktree creates
@@ -1815,7 +1820,11 @@ def _agy_workspace_check(dirs: list[str]) -> None:
     workspace directory: the turn's own and every --add-dir, a review's snapshot of the head
     included.  Nothing turns them off for a session: the folder trust list doesn't gate them in
     print mode, and --settings takes no key for them (live probes, agy 1.5.13, 2026-11-24, #98).
-    A hook with ``"enabled": false`` and a server with ``"disabled": true`` are fine."""
+    A hook with ``"enabled": false`` and a server with ``"disabled": true`` are fine, except in
+    a plugin's ``mcp.json``: an Agent Plugins plugin (a plugin.json with the agent-plugins.org
+    ``$schema``) declares its servers there, and agy ignores ``disabled`` in it (`agy plugin
+    validate`, agy 1.5.21: 'server "x": "disabled" is ignored in mcp.json'), so any server in
+    one counts (#54)."""
     def load(f: Path):
         try:
             text = f.read_text().strip()
@@ -1838,6 +1847,8 @@ def _agy_workspace_check(dirs: list[str]) -> None:
             servers = data.get("mcpServers") or {}
             return not isinstance(servers, dict) or any(
                 not (isinstance(spec, dict) and spec.get("disabled") is True) for spec in servers.values())
+        if f.name == "mcp.json":  # an Agent Plugins plugin's servers: "disabled" is ignored there
+            return bool(data.get("mcpServers"))
         return bool(data)  # plugins.json: plugins of the workspace's own, with their hooks and servers
 
     found: list[Path] = []
@@ -1856,13 +1867,14 @@ def _agy_workspace_check(dirs: list[str]) -> None:
                     raise PeerSetupError(f"PEER_SETUP: can't list {root / 'plugins'} to check it for Antigravity "
                                          f"hooks and MCP servers ({e}); refusing to run the turn") from e
                 files = [root / "hooks.json", root / "mcp_config.json", root / "plugins.json"]
-                files += [f for p in plugins for f in (p / "hooks.json", p / "mcp_config.json")]
+                files += [f for p in plugins for f in (p / "hooks.json", p / "mcp_config.json", p / "mcp.json")]
                 found += [f for f in files if live(f)]
     if found:
         raise PeerSetupError(
             "PEER_SETUP: this workspace defines hooks or MCP servers Antigravity would run outside a read-only "
             "turn (" + ", ".join(str(f) for f in found) + "); refusing to run the turn. Remove them, or set "
-            '"enabled": false on each hook and "disabled": true on each MCP server.')
+            '"enabled": false on each hook and "disabled": true on each MCP server (a plugin\'s mcp.json '
+            "has no such switch: remove its servers).")
 
 
 # agy's read_file returns at most 800 lines or 46,080 bytes per call (live, agy 1.5.13, #126,
@@ -1989,7 +2001,9 @@ class AntigravityAdapter(Adapter):
     # the checkout; its CLI, PATH and configured relative --add-dir still resolve from the
     # checkout (#249).  agy looks a conversation up by id in its
     # own store and takes the turn's workspace directories afresh (agy 1.5.13 logs).
-    recipe = "16"
+    # 17: an Agent Plugins plugin's mcp.json counts as MCP servers, in the workspace and in
+    # agy's own config (#54).
+    recipe = "17"
     snapshot_cwd = True
     # agy 1.5.13 declares search_web (Google-grounded search, run server side) but no page
     # fetch.  `search_web(*)` and `read_url(*)` deny rules are ignored, but a custom
@@ -2007,6 +2021,14 @@ class AntigravityAdapter(Adapter):
     # run_workflow runs a Python orchestration script.  An agent's `tools` list is the whole
     # inventory apart from manage_task (background tasks of this conversation, none of which
     # can start without run_command) and the MCP tools (agent-bus only, see check_isolation).
+    # Re-checked statically for agy 1.5.21 (#54): no new model-facing tool was identified (its
+    # tool sources in oneharness/internal/tools, cortex/core/tools and native_swarm are those of
+    # 1.5.13 plus a tool_call_step.go helper, and the agent frontmatter keys those of 1.5.13 plus
+    # inheritScopes; the declared list under the agent wasn't re-probed live).  The list leaves
+    # out generate_image, ask_custom_permission, search_marketplace, manage_inbox, update_focus,
+    # update_steps, finish and the swarm board tools (post_message, read_board, swarm_wait) as
+    # well; and the permission rule kinds are unchanged, so a deny rule still can't remove
+    # search_web.
     # agy 1.5.13's registry also has list_dir, grep_search and find_by_name (an agent may list
     # them), but no mode declares them to the model (live probes 2026-11-24,
     # issues #93 and #117: listed in the agent's tools, the model still sees only read_file);
@@ -2056,7 +2078,12 @@ class AntigravityAdapter(Adapter):
             raise PeerSetupError("AGY_CONFIG_DIR and HOME must be absolute paths for agent-bus to check "
                                  "Antigravity's MCP servers")
         base = Path(conf_dir) if conf_dir else Path(home) / ".gemini" / "config"
-        files = [base / "mcp_config.json", *sorted(base.glob("plugins/*/mcp_config.json"))]
+        # An Agent Plugins plugin declares its servers in mcp.json, where agy ignores "disabled"
+        # (`agy plugin validate`, agy 1.5.21; #54).  Every server there counts, one keyed
+        # `agent-bus` too: the shipped agent-bus plugin uses mcp_config.json, so such a key in
+        # mcp.json is another plugin's server.
+        files = [base / "mcp_config.json", *sorted(base.glob("plugins/*/mcp_config.json")),
+                 *sorted(base.glob("plugins/*/mcp.json"))]
         live = []
         for f in files:
             if not f.exists():
@@ -2070,7 +2097,8 @@ class AntigravityAdapter(Adapter):
                 raise PeerSetupError(f"{f} has an `mcpServers` that isn't an object, so agent-bus can't check "
                                      "Antigravity's MCP servers")
             live += [n for n, spec in servers.items()
-                     if n != "agent-bus" and not (isinstance(spec, dict) and spec.get("disabled"))]
+                     if f.name == "mcp.json" or (n != "agent-bus" and not (isinstance(spec, dict)
+                                                                           and spec.get("disabled")))]
         if live:
             raise PeerSetupError(
                 f"Antigravity has MCP servers configured ({', '.join(sorted(live))}) that a headless peer "

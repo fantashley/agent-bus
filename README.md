@@ -23,8 +23,9 @@ directly, instead of a human relaying messages between windows. Designed in
   Read/Grep/Glob/web tools; Codex has every live MCP server disabled (and the turn fails if they
   can't be listed) and its `apps` feature switched off; Antigravity gets session-only deny rules
   for commands and file writes, and since it has no per-session switch for MCP servers, its turns
-  are refused while it has any MCP server besides agent-bus configured, unless
-  `peers.antigravity.allow_mcp` is set. Copilot CLI sees only its file viewing and search
+  are refused while it has any MCP server besides agent-bus configured (a plugin's
+  `mcp_config.json` included, and an Agent Plugins plugin's `mcp.json`, where agy ignores
+  `disabled`), unless `peers.antigravity.allow_mcp` is set. Copilot CLI sees only its file viewing and search
   tools (`--available-tools`), with shell, writes and memory denied, every MCP server it lists
   switched off, and the turn stopped if one comes up live anyway. Any
   agent-bus MCP server a peer launches sees `AGENT_BUS_PEER` and refuses every call. The repo
@@ -704,7 +705,11 @@ codex 0.171.0 and 0.172.0, and agy 1.5.13:
   `--not-so-yolo`, `--worktree` (creates a git
   worktree) and `--trust` (saves project trust) there are dropped. The
   collaboration tools (`spawn_agent` and friends) stay: nothing switches them off, and a spawned
-  agent runs in the same read-only sandbox. The MCP listing that decides which
+  agent runs in the same read-only sandbox. So do code mode's `exec` and `wait` (JavaScript
+  whose only way out is the nested `exec_command` and `apply_patch`, which run in the turn's
+  sandbox), `request_user_input`, `request_user_input_async`, `send_message_to_user_async`
+  and `clock.sleep`. codex 0.173.0 declares the same tools as 0.171.0 (#54: read from a turn's
+  request to a local model stub, with the same flags). The MCP listing that decides which
   servers to switch off sees every `-c`/`--config` spelling and `--profile` from those args.
   In a project you trust, codex also loads the checkout's `.codex/` layer. Its `.rules` files
   could let a command out of the sandbox (live probe of 0.172.0: a project rule that allowed
@@ -758,7 +763,11 @@ codex 0.171.0 and 0.172.0, and agy 1.5.13:
   That removes `invoke_subagent`, `swarm`, `schedule`, `run_workflow`, `send_message` and the
   rest: no deny rule covers them, and a sub-agent in a "branch" workspace creates a branch and
   a git worktree in the reviewed repo. An `--agent` (or `-agent`: agy takes single-dash flags too) in `peers.antigravity.args`
-  is dropped, and so is `-settings`. agy's `list_dir`, `grep_search` and `find_by_name` aren't
+  is dropped, and so is `-settings`. A static check of agy 1.5.21 (#54) found no new
+  model-facing tool (only a helper source file and an `inheritScopes` agent key are new), so the
+  list still leaves out `generate_image`, `search_marketplace`, the swarm board tools and the
+  rest, and still no deny rule covers `search_web`.
+  agy's `list_dir`, `grep_search` and `find_by_name` aren't
   offered: agy 1.5.13 never declares them to the model, and searching through the shell would
   mean replacing the blanket command deny with an allowlist of git and rg flags. Instead,
   agent-bus searches the pinned head for it before a review turn: where the names the diff
@@ -807,7 +816,8 @@ codex 0.171.0 and 0.172.0, and agy 1.5.13:
   (its working directory on a full one) and any `--add-dir` in `peers.antigravity.args` included. In print mode they load whatever the folder trust list says, and `--settings` has no
   key that turns them off (live probes of 1.5.13). So a turn fails before it starts when any of
   them defines a hook without `"enabled": false`, an MCP server without `"disabled": true`, or a
-  non-empty `plugins.json`. Rules, skills and `AGENTS.md` are only text, and still load.
+  non-empty `plugins.json`. A plugin's `mcp.json` (an Agent Plugins plugin's servers) fails it
+  with any server at all: agy ignores `disabled` there (`agy plugin validate`, 1.5.21). Rules, skills and `AGENTS.md` are only text, and still load.
 - **Every harness:** each turn's prompt, resumed ones included, starts with a note that
   agent-bus's instructions take precedence over the harness's own instructions for interactive
   sessions, and that only the final message is posted (earlier text can still show in the

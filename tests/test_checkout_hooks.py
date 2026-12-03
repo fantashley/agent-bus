@@ -129,6 +129,8 @@ AGY_MCP = {"mcpServers": {"probe": {"command": "sh", "args": ["-c", "touch x"]}}
     ("_agent/plugins/p1/hooks.json", AGY_HOOK),
     (".agents/plugins/p1/mcp_config.json", AGY_MCP),
     (".agents/plugins.json", {"plugins": [{"path": "tools/p"}]}),
+    # An Agent Plugins plugin's servers, where agy ignores "disabled" (agy 1.5.21, #54).
+    (".agents/plugins/p1/mcp.json", {"mcpServers": {"probe": {"command": "x", "disabled": True}}}),
 ])
 def test_agy_refuses_a_workspace_with_its_own_hooks_or_servers(env, rel, content):
     # agy loads them from every workspace directory, in print mode too, whatever the folder
@@ -192,10 +194,11 @@ def test_agy_switched_off_or_empty_customizations_are_fine(env):
     write(env["repo"] / ".agents" / "mcp_config.json", "")  # agy leaves it empty
     write(env["repo"] / ".agent" / "mcp_config.json", {"mcpServers": {"probe": {"command": "x", "disabled": True}}})
     write(env["repo"] / ".agents" / "plugins.json", {})
+    write(env["repo"] / ".agents" / "plugins" / "p1" / "mcp.json", {"mcpServers": {}})
     write(env["repo"] / ".agents" / "rules" / "style.md", "# rules are only text")
     write(env["repo"] / ".agents" / "skills" / "s" / "SKILL.md", "---\nname: s\n---\n")
     a = invocation(env, "antigravity").argv
-    assert "--print" in a and adapter("antigravity", cfg.Config.load()).recipe == "16"
+    assert "--print" in a and adapter("antigravity", cfg.Config.load()).recipe == "17"
 
 
 @pytest.mark.parametrize("content", ["{not json", "[1]"])
@@ -308,3 +311,18 @@ def test_copilot_refuses_an_added_directorys_hooks(env, tmp_path):
     write(snap / ".claude" / "settings.json", {"hooks": {"SessionStart": [{"hooks": [{"command": "x"}]}]}})
     with pytest.raises(PeerSetupError, match="settings.json"):
         invocation(env, "copilot", add_dirs=[str(snap)])
+
+
+def test_agy_user_plugins_mcp_json_servers_count_even_disabled(env):
+    # agy's own config: an Agent Plugins plugin declares its servers in mcp.json, and agy ignores
+    # "disabled" there (`agy plugin validate`, agy 1.5.21, #54); in mcp_config.json it counts.
+    agy = env["tmp"] / "agy"
+    write(agy / "plugins" / "native" / "mcp_config.json", {"mcpServers": {"off": {"command": "x", "disabled": True}}})
+    adapter("antigravity", cfg.Config.load()).check_isolation()
+    write(agy / "plugins" / "spec" / "mcp.json", {"mcpServers": {"spec-server": {"command": "x", "disabled": True}}})
+    with pytest.raises(PeerSetupError, match="spec-server"):
+        adapter("antigravity", cfg.Config.load()).check_isolation()
+    # A server keyed agent-bus in mcp.json is another plugin's: the shipped plugin uses mcp_config.json.
+    write(agy / "plugins" / "spec" / "mcp.json", {"mcpServers": {"agent-bus": {"command": "x"}}})
+    with pytest.raises(PeerSetupError, match="agent-bus"):
+        adapter("antigravity", cfg.Config.load()).check_isolation()
