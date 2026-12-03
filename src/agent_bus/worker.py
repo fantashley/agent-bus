@@ -2021,7 +2021,7 @@ class Worker:
             # with the verdict format's version (#212).
             # A pass of another head ran in another directory: its copy's, or the checkout (#253).
             where = (prompts.SNAPSHOT_BRIEF.format(path=snap.path, head=snap.head)
-                     + self.cwd_note(reviewer, snap, refs["repo"], moved=copy_gone(mine, refs))
+                     + self.cwd_note(reviewer, snap, refs["repo"], moved=copy_gone(mine, refs), resumed=True)
                      if snap.path else "")
             if copy_gone(mine, refs):
                 where += prompts.SNAPSHOT_GONE
@@ -2074,7 +2074,11 @@ class Worker:
                    "verdict object described above (and its body block, if you use one)." if problem else
                    "Reply again with only the JSON verdict object described above (and its body block, if "
                    "you use one).")
-            res2 = self.turn(reviewer, ask, fresh_prompt=fresh + "\n\n" + ask, snap=snap, purpose="repair")
+            # A resumed repair that may run commands does so in a new copy (#273): its path, as a
+            # fresh pass's "Copy of the head:" line, and the moved note.  The fallback has both.
+            moved = self.cwd_moved(reviewer, snap, refs["repo"])
+            where = f"\nCopy of the head: {snap.path}{moved}" if moved else ""
+            res2 = self.turn(reviewer, ask + where, fresh_prompt=fresh + "\n\n" + ask, snap=snap, purpose="repair")
             fresh_turn = fresh_turn or bool(getattr(self, "turn_fresh", None))
             if res2.quota or res2.format_changed or res2.config_error:
                 self.park_human_only(reviewer, res2.quota)
@@ -2483,7 +2487,7 @@ class Worker:
             return out + prompts.READ_HEAD_SHELL.format(commands=commands.format(**ids))
         if brief:
             out = (prompts.SNAPSHOT_BRIEF.format(path=snap.path, head=snap.head)
-                   + self.cwd_note(refs["reviewer"], snap, refs["repo"]) if path_note else "")
+                   + self.cwd_note(refs["reviewer"], snap, refs["repo"], resumed=True) if path_note else "")
         else:
             out = (prompts.SNAPSHOT.format(path=snap.path, head=snap.head)
                    + self.cwd_note(refs["reviewer"], snap, refs["repo"]))
@@ -2515,12 +2519,15 @@ class Worker:
             out += prompts.SNAPSHOT_HISTORY.format(commands=commands.format(**ids))
         return out
 
-    def cwd_note(self, reviewer: str, snap: snapshot.Snapshot, repo: str, moved: bool = False) -> str:
+    def cwd_note(self, reviewer: str, snap: snapshot.Snapshot, repo: str, moved: bool = False,
+                 resumed: bool = False) -> str:
         """After the copy's path: that it is the turn's working directory, when it is (#249).
         Relative paths and searches only for a peer that can search; one that can't (agy) is
         told to read by absolute path (#253).  ``moved``: a resumed pass whose earlier pass ran
         elsewhere, so a peer with a shell is told its working directory moved and to pass the
-        copy's path as its commands' (#253, #265), a peer that may run commands too."""
+        copy's path as its commands' (#253, #265), a peer that may run commands too.  ``resumed``:
+        any resumed pass (a brief prompt), whose earlier pass a peer that may run commands ran in
+        another copy, even on the same head: each turn gets a new one (run_cli, #273)."""
         if not self.in_snapshot(reviewer, snap, repo):
             return ""
         if self.commands_on(reviewer, snap, repo):
@@ -2528,11 +2535,18 @@ class Worker:
             ad = adapter(reviewer, self.config, repo=t["repo"], read_repos=self.read_repo_paths(t))
             return prompts.PEER_COMMANDS.format(
                 network=prompts.PEER_COMMANDS_NET if ad.web_search else prompts.PEER_COMMANDS_NO_NET
-            ) + (prompts.SNAPSHOT_CWD_MOVED.format(path=snap.path) if moved and ad.shell else "")
+            ) + (self.cwd_moved(reviewer, snap, repo) if moved or resumed else "")
         ad = ADAPTERS[self.config.harness_of(reviewer)]
         if not ad.lists_files:
             return prompts.SNAPSHOT_CWD_PATHS.format(path=snap.path)
         return prompts.SNAPSHOT_CWD + (prompts.SNAPSHOT_CWD_MOVED.format(path=snap.path) if moved and ad.shell else "")
+
+    def cwd_moved(self, reviewer: str, snap: snapshot.Snapshot | None, repo: str) -> str:
+        """prompts.SNAPSHOT_CWD_MOVED for a resumed turn of ``reviewer`` that may run commands,
+        with a shell (#273): its copy is new for each turn, so never where its session last ran."""
+        if not self.commands_on(reviewer, snap, repo) or not ADAPTERS[self.config.harness_of(reviewer)].shell:
+            return ""
+        return prompts.SNAPSHOT_CWD_MOVED.format(path=snap.path)
 
     def review_overview(self, t: dict, refs: dict, diff: str, what: str, given: dict | None = None) -> str:
         """What comes before the diff (#93): the changed files, the change's commit messages
