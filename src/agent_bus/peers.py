@@ -967,9 +967,10 @@ def credential_paths(env: dict[str, str] | None = None, extra: tuple[str, ...] =
     db = cfg.db_path()
     paths += [str(cfg.state_dir()), str(cfg.config_path()), str(db), f"{db}-wal", f"{db}-shm", f"{db}-journal",
               str(cfg.state_dir().with_name(cfg.state_dir().name + "-work")), *extra]
-    # Resolved before any lexical cleanup: `a/link/..` isn't `a` when `link` is a symlink.
-    paths += [os.path.realpath(p) for p in paths if os.path.lexists(p)]
-    paths = list(dict.fromkeys(os.path.abspath(p) for p in paths))
+    # Each by its real location only: `a/link/..` isn't `a` when `link` is a symlink, and bwrap
+    # can't mask a symlink itself ("Can't mount on symlink destination", codex 0.173.0, e.g. a
+    # Home Manager ~/.bash_profile), while masking its target makes it unreadable too.
+    paths = list(dict.fromkeys(os.path.realpath(p) for p in paths))
     return [p for p in paths if not any(q != p and _within_path(p, q) for q in paths)]
 
 

@@ -134,7 +134,8 @@ def test_credential_paths_follow_the_turns_environment(env, tmp_path):
     os.symlink(real, home / ".ssh")
     paths = credential_paths({"XDG_CONFIG_HOME": str(xdg), "GH_CONFIG_DIR": str(gh), "HOME": str(home),
                               "CODEX_HOME": str(tmp_path / "cx"), "KUBECONFIG": f"{tmp_path}/k1:rel/k2"})
-    for p in (xdg / "gh", xdg / "git" / "credentials", gh, home / ".bashrc", home / ".zshenv", home / ".profile", home / ".ssh", real, home / ".codex", tmp_path / "cx",
+    assert str(home / ".ssh") not in paths  # bwrap can't mask a symlink: its target is masked
+    for p in (xdg / "gh", xdg / "git" / "credentials", gh, home / ".bashrc", home / ".zshenv", home / ".profile", real, home / ".codex", tmp_path / "cx",
               tmp_path / "k1", cfg.state_dir(), cfg.config_path().parent, snapshot.work_root().parent):
         assert str(p) in paths, p
     assert "rel/k2" not in paths
