@@ -97,10 +97,16 @@ Peers start cold: they know only what you give them and what they find in the re
   next to it), and long ones are hard to weigh.
 - **Pass the repo** (`repo=` on `start_discussion`; required on `request_review`). A repo outside
   the allowlist fails with `REPO_NOT_ALLOWED`.
+- **Other repos to read** (`read_repos=["/path/to/lib", "/path/to/other@v2"]`, at most 4): when
+  peers must check claims against another allow-listed repo. Each `path` or `path@rev` (default:
+  its checked-out commit) is pinned to a commit when the thread starts, and peers get a read-only
+  copy of that commit without tool configuration (`.github/`, `.claude/`, `AGENTS.md`, `.mcp.json`
+  and the like) or symlinks. A read repo that turns web search off turns it off for the thread's
+  peers. Only the request that starts a review takes them; follow-ups keep them.
 
 ## Discussions
 
-`start_discussion(question, peers?, repo?, context_refs?, evidence?, max_rounds?,
+`start_discussion(question, peers?, repo?, context_refs?, evidence?, read_repos?, max_rounds?,
 deadline_minutes?, peer_settings?, watch?)`
 
 1. `peers` defaults to every other available agent (out-of-usage ones are left out and the
@@ -138,7 +144,8 @@ discussion.
 ## Reviews
 
 `request_review(repo, base_commit_id, head_commit_id, reviewer= | reviewers=[...], change_id?,
-prev_head_commit_id?, focus?, evidence?, testing?, thread?, model?, effort?, peer_settings?, review_only?)`
+prev_head_commit_id?, focus?, evidence?, read_repos?, testing?, thread?, model?, effort?, peer_settings?,
+review_only?)`
 
 - **Pin commit ids.** Use full ids: `git rev-parse HEAD`, or `jj log --no-graph -r @ -T
   commit_id` in a jj repo. An unambiguous prefix of at least 7 hex digits is resolved, but never

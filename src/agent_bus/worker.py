@@ -258,6 +258,7 @@ class Worker:
         self._quota_lock = threading.Lock()  # round 1 runs peers in parallel
         self._snap_hold: int | None = None  # this job's hold on its thread's snapshot (#164)
         self._head_holds: dict[str, int] = {}  # and on each head's copy its turns read (#166)
+        self._read_lock = threading.Lock()  # round 1's parallel turns make the read copies once (#118)
 
     # ------------------------------------------------------------------ plumbing
 
@@ -491,11 +492,13 @@ class Worker:
         resume once the repo is allow-listed (a several-reviewer review's repeated request
         doesn't retry it, #199); a debrief leaves the thread as it was."""
         t = self.thread()
-        if not t["repo"] or self.config.repo_allowed(t["repo"]):
+        # The thread's other repositories to read too (#118).
+        gone = [r for r in [t["repo"], *self.read_repo_paths(t)] if r and not self.config.repo_allowed(r)]
+        if not gone:
             return False
         asker = (self.job["params"].get("asker") or t["initiator"]) if self.debriefing else t["initiator"]
         what = {"review": "Review", "discussion": "Discussion turn", "debrief": "Debrief"}.get(self.job["kind"], "Job")
-        why = f"{t['repo']} is no longer in the agent-bus repo allowlist ({cfg.config_path()})"
+        why = f"{gone[0]} is no longer in the agent-bus repo allowlist ({cfg.config_path()})"
         retry = (f"Add it back, then {self.retry_hint()}" if self.debriefing else
                  f"Add it back, then run `agent-bus resume {self.thread_id}`; or `agent-bus cancel {self.thread_id}`")
         with self.fenced():
@@ -514,6 +517,85 @@ class Worker:
         if t["repo"]:
             return t["repo"], [str(scratch)]
         return str(scratch), []
+
+    def lists_files(self, agent: str) -> bool:
+        """Whether ``agent``'s harness can list directories (True if unknown)."""
+        try:
+            return ADAPTERS[self.config.harness_of(agent)].lists_files
+        except (KeyError, ValueError):
+            return True
+
+    @staticmethod
+    def read_repo_paths(t: dict) -> list[str]:
+        """The thread's other repositories its peers may read (#118)."""
+        return [r["repo"] for r in ((t.get("refs") or {}).get("read_repos") or [])]
+
+    def read_copies(self, t: dict) -> list[snapshot.ReadCopy]:
+        """The read-only copies of the thread's ``read_repos`` (#118), each of its pinned
+        commit: made or reused once per job, and held with the thread (``snapshot.hold``) until
+        the job ends, so no sweep removes them while a turn reads them.  Best effort: a copy
+        that can't be made says why, and the prompt passes that on."""
+        entries = (t.get("refs") or {}).get("read_repos") or []
+        if not entries:
+            return []
+        with self._read_lock:
+            if "_read_copies" not in self.__dict__:
+                self._read_copies = self._make_read_copies(t, entries)
+            return self._read_copies
+
+    def _make_read_copies(self, t: dict, entries: list[dict]) -> list[snapshot.ReadCopy]:
+        held = True
+        if self._snap_hold is None and self.config.max_snapshot_bytes > 0:
+            self._snap_hold = snapshot.hold(t["id"], cancelled=self.cancelled)
+            held = self._snap_hold is not None
+        copies = []
+        for i, r in enumerate(entries):
+            try:
+                if held:
+                    copy = snapshot.ensure_read(r["repo"], t["id"], i, r["commit_id"], self.config.max_snapshot_bytes,
+                                                rev=r.get("rev") or "", cancelled=self.cancelled)
+                else:
+                    copy = snapshot.ReadCopy(repo=r["repo"], commit=r["commit_id"], rev=r.get("rev") or "", reason=(
+                        "the job was cancelled" if self.cancelled() else "another worker is still removing it"))
+            except Exception as e:  # noqa: BLE001 (never what fails a turn)
+                copy = snapshot.ReadCopy(repo=r["repo"], commit=r["commit_id"], rev=r.get("rev") or "",
+                                         reason=f"it could not be made ({e!r})")
+            copy.reason = copy.reason.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
+            if copy.path:
+                self.event("snapshot", f"copy of read repo {copy.repo} at {copy.commit[:12]}: {len(copy.files)} files "
+                           f"({copy.excluded} of tool configuration left out), at {copy.path}")
+            else:
+                self.event("snapshot", f"no copy of read repo {copy.repo} at {copy.commit[:12]}: {copy.reason}")
+            copies.append(copy)
+        return copies
+
+    def read_note(self, t: dict, lists_files: bool = True) -> str:
+        """Where the peer reads the thread's other repositories (#118): each one's commit and
+        copy (or why there is none), with each copy's files for a peer that can't list
+        directories, sharing one MAX_LISTING.  In every prompt, a resumed session's too: a copy
+        this job could make may not be one an earlier job could, or the other way round
+        (codex-3)."""
+        copies = self.read_copies(t)
+        if not copies:
+            return ""
+        lines, lists = [], ""
+        for c in copies:
+            if c.path:
+                left = ", ".join(x for x in (f"{c.excluded} of tool configuration" if c.excluded else "",
+                                             f"{c.skipped} symlinks or submodules" if c.skipped else "") if x)
+                where = prompts.READ_REPO_AT.format(path=c.path, n=len(c.files),
+                                                    left_out=f"; left out: {left}" if left else "")
+            else:
+                where = prompts.READ_REPO_NONE.format(reason=c.reason or "it could not be made")
+            lines.append(prompts.READ_REPO.format(repo=c.repo, commit=c.commit, rev=f" ({c.rev})" if c.rev else "",
+                                                  where=where))
+            if not lists_files and c.path and c.files:
+                text = snapshot.listing(snapshot.Snapshot(head=c.commit, files=c.files),
+                                        limit=snapshot.MAX_LISTING // len(copies))
+                text = text.replace("[/read repo file list]", "[/ read repo file list]")  # can't close it early
+                lists += prompts.READ_REPO_FILES.format(repo=c.repo, n=len(c.files), path=c.path, files=text,
+                                                        escaped=escaped_note(text))
+        return prompts.READ_REPOS.format(repos="\n".join(lines)) + lists
 
     def in_snapshot(self, reviewer: str, snap: snapshot.Snapshot | None, repo: str) -> bool:
         """Whether ``reviewer``'s review turns run in ``snap`` itself (#249): a full copy of the
@@ -570,13 +652,18 @@ class Worker:
         drift = None if self.debriefing else self.bus.peer_drift(self.thread_id).get(agent)
         if drift:
             return self.drifted(agent, drift)
-        ad = adapter(agent, self.config, settings, repo=t["repo"])
+        read = self.read_copies(t)
+        ad = adapter(agent, self.config, settings, repo=t["repo"], read_repos=self.read_repo_paths(t))
         if self.in_snapshot(agent, snap, launch_dir):
             # The CLI, and what it runs by a relative path, are still found from the checkout.
             # The scratch directory stays the first added one, for agy's spilled prompt parts.
             ad.launch_dir, cwd = launch_dir, snap.path
         if snap is not None and snap.path and cwd != snap.path:
             add_dirs = add_dirs + [snap.path]
+        if any(c.path for c in read):
+            # After the scratch directory, which stays the first added one (agy spills long prompts
+            # there): a discussion without a repo runs in it, so it is added as well (#118).
+            add_dirs = (add_dirs or [cwd]) + [c.path for c in read if c.path]
         resume_id = self.bus.peer_session(self.thread_id, agent) if resume else None
         if resume_only and resume_id is None:
             return TurnResult(ok=False, error=f"{agent} has no stored session on this thread to resume")
@@ -862,12 +949,13 @@ class Worker:
 
     def preamble(self, agent: str, t: dict) -> str:
         repo_note = f" in {t['repo']}" if t["repo"] else ""
-        peer = adapter(agent, self.config, repo=t["repo"])  # web search as the turn itself resolves it
+        # Web search as the turn itself resolves it.
+        peer = adapter(agent, self.config, repo=t["repo"], read_repos=self.read_repo_paths(t))
         return prompts.PREAMBLE.format(
             agent=agent, thread=t["id"], participants=", ".join(t["participants"]),
             initiator="the human user" if t["initiator"] == HUMAN else t["initiator"], repo_note=repo_note,
             web_note=peer.web_note if peer.web_search else "") + (
-            "" if peer.lists_files else self.discussion_files(t))
+            "" if peer.lists_files else self.discussion_files(t)) + self.read_note(t, peer.lists_files)
 
     def discussion_files(self, t: dict) -> str:
         """The repository's file list, for a discussion peer that can't list directories or
@@ -1140,8 +1228,10 @@ class Worker:
                  + body(everything, "Thread so far:"))
         if self.bus.peer_session(self.thread_id, agent) is None:
             return fresh, fresh, upto
-        # A resumed session had the question and the evidence in its first prompt.
-        return ev.unchanged(t) + body(new, "Messages since your last turn:"), fresh, upto
+        # A resumed session had the question and the evidence in its first prompt; the read
+        # repos' copies are told again (codex-3 of #118).
+        return (ev.unchanged(t) + self.read_note(t, self.lists_files(agent))
+                + body(new, "Messages since your last turn:"), fresh, upto)
 
     def contribute(self, agent: str, prompt: str, resume: bool = True, blind: bool = False,
                    fresh_prompt: str | None = None, delivered_upto: int | None = None,
@@ -1430,7 +1520,10 @@ class Worker:
                 raise
             built("ready")
             headbuild.check_package(out, source)
-            headbuild.probe(out)
+            if refs.get("read_repos"):  # an older head's worker would ignore them (#118)
+                headbuild.probe(out, ("read_repos",))
+            else:
+                headbuild.probe(out)
             adds = headbuild.check_live(source, live)  # again: the build took minutes (codex-2)
         except (headbuild.Unusable, OSError) as e:
             self.check()
@@ -2171,6 +2264,8 @@ class Worker:
             ad = ADAPTERS[self.config.harness_of(refs["reviewer"])]
         except (KeyError, ValueError):
             ad = None
+        if refs.get("read_repos"):  # the thread's other repositories (#118)
+            out += self.read_note(self.thread(), ad is None or ad.lists_files)
         if ad is not None and ad.shell and not brief:  # a resumed session had it (#212)
             out += prompts.READ_TIP_SHELL
         # A pushback (no listing, no new diff) still searches the names its replies give (codex-5).
@@ -2735,7 +2830,8 @@ class Worker:
         else:
             role, step = "a peer", "round"
         return prompts.DEBRIEF.format(thread=t["id"], kind=t["kind"], role=role, status=t["status"], step=step,
-                                      asker="The human user" if asker == HUMAN else asker, question=question)
+                                      asker="The human user" if asker == HUMAN else asker,
+                                      question=question) + self.read_note(t, self.lists_files(agent))
 
 
 # The most a discussion's usage search may hold up its peers' turns, in seconds (#202).

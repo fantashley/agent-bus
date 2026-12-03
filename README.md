@@ -120,6 +120,31 @@ acceptance criteria; `evidence` holds the facts to check it against. `context_re
 (discussions) and `send(refs=...)` only point at things (a path, a branch, a PR URL) a peer may
 or may not be able to read; `evidence` carries the content itself.
 
+### Other repos to read
+
+When peers must check claims against another repo (a library the change uses, say), name it in
+`read_repos` on `start_discussion` or `request_review` (MCP only for now): at most 4 entries,
+each `path` or `path@rev` (default: the repo's checked-out commit, jj's `@` or git's `HEAD`).
+Each must be allow-listed itself (else `REPO_NOT_ALLOWED`), and none may be, contain or be inside
+the thread's repo or another entry. Each rev is resolved to a commit when the thread starts, and
+follow-up passes, resumes and debriefs read that same commit: only the request that starts a
+review takes `read_repos`, and a repeat of it must name the same repos at the same commits.
+
+Peers never read the live checkout. Their turns get a read-only copy of each pinned commit's
+tree, made in agent-bus's state with the review snapshots' size cap (`max_snapshot_bytes`) and
+removed with them once no job runs on the thread. A copy holds no tool configuration (any path
+with a `.github`, `.claude`, `.codex`, `.gemini`, `.copilot`, `.agents`, `.agent`, `_agents`,
+`_agent`, `.vscode`, `.cursor`, `.githooks`, `.antigravity`, `.claude-plugin`, `.git` or `.jj`
+component, and any `AGENTS.md`, `AGENTS.override.md`, `CLAUDE.md`, `CLAUDE.local.md`, `GEMINI.md`
+or `.mcp.json`, in any case), no symlinks and no submodules: a harness may load instructions,
+skills, agents, hooks or MCP servers from a directory it is given. The prompt names each repo,
+its commit and its copy's path (with the copy's files for a peer that can't list directories),
+or why there is no copy (over the cap, or a partial clone, whose missing files git would fetch),
+in every prompt. A read repo whose `repos` entry turns web search off turns it off for
+the thread's peers. In a `self_hosted_reviews` repo, a review with `read_repos` runs on the
+head's build only if that build handles them (its `self-host-info` names the `read_repos`
+feature).
+
 `wait(thread)` blocks for up to 55 s (clients' tool-call timeouts don't allow more). It returns
 as soon as something for you arrives. Routine notices ("Round 2 of 3", "Review requested from
 …") don't end it on their own; they come back with the next message or on timeout. When nothing
