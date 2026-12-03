@@ -22,10 +22,18 @@ jobs:
       - uses: cachix/install-nix-action@v32
         with:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
-      - uses: DeterminateSystems/magic-nix-cache-action@v15
+      # Adds the public agent-bus.cachix.org cache as an extra substituter
+      # (cache.nixos.org stays first) and, when the token is there, pushes what
+      # this job builds itself: daemon mode (the default; install-nix-action
+      # makes the runner a trusted user, which it needs) pushes from Nix's
+      # post-build hook, which doesn't run for substituted paths, and Cachix
+      # skips closure paths that cache.nixos.org (its upstream) already has.
+      # Unlike the branch-scoped GitHub Actions cache, main reads what a PR's
+      # runs pushed. Fork PRs get no secrets: the token is empty, and the action
+      # then only reads the cache and skips the push.
+      - uses: cachix/cachix-action@v17
         with:
-          use-gha-cache: true
-          use-flakehub: false
-          diagnostic-endpoint: ""
+          name: agent-bus
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
       - name: Run flake checks (build + pytest + hm-module)
         run: nix flake check -L
