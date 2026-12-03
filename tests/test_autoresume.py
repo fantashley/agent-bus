@@ -189,10 +189,23 @@ def test_a_discussion_stalled_by_format_drift_is_not_resumed(env, no_spawn, monk
 def test_waiter_sweeps_until_nothing_is_planned(env, no_spawn, monkeypatch):
     bus = env["bus"]
     tid = parked_review(env, monkeypatch)
+    from agent_bus import worker
+    # The resumed job's worker claims and finishes it at once, so once the resume is swept
+    # nothing is left planned (no resume, no queued job to relaunch) and the waiter returns
+    # well before ``until``.
+    spawned = []
+
+    def spawn(jid):
+        spawned.append(jid)
+        bus.conn.execute("UPDATE jobs SET status='done' WHERE id=?", (jid,))
+        return 0
+    monkeypatch.setattr(worker, "spawn", spawn)
     bus.conn.execute("UPDATE quota_blocks SET until=?", (time.time() + 1.5,))
     bus.conn.execute("UPDATE auto_resumes SET due=?", (time.time() + 1.5,))
-    assert autoresume.wait(bus, until=time.time() + 20) == 0  # returns once nothing is planned
-    assert bus.thread(tid)["status"] == "open"
+    start = time.time()
+    assert autoresume.wait(bus, until=start + 20) == 0
+    assert time.time() - start < 10  # returned once nothing was planned, not at ``until``
+    assert spawned and bus.thread(tid)["status"] == "open"
 
 
 @pytest.mark.parametrize("bad", [{"auto_resume_after_quota": "yes"}, {"auto_resume_max": -1},
