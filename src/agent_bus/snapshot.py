@@ -448,29 +448,45 @@ def _read_only(top: Path) -> None:
         os.chmod(d, 0o555)
 
 
+def _unlock(parent: int | None, name: str) -> None:
+    """Make directory ``name`` (relative to the open directory ``parent``) and every directory
+    under it accessible, walking by descriptor and never through a symlink: a command that
+    outlived its turn may still be swapping entries in its copy (#17)."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        try:
+            os.chmod(name, 0o700, dir_fd=parent, follow_symlinks=False)
+        except NotImplementedError:  # Linux without fchmodat2 (Python < 3.13, an older kernel)
+            fd = os.open(name, getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            try:
+                os.chmod(f"/proc/self/fd/{fd}", 0o700)  # that very directory, never a symlink's target
+            finally:
+                os.close(fd)
+        fd = os.open(name, flags, dir_fd=parent)
+    except OSError:
+        return
+    try:
+        with os.scandir(fd) as it:
+            subdirs = [e.name for e in it if e.is_dir(follow_symlinks=False)]
+        for sub in subdirs:
+            _unlock(fd, sub)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
 def remove(path: Path) -> bool:
     """Remove a snapshot (read-only directories included), or anything else under root() or
     work_root(): a writable copy's commands may have left a directory unreadable (mode 000), so
-    each directory is made accessible before it is listed, never through a symlink (#17).
-    Returns whether it is gone."""
+    each directory is made accessible first (``_unlock``).  Returns whether it is gone."""
     try:
         if path.is_symlink() or not path.is_dir():
             path.unlink(missing_ok=True)
             return True
-        todo = [str(path)]
-        while todo:
-            d = todo.pop()
-            try:
-                try:
-                    os.chmod(d, 0o700, follow_symlinks=False)
-                except NotImplementedError:  # no fchmodat2 (Python < 3.13, or an older kernel)
-                    os.chmod(d, 0o700)  # d was a directory, not a symlink, when it was listed
-                with os.scandir(d) as it:
-                    todo += [e.path for e in it if e.is_dir(follow_symlinks=False)]
-            except OSError:
-                pass
+        _unlock(None, str(path))
         shutil.rmtree(path, ignore_errors=True)
-    except OSError:
+    except (OSError, RecursionError):
         pass
     return not os.path.lexists(path)
 

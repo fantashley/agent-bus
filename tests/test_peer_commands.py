@@ -293,13 +293,16 @@ def test_remove_works_without_chmod_on_a_symlink(env, monkeypatch):
     # Python < 3.13 or a kernel without fchmodat2 refuses follow_symlinks=False on Linux.
     real = os.chmod
 
-    def chmod(path, mode, *, follow_symlinks=True):
+    def chmod(path, mode, *, dir_fd=None, follow_symlinks=True):
         if not follow_symlinks:
             raise NotImplementedError("chmod: follow_symlinks unavailable on this platform")
         real(path, mode)
 
     monkeypatch.setattr(snapshot.os, "chmod", chmod)
-    d = env["tmp"] / "locked"
+    d, outside = env["tmp"] / "locked", env["tmp"] / "outside"
     (d / "a").mkdir(parents=True)
+    outside.mkdir(mode=0o500)
+    os.symlink(outside, d / "link")  # a command's symlink: its target's mode is left alone
     real(d / "a", 0)
     assert snapshot.remove(d) and not d.exists()
+    assert outside.stat().st_mode & 0o777 == 0o500
