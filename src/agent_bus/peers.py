@@ -952,36 +952,47 @@ def scrubbed(env, keep: tuple[str, ...] = ()) -> dict[str, str]:
     return {k: v for k, v in env.items() if k in keep or not secret(k)}
 
 
-def credential_paths(env: dict[str, str] | None = None, extra: tuple[str, ...] = ()) -> list[str]:
+def credential_paths(env: dict[str, str] | None = None, extra: tuple[str, ...] = (),
+                     also: tuple[dict[str, str], ...] = ()) -> list[str]:
     """Paths a turn's commands may not read (#17): the user's credential stores (at their default
-    places under each home the turn may use, under ``XDG_CONFIG_HOME``, and wherever ``env``
-    points a tool, e.g. ``GH_CONFIG_DIR``), the agent CLIs' homes (their auth), and agent-bus's
-    config, state (its database, every thread's snapshots) and writable copies (another turn's).
-    A symlink's target too.  Only the outermost of nested paths: codex can't mask a path inside
-    one it already masked (codex 0.173.0: bwrap "Can't create file")."""
-    env = dict(os.environ if env is None else env)
+    places under each home the turn may use, under ``XDG_CONFIG_HOME``, and wherever ``env``, the
+    worker's own environment or any of ``also`` (other participants' environments) points a
+    tool, e.g. ``GH_CONFIG_DIR``), the agent CLIs' homes (their auth), the shells' startup
+    files (#17: one could export a credential), and agent-bus's config, state (its database,
+    every thread's snapshots) and writable copies (another turn's).  A symlink's target, and a
+    path's real location, too.  Only the outermost of nested paths: codex can't mask a path
+    inside one it already masked (codex 0.173.0: bwrap "Can't create file")."""
+    envs = [dict(os.environ if env is None else env), dict(os.environ), *map(dict, also)]
+    paths = [p for e in envs for p in _env_credential_paths(e)]
+    db = cfg.db_path()
+    paths += [str(cfg.state_dir()), str(cfg.config_path()), str(db), f"{db}-wal", f"{db}-shm", f"{db}-journal",
+              str(cfg.state_dir().with_name(cfg.state_dir().name + "-work")), *extra]
+    # Resolved before any lexical cleanup: `a/link/..` isn't `a` when `link` is a symlink.
+    paths += [os.path.realpath(p) for p in paths if os.path.lexists(p)]
+    paths = list(dict.fromkeys(os.path.abspath(p) for p in paths))
+    return [p for p in paths if not any(q != p and _within_path(p, q) for q in paths)]
+
+
+def _env_credential_paths(env: dict[str, str]) -> list[str]:
     homes = {str(Path.home())} | ({env["HOME"]} if os.path.isabs(env.get("HOME") or "") else set())
     rel = (".ssh", ".gnupg", ".config/gh", ".config/git/credentials", ".config/gcloud", ".config/hub",
            ".config/github-copilot", ".config/agent-bus", ".aws", ".azure", ".kube", ".docker", ".netrc",
            ".git-credentials", ".npmrc", ".pypirc", ".cargo/credentials", ".cargo/credentials.toml", ".password-store",
-           ".local/share/keyrings", ".codex", ".claude", ".claude.json", ".gemini", ".copilot")
+           ".local/share/keyrings", ".codex", ".claude", ".claude.json", ".gemini", ".copilot",
+           ".config/fish", ".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".profile", ".zshenv",
+           ".zprofile", ".zshrc", ".zlogin", ".zlogout", ".kshrc", ".mkshrc", ".cshrc", ".tcshrc", ".login")
     paths = [os.path.join(h, r) for h in homes for r in rel]
     xdg = env.get("XDG_CONFIG_HOME")
     if xdg and os.path.isabs(xdg):
         paths += [os.path.join(xdg, r) for r in ("gh", "git/credentials", "gcloud", "hub", "github-copilot",
-                                                 "agent-bus")]
+                                                 "agent-bus", "fish")]
     for var in ("GH_CONFIG_DIR", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "AGY_CONFIG_DIR", "COPILOT_HOME",
                 "AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE", "GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_CONFIG",
                 "AZURE_CONFIG_DIR", "DOCKER_CONFIG", "NETRC", "NPM_CONFIG_USERCONFIG", "GNUPGHOME", "PASSWORD_STORE_DIR"):
         if os.path.isabs(env.get(var) or ""):
             paths.append(env[var])
     paths += [p for p in (env.get("KUBECONFIG") or "").split(os.pathsep) if os.path.isabs(p)]
-    db = cfg.db_path()
-    paths += [str(cfg.state_dir()), str(cfg.config_path()), str(db), f"{db}-wal", f"{db}-shm", f"{db}-journal",
-              str(cfg.state_dir().with_name(cfg.state_dir().name + "-work")), *extra]
-    paths += [os.path.realpath(p) for p in paths if os.path.islink(p)]
-    paths = list(dict.fromkeys(os.path.abspath(p) for p in paths))
-    return [p for p in paths if not any(q != p and _within_path(p, q) for q in paths)]
+    return paths
 
 
 def _within_path(path: str, top: str) -> bool:
@@ -1556,7 +1567,7 @@ class CodexAdapter(Adapter):
         p = CODEX_PROFILE
         env = {**os.environ, **self.child_env()}  # the turn's CODEX_HOME, HOME and the rest
         fs = {":root": "read"}
-        fs.update({path: "none" for path in credential_paths(env)})
+        fs.update({path: "none" for path in credential_paths(env, also=self.other_envs())})
         fs[c["copy"]] = "write"
         args = ["-c", f'default_permissions="{p}"', "-c", f"permissions.{p}.filesystem={_toml_table(fs)}"]
         if c.get("network"):
@@ -1565,9 +1576,31 @@ class CodexAdapter(Adapter):
                      "-c", f'permissions.{p}.network.domains={{"*"="allow"}}']
         else:
             args += ["-c", f"permissions.{p}.network.enabled=false"]
-        guard = {"AGENT_BUS_PEER": str(c.get("tag") or "1"), "GIT_TERMINAL_PROMPT": "0"}
-        return args + ["-c", "allow_login_shell=false", "-c", 'shell_environment_policy.inherit="core"',
+        # No shell startup file runs (one could export a credential): codex's shell snapshot,
+        # which sources ~/.bashrc and the like into every command (codex 0.173.0, stub run
+        # 2026-12-03), is off; zsh reads $ZDOTDIR/.zshenv (here a path inside the masked work
+        # root, which never exists), bash -c reads $BASH_ENV and sh $ENV (empty: none); and the
+        # files themselves are masked (credential_paths).
+        guard = {"AGENT_BUS_PEER": str(c.get("tag") or "1"), "GIT_TERMINAL_PROMPT": "0",
+                 "ZDOTDIR": c["copy"] + ".no-startup-files", "BASH_ENV": "", "ENV": ""}
+        return args + ["-c", "allow_login_shell=false", "-c", "features.shell_snapshot=false",
+                       "-c", 'shell_environment_policy.inherit="core"',
                        "-c", f"shell_environment_policy.set={_toml_table(guard)}"]
+
+    def other_envs(self) -> tuple[dict[str, str], ...]:
+        """Every configured participant's environment as its turns get it (its ``env`` and
+        ``codex_home``): its credential stores are masked from this turn's commands too."""
+        out = []
+        for name in self.config.participant_map():
+            try:
+                e = {**os.environ, **self.config.peer_env(name)}
+                home = self.config.codex_home(name)
+            except (KeyError, ValueError):
+                continue
+            if home:
+                e["CODEX_HOME"] = home
+            out.append(e)
+        return tuple(out)
 
     def model_auth_keep(self) -> tuple[str, ...]:
         """codex's own key variables, and any a provider in ``peers.codex.args`` names with

@@ -101,7 +101,9 @@ def test_codex_runs_commands_under_agent_bus_profile(env):
         assert "--ignore-user-config" in a
         assert f'default_permissions="{CODEX_PROFILE}"' in configs
         assert 'shell_environment_policy.inherit="core"' in configs and "allow_login_shell=false" in configs
-        assert 'shell_environment_policy.set={"AGENT_BUS_PEER"="j-1", "GIT_TERMINAL_PROMPT"="0"}' in configs
+        assert "features.shell_snapshot=false" in configs  # it sources ~/.bashrc into commands
+        assert ('shell_environment_policy.set={"AGENT_BUS_PEER"="j-1", "GIT_TERMINAL_PROMPT"="0", '
+                f'"ZDOTDIR"="{copy}.no-startup-files", "BASH_ENV"="", "ENV"=""}}') in configs
         fs = filesystem(configs)
         assert fs[":root"] == "read" and fs[copy] == "write"
         assert [k for k, v in fs.items() if v != "none"] == [":root", copy]
@@ -132,10 +134,25 @@ def test_credential_paths_follow_the_turns_environment(env, tmp_path):
     os.symlink(real, home / ".ssh")
     paths = credential_paths({"XDG_CONFIG_HOME": str(xdg), "GH_CONFIG_DIR": str(gh), "HOME": str(home),
                               "CODEX_HOME": str(tmp_path / "cx"), "KUBECONFIG": f"{tmp_path}/k1:rel/k2"})
-    for p in (xdg / "gh", xdg / "git" / "credentials", gh, home / ".ssh", real, home / ".codex", tmp_path / "cx",
-              tmp_path / "k1", cfg.state_dir(), cfg.config_path(), snapshot.work_root().parent):
+    for p in (xdg / "gh", xdg / "git" / "credentials", gh, home / ".bashrc", home / ".zshenv", home / ".profile", home / ".ssh", real, home / ".codex", tmp_path / "cx",
+              tmp_path / "k1", cfg.state_dir(), cfg.config_path().parent, snapshot.work_root().parent):
         assert str(p) in paths, p
     assert "rel/k2" not in paths
+    # The worker's own stores and other participants' too, not only this turn's.
+    worker_gh, other = tmp_path / "worker-gh", tmp_path / "other-codex"
+    os.environ["GH_CONFIG_DIR"] = str(worker_gh)
+    try:
+        paths = credential_paths({"HOME": str(home)}, also=({"CODEX_HOME": str(other)},))
+    finally:
+        del os.environ["GH_CONFIG_DIR"]
+    assert str(worker_gh) in paths and str(other) in paths
+    # A path is resolved before `..` is cleaned up lexically.
+    (tmp_path / "deep" / "x").mkdir(parents=True)
+    os.symlink(tmp_path / "deep" / "x", tmp_path / "jump")
+    paths = credential_paths({"GH_CONFIG_DIR": f"{tmp_path}/jump/../gh"})
+    assert str(tmp_path / "deep" / "gh") in paths or not (tmp_path / "deep" / "gh").exists()
+    (tmp_path / "deep" / "gh").mkdir()
+    assert str(tmp_path / "deep" / "gh") in credential_paths({"GH_CONFIG_DIR": f"{tmp_path}/jump/../gh"})
     # The database is inside the state: only the outermost goes (codex can't mask nested paths).
     assert str(cfg.db_path()) not in paths
     assert all(not (q != p and p.startswith(q + os.sep)) for p in paths for q in paths)
@@ -306,3 +323,12 @@ def test_remove_works_without_chmod_on_a_symlink(env, monkeypatch):
     real(d / "a", 0)
     assert snapshot.remove(d) and not d.exists()
     assert outside.stat().st_mode & 0o777 == 0o500
+
+
+def test_another_participants_codex_home_is_masked(env, tmp_path):
+    data = conf_data(env)
+    data["participants"] = {"codex-b": {"harness": "codex", "codex_home": str(tmp_path / "home-b"), "account": "b"}}
+    write_conf(env, data)
+    copy = str(snapshot.work_root() / "t-x" / "copy")
+    fs = filesystem(flag_values(codex_argv(env, {"copy": copy, "network": False}), "-c"))
+    assert fs[str(tmp_path / "home-b")] == "none"
