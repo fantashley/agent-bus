@@ -101,12 +101,16 @@ Either agree with an existing proposal, object to one, or put forward a revised 
 addresses the objections. Prefer agreeing with a proposal you can live with over adding a new one.
 Authoring a proposal counts as agreeing with it. Each participant holds one stance at a time, so a
 vote replaces your earlier stance, including the agreement that authoring your own proposal gave it.
+To answer the others while you keep backing the proposal you stand on, vote agree on it again and
+put your answers in that vote's reasons.
 
 End your reply with a single JSON object, and nothing after it. Only its fields are posted to the
 thread: text before it is not shown to the others. One of:
 {{"action": "vote", "on": "<proposal id, e.g. P2>", "stance": "agree", "reasons": "<brief>"}}
 {{"action": "vote", "on": "<proposal id>", "stance": "object", "reasons": "<what would need to change>"}}
 {{"action": "propose", "proposal": "<full revised proposal, self-contained>", "reasons": "<what changed and why>"}}
+A revised proposal starts with one short line on what changed from the proposal it revises, naming
+its id (e.g. "Changed from P2: ..."); the rest is the whole proposal, not a diff.
 An agree vote may add "caveats": "<concerns that don't block your agreement, or follow-ups>".
 A long "proposal" (or a vote's long "reasons") can go in a block instead, so it needs no JSON
 escaping: leave the field out of the JSON and put the text just before the JSON object, between a
@@ -235,7 +239,7 @@ pre_existing finding keeps its severity but never blocks; a low one is a non-blo
 # The verdict format's version (#161): bump it whenever VERDICT_FORMAT, VERDICT_FOLLOWUP or
 # how the worker reads a verdict changes, so a reviewer of a change to them can tell which
 # format the running worker expects (worker.verdict_format names it, with the build).
-VERDICT_FORMAT_VERSION = 4
+VERDICT_FORMAT_VERSION = 5  # v5 (#265): VERDICT_FOLLOWUP's prefilled "earlier" list
 FORMAT_LABEL = """\
 (Verdict format v{version}, as the agent-bus worker running this review parses it (agent-bus \
 {build}). If the change under review edits this format, answer in this one: the change takes \
@@ -301,7 +305,11 @@ follow-up verdict, if {example} still blocks and you raise one new low finding:
 A "still_blocking" entry keeps its finding blocking, so the verdict must be "request_changes", even
 when "findings" is empty.
 If every earlier finding is fixed or withdrawn and you have no new blocking finding, list each
-so in "earlier" and approve."""
+so in "earlier" and approve.
+Your "earlier" list to fill in, one entry per id (pick each "status" and write its "note"):
+{template}
+Only blocking findings are settled there: a low finding of yours that is now fixed needs no entry,
+so say so in "summary" if you want to."""
 
 # Added to the verdict format on a review-only review (#151): its findings may be relayed as
 # GitHub comments to an author who never sees the bus thread.
@@ -367,10 +375,11 @@ It is also your working directory, so relative paths, searches and globs read th
 the live checkout is not in your workspace."""
 
 # The same for a peer that reads files only by absolute path and can't search (Antigravity's
-# read_file, #253): the copy's path, not relative paths.
+# read_file, #253): the copy's path, not relative paths.  In its workspace, not its working
+# directory, which agy reports as its agent-definition directory (antigravity-1 on #257).
 SNAPSHOT_CWD_PATHS = """
-It is also your working directory, and the live checkout is not in your workspace. Read files
-by their absolute paths in the copy: {path}/<path>"""
+This copy is in your workspace, and the live checkout is not. Read files by their absolute paths
+in the copy: {path}/<path>"""
 
 # Instead of SNAPSHOT_CWD, on a review turn that may run commands (#17): installed only, like
 # SNAPSHOT_CWD.  The owner's rule (2026-12-03): targeted checks only, never the whole suite,
@@ -393,9 +402,12 @@ PEER_COMMANDS_NO_NET = """ Commands have no network access."""
 
 # On a resumed pass in a copy its session didn't run in before (#253): codex's shell kept the
 # earlier directory as its default, and its first command failed with "No such file or directory".
+# After SNAPSHOT_CWD or PEER_COMMANDS.  It names the path to pass as codex's workdir (#265): the
+# older wording read as optional (codex-1 on #257).
 SNAPSHOT_CWD_MOVED = """
 Your working directory has moved: for this pass it is the copy above, not the directory your
-earlier pass ran in. Run commands there (or give that path as the command's working directory)."""
+earlier pass ran in, which your shell may still default to. Pass {path} as the working directory
+(workdir) of every command you run."""
 
 # A resumed session had SNAPSHOT and the read commands on its first pass: the new path, and
 # the ids to use, are what it needs (#159).

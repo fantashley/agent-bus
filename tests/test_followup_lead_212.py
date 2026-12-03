@@ -80,7 +80,7 @@ def _two_passes(env, monkeypatch, note):
 def test_a_resumed_follow_up_leads_with_the_ids_the_path_and_the_format(env, no_spawn, monkeypatch):
     first, p, h1, h2 = _two_passes(env, monkeypatch, "Head x:\n- codex-1 (fixed): moved the check.\nTests: ok.")
     top = p.split("```diff")[0]
-    order = ["has a new head", "Reading the pinned head", "Verdict format: v4 (how to write it is at the end).",
+    order = ["has a new head", "Reading the pinned head", "Verdict format: v5 (how to write it is at the end).",
              "Your open blocking findings", "Awaiting your decision: codex-1, codex-2.",
              "- codex-1 [high] a.txt:1 (changed on this head, near 1): Broken here. …\n",
              f"\n[peer_data from claude #3, for head {h2[:12]}]\n"

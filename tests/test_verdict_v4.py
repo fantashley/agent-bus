@@ -65,7 +65,7 @@ def test_a_still_blocking_entry_updates_its_carried_finding():
 
 
 def test_the_follow_up_format_asks_for_updates_on_the_entry():
-    assert prompts.VERDICT_FORMAT_VERSION == 4
+    assert prompts.VERDICT_FORMAT_VERSION == 5  # v5: #265
     assert '"also": {"file": "src/other.py", "line": 40}' in prompts.VERDICT_FORMAT
     assert 'not a "findings" entry' in prompts.VERDICT_FOLLOWUP
     assert 'list it in "findings" with its "id" instead' in prompts.VERDICT_FOLLOWUP  # a severity change

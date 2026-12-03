@@ -209,13 +209,17 @@ def test_every_reviewer_reads_the_snapshot(env, no_spawn, monkeypatch):
     assert path not in a and a[a.index(scratch) - 1] == "--add-dir"  # spill files go to scratch
     for agent, c in by.items():
         assert f"Files under\n{path}\nare exactly head {head}" in c["prompt"], agent
-        assert ("It is also your working directory" in c["prompt"]) == (agent in ("codex", "antigravity")), agent
+        # codex's working directory; agy's workspace, not its working directory (#265).
+        assert ("It is also your working directory" in c["prompt"]) == (agent == "codex"), agent
+        assert ("This copy is in your workspace" in c["prompt"]) == (agent == "antigravity"), agent
+        # The copy's path right by the head's id (#265).
+        assert f"Head commit: {head}\nCopy of the head: {path}\n" in c["prompt"], agent
         assert ("Files in the copy (" in c["prompt"]) == (agent == "antigravity"), agent
     # Only codex, which can search, is told relative paths, searches and globs work; agy's
     # read_file takes absolute paths, so it gets the copy's (#253).
     assert "relative paths, searches and globs" in by["codex"]["prompt"]
     assert "relative paths, searches and globs" not in by["antigravity"]["prompt"]
-    assert f"Read files\nby their absolute paths in the copy: {path}/<path>" in by["antigravity"]["prompt"]
+    assert f"Read files by their absolute paths\nin the copy: {path}/<path>" in by["antigravity"]["prompt"]
     assert "\nsrc/other.py\n" in by["antigravity"]["prompt"] and "dep.js" not in by["antigravity"]["prompt"]
     assert f"git -C {repo} --no-replace-objects log" in by["codex"]["prompt"] and "For history and the other pinned commits" in by["codex"]["prompt"]
     # The thread is resolved: its snapshot is gone.
@@ -342,7 +346,7 @@ def test_follow_up_names_the_new_heads_snapshot(env, no_spawn, monkeypatch):
     third = calls(env)[-1]["prompt"]
     assert "--conversation" in calls(env)[-1]["argv"] and "Files in the copy (" not in third
     # agy has no shell to keep a default directory: no note that it moved (#253).
-    assert "Read files\nby their absolute paths in the copy" in third and "has moved" not in third
+    assert "Read files by their absolute paths\nin the copy" in third and "has moved" not in third
     assert f"Added since head {h2[:12]}:\nb.txt\nRemoved since head {h2[:12]}:\na.txt" in third
 
 
@@ -367,7 +371,7 @@ def test_delta_needs_a_baseline_the_session_was_given(env, no_spawn):
     # A sparse copy is only added: the turn stays in the checkout (#249).
     sparse = str(snapshot.root() / tid / h1)
     assert calls(env)[-1]["cwd"] == os.path.realpath(repo) and sparse in calls(env)[-1]["argv"]
-    assert "It is also your working directory" not in calls(env)[-1]["prompt"]
+    assert "This copy is in your workspace" not in calls(env)[-1]["prompt"]
     path.write_text(json.dumps({**conf, "max_snapshot_bytes": 10**9}))
     claude.send("Not a bug, see the spec.", thread=tid)
     claude.request_review("antigravity", str(repo), base, h1, prev_head_commit_id=h1)
@@ -375,7 +379,7 @@ def test_delta_needs_a_baseline_the_session_was_given(env, no_spawn):
     assert "has not changed the code" in calls(env)[-1]["prompt"]
     # Now full: the same session resumes in the copy, and is told so.
     assert "--conversation" in calls(env)[-1]["argv"] and calls(env)[-1]["cwd"] == os.path.realpath(sparse)
-    assert "It is also your working directory" in calls(env)[-1]["prompt"]
+    assert "This copy is in your workspace" in calls(env)[-1]["prompt"]
     h2 = commit("two\n")
     claude.request_review("antigravity", str(repo), base, h2, prev_head_commit_id=h1)
     Worker(bus, bus.jobs(tid)[-1]["id"]).run()

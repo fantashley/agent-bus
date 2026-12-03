@@ -390,6 +390,11 @@ class Service:
         progress = self.progress(thread)
         if progress:
             res["progress"] = progress
+            waiting = [p for p, v in progress["peers"].items() if v["state"] == "waiting_for_head_build"]
+            if waiting and str(res.get("next_action", "")).startswith("wait:"):
+                # Not yet reviewing (#265): its pass starts once the head's own build is done.
+                res["next_action"] = (f"wait: {', '.join(waiting)} reviews head {progress['head_build']['head']} "
+                                      "once its own build is done (building now)")
         return res
 
     def settled(self, thread: str) -> bool:
@@ -479,6 +484,19 @@ class Service:
                 build["owner"] in (None, job.get("lease_owner")) else "stopped"
             res["head_build"] = {"head": build["head"][:12], "state": state,
                                  "elapsed_s": round((end or now) - build["start"])}
+            # The reviewer the build is for, which has no turn yet (#265: it showed as peers: {}).
+            # As Worker.first_pass picks it: the current one, or once that one has a verdict on
+            # this head (its worker died before the handoff), the one it hands the head to (codex-3).
+            refs = self.bus.thread(thread)["refs"] or {}
+            reviewer = refs.get("reviewer")
+            if state == "building" and job["kind"] == "review" and reviewer:
+                st = (self.bus.review_standings(thread)["reviewers"].get(reviewer) or {}).get("state")
+                if refs.get("reviewers") and st in ("approved", "changes_requested"):
+                    reviewer = worker.handoff(self.bus, thread, reviewer, st, bool(refs.get("review_only")))
+                elif st not in ("reviewing", "pending", "stale"):
+                    reviewer = None
+                if reviewer and reviewer not in peers:
+                    peers[reviewer] = {"state": "waiting_for_head_build"}
         return res
 
     def history(self, thread: str, limit: int = 200) -> dict:

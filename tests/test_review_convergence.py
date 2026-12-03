@@ -390,9 +390,11 @@ def test_two_reviewer_follow_ups_count_through_new_heads_and_a_pushback(env, no_
         run_job(bus, tid)
         return out
 
-    # A new head goes to antigravity, which has never reviewed: still the author's follow-up.
+    # A new head goes to antigravity, which has never reviewed: still the author's follow-up,
+    # but announced as antigravity's first pass, a plain request (#265).
     assert new_head("two\n")["thread"]["follow_ups"] == 1
-    assert f"Review follow-up requested from antigravity at head {heads[-1][:12]}." in status_bodies(bus, tid)
+    assert f"Review requested from antigravity at head {heads[-1][:12]}." in status_bodies(bus, tid)
+    assert not any(b.startswith("Review follow-up requested from antigravity") for b in status_bodies(bus, tid))
     # Its first pass, at that follow-up's head, asked for changes: a new blocker (#183, as on #197).
     assert thread_summary(bus.thread(tid))["new_blocker_follow_ups"] == 1
     assert new_head("three\n")["thread"]["follow_ups"] == 2
