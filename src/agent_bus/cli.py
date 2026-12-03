@@ -281,7 +281,8 @@ def cmd_tail(bus: Bus, args: argparse.Namespace) -> int:
 
 
 def cmd_stream(bus: Bus, args: argparse.Namespace) -> int:
-    """One line per notable event: verdicts, finals, status changes, failed jobs.
+    """One line per notable event: verdicts, finals, status changes, failed jobs, the
+    push watcher's drafts (#224).
 
     Built for notification hooks (each stdout line is one event).  Starts from now
     unless --from-start; with --threads it exits once all of them are closed, failed or
@@ -300,6 +301,22 @@ def cmd_stream(bus: Bus, args: argparse.Namespace) -> int:
     mail = "mail" in kinds
     notices = hooks.MailNotices()
     one_line = lambda text, n: " ".join(str(text).split())[:n]  # noqa: E731
+    from . import prwatch
+    watching = "pr_draft" in kinds and bus._has_table("pr_watches")
+
+    def ready_drafts() -> dict[tuple[str, str], dict]:
+        """The push watcher's drafts waiting for the human (#224), by (thread, digest)."""
+        return {(tid, a["digest"]): a for tid, a in prwatch.attention(bus, wanted or None).items() if "digest" in a}
+
+    # Like failures: drafts already waiting when the stream starts are history (unless --from-start).
+    told = set() if args.from_start or not watching else set(ready_drafts())
+
+    def drafts() -> None:
+        for (tid, dig), a in ready_drafts().items() if watching else ():
+            if (tid, dig) not in told:
+                told.add((tid, dig))
+                print(_escaped(f"PR_DRAFT {tid} {a['pr']}: {a['dir']}/draft.md ready to read (digest {dig})"),
+                      flush=True)
 
     def drain() -> None:
         nonlocal last_msg
@@ -357,6 +374,7 @@ def cmd_stream(bus: Bus, args: argparse.Namespace) -> int:
                 for w in notices.new(hooks.mail_waiting(bus, wanted or None)):
                     print(one_line(f"MAIL {hooks.describe_mail(w)}", 300), flush=True)
             failures()
+            drafts()
             first = False
             if done:
                 return 0
@@ -402,8 +420,10 @@ def needs_you(bus: Bus, ts: list[dict]) -> dict[str, str]:
     planned automatic resume, the review's follow-up budget), otherwise from the bus's
     latest notice on it, leaving out routine ones and a later debrief's.  An open thread
     with nothing running needs the human when its last job failed, or when an idle
-    interactive session has mail there: only a nudge wakes it (#20)."""
-    from . import autoresume
+    interactive session has mail there: only a nudge wakes it (#20).  A pull request review's
+    thread with the push watch on needs them for the watcher's draft, or a post that didn't
+    finish (#224), whatever its status."""
+    from . import autoresume, prwatch
     planned = {r["thread_id"]: r for r in autoresume.pending(bus)}
     bus.reap()  # once, rather than in an active_job() per thread
     active = {r["thread_id"] for r in bus._all("SELECT thread_id FROM jobs WHERE status IN ('queued','running')")}
@@ -443,6 +463,9 @@ def needs_you(bus: Bus, ts: list[dict]) -> dict[str, str]:
             for tid in w["threads"]:
                 note = f"{w['agent']} has unread mail here in an idle session ({w['session']}); nudge it"
                 out[tid] = f"{out[tid]}; {note}" if tid in out else note
+    if bus._has_table("pr_watches"):
+        for tid, a in prwatch.attention(bus, {t["id"] for t in ts}).items():
+            out[tid] = f"{out[tid]}; {a['note']}" if tid in out else a["note"]
     return out
 
 
@@ -757,12 +780,14 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--wait", action="store_true", help="(used internally) keep sweeping until none is planned")
 
     s = sub.add_parser("stream", description="Print one line per verdict, final answer, status change, failed "
-                                             "job or idle session with mail, for notification hooks.")
+                                             "job, idle session with mail or push-watcher draft of a pull "
+                                             "request review, for notification hooks.")
     s.add_argument("threads", nargs="*", help="only these threads; exit once they're all closed, failed or "
                                               "(a review) waiting for the author's fix")
-    s.add_argument("--kinds", default="review_verdict,final,mail",
-                   help="message kinds to report, plus `mail` for interactive sessions with unread mail "
-                        "(default: review_verdict,final,mail)")
+    s.add_argument("--kinds", default="review_verdict,final,mail,pr_draft",
+                   help="message kinds to report, plus `mail` for interactive sessions with unread mail and "
+                        "`pr_draft` for the push watcher's drafts of a pull request review "
+                        "(default: review_verdict,final,mail,pr_draft)")
     s.add_argument("--from-start", action="store_true", help="also report existing messages")
     s.add_argument("--interval", type=float, default=2.0)
 
@@ -871,6 +896,13 @@ def main(argv: list[str] | None = None) -> int:
             # command that failed leaves its threads out: `cancel a typo` must not resume a.
             from . import autoresume
             autoresume.sweep_quietly(bus, exclude=frozenset() if done else frozenset(_targets(args)))
+        pr_cmd = getattr(args, "pr_cmd", None)
+        if args.cmd not in (*INTERNAL, "doctor", "stream") and pr_cmd not in ("watch-loop", "list") and not (
+                pr_cmd == "watch" and not args.off):  # (the loop itself; those two start it themselves)
+            # A push watch whose loop died (a reboot) is picked up again by the human's next
+            # command in their own terminal (#224); never from an agent's shell.
+            from . import prwatch
+            prwatch.ensure_loop_quietly(bus)
         bus.close()
 
 
@@ -1012,8 +1044,13 @@ def _dispatch(bus: Bus, args: argparse.Namespace) -> int:
         ts = bus.threads(include_closed=args.all)
         # Threads that need the human are listed however many newer ones there are.
         seen = {t["id"] for t in ts}
+        # So are watched pull request reviews' (#224): an approved one is resolved, yet may
+        # have a draft waiting for them.
+        watched = ("SELECT r.thread_id FROM pr_reviews r JOIN pr_watches w USING (host, repo, pr)"
+                   " WHERE w.enabled=1 AND r.finished_at IS NULL") if bus._has_table("pr_watches") else None
         older = [bus.thread(r["id"]) for r in bus._all(
-            "SELECT id FROM threads WHERE status IN ('open','needs_human') ORDER BY updated_at DESC")
+            "SELECT id FROM threads WHERE status IN ('open','needs_human')"
+            + (f" OR id IN ({watched})" if watched else "") + " ORDER BY updated_at DESC")
             if r["id"] not in seen]
         attention = needs_you(bus, ts + older)
         ts += [t for t in older if t["id"] in attention]

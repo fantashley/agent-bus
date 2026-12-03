@@ -72,11 +72,15 @@ def actor(bus: Bus) -> str:
     couldn't be read (it could be the harness), is no proof either, and the guard's own check
     (cli.agent_shell, which reads the whole chain) must find no harness too.  The push watcher
     acts as PR_WATCH (see update_locked)."""
+    return HUMAN if human_terminal(bus.human_provenance) else PR_AGENT
+
+
+def human_terminal(rec: dict | None) -> bool:
+    """Whether provenance record ``rec`` shows the human user at their own terminal (see actor)."""
     from .cli import agent_shell
-    rec = bus.human_provenance
     clean = (rec is not None and not provenance.flags(rec) and not rec.get("ancestry_truncated")
              and all(a.get("argv") for a in rec["ancestry"]))
-    return HUMAN if clean and agent_shell() is None else PR_AGENT
+    return clean and agent_shell() is None
 
 
 class Fail(ValueError):
@@ -217,11 +221,19 @@ class Store:
                                               json.dumps(state, sort_keys=True), now, now))
 
     @contextmanager
-    def lock(self):
+    def lock(self, notify: bool = True):
+        """The PR's lock.  While another command (or the push watcher, whose fetch can take
+        minutes) holds it, a command run by someone (``notify``) says so on stderr, then waits."""
         path = Path(f"{self.bus.path}.pr-locks") / f"{self.key}.lock"
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with open(path, "w") as f:
-            fcntl.flock(f, fcntl.LOCK_EX)
+        with open(path, "a") as f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if notify:
+                    print(f"agent-bus pr: waiting for another action on {self.label} to finish (the push watcher "
+                          "may be fetching or updating it)...", file=sys.stderr, flush=True)
+                fcntl.flock(f, fcntl.LOCK_EX)
             yield
 
 
@@ -1137,10 +1149,10 @@ def focus_for(repo: str, pr: int) -> str:
 
 
 def cmd_review(bus: Bus, url: str, checkout: str, reviewers: list[str] | None = None,
-               adopt: str | None = None) -> str:
+               adopt: str | None = None, watch: bool = False) -> str:
     """Start reviewing a PR, or review a finished one again (#216): on a thread of its own, never
     one of its earlier reviews', with a new revision, so no earlier draft or approved digest can be
-    posted any more."""
+    posted any more.  ``watch``: then turn on the push watch for it (#224), as `pr watch` does."""
     from .service import Service
     store = Store.of(bus, url)
     config = cfg.Config.load()
@@ -1209,8 +1221,15 @@ def cmd_review(bus: Bus, url: str, checkout: str, reviewers: list[str] | None = 
         except Exception as e:
             raise Fail(f"{note}, but recording it failed ({e}): map it with `agent-bus pr review {store.url} "
                        f"--checkout {shlex.quote(co)} --adopt {thread}`") from e
-    return (f"{note}\nnext: `agent-bus tail {thread}`; once every reviewer has a verdict, "
-            f"`agent-bus pr draft {store.url}`")
+    out = f"{note}\nnext: `agent-bus tail {thread}`; once every reviewer has a verdict, `agent-bus pr draft {store.url}`"
+    if watch:
+        from . import prwatch
+        try:  # under the lock again, and only for this review (it could have been finished and restarted since)
+            out += "\n" + prwatch.cmd_watch(bus, store.url, thread=thread)
+        except Exception as e:  # the review started all the same: say so, and what's left to do
+            raise Fail(f"{out}\nbut turning watching on failed: {getattr(e, 'message', None) or e} (`agent-bus pr "
+                       f"list` shows whether it's on; `agent-bus pr watch {store.url}` turns it on)") from e
+    return out
 
 
 def cmd_update(bus: Bus, url: str, abandon_unfinished: bool = False) -> str:
@@ -1555,6 +1574,8 @@ def add_parser(sub) -> None:
                    help="an allow-listed clone of the repository kept for reviews (fetched into, never checked out)")
     c.add_argument("--reviewers", help="comma-separated agents (default: every available agent, at least two)")
     c.add_argument("--adopt", metavar="THREAD", help="map an existing review-only thread instead of starting one")
+    c.add_argument("--watch", action="store_true",
+                   help="also re-review automatically after the author pushes, as `pr watch` does")
     c = s.add_parser("update", help="re-review after the author pushed or replied")
     c.add_argument("url")
     c.add_argument("--abandon-unfinished", action="store_true",
@@ -1592,7 +1613,7 @@ def add_parser(sub) -> None:
 def run(bus: Bus, a: argparse.Namespace) -> int:
     if a.pr_cmd == "review":
         names = [x.strip() for x in a.reviewers.split(",") if x.strip()] if a.reviewers else None
-        print(cmd_review(bus, a.url, a.checkout, names, a.adopt))
+        print(cmd_review(bus, a.url, a.checkout, names, a.adopt, a.watch))
     elif a.pr_cmd == "update":
         print(cmd_update(bus, a.url, a.abandon_unfinished))
     elif a.pr_cmd == "draft":
@@ -1617,7 +1638,9 @@ def run(bus: Bus, a: argparse.Namespace) -> int:
         from . import prwatch
         return prwatch.loop(bus)
     elif a.pr_cmd == "list":
+        from . import prwatch
         rows = cmd_list(bus)
+        started = prwatch.ensure_loop_quietly(bus)  # (from the human's terminal only)
         if a.json:
             print(json.dumps(rows, indent=2))
         for r in [] if a.json else rows:
@@ -1627,6 +1650,7 @@ def run(bus: Bus, a: argparse.Namespace) -> int:
             w = r.get("watch")
             if w:
                 print(f"  watch: {w['status']}" + ("" if w["loop_running"] is not False else
+                      " (no watcher was running: started one)" if started else
                       f" (no watcher running: `agent-bus pr watch {r['pr']}` starts one)")
                       + (f"; last poll failed: {w['error']}" if w["error"] else ""))
                 if w["draft"]:

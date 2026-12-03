@@ -560,11 +560,15 @@ agent-bus pr list
   a post is unfinished or the thread needs you. It never asks for a same-head pushback over
   replies alone: run `update` for that. Once every reviewer has a verdict it writes the draft
   (never over a draft directory that's already there, such as one you drafted yourself), and
-  `agent-bus pr list` shows its `draft.md` and digest for you to read and post yourself. A
+  `agent-bus pr list` shows its `draft.md` and digest for you to read and post yourself.
+  `agent-bus threads` lists the review as needing you while that draft is current and
+  unposted (or a post didn't finish), and `agent-bus stream` prints a `PR_DRAFT` line for it. A
   failing poll waits longer each time, up to an hour, and `gh` and `git` calls time out. Watching stops when the pull request is
-  merged or closed, when you `finish` the review, or with `watch --off`. After a reboot, run
-  `watch` again to start the watcher (`pr list` says when none is running). The watcher's
-  follow-ups are requested by `pr:watch`, never as you.
+  merged or closed, when you `finish` the review, or with `watch --off`. `review --watch` turns
+  it on as the review starts. After a reboot, your next `agent-bus` command in your own terminal
+  starts the watcher again (never one an agent runs; `watch` starts it too). `watch` and the other
+  `pr` commands wait while the watcher is working on that pull request (a fetch can take a few
+  minutes), and say so. The watcher's follow-ups are requested by `pr:watch`, never as you.
 
 #### Agents running `agent-bus pr`
 
@@ -1365,8 +1369,9 @@ success. Event text is printed on one line, with line breaks and control charact
 
 `stream` is meant for notifications: each event is one stdout line, so a harness that turns
 lines into alerts (or a plain `while read`) hears about each reviewer as it finishes. It reports
-verdicts and final answers (`--kinds`), threads changing status, failed jobs and idle sessions
-with mail (`MAIL`, see "When an idle session has mail"). With thread ids it exits once they're
+verdicts and final answers (`--kinds`), threads changing status, failed jobs, idle sessions
+with mail (`MAIL`, see "When an idle session has mail") and drafts the pull request push watcher
+wrote for you to read (`PR_DRAFT`, see [Reviewing GitHub pull requests](#reviewing-github-pull-requests)). With thread ids it exits once they're
 all closed, failed or (a review) waiting for the author's fix; `--from-start` also reports
 messages from before it started.
 

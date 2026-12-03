@@ -16,10 +16,14 @@ It never posts: `agent-bus pr post <url> --approved <digest>`, with the digest o
 user approved, stays the only way anything reaches GitHub.  Its follow-ups are requested by
 PR_WATCH, never as the human.  Watching stops when the PR is merged or closed, when its
 review is finished, or with `agent-bus pr watch <url> --off`.  Both actions happen under the PR's
-lock, after checking again that the watch is still on, so neither follows a stop.
+lock, after checking again that the watch is still on, so neither follows a stop.  A draft
+ready to read shows in `agent-bus threads` and as a ``PR_DRAFT`` line in `agent-bus stream` too,
+and a post that didn't finish in `agent-bus threads` (see attention).
 
-The cooldown lives in the ``pr_watches`` table, not in the loop, so a restarted loop (after a
-reboot, `agent-bus pr watch <url>` again) carries on where the last one stopped.  Each watch is
+The cooldown lives in the ``pr_watches`` table, not in the loop, so a restarted loop carries on
+where the last one stopped.  After a reboot, the human's next `agent-bus` command in their own
+terminal starts it again (see ensure_loop_quietly; never from an agent's shell, nor the MCP
+server), as `agent-bus pr watch <url>` and `agent-bus pr review --watch` do.  Each watch is
 polled at most once per interval, never more often than ``MIN_INTERVAL_S``, and a failing one backs
 off; every `gh` and `git` call has a timeout, and the loop exits once nothing is watched.
 """
@@ -85,7 +89,9 @@ def stop(bus: Bus, store: pb.Store, why: str, gen: int | None = None) -> None:
 
 
 def cmd_watch(bus: Bus, url: str, off: bool = False, interval: float | None = None,
-              cooldown: float | None = None) -> str:
+              cooldown: float | None = None, thread: str | None = None) -> str:
+    """Turn watching on (or ``off``).  ``thread``: only if the PR's review is still that one
+    (`pr review --watch`, which started it a moment ago under the lock this takes again)."""
     store = pb.Store.of(bus, url)
     if off:
         with store.lock():  # not while the watcher acts on it: nothing follows the stop
@@ -103,6 +109,8 @@ def cmd_watch(bus: Bus, url: str, off: bool = False, interval: float | None = No
             store.load()  # raises: not under review
         if review["finished_at"]:
             raise pb.Fail(f"the review of {store.label} was finished: there's nothing to watch")
+        if thread is not None and review["thread_id"] != thread:
+            raise pb.Fail(f"{store.label} is now reviewed on {review['thread_id']}, not {thread}: not watching it")
         old = row(bus, store)
         interval = bounded(interval, old["interval_s"] if old else DEFAULT_INTERVAL_S, MIN_INTERVAL_S, "interval")
         cooldown = bounded(cooldown, old["cooldown_s"] if old else DEFAULT_COOLDOWN_S, MIN_COOLDOWN_S, "cooldown")
@@ -111,7 +119,11 @@ def cmd_watch(bus: Bus, url: str, off: bool = False, interval: float | None = No
     bus.record_human_action(review["thread_id"], detail={"pr": store.label, "watch": "on", "actor": pb.actor(bus),
                                                          "interval_s": interval,
                                                          "cooldown_s": cooldown})
-    spawn_loop(bus)
+    try:
+        spawn_loop(bus)
+    except OSError as e:  # the watch is on: the human's next command starts its loop (ensure_loop_quietly)
+        raise pb.Fail(f"watching {store.label} is on, but its watcher couldn't be started ({e}): run "
+                      f"`agent-bus pr watch {store.url}` again") from e
     return (f"watching {store.label}: polled every {interval:g}s; a new head is reviewed once it has been "
             f"unchanged for {cooldown:g}s, and its draft written once every reviewer has a verdict. Nothing is "
             f"posted: `agent-bus pr list` shows the drafts. Stop with `agent-bus pr watch {store.url} --off`")
@@ -234,28 +246,39 @@ def act(bus: Bus, store: pb.Store, gen: int, step) -> tuple[str, str | None]:
     is checked again there: the watch is the one this poll started on (not stopped, turned off
     and on again or given other settings meanwhile), the review isn't finished, no post is
     unfinished, and the thread is neither running a pass, nor failed, nor waiting for the human."""
-    with store.lock():
+    with store.lock(notify=False):
         w = row(bus, store)
         review = store.row()
         if not w or not w["enabled"] or w["gen"] != gen or review is None or review["finished_at"]:
             return "stopped", None  # (written nowhere: set_fields drops an older poll's fields)
-        state = store.load()
-        if state.get("posting"):
-            return "waiting: a post didn't finish (rerun it, or `pr update --abandon-unfinished`)", None
-        tid = state["thread"]
-        if bus.active_job(tid):  # reaps first; the thread is read after it, so a park shows
-            return "waiting: a review pass is running", None
-        t = bus.thread(tid)
-        why = pb.continuable(t)
-        if why:
-            stop(bus, store, f"its thread {why}", gen)
-            return f"stopped: its thread {why}", f"stopped watching: {tid} {why}"
-        if t["status"] == "needs_human":
-            return f"waiting: {tid} needs you (`agent-bus tail {tid}`)", None
-        jobs = [j for j in bus.jobs(tid) if j["kind"] != "debrief"]  # a debrief changes no verdict
-        if jobs and jobs[-1]["status"] == "failed":
-            return f"waiting: the last pass on {tid} failed (`agent-bus tail {tid}`; then `agent-bus pr update`)", None
-        return step(state)
+        # Whatever reaps from here on (active_job, a follow-up's request) reaps this review's
+        # thread only (#224): other threads' dead jobs are left to the human's own commands.
+        scope, bus.reap_only = bus.reap_only, frozenset({review["thread_id"]})
+        try:
+            return checked(bus, store, gen, step)
+        finally:
+            bus.reap_only = scope
+
+
+def checked(bus: Bus, store: pb.Store, gen: int, step) -> tuple[str, str | None]:
+    """act, under the lock: what stops the watcher from acting, then ``step``."""
+    state = store.load()
+    if state.get("posting"):
+        return "waiting: a post didn't finish (rerun it, or `pr update --abandon-unfinished`)", None
+    tid = state["thread"]
+    if bus.active_job(tid):  # reaps first; the thread is read after it, so a park shows
+        return "waiting: a review pass is running", None
+    t = bus.thread(tid)
+    why = pb.continuable(t)
+    if why:
+        stop(bus, store, f"its thread {why}", gen)
+        return f"stopped: its thread {why}", f"stopped watching: {tid} {why}"
+    if t["status"] == "needs_human":
+        return f"waiting: {tid} needs you (`agent-bus tail {tid}`)", None
+    jobs = [j for j in bus.jobs(tid) if j["kind"] != "debrief"]  # a debrief changes no verdict
+    if jobs and jobs[-1]["status"] == "failed":
+        return f"waiting: the last pass on {tid} failed (`agent-bus tail {tid}`; then `agent-bus pr update`)", None
+    return step(state)
 
 
 def update(bus: Bus, store: pb.Store, gen: int, state: dict, head: str, base_ref: str) -> tuple[str, str | None]:
@@ -325,6 +348,62 @@ def shown_draft(store: pb.Store, w: dict) -> tuple[Path, str] | None:
     return (out, w["digest"]) if same and (out / "draft.md").exists() else None
 
 
+def pending_draft(bus: Bus, store: pb.Store, w: dict, review: dict) -> tuple[Path, str] | None:
+    """The watcher's draft, while the human still has it to read and post (#224): as the watcher
+    wrote it (see shown_draft; checked on the very payload judged below), for the review
+    (``review``, its row) as it is now (its thread, revision, base and head, and the thread's
+    latest pass at that head, a thread neither cancelled nor finished), with no update pending,
+    and not posted yet."""
+    if not w["enabled"] or not w.get("drafted") or not w.get("digest") or review["finished_at"]:
+        return None
+    out = store.drafts / w["drafted"]
+    state = json.loads(review["state"])
+    try:
+        d = json.loads((out / "draft.json").read_text())
+        same = pb.digest(d) == w["digest"] and (out / "draft.md").exists()
+        t = bus.thread(state["thread"])
+    except (OSError, ValueError, KeyError, TypeError, BusError):
+        return None
+    if (not same or not isinstance(d, dict) or pb.continuable(t)
+            or (d.get("thread"), d.get("revision"), d.get("base"), d.get("head"))
+            != (state["thread"], state.get("revision", 0), state["base"], state["last_reviewed_head"])
+            or (d.get("pass"), d.get("head")) != (t["round"], (t["refs"] or {}).get("head_commit_id"))
+            or state.get("update_pending") or d.get("key") in (state.get("posted") or [])
+            or (state.get("revision", 0) == 0 and d.get("head") in (state.get("posted_heads") or []))):
+        return None
+    return out, w["digest"]
+
+
+def attention(bus: Bus, threads: set[str] | None = None) -> dict[str, dict]:
+    """What a watched review needs from the human, by its thread id (`agent-bus threads`,
+    `agent-bus stream`): a post that didn't finish, else the watcher's draft to read and post.
+    ``threads``: only those."""
+    with bus.snapshot():  # the watch, review and thread as they were at one moment
+        return _attention(bus, threads)
+
+
+def _attention(bus: Bus, threads: set[str] | None) -> dict[str, dict]:
+    out = {}
+    for r in bus._all("SELECT r.* FROM pr_reviews r JOIN pr_watches w USING (host, repo, pr)"
+                      " WHERE w.enabled=1 AND r.finished_at IS NULL"):
+        if threads is not None and r["thread_id"] not in threads:
+            continue
+        store = pb.Store(bus, r["host"], r["repo"], r["pr"])
+        state = json.loads(r["state"])
+        if state.get("posting"):
+            out[r["thread_id"]] = {"pr": store.url, "note": (
+                f"a post of the review of {store.label} didn't finish: rerun that `agent-bus pr post`, or "
+                f"`agent-bus pr update {store.url} --abandon-unfinished`")}
+            continue
+        w = row(bus, store)
+        found = pending_draft(bus, store, w, dict(r)) if w else None
+        if found:
+            out[r["thread_id"]] = {"pr": store.url, "dir": str(found[0]), "digest": found[1], "note": (
+                f"the push watcher drafted a review of {store.label}: read {found[0] / 'draft.md'}, then "
+                f"`agent-bus pr post {store.url} --approved {found[1]}` if it should go out")}
+    return out
+
+
 # ------------------------------------------------------------------ the loop
 
 
@@ -338,6 +417,8 @@ def spawn_loop(bus: Bus) -> None:
     logs = cfg.state_dir() / "logs"
     logs.mkdir(parents=True, exist_ok=True, mode=0o700)
     env = dict(os.environ, AGENT_BUS_DB=os.path.abspath(bus.path))
+    for var in ("AGENT_BUS_ALLOW_HUMAN", "AGENT_BUS_PEER"):  # it acts as PR_WATCH, never as the human
+        env.pop(var, None)
     if os.environ.get("AGENT_BUS_CONFIG"):
         env["AGENT_BUS_CONFIG"] = os.path.abspath(os.environ["AGENT_BUS_CONFIG"])
     with open(logs / "pr-watch.log", "ab") as log:
@@ -348,6 +429,23 @@ def spawn_loop(bus: Bus) -> None:
 
 def enabled(bus: Bus) -> bool:
     return bus._one("SELECT 1 FROM pr_watches WHERE enabled=1 LIMIT 1") is not None
+
+
+def ensure_loop_quietly(bus: Bus) -> bool:
+    """Start the loop again if a watch is on and none runs (after a reboot, say), from one of
+    the human's own commands (cli.main, #224): only from their terminal, as prbridge.actor
+    judges it, so an agent's shell never starts it.  It acts as PR_WATCH whoever starts it; a
+    second one exits (see loop).  Never fails the caller; returns whether it started one."""
+    try:
+        if not enabled(bus) or loop_running(bus):
+            return False
+        from . import provenance
+        if not pb.human_terminal(bus.human_provenance or provenance.collect("pr watch-loop (restart)")):
+            return False
+        spawn_loop(bus)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def take(lock, tries: int = 10) -> bool:

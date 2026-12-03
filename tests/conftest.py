@@ -79,8 +79,14 @@ def env(tmp_path, monkeypatch):
     from agent_bus import autoresume
     waiters = []
     monkeypatch.setattr(autoresume, "spawn_waiter", lambda: waiters.append(1))
+    # Likewise the pull request push watcher's loop (tests' commands run from a clean terminal,
+    # so any of them may start it again, #224).
+    from agent_bus import prwatch
+    watch_loops = []
+    monkeypatch.setattr(prwatch, "spawn_loop", lambda bus: watch_loops.append(1))
     bus = Bus()
-    yield {"waiters": waiters, "tmp": tmp_path, "bus": bus, "repo": repo, "log": tmp_path / "fake.log"}
+    yield {"waiters": waiters, "tmp": tmp_path, "bus": bus, "repo": repo, "log": tmp_path / "fake.log",
+           "watch_loops": watch_loops}
     bus.close()
 
 

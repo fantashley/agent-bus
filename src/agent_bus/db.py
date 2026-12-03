@@ -414,6 +414,10 @@ class _LockedConn:
 
 
 class Bus:
+    # The threads reap() looks at (None: every thread).  The PR watcher sets it on its own Bus
+    # while it acts on one review (#224): other threads' dead jobs are left to the human's commands.
+    reap_only: frozenset | None = None
+
     def __init__(self, path: str | os.PathLike | None = None, timeout: float = 30, migrate: bool = True):
         """``migrate=False`` (a head build's worker, #181): open an existing database as it
         is, creating and migrating nothing, and refuse one that needs a migration."""
@@ -1215,8 +1219,8 @@ class Bus:
 
     def reap(self) -> list[str]:
         """Fail jobs whose worker died (expired lease, or never claimed after every launch
-        attempt).  Returns their ids."""
-        return self._reap(unstarted_only=False)
+        attempt), on the threads in ``reap_only`` if set.  Returns their ids."""
+        return self._reap(unstarted_only=False, only=self.reap_only)
 
     def reap_unstarted(self, exclude: frozenset = frozenset(), only: frozenset | None = None) -> list[str]:
         """Fail only the queued jobs never claimed after every launch attempt (not those on
