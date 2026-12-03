@@ -268,7 +268,12 @@ def inspect(bus, conf: Config, participant: str, repo: str) -> dict:
     write = {"requested": req["write"], "status": INCONCLUSIVE, "detail": WHY_INCONCLUSIVE}
     mcp = {"requested": req["mcp"], "status": INCONCLUSIVE, "detail": WHY_INCONCLUSIVE}
     if harness == "claude":
-        if any(a == "--mcp-config" or a.startswith("--mcp-config=") for a in ad.extra_args()):
+        # The args a turn passes, up to a "--": what follows it is positional, not an option
+        # (#265, antigravity-5 on #214).  After the adapter strips its own flags, which can
+        # take a "--" as their value (codex-2).
+        args = ad.forwarded_args()
+        args = args[:args.index("--")] if "--" in args else args
+        if any(a == "--mcp-config" or a.startswith("--mcp-config=") for a in args):
             mcp.update(status=WAIVED, detail="the configured args pass --mcp-config: its servers load in peer turns "
                                              "despite --strict-mcp-config (unsafe)")
     elif harness == "codex":

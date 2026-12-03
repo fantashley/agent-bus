@@ -2042,9 +2042,10 @@ class Worker:
             prompt = fresh
         asked = requested_note(t, refs)
         prompt, fresh = prompt + asked, fresh + asked
-        # The author's follow-up request is one, even for a reviewer seeing the change for the
-        # first time (#89); a handoff is one only for a reviewer that has reviewed before.
-        what = "pushback " if pushback else "follow-up " if followup or mode == "followup" else ""
+        # A follow-up only for a reviewer that has given a verdict on the thread before (#265):
+        # a reviewer's first pass, at a later head of a multi-reviewer review, is announced as a
+        # plain request.  (The follow-up counts still count it as the author's: #89.)
+        what = "pushback " if pushback else "follow-up " if (followup or mode == "followup") and earlier else ""
         self.system(f"Review {what}{'(retry) ' if mode == 'retry' else ''}"
                     f"requested from {reviewer} at head {refs['head_commit_id'][:12]}.{fallback}", quiet=True)
         self.turn_fresh = None
@@ -2234,8 +2235,11 @@ class Worker:
         return prompts.REVIEW.format(
             agent=refs["reviewer"], requester=t["initiator"], thread=t["id"], repo=refs["repo"],
             change_id=refs.get("change_id") or "-", base=refs["base_commit_id"], head=refs["head_commit_id"],
-            prev=f"\nPrevious head (already reviewed): {refs['prev_head_commit_id']}"
-            if refs.get("prev_head_commit_id") else "",
+            # The copy's path right by the head's id (#265, codex on #271); in the value, so the
+            # head's own REVIEW template (headprompts) takes the same fields.
+            prev=(f"\nCopy of the head: {snap.path}" if snap is not None and snap.path else "")
+            + (f"\nPrevious head (already reviewed): {refs['prev_head_commit_id']}"
+               if refs.get("prev_head_commit_id") else ""),
             team=(f"\nRequired reviewers: {', '.join(refs['reviewers'])}. They review one at a time, and the "
                   "change is ready once all of them approve the same head. Earlier verdicts from the others "
                   f"and {t['initiator']}'s replies are below: check whether those findings are fixed"
@@ -2515,18 +2519,20 @@ class Worker:
         """After the copy's path: that it is the turn's working directory, when it is (#249).
         Relative paths and searches only for a peer that can search; one that can't (agy) is
         told to read by absolute path (#253).  ``moved``: a resumed pass whose earlier pass ran
-        elsewhere, so a peer with a shell is told its working directory moved (#253)."""
+        elsewhere, so a peer with a shell is told its working directory moved and to pass the
+        copy's path as its commands' (#253, #265), a peer that may run commands too."""
         if not self.in_snapshot(reviewer, snap, repo):
             return ""
         if self.commands_on(reviewer, snap, repo):
             t = self.thread()
             ad = adapter(reviewer, self.config, repo=t["repo"], read_repos=self.read_repo_paths(t))
             return prompts.PEER_COMMANDS.format(
-                network=prompts.PEER_COMMANDS_NET if ad.web_search else prompts.PEER_COMMANDS_NO_NET)
+                network=prompts.PEER_COMMANDS_NET if ad.web_search else prompts.PEER_COMMANDS_NO_NET
+            ) + (prompts.SNAPSHOT_CWD_MOVED.format(path=snap.path) if moved and ad.shell else "")
         ad = ADAPTERS[self.config.harness_of(reviewer)]
         if not ad.lists_files:
             return prompts.SNAPSHOT_CWD_PATHS.format(path=snap.path)
-        return prompts.SNAPSHOT_CWD + (prompts.SNAPSHOT_CWD_MOVED if moved and ad.shell else "")
+        return prompts.SNAPSHOT_CWD + (prompts.SNAPSHOT_CWD_MOVED.format(path=snap.path) if moved and ad.shell else "")
 
     def review_overview(self, t: dict, refs: dict, diff: str, what: str, given: dict | None = None) -> str:
         """What comes before the diff (#93): the changed files, the change's commit messages
@@ -3219,9 +3225,12 @@ def with_also(also: object, file: str, line: int | None) -> dict:
 
 def location(f: dict) -> str:
     """A finding's ``path:line`` (just the path for a whole-file one), and its second
-    location when it has one (#151): ``a.py:3 (also b.py:7)``."""
+    location when it has one (#151): ``a.py:3 (also b.py:7)``.  Its control characters escaped
+    (shown_path), so a row stays one line (#265); the stored path stays exact, since the PR
+    bridge anchors comments by it (codex-1)."""
     def at(loc: dict) -> str:
-        return f"{loc.get('file')}:{loc['line']}" if loc.get("line") else str(loc.get("file"))
+        path = shown_path(str(loc.get("file")))
+        return f"{path}:{loc['line']}" if loc.get("line") else path
     also = f.get("also")
     return at(f) + (f" (also {at(also)})" if isinstance(also, dict) and also.get("file") else "")
 
@@ -3264,27 +3273,34 @@ EARLIER_TEXT_CAP = 12_000
 EARLIER_MIN_TEXT = 300
 
 
+def capped_texts(texts: dict[str, str]) -> dict[str, str]:
+    """``texts`` (finding comments, by id) each in full while EARLIER_TEXT_CAP lasts, keeping
+    room for the first EARLIER_MIN_TEXT characters of each of the rest (#126); a cut one is
+    marked.  Within the cap in all, but for the marks."""
+    if not texts:
+        return {}
+    least = min(EARLIER_MIN_TEXT, EARLIER_TEXT_CAP // len(texts))
+    # What each text is sure of: its first ``least`` characters, or all of a shorter one.
+    later = sum(min(least, len(c)) for c in texts.values())
+    budget = EARLIER_TEXT_CAP
+    out = {}
+    for fid, text in texts.items():
+        later -= min(least, len(text))
+        room = budget - later  # never below this one's share: budget >= what is still reserved
+        if len(text) > room:
+            text = text[:room] + "… (cut short)"
+            budget -= room
+        else:
+            budget -= len(text)
+        out[fid] = text
+    return out
+
+
 def finding_rows(prior: dict[str, dict]) -> str:
     """The earlier blocking findings to settle, one row each: id, severity, ``path:line`` and
     the full text within EARLIER_TEXT_CAP (#126; the confirmation lead too since #196)."""
-    comments = {fid: " ".join(str(f.get("comment") or "").split()) for fid, f in prior.items()}
-    least = min(EARLIER_MIN_TEXT, EARLIER_TEXT_CAP // len(prior))
-    # What each finding is sure of: its first ``least`` characters, or all of a shorter one.
-    later = sum(min(least, len(c)) for c in comments.values())
-    budget = EARLIER_TEXT_CAP
-    rows = []
-    for fid, f in prior.items():
-        loc = location(f)
-        comment = comments[fid]
-        later -= min(least, len(comment))
-        room = budget - later  # never below this one's share: budget >= what is still reserved
-        if len(comment) > room:
-            comment = comment[:room] + "… (cut short)"
-            budget -= room
-        else:
-            budget -= len(comment)
-        rows.append(f"- {fid} [{f.get('severity')}] {loc}: {comment}")
-    return "\n".join(rows)
+    comments = capped_texts({fid: " ".join(str(f.get("comment") or "").split()) for fid, f in prior.items()})
+    return "\n".join(f"- {fid} [{f.get('severity')}] {location(f)}: {comments[fid]}" for fid, f in prior.items())
 
 
 def earlier_findings_note(reviewer: str, mine: dict | None, prior: dict[str, dict]) -> str:
@@ -3532,7 +3548,8 @@ def head_location(f: dict, maps: dict[str, FileMap] | None, placed: bool = True,
         return location(f)
 
     def at(loc: dict, mapped: bool) -> str:
-        where = f"{loc.get('file')}:{loc['line']}" if loc.get("line") else str(loc.get("file"))
+        path = shown_path(str(loc.get("file")))
+        where = f"{path}:{loc['line']}" if loc.get("line") else path
         note = head_note(str(loc.get("file")), valid_line(loc.get("line")), maps) if mapped else None
         return where + (f" ({note})" if note else "")
     second = f.get("also")
@@ -3588,9 +3605,12 @@ def confirm_lead(reviewer: str, prev: str, prior: dict[str, dict], notes: list[d
         for fid in s.named:
             parts[fid].append(prompts.LEAD_POINTER.format(what=sent(m)))
 
+    # The kept ones in full, within EARLIER_TEXT_CAP in all (#265, codex-7 of #222).
+    whole = capped_texts({fid: " ".join(str(f.get("comment") or "").split()) for fid, f in prior.items()
+                          if fid in kept})
+
     def text_of(fid, f):
-        comment = " ".join(str(f.get("comment") or "").split())
-        return comment if fid in kept else first_sentence(comment)
+        return whole[fid] if fid in kept else first_sentence(f.get("comment"))
     full = [fid for fid in prior if fid in kept]
     text = prompts.LEAD_IDS.format(ids=", ".join(prior),
                                    kept=prompts.LEAD_KEPT.format(ids=", ".join(full)) if full else "")
@@ -3683,7 +3703,10 @@ def verdict_format(prior: dict[str, dict], review_only: bool = False, brief: boo
              "findings": [{"file": "src/app.py", "line": 30, "severity": "low", "comment": "A new, non-blocking note."}]}
     # One example (#159): the approving one only repeated it with every id fixed, and one of a
     # carried-over finding with updated text was one too many (#196).
-    return base + prompts.VERDICT_FOLLOWUP.format(ids=", ".join(ids), example=first, still=json.dumps(still)) + tail
+    # The list to fill in, prefilled with every open id (#265): reviewers rebuilt it by hand.
+    template = json.dumps([{"id": i, "status": "fixed | withdrawn | still_blocking", "note": "..."} for i in ids])
+    return base + prompts.VERDICT_FOLLOWUP.format(ids=", ".join(ids), example=first, still=json.dumps(still),
+                                                  template=template) + tail
 
 
 def settle_earlier(v: dict | None, prior: dict[str, dict], reusable: set[str] = frozenset()) -> dict | None:

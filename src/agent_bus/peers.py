@@ -1080,8 +1080,13 @@ class ClaudeAdapter(Adapter):
         # Ours is the whole inventory, the only flag settings (a second --settings could turn
         # the credential refresh back on), the only permission mode (a later one wins) and the
         # only setting sources (one could load the checkout's settings again).
-        argv += _strip_flags(self.extra_args(), {"--tools", "--settings", "--permission-mode", "--setting-sources"})
+        argv += self.forwarded_args()
         return Invocation(argv=argv, stdin=self.headless + prompt, external_id=sid)
+
+    def forwarded_args(self) -> list[str]:
+        """The configured args as a turn passes them: without the flags agent-bus sets itself
+        (doctor scans these, #265 codex-2)."""
+        return _strip_flags(self.extra_args(), {"--tools", "--settings", "--permission-mode", "--setting-sources"})
 
     def tool_list(self) -> str:
         return ",".join(t for t in self.allowed_tools if self.web_search or t not in self.web_tool_names)
@@ -1973,7 +1978,7 @@ class AntigravityAdapter(Adapter):
             try:
                 text = f.read_text().strip()
                 servers = (json.loads(text).get("mcpServers") or {}) if text else {}  # agy leaves it empty
-            except (OSError, json.JSONDecodeError, AttributeError) as e:
+            except (OSError, UnicodeError, json.JSONDecodeError, AttributeError) as e:  # not UTF-8: #265
                 raise PeerSetupError(f"can't read {f} to check Antigravity's MCP servers: {e}") from e
             if not isinstance(servers, dict):
                 raise PeerSetupError(f"{f} has an `mcpServers` that isn't an object, so agent-bus can't check "

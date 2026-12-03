@@ -156,6 +156,8 @@ time, the latest activity and its age, and the number of tool calls (and API ret
 if any). While a self-hosted review's worker builds the head with nix, before any peer's turn,
 `progress.head_build` shows the head, `state` (`building`, `done`, or `stopped`) and the elapsed
 seconds of the latest build attempt (`stopped` once another worker has taken the job over).
+While it builds, the reviewer it builds for shows in `progress.peers` as
+`waiting_for_head_build`, and `next_action` says so.
 Only metadata is returned, never the peer's text. One wait at a time is enough:
 concurrent waits on a thread share whatever wakes them (the extra ones are marked `joined`), and
 on timeout only the last one to leave takes any quiet notices still unread. Every batch

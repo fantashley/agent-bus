@@ -880,11 +880,35 @@ def test_wait_and_tail_show_the_heads_build(env, no_spawn, capsys):
     assert "head_build" not in claude.progress(tid)
     bus.add_event(tid, "head_build", f"building head {h[:12]} with nix", job_id=jid)
     p = claude.progress(tid)
-    assert p["head_build"]["state"] == "building" and p["head_build"]["head"] == h[:12] and p["peers"] == {}
+    assert p["head_build"]["state"] == "building" and p["head_build"]["head"] == h[:12]
+    # The reviewer it builds for waits for it, rather than showing as no one or reviewing (#265).
+    assert p["peers"] == {"codex": {"state": "waiting_for_head_build"}}
+    w = claude.wait_timeout(tid)
+    assert w["next_action"] == f"wait: codex reviews head {h[:12]} once its own build is done (building now)"
+    # A reviewer with a verdict on this head already isn't the one it builds for (codex-3 on #272).
+    bus.post(tid, "codex", "ok", kind="review_verdict", data={"verdict": "approve", "head_commit_id": h})
+    assert claude.progress(tid)["peers"] == {} and claude.progress(tid)["head_build"]["state"] == "building"
+    bus.conn.execute("DELETE FROM messages WHERE thread_id=? AND kind='review_verdict'", (tid,))
     assert cli.main(["tail", tid, "--once", "--no-color"]) == 0
     assert f"worker head_build: building head {h[:12]} with nix" in capsys.readouterr().out
     bus.add_event(tid, "head_build", f"head {h[:12]}'s build ready after 3 s", job_id=jid)
-    assert claude.progress(tid)["head_build"]["state"] == "done"
+    assert claude.progress(tid)["head_build"]["state"] == "done" and claude.progress(tid)["peers"] == {}
+    assert "once its own build is done" not in claude.wait_timeout(tid)["next_action"]
+
+
+def test_wait_names_the_reviewer_a_resumed_job_builds_for(env, no_spawn):
+    """codex-3 on #272: codex approved and its worker died before the handoff; the resumed
+    job's build is for antigravity's pass (Worker.first_pass), not codex's."""
+    write_config(env, self_hosted_reviews=[str(env["repo"])])
+    res, h = requested(env, ("codex", "antigravity"))
+    bus, tid, jid = env["bus"], res["thread"]["id"], res["job"]["id"]
+    claude = Service(bus, "claude", bus.register_session("claude"))
+    bus.post(tid, "codex", "ok", kind="review_verdict", data={"verdict": "approve", "head_commit_id": h, "revision": 0})
+    assert bus.thread(tid)["refs"]["reviewer"] == "codex"
+    bus.add_event(tid, "head_build", f"building head {h[:12]} with nix", job_id=jid)
+    assert claude.progress(tid)["peers"] == {"antigravity": {"state": "waiting_for_head_build"}}
+    assert claude.wait_timeout(tid)["next_action"] == (
+        f"wait: antigravity reviews head {h[:12]} once its own build is done (building now)")
 
 
 def test_head_build_progress_pairs_each_attempt(env, no_spawn, capsys, monkeypatch):

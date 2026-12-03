@@ -56,7 +56,8 @@ def test_a_confirmation_pass_says_the_earlier_copy_is_gone_and_how_to_read_the_o
     assert "The read-only copy from your earlier pass was deleted when that pass ended" in p
     # Its shell kept the earlier copy as its default directory (#253).
     assert calls(env)[-1]["cwd"] == os.path.realpath(snapshot.root() / tid / h2)
-    assert prompts.SNAPSHOT_CWD + prompts.SNAPSHOT_CWD_MOVED in p
+    # With the copy's path to pass as codex's workdir (#265).
+    assert prompts.SNAPSHOT_CWD + prompts.SNAPSHOT_CWD_MOVED.format(path=snapshot.root() / tid / h2) in p
     assert "for the head you last reviewed, use its id (at the top of\nthis prompt) in place of the head's" in p
     # How to update a carried-over finding: on its "earlier" entry since v4 (#151); one example (#196 again).
     assert 'not a "findings" entry: it is carried over as it was, or with what the entry updates' in p
@@ -69,7 +70,7 @@ def test_a_confirmation_pass_says_the_earlier_copy_is_gone_and_how_to_read_the_o
 def test_the_carried_over_example_uses_the_reviewers_own_id():
     text = verdict_format({"antigravity-2": {"id": "antigravity-2"}})
     assert '"earlier": [{"id": "antigravity-2", "status": "still_blocking"' in text
-    assert '"line": 34' not in text and "{update}" not in text and "Verdict format v4" in text
+    assert '"line": 34' not in text and "{update}" not in text and "Verdict format v5" in text
     assert text.startswith(prompts.VERDICT_FORMAT)
     assert verdict_format({"antigravity-2": {"id": "antigravity-2"}}, brief=True).startswith(prompts.VERDICT_BRIEF)
     assert '"id": "antigravity-2"' not in verdict_format({})
@@ -128,7 +129,7 @@ def test_a_same_head_pushback_doesnt_call_its_copy_gone(env, no_spawn, monkeypat
     claude.request_review("codex", str(repo), base, h1, prev_head_commit_id=h1)
     run_job(bus, tid)
     p = calls(env)[-1]["prompt"]
-    assert "push back" in p and prompts.SNAPSHOT_GONE not in p and prompts.SNAPSHOT_CWD_MOVED not in p
+    assert "push back" in p and prompts.SNAPSHOT_GONE not in p and "Your working directory has moved" not in p
 
 
 def test_a_call_on_a_variable_named_like_a_builtin_still_counts():
