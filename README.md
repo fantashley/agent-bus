@@ -771,7 +771,10 @@ codex 0.171.0 and 0.172.0, and agy 1.5.13:
   parentheses, each with its first and last line (at most 8,000 characters in all; a file with
   more definitions than fit gets as many as fit, and a count of the rest). A resumed follow-up
   gets only what changed in an outline its session was given (`A..B +7` for a run of definitions that
-  moved 7 lines down; the legend for those lines only once per session), or just the file's name if nothing did. In a discussion with a `repo`, agy's prompt
+  moved 7 lines down; the legend for those lines only once per session), or just the file's name if nothing did. The long
+  Python files the diff doesn't change but that define what the changed lines call, or hold hits of the
+  names searched, get an outline in the same form after those (8,000 characters more; outside test files
+  first, then the files defining the most of the called names, then those with hits of the most names). In a discussion with a `repo`, agy's prompt
   lists the repository's files at its checked-out commit (capped, like a review's snapshot list),
   and where the names in backticks in the question and evidence appear and are defined at that
   commit (not in a partial clone, where `git grep` would fetch missing blobs, nor in a jj repo

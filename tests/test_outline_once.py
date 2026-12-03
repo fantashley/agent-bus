@@ -196,4 +196,4 @@ def test_the_record_drops_files_rather_than_itself_when_too_long(env, no_spawn):
     assert len(text) <= 2000 and rec["session"] == "s1" and 10 < sum(map(len, rec["heads"].values())) < 40
 
 def test_the_discussion_usages_say_the_definitions_come_last():
-    assert "then, at the end, where they are defined" in prompts.DISCUSSION_USAGES
+    assert "then where they are defined and, at the end, an outline of the long files" in prompts.DISCUSSION_USAGES

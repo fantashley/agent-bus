@@ -142,6 +142,16 @@ DEF_CHARS = 1_200
 # bytes): its definitions with their line ranges, at most OUTLINE_CHARS for all such files.
 LONG_FILE = 40_000
 OUTLINE_CHARS = 8_000
+# The same for the long Python files the diff doesn't change but that define what the changed
+# lines call or use the names searched (#266): a reviewer that can't search otherwise guesses
+# the ranges to read in them (41 of the 87 reads #275's replay left unpointed were in such
+# files).  Outside test files first, then those defining the most called names, then those with
+# hits of the most names (not counting names too common to list); in this many more
+# characters, after the changed files' outlines.
+OTHER_OUTLINE_CHARS = 8_000
+# At most this many of those files are parsed (the first by that order; a blob two paths share
+# once), so many generated modules can't make the prompt wait (codex-2).
+MAX_OTHER_FILES = 12
 # What a term is, and how much room it gets: the changed definitions (and fields) are always
 # shown, at worst as one line; the rest go, highest hit count first, when space runs out.
 KINDS = {"defined": 0, "field": 0, "enclosing": 1, "override": 1, "removed": 1, "read": 2, "mentioned": 2}
@@ -594,11 +604,12 @@ def _cat(repo: str, env: dict, argv: list[str], stdin: bytes) -> bytes | None:
     return proc.stdout if proc.returncode == 0 else None
 
 
-def _read_blobs(repo: str, env: dict, head: str, paths: list[str], budget: int
+def _read_blobs(repo: str, env: dict, head: str, paths: list[str], budget: int, least: int = -1
                 ) -> tuple[dict[str, tuple[str, int]], dict[str, str], int] | None:
     """``paths``' files at ``head``: ({path: (oid, size)}, {oid: text}, bytes read), or None if
     git fails.  Sizes are checked first (one call), and only the files that fit are read
-    (another): at most MAX_SOURCE each and ``budget`` in all, a blob two paths share once."""
+    (another): at most MAX_SOURCE each and ``budget`` in all, a blob two paths share once;
+    with ``least``, only those of more than that many bytes (an empty file is read otherwise)."""
     wanted = [p for p in paths if not any(c in p for c in "\n\r\0")]
     sizes: dict[str, tuple[str, int]] = {}
     if wanted:
@@ -614,7 +625,7 @@ def _read_blobs(repo: str, env: dict, head: str, paths: list[str], budget: int
     take: dict[str, int] = {}  # oid -> size: a blob two paths share is read once
     for p in wanted:
         oid, size = sizes.get(p, ("", MAX_SOURCE + 1))
-        if oid not in take and size <= MAX_SOURCE and used + size <= budget:
+        if oid not in take and least < size <= MAX_SOURCE and used + size <= budget:
             used += size
             take[oid] = size
     blobs: dict[str, str] = {}
@@ -1130,8 +1141,10 @@ def enclosing(repo: str, head: str, paths: list[str], parsed: dict[str, PyScopes
     read in one more (see _read_blobs), in the order of ``paths`` (most needed first, see
     _needed_paths), at most MAX_SOURCE each and ``budget`` in all, a blob two paths share
     once; each is parsed only when first asked about.  ``parsed``: files already parsed at
-    ``head`` (the changed ones).  None for a line of any other file."""
-    known: dict[str, PyScopes | None] = dict(parsed or {})
+    ``head`` (the changed ones), and where files parsed later are put (the other long ones, see
+    note).  None for a line of any other file."""
+    # ``parsed`` itself, so files parsed into it after this call are looked up there too (#266).
+    known: dict[str, PyScopes | None] = parsed if parsed is not None else {}
     want = [p for p in dict.fromkeys(paths) if p.endswith(_PY) and p not in known]
     env = snapshot._git_env(repo) if want else None
     sizes, blobs, _ = (_read_blobs(repo, env, head, want, budget) if env is not None else None) or ({}, {}, 0)
@@ -1146,6 +1159,47 @@ def enclosing(repo: str, head: str, paths: list[str], parsed: dict[str, PyScopes
         sc = known[path]
         return sc.enclosing(ln) if sc is not None else None
     return lookup
+
+
+def _other_files(u: Usages, defs: dict[str, list[Span]], changed: set[str] | frozenset[str]) -> list[str]:
+    """The Python files outside ``changed`` that define what ``defs`` lists (its first DEF_HITS
+    definitions each) or hold ``u``'s hits of a name that isn't too common to list (#266),
+    outside test files first, then those defining the most of them, then those with hits of the
+    most."""
+    defining = [p for where in defs.values() for p, _, _ in where[:DEF_HITS]]
+    using = [p for hits in u.hits.values() if len(hits) <= GENERIC_HITS for p in dict.fromkeys(p for p, _, _ in hits)]
+    count: dict[str, list[int]] = {}  # path -> [-definitions, -names with hits]
+    for i, ps in enumerate([defining, using]):
+        for p in ps:
+            if p.endswith(_PY) and p not in changed:
+                count.setdefault(p, [0, 0])[i] -= 1
+    return sorted(count, key=lambda p: (is_test(p), *count[p]))
+
+
+def long_python(repo: str, head: str, paths: list[str]) -> dict[tuple[str, str], PyScopes]:
+    """The PyScopes, by ("+", path), of the first MAX_OTHER_FILES of ``paths`` at ``head``
+    over LONG_FILE (#266), in ``paths``' order: only the files of more than LONG_FILE bytes
+    are read, at most MAX_SOURCES in all; a blob two paths share is parsed once (codex-2), and
+    none once time_limit's time is up."""
+    env = snapshot._git_env(repo) if paths else None
+    read = _read_blobs(repo, env, head, paths, MAX_SOURCES, least=LONG_FILE) if env is not None else None
+    if read is None:
+        return {}
+    sizes, blobs, _ = read
+    found: dict[tuple[str, str], PyScopes] = {}
+    by_oid: dict[str, PyScopes | None] = {}
+    for p in paths:
+        oid = sizes.get(p, ("", 0))[0]
+        if oid not in blobs:
+            continue
+        if oid not in by_oid:
+            if len(by_oid) >= MAX_OTHER_FILES or time_left() <= 0:
+                break
+            by_oid[oid] = py_scopes(blobs[oid])
+        sc = by_oid[oid]
+        if sc is not None and sc.chars > LONG_FILE:
+            found["+", p] = sc
+    return found
 
 
 def _ranked(u: Usages) -> list[str]:
@@ -1427,7 +1481,8 @@ def _render_defs(defs: dict[str, list[Span]], mark, cut: bool = False,
 def outline(diff: str, scopes: dict[tuple[str, str], PyScopes],
             readable: frozenset[str] | set[str] | None = None,
             seen: dict[str, tuple[str, Outline]] | None = None,
-            known: set[str] | None = None, legend: bool = True) -> tuple[list[str], list[str]]:
+            known: set[str] | None = None, legend: bool = True, paths: list[str] | None = None,
+            heading: str | None = None, budget: int | None = None) -> tuple[list[str], list[str]]:
     """(The outline lines, the paths outlined) of ``diff``'s long changed Python files at the
     head (#196), outside test files first: ``path: name first-last (method first-last, ...);
     ...``, from their PyScopes (see pinned_python), for those over LONG_FILE characters.  At
@@ -1440,13 +1495,18 @@ def outline(diff: str, scopes: dict[tuple[str, str], PyScopes],
     with that head, and one whose outline changed gets only the changes (see _outline_delta)
     when that is shorter and fits, else its outline as usual.  ``known`` gets the paths whose
     whole outline at the head the reader now has (one cut short is left out).  ``legend``:
-    False when the reader was given OUTLINE_DELTA before (#212), so a changes line comes without it."""
-    heading = ("Outline of the changed files too long to read whole (definitions outside functions, a class's "
-               "methods in parentheses, first-last line):")
+    False when the reader was given OUTLINE_DELTA before (#212), so a changes line comes without it.
+    ``paths``, ``heading``, ``budget``: for other files than the diff's (see note, #266): the
+    long files to outline, in order, the line before theirs, and the characters in place of
+    OUTLINE_CHARS."""
+    heading = heading or ("Outline of the changed files too long to read whole (definitions outside functions, a "
+                          "class's methods in parentheses, first-last line):")
+    budget = OUTLINE_CHARS if budget is None else budget
     tail = " [+99999 more definitions]"
-    paths = [p for p in dict.fromkeys(f.new for f in _files(diff) if not f.deleted and ("+", f.new) in scopes)
-             if scopes["+", p].chars > LONG_FILE and scopes["+", p].outline]
-    paths.sort(key=is_test)
+    if paths is None:
+        paths = sorted(dict.fromkeys(f.new for f in _files(diff) if not f.deleted and ("+", f.new) in scopes),
+                       key=is_test)
+    paths = [p for p in paths if ("+", p) in scopes and scopes["+", p].chars > LONG_FILE and scopes["+", p].outline]
     seen = seen or {}
 
     def mark(p: str) -> str:
@@ -1460,7 +1520,7 @@ def outline(diff: str, scopes: dict[tuple[str, str], PyScopes],
     lines, left, done = [], [], [p for ps in same.values() for p in ps]
     used = len(heading) + 1
     # The last lines, for the files left out and the unchanged ones counted, share COMPACT.
-    room = OUTLINE_CHARS - COMPACT
+    room = budget - COMPACT
     given_legend = False
     for p in paths:
         if p in done:
@@ -1513,16 +1573,20 @@ def outline(diff: str, scopes: dict[tuple[str, str], PyScopes],
         named = note + "; ".join(f"{', '.join(map(mark, ps))} (at head {h[:12]})" for h, ps in same.items())
         counted = note + _plural(sum(map(len, same.values())), "file") + " (no room to name them)"
         # Named if that fits with the shortest footer; counted always does (with it, within COMPACT).
-        line = named if used + len(named) + 1 + (len(footer) + 2 if left else 0) <= OUTLINE_CHARS else counted
+        line = named if used + len(named) + 1 + (len(footer) + 2 if left else 0) <= budget else counted
         lines.append(line)
         used += len(line) + 1
     if left:
         names = f": {', '.join(left)}"
-        lines.append(footer + (names if used + len(footer) + len(names) + 2 <= OUTLINE_CHARS else "") + "]")
+        lines.append(footer + (names if used + len(footer) + len(names) + 2 <= budget else "") + "]")
     if known is not None:
         known.update(p for ps in same.values() for p in ps)
     return [heading + (OUTLINE_DELTA if given_legend else ""), *lines], done
 
+
+# The heading of the outline of the long files the diff doesn't change (#266).
+OTHER_HEADING = ("Outline of the other long files that define or use the names above (definitions outside functions,"
+                 " a class's methods in parentheses, first-last line):")
 
 
 # The legend for a file's line that lists only the changes since an earlier outline (#196).
@@ -1760,9 +1824,25 @@ def note(repo: str, head: str, diff: str, readable: frozenset[str] | set[str] | 
     if known is not None:  # only once the outline is sure to be shown
         known.update(dict.fromkeys(full, head))
     changed = {f.new for f in _files(raw) if not f.deleted}
-    # What each hit sits in (#212), the changed files' from the scopes parsed above.
-    inside = enclosing(repo, head, _needed_paths(u, changed),
-                       {p: sc for (side, p), sc in scopes.items() if side == "+"})
+    # What each hit sits in (#212), the changed files' from the scopes parsed above; its files
+    # are read first, so the outlines below can't take their time (codex-2).
+    parsed: dict[str, PyScopes | None] = {p: sc for (side, p), sc in scopes.items() if side == "+"}
+    inside = enclosing(repo, head, _needed_paths(u, changed), parsed)
+    # The outline of the long files the diff doesn't change but that define what it calls or
+    # use its names (#266), after the changed files'; a resumed session given one before gets
+    # it as for those.  Parsed once: their scopes serve the hits' lookup too.
+    others = long_python(repo, head, _other_files(u, defs, changed))
+    for (_, p), sc in others.items():
+        parsed.setdefault(p, sc)
+    if others:
+        order = [p for _, p in others]
+        more, more_paths = outline("", others, readable, seen_outlines(repo, seen, order) if seen else None,
+                                   known=full, legend=legend and not any(OUTLINE_DELTA in x for x in outlined),
+                                   paths=order, heading=OTHER_HEADING, budget=OTHER_OUTLINE_CHARS)
+        outlined, outside = outlined + more, outside or (readable is not None and any(p not in readable
+                                                                                         for p in more_paths))
+        if known is not None:
+            known.update(dict.fromkeys(full, head))
     return (render(u, readable=readable, defs=defs, defs_cut=defs_cut, outlined=outlined, mentioned_as=mentioned_as,
                    defs_title="Where these names are defined (first-last line):" if define else None,
                    changed=changed, enclosing=inside),
