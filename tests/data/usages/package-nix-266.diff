@@ -1,0 +1,36 @@
+diff --git a/nix/package.nix b/nix/package.nix
+index 67f3dbf..7b576f3 100644
+--- a/nix/package.nix
++++ b/nix/package.nix
+@@ -4,11 +4,13 @@ python3Packages.buildPythonApplication {
+   pname = "agent-bus";
+   version = "0.5.0"; # x-release-please-version
+   pyproject = true;
+-  src = lib.cleanSourceWith {
+-    src = ../.;
+-    filter = path: type:
+-      let base = baseNameOf path; in
+-      !(lib.elem base [ "result" ".jj" ".git" "__pycache__" ".pytest_cache" ]);
++  # Only what the build and its tests read, so a README, docs or CI edit leaves the out path
++  # (and a review's head build) as it was. No bytecode a local test run left behind.
++  src = lib.fileset.toSource {
++    root = ../.;
++    fileset = lib.fileset.intersection
++      (lib.fileset.unions [ ../src ../tests ../skills ../nix ../pyproject.toml ../flake.nix ../flake.lock ../LICENSE ])
++      (lib.fileset.fileFilter (file: !file.hasExt "pyc") ../.);
+   };
+ 
+   build-system = [ python3Packages.setuptools ];
+@@ -36,7 +38,11 @@ python3Packages.buildPythonApplication {
+   # PyYAML: the skill tests parse SKILL.md's frontmatter as real YAML (#161); not a runtime dependency.
+   # ps: without /proc (macOS) procinfo reads process parents and start times from ps, and a
+   # Nix build's PATH has no /bin, so the session-reattach and mail-notice tests need one.
+-  nativeCheckInputs = [ python3Packages.pytestCheckHook python3Packages.pyyaml git ps ]
++  # pytest-xdist: its setup hook runs the suite on one worker per build core
++  # (--numprocesses=$NIX_BUILD_CORES; dontUsePytestXdist turns that off). The suite is mostly
++  # waiting on subprocesses and timeouts, so ~30 s instead of ~5 min serially, which every
++  # review's head build waits for.
++  nativeCheckInputs = [ python3Packages.pytestCheckHook python3Packages.pytest-xdist python3Packages.pyyaml git ps ]
+     ++ lib.optional withJujutsu jujutsu;
+   # The review tests make throwaway git (and jj) repos, which want a user and a writable home.
+   preCheck = ''
