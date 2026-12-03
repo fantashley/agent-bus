@@ -616,9 +616,10 @@ class Worker:
         """Whether ``reviewer``'s review turns run commands in a disposable writable copy of the
         head (#17): the thread's repo opts in (``peer_commands``), its harness can confine them
         (``Adapter.runs_commands``), and the turn would run in a full copy (``in_snapshot``).
-        Never a debrief, nor a discussion."""
+        Never a debrief, nor a discussion, nor a review with read repos: their copies are in
+        agent-bus's state, which such a turn's commands can't read."""
         t = self.thread()
-        if t["kind"] != "review" or self.debriefing:
+        if t["kind"] != "review" or self.debriefing or self.read_repo_paths(t):
             return False
         try:
             ad = ADAPTERS[self.config.harness_of(reviewer)]
@@ -630,19 +631,22 @@ class Worker:
                 emit, **kw) -> TurnResult:
         """One run of the peer's CLI.  One that may run commands (#17) gets a new writable copy of
         the head as its working directory, removed once the CLI and everything it started are
-        gone (``Adapter.run`` ends the process group); the read-only snapshot stays as it is."""
+        gone (``Adapter.run`` ends the process group); the read-only snapshot stays as it is, out
+        of the commands' reach, so the prompt names the copy wherever it named the snapshot."""
         if not commands:
             return ad.run(prompt, cwd, timeout, emit, **kw)
         try:
             copy = snapshot.work_copy(snap, self.thread_id)
         except OSError as e:
             return TurnResult(ok=False, error=str(e), refused=True, launched=False)
-        ad.commands = {"copy": copy, "read": str(snapshot.root() / self.thread_id), "network": ad.web_search}
+        ad.commands = {"copy": copy, "network": ad.web_search, "tag": kw.get("peer_tag")}
         try:
-            return ad.run(prompt, copy, timeout, emit, **kw)
+            return ad.run(prompt.replace(snap.path, copy), copy, timeout, emit, **kw)
         finally:
             ad.commands = None
-            snapshot.remove(Path(copy))
+            if not snapshot.remove(Path(copy)):
+                self.event("error", f"could not remove the writable copy {copy}; the next sweep tries again",
+                           ad.participant)
 
     def ran_before(self, agent: str, label: str) -> bool:
         """Whether ``agent`` already started a pass or retry turn labelled ``label`` (``round 1``)

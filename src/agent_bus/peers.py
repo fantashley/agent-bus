@@ -13,6 +13,7 @@ import re
 import shutil
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
@@ -135,6 +136,11 @@ class Adapter:
     drop_env: tuple[str, ...] = ()
     # The CLI's own model credentials, which ``scrubbed`` keeps on a turn that runs commands.
     model_auth_env: tuple[str, ...] = ()
+
+    def model_auth_keep(self) -> tuple[str, ...]:
+        """The variables the CLI's own model authentication reads, kept on a turn that runs
+        commands (#17); the CLI keeps them from the commands it runs."""
+        return self.model_auth_env
     # The headless turn can run read-only shell commands (git), so a review prompt can give
     # it commands to read the pinned head (#93).
     shell: bool = False
@@ -150,8 +156,8 @@ class Adapter:
     # with network to public hosts only (#17): a repo's ``peer_commands`` applies to it.
     runs_commands: bool = False
     # Set by the worker on a review turn that may run commands (#17): {"copy": the writable copy,
-    # the turn's working directory; "read": the thread's snapshot directory, readable;
-    # "network": shell access to public hosts}.  None: today's read-only turn.
+    # the turn's working directory; "network": shell access to public hosts; "tag": the turn's
+    # AGENT_BUS_PEER}.  None: today's read-only turn.
     commands: dict | None = None
     # Set by the worker on a turn that runs somewhere other than the checkout it would otherwise
     # run in (a review's snapshot, #249): the command, a relative or empty PATH entry and a
@@ -307,8 +313,10 @@ class Adapter:
         # Any agent-bus MCP server the peer CLI launches sees this and refuses every tool,
         # so a headless peer can't post, start jobs, or read blind proposals.
         # drop_env goes last: a participant's configured env can't put one of them back.
-        base = scrubbed(os.environ, self.model_auth_env) if self.commands else os.environ
-        env = self.anchored({k: v for k, v in {**base, **self.child_env()}.items() if k not in self.drop_env})
+        merged = {**os.environ, **self.child_env()}
+        if self.commands:  # a configured env can't put a credential back either (#17)
+            merged = scrubbed(merged, self.model_auth_keep())
+        env = self.anchored({k: v for k, v in merged.items() if k not in self.drop_env})
         env["AGENT_BUS_PEER"] = peer_tag
         if self.commands:
             env["GIT_TERMINAL_PROMPT"] = "0"
@@ -330,6 +338,11 @@ class Adapter:
             while not killer_done.wait(1.0):
                 if time.time() > end or cancelled():
                     timed_out = time.time() > end
+                    _killpg(proc)
+                    return
+                if self.commands and proc.poll() is not None:
+                    # The CLI is gone, but a command it left in the background may hold its
+                    # stdout open (and keep writing in the copy): end the group (#17).
                     _killpg(proc)
                     return
 
@@ -357,6 +370,27 @@ class Adapter:
         if inv.stdin is not None:
             threading.Thread(target=feed_stdin, daemon=True).start()
         assert proc.stdout
+        try:
+            rc = self._read_stream(proc, st, emit)
+        except BaseException:
+            # Nothing of the turn may outlive a failed read: the worker removes a writable copy
+            # once this returns (#17).
+            _killpg(proc)
+            killer_done.set()
+            raise
+        if self.commands:
+            # A command the peer started in the background may outlive the CLI: none may still
+            # run (and write) once the worker removes the copy (#17).
+            _killpg(proc)
+        killer_done.set()
+        # A watchdog already stopping the turn finishes first: the leader can exit on SIGTERM
+        # while a child that ignores it waits for the SIGKILL after the grace period, and a
+        # worker that exits once this returns would take that SIGKILL with it (#120).
+        killer.join()
+        return self._result(st, rc, timed_out, stderr_tail, emit)
+
+    def _read_stream(self, proc: subprocess.Popen, st: StreamState, emit: Emit) -> int:
+        """Parse the CLI's stdout until it ends (or the stream aborts the turn); its exit code."""
         for line in proc.stdout:
             line = line.strip()
             if not line:
@@ -383,16 +417,10 @@ class Adapter:
                     st.error = st.error or st.abort
                     _killpg(proc)
                     break
-        rc = proc.wait()
-        if self.commands:
-            # A command the peer started in the background may outlive the CLI: none may still
-            # run (and write) once the worker removes the copy (#17).
-            _killpg(proc)
-        killer_done.set()
-        # A watchdog already stopping the turn finishes first: the leader can exit on SIGTERM
-        # while a child that ignores it waits for the SIGKILL after the grace period, and a
-        # worker that exits once this returns would take that SIGKILL with it (#120).
-        killer.join()
+        return proc.wait()
+
+    def _result(self, st: StreamState, rc: int, timed_out: bool, stderr_tail: list[str], emit: Emit) -> TurnResult:
+        """The turn's result, from what its stream and exit showed."""
         if not isinstance(st.external_id, str) or not st.external_id.strip():
             st.external_id = None  # only a non-empty string can be pinned and resumed
         if not isinstance(st.final, str):
@@ -924,37 +952,36 @@ def scrubbed(env, keep: tuple[str, ...] = ()) -> dict[str, str]:
     return {k: v for k, v in env.items() if k in keep or not secret(k)}
 
 
-def credential_paths(extra: tuple[str, ...] = (), keep: str | None = None) -> list[str]:
-    """Paths a turn's commands may not read (#17): the user's credential stores, the agent CLIs'
-    own homes (their auth), and agent-bus's config, database and state, except the way down to
-    ``keep`` (the thread's own snapshot directory): everything beside it on that way is listed
-    instead (the state's other files, other threads' snapshots), since a path codex masks
-    can't be opened up again inside (codex 0.173.0: a read grant under a masked directory stayed
-    unreadable).  Only the outermost of nested paths: codex can't mask one inside another
-    either (bwrap "Can't create file")."""
-    home = Path.home()
-    rel = (".ssh", ".gnupg", ".config/gh", ".aws", ".azure", ".config/gcloud", ".kube", ".docker", ".netrc",
-           ".git-credentials", ".config/git/credentials", ".npmrc", ".pypirc", ".cargo/credentials",
-           ".cargo/credentials.toml", ".config/hub", ".password-store", ".local/share/keyrings", ".codex", ".claude",
-           ".claude.json", ".gemini", ".copilot", ".config/github-copilot")
+def credential_paths(env: dict[str, str] | None = None, extra: tuple[str, ...] = ()) -> list[str]:
+    """Paths a turn's commands may not read (#17): the user's credential stores (at their default
+    places under each home the turn may use, under ``XDG_CONFIG_HOME``, and wherever ``env``
+    points a tool, e.g. ``GH_CONFIG_DIR``), the agent CLIs' homes (their auth), and agent-bus's
+    config, state (its database, every thread's snapshots) and writable copies (another turn's).
+    A symlink's target too.  Only the outermost of nested paths: codex can't mask a path inside
+    one it already masked (codex 0.173.0: bwrap "Can't create file")."""
+    env = dict(os.environ if env is None else env)
+    homes = {str(Path.home())} | ({env["HOME"]} if os.path.isabs(env.get("HOME") or "") else set())
+    rel = (".ssh", ".gnupg", ".config/gh", ".config/git/credentials", ".config/gcloud", ".config/hub",
+           ".config/github-copilot", ".config/agent-bus", ".aws", ".azure", ".kube", ".docker", ".netrc",
+           ".git-credentials", ".npmrc", ".pypirc", ".cargo/credentials", ".cargo/credentials.toml", ".password-store",
+           ".local/share/keyrings", ".codex", ".claude", ".claude.json", ".gemini", ".copilot")
+    paths = [os.path.join(h, r) for h in homes for r in rel]
+    xdg = env.get("XDG_CONFIG_HOME")
+    if xdg and os.path.isabs(xdg):
+        paths += [os.path.join(xdg, r) for r in ("gh", "git/credentials", "gcloud", "hub", "github-copilot",
+                                                 "agent-bus")]
+    for var in ("GH_CONFIG_DIR", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "AGY_CONFIG_DIR", "COPILOT_HOME",
+                "AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE", "GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_CONFIG",
+                "AZURE_CONFIG_DIR", "DOCKER_CONFIG", "NETRC", "NPM_CONFIG_USERCONFIG", "GNUPGHOME", "PASSWORD_STORE_DIR"):
+        if os.path.isabs(env.get(var) or ""):
+            paths.append(env[var])
+    paths += [p for p in (env.get("KUBECONFIG") or "").split(os.pathsep) if os.path.isabs(p)]
     db = cfg.db_path()
-    paths = [str(home / r) for r in rel] + [str(cfg.config_path().parent), str(db), f"{db}-wal", f"{db}-shm",
-                                            f"{db}-journal", *extra]
-    state = os.path.abspath(cfg.state_dir())
-    keep = os.path.abspath(keep) if keep else None
-    if keep and keep != state and _within_path(keep, state):
-        here = state
-        for part in Path(os.path.relpath(keep, state)).parts:
-            try:
-                paths += [os.path.join(here, n) for n in os.listdir(here) if n != part]
-            except OSError:
-                pass
-            here = os.path.join(here, part)
-    else:
-        paths.append(state)
+    paths += [str(cfg.state_dir()), str(cfg.config_path()), str(db), f"{db}-wal", f"{db}-shm", f"{db}-journal",
+              str(cfg.state_dir().with_name(cfg.state_dir().name + "-work")), *extra]
+    paths += [os.path.realpath(p) for p in paths if os.path.islink(p)]
     paths = list(dict.fromkeys(os.path.abspath(p) for p in paths))
-    return [p for p in paths if not any(q != p and _within_path(p, q) for q in paths)
-            and not (keep and _within_path(keep, p))]
+    return [p for p in paths if not any(q != p and _within_path(p, q) for q in paths)]
 
 
 def _within_path(path: str, top: str) -> bool:
@@ -1214,8 +1241,9 @@ _CODEX_SANDBOX_BOOL_FLAGS = {"--dangerously-bypass-approvals-and-sandbox", "--yo
 # arg may not set, since ours decides (a later -c can't be relied on to replace a whole table,
 # and another profile, sandbox mode or writable directory would widen it).
 CODEX_PROFILE = "agent_bus_review"
-_CODEX_COMMAND_FLAGS = {"-P", "--permission-profile", "--add-dir"}
+_CODEX_COMMAND_FLAGS = {"-P", "--permission-profile", "--add-dir", "-p", "--profile"}
 _CODEX_COMMAND_KEYS = {"default_permissions", "permission_profile", "permissions", "permissions.", "sandbox_mode",
+                       "features", "allow_login_shell",
                        "sandbox_workspace_write", "sandbox_workspace_write.", "shell_environment_policy",
                        "shell_environment_policy.", "features.network_proxy", "features.network_proxy.",
                        "network_proxy", "network_proxy."}
@@ -1290,7 +1318,8 @@ class CodexAdapter(Adapter):
     # the checkout (launch_dir); `exec resume` looks the session up by id and takes the new directory (live probe, codex
     # 0.172.0, 2026-11-23: a session resumed from another directory ran there; #249).
     # 7: a review turn in a repo with peer_commands runs commands in a writable copy, under a
-    # permission profile of agent-bus's own (#17).
+    # permission profile of agent-bus's own and without ~/.codex/config.toml; every resume
+    # names its directory (`exec -C <dir> resume`: 0.173.0 resumed in the old one) (#17).
     recipe = "7"
     known_events = frozenset({"thread.started", "turn.started", "item.started", "item.updated", "item.completed",
                               "turn.completed", "turn.failed", "error"})
@@ -1315,9 +1344,14 @@ class CodexAdapter(Adapter):
         off = [arg for feature in CODEX_FEATURES_OFF for arg in ("-c", f"features.{feature}=false")]
         argv = [self.executable(), *_codex_config_args(self.extra_args()), *off, "mcp", "list", "--json"]
         try:
-            # With the turn's CODEX_HOME too: another home has its own config.toml (#66).
-            out = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=30,
-                                 env=self.anchored({**os.environ, **self.child_env()}))
+            # With the turn's CODEX_HOME too: another home has its own config.toml (#66).  A turn
+            # that runs commands reads none (--ignore-user-config, which `mcp list` lacks), so it
+            # is listed with an empty home: switching off a server the turn doesn't load would
+            # leave a half-defined one, which codex rejects.
+            with tempfile.TemporaryDirectory(prefix="agent-bus-codex-") as empty:
+                home = {"CODEX_HOME": empty} if self.commands else {}
+                out = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=30,
+                                     env=self.anchored({**os.environ, **self.child_env(), **home}))
             if out.returncode != 0:
                 raise PeerSetupError(f"`codex mcp list` failed: {out.stderr.strip()[:300]}")
             data = json.loads(out.stdout)
@@ -1399,6 +1433,10 @@ class CodexAdapter(Adapter):
         # allowing `touch` let the turn create a file the sandbox otherwise blocks; #98).  Your
         # own rules don't load either: a peer turn runs nothing outside the sandbox.
         common = ["--json", "--skip-git-repo-check", "--ignore-rules"]
+        if self.commands:
+            # No layer of ~/.codex/config.toml (profiles, proxy, environment policy, providers,
+            # project trust) can widen a turn that runs commands; auth still comes from CODEX_HOME.
+            common.append("--ignore-user-config")
         common += self.setting_args()
         extra = self.extra_args()
         # After the configured args, since a later -c wins (a features table, or a server
@@ -1430,10 +1468,9 @@ class CodexAdapter(Adapter):
         profile, extra = _codex_split_profile(extra)
         if resume_id:
             # A resumed session runs where it ran before unless told otherwise (codex 0.173.0,
-            # checked against a local model stub, 2026-12-03): a turn that runs commands names
-            # its new copy, the only directory it may write (#17).
-            where = ["-C", cwd] if self.commands else []
-            argv = [self.command, *profile, "exec", *where, "resume", *common, *extra, resume_id, "-"]
+            # checked against a local model stub, 2026-12-03), and that directory may be gone (an
+            # earlier writable copy, or another head's snapshot): name this turn's (#17).
+            argv = [self.command, *profile, "exec", "-C", cwd, "resume", *common, *extra, resume_id, "-"]
         else:
             argv = [self.command, *profile, "exec", *common, "-C", cwd, *extra, "-"]
         return Invocation(argv=argv, stdin=self.headless + prompt, external_id=resume_id)
@@ -1508,29 +1545,53 @@ class CodexAdapter(Adapter):
     def command_args(self) -> list[str]:
         """The permission profile of a turn that runs commands (#17), checked with `codex sandbox`
         and with `codex exec` against a local model stub (codex 0.173.0, 2026-12-03): the whole
-        filesystem readable except the credential paths, writes only in the copy (not /tmp, not
+        filesystem readable except ``credential_paths``, writes only in the copy (not /tmp, not
         $TMPDIR, not the checkout), and with network on, the managed proxy for any public host:
         loopback, private and link-local addresses get 403, and a direct connection that skips
-        the proxy fails.  Commands get only codex's core environment variables."""
+        the proxy fails.  Commands get codex's core environment variables and the headless-peer
+        guard, and no login shell (a profile could export a credential).  The turn ignores
+        ~/.codex/config.toml (``--ignore-user-config``, see ``invocation``), so no layer of it
+        can widen the profile, the proxy or the environment."""
         c = self.commands or {}
         p = CODEX_PROFILE
+        env = {**os.environ, **self.child_env()}  # the turn's CODEX_HOME, HOME and the rest
         fs = {":root": "read"}
-        # The turn's CODEX_HOME (its auth.json): the participant's own, else the worker's.
-        home = str(self.home) if self.home else os.environ.get("CODEX_HOME")
-        fs.update({path: "none" for path in credential_paths((home,) if home else (), keep=c["read"])})
-        fs[c["read"]] = "read"  # the thread's snapshot, which the prompt names, and its read repos
+        fs.update({path: "none" for path in credential_paths(env)})
         fs[c["copy"]] = "write"
         args = ["-c", f'default_permissions="{p}"', "-c", f"permissions.{p}.filesystem={_toml_table(fs)}"]
         if c.get("network"):
             args += ["-c", f"permissions.{p}.network.enabled=true", "-c", "features.network_proxy.enabled=true",
+                     "-c", "features.network_proxy.allow_local_binding=false",
                      "-c", f'permissions.{p}.network.domains={{"*"="allow"}}']
         else:
             args += ["-c", f"permissions.{p}.network.enabled=false"]
-        return args + ["-c", 'shell_environment_policy.inherit="core"']
+        guard = {"AGENT_BUS_PEER": str(c.get("tag") or "1"), "GIT_TERMINAL_PROMPT": "0"}
+        return args + ["-c", "allow_login_shell=false", "-c", 'shell_environment_policy.inherit="core"',
+                       "-c", f"shell_environment_policy.set={_toml_table(guard)}"]
+
+    def model_auth_keep(self) -> tuple[str, ...]:
+        """codex's own key variables, and any a provider in ``peers.codex.args`` names with
+        ``env_key`` (the turn reads no config.toml, so only those can define one)."""
+        keys = list(self.model_auth_env)
+        for o in _codex_overrides(self.extra):
+            key = _config_key(o)
+            value = _codex_value(o) if "=" in o else None
+            if key.endswith(".env_key") and isinstance(value, str):
+                keys.append(value)
+            elif isinstance(value, dict):
+                todo = [value]
+                while todo:
+                    d = todo.pop()
+                    for k, v in d.items():
+                        if k == "env_key" and isinstance(v, str):
+                            keys.append(v)
+                        elif isinstance(v, dict):
+                            todo.append(v)
+        return tuple(dict.fromkeys(keys))
 
     def isolation_request(self):
         if self.commands:
-            return {"write": ["--ignore-rules", f'-c default_permissions="{CODEX_PROFILE}"',
+            return {"write": ["--ignore-rules", "--ignore-user-config", f'-c default_permissions="{CODEX_PROFILE}"',
                               '-c approval_policy="never"', '-c shell_environment_policy.inherit="core"'],
                     "mcp": ["-c mcp_servers.<name>.enabled=false"]}
         mcp_features = ("apps", "plugins")  # each brings MCP servers of its own

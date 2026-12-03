@@ -13,6 +13,7 @@ from agent_bus.peers import ADAPTERS
 from agent_bus.config import Config
 from agent_bus.service import Service
 from agent_bus.worker import Worker
+from fake_peer_argv import resumed
 
 
 def calls(env):
@@ -389,7 +390,7 @@ def test_review_followup_resumes_reviewer_on_same_thread(env, no_spawn):
     run_job(bus, tid)
     codex = [c for c in calls(env) if c["agent"] == "codex"]
     second = codex[-1]
-    assert second["argv"][:3] == ["exec", "resume", "--json"]
+    assert resumed(second["argv"]) is True
     assert "Interdiff" in second["prompt"] and "FIXED-THE-TYPO note" in second["prompt"]
     verdicts = [m for m in bus.history(tid)["messages"] if m["kind"] == "review_verdict"]
     assert len(verdicts) == 2 and verdicts[-1]["data"]["head_commit_id"] == head2
@@ -945,14 +946,14 @@ def test_recovered_pass_sends_the_full_diff(env, no_spawn):
     Service(bus, HUMAN).resume(a)
     run_job(bus, a)
     last = [c for c in calls(env) if c["agent"] == "codex"][-1]
-    assert last["argv"][:3] != ["exec", "resume", "--json"]
+    assert resumed(last["argv"]) is False
     assert "Interdiff" not in last["prompt"] and "CHANGE-IN-H" in last["prompt"]
     # The next ordinary follow-up resumes the session again.
     (repo / "b.txt").write_text("more\n")
     h2 = rev("@")
     claude.request_review("codex", str(repo), x, h2, prev_head_commit_id=h)
     run_job(bus, a)
-    assert [c for c in calls(env) if c["agent"] == "codex"][-1]["argv"][:3] == ["exec", "resume", "--json"]
+    assert resumed([c for c in calls(env) if c["agent"] == "codex"][-1]["argv"])
 
 
 def test_direct_resume_of_a_thread_59_left_without_a_pass_sends_the_full_diff(env, no_spawn):
@@ -971,7 +972,7 @@ def test_direct_resume_of_a_thread_59_left_without_a_pass_sends_the_full_diff(en
     assert Service(bus, HUMAN).resume(a)["job"]
     run_job(bus, a)
     last = [c for c in calls(env) if c["agent"] == "codex"][-1]
-    assert last["argv"][:3] != ["exec", "resume", "--json"] and "CHANGE-IN-H" in last["prompt"]
+    assert resumed(last["argv"]) is False and "CHANGE-IN-H" in last["prompt"]
 
 
 def test_resume_retries_a_round_that_returned_to_an_earlier_reviewed_head(env, no_spawn):
@@ -1036,7 +1037,7 @@ def test_followup_after_a_pass_that_never_reached_the_reviewer_covers_it(env, no
     claude.request_review("codex", str(repo), x, h, prev_head_commit_id=p)
     run_job(bus, a)
     last = [c for c in calls(env) if c["agent"] == "codex"][-1]
-    assert last["argv"][:3] == ["exec", "resume", "--json"]
+    assert resumed(last["argv"]) is True
     assert "Interdiff" in last["prompt"] and f"you last reviewed {o}" in last["prompt"]
     assert "CHANGE-IN-P" in last["prompt"] and "CHANGE-IN-H" in last["prompt"]
 
@@ -1057,7 +1058,7 @@ def test_followup_needs_the_session_that_gave_the_last_verdict(env, no_spawn, ho
     claude.request_review("codex", str(repo), x, h, prev_head_commit_id=p)
     run_job(bus, a)
     last = [c for c in calls(env) if c["agent"] == "codex"][-1]
-    assert last["argv"][:3] != ["exec", "resume", "--json"]
+    assert resumed(last["argv"]) is False
     assert "Interdiff" not in last["prompt"] and "Diff from base to head" in last["prompt"]
     assert f"Previous head (already reviewed): {p}" in last["prompt"]
     # Its verdict came from the session now saved: the next follow-up resumes it.
@@ -1066,7 +1067,7 @@ def test_followup_needs_the_session_that_gave_the_last_verdict(env, no_spawn, ho
     claude.request_review("codex", str(repo), x, h2, prev_head_commit_id=h)
     run_job(bus, a)
     last = [c for c in calls(env) if c["agent"] == "codex"][-1]
-    assert last["argv"][:3] == ["exec", "resume", "--json"] and f"you last reviewed {h}" in last["prompt"]
+    assert resumed(last["argv"]) is True and f"you last reviewed {h}" in last["prompt"]
 
 
 def test_followup_on_a_new_base_sends_the_full_diff(env, no_spawn):
@@ -1079,7 +1080,7 @@ def test_followup_on_a_new_base_sends_the_full_diff(env, no_spawn):
     claude.request_review("codex", str(repo), rev("root()"), h, prev_head_commit_id=p)
     run_job(bus, a)
     last = [c for c in calls(env) if c["agent"] == "codex"][-1]
-    assert last["argv"][:3] != ["exec", "resume", "--json"]
+    assert resumed(last["argv"]) is False
     assert "Interdiff" not in last["prompt"] and "Diff from base to head" in last["prompt"]
     assert any("Full diff: the base changed" in m["body"] for m in bus.history(a)["messages"])
 
@@ -1113,4 +1114,4 @@ def test_verdict_from_a_turn_without_a_session_id_is_not_resumed(env, no_spawn, 
     claude.request_review("codex", str(repo), x, h2, prev_head_commit_id=h)
     run_job(bus, a)
     last = [c for c in calls(env) if c["agent"] == "codex"][-1]
-    assert last["argv"][:3] != ["exec", "resume", "--json"] and "Diff from base to head" in last["prompt"]
+    assert resumed(last["argv"]) is False and "Diff from base to head" in last["prompt"]

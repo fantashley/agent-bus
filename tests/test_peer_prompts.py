@@ -13,6 +13,7 @@ from agent_bus.service import Service
 from agent_bus.worker import Worker, diff_overview, is_refusal, normalize_verdict, repair_reason, verdict_problem
 
 from test_review_rounds import BOTH, calls, git_repo, run_job
+from fake_peer_argv import resumed
 
 
 def no_doubled_braces(prompt: str) -> None:
@@ -335,7 +336,7 @@ def test_pushback_pass_shows_a_new_testing_note(env, no_spawn):
     run_job(bus, tid)
     last = calls(env)[-1]
     assert "has not changed the code" in last["prompt"] and "TESTED-IT: 3 passed" in last["prompt"]
-    assert "--conversation" not in last["argv"] and last["argv"][:3] == ["exec", "resume", "--json"]
+    assert "--conversation" not in last["argv"] and resumed(last["argv"]) is True
 
 
 def test_tail_shows_repair_events(env, no_spawn, monkeypatch, capsys):

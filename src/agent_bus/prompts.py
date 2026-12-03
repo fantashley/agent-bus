@@ -376,15 +376,14 @@ by their absolute paths in the copy: {path}/<path>"""
 # SNAPSHOT_CWD.  The owner's rule (2026-12-03): targeted checks only, never the whole suite,
 # which the author and CI already run.
 PEER_COMMANDS = """
-Your working directory is a disposable, writable copy of it, made for this pass and deleted when
-the pass ends: relative paths, searches and globs read the pinned head, and the live checkout is
-not in your workspace. In this copy, and only there, the rule that you are read-only and run no
-builds is relaxed: you may run commands to check what you review, and they may write files in
-it, but nothing you write is kept (files from an earlier pass are gone) and nothing outside it
-is writable. Your verdict is about the pinned head as committed, not about files you
-changed. Run only targeted checks needed to confirm or rule out a specific finding (a single test
-file or test, a small repro script, rg/grep, a quick build of one target). Never run the
-project's whole test suite or `nix flake check`: the author and CI already run them.{network}"""
+That copy is also your working directory, made for this pass and deleted when the pass ends, and
+the live checkout is not in your workspace. In this copy, and only there, the rule that you are
+read-only and run no builds is relaxed: you may run commands to check what you review, and they
+may write files in it, but nothing you write is kept (files from an earlier pass are gone) and
+nothing outside it is writable. Your verdict is about the pinned head as committed, not about
+files you changed. Run only targeted checks needed to confirm or rule out a specific finding (a
+single test file or test, a small repro script, rg/grep, a quick build of one target). Never run
+the project's whole test suite or `nix flake check`: the author and CI already run them.{network}"""
 
 PEER_COMMANDS_NET = """ Commands may reach public hosts (to fetch documentation, or git clone a public repo into the
 copy and search it); local and private network addresses are blocked, and no credentials are

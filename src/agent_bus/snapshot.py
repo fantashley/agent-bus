@@ -448,29 +448,48 @@ def _read_only(top: Path) -> None:
         os.chmod(d, 0o555)
 
 
-def remove(path: Path) -> None:
-    """Remove a snapshot (read-only directories included), or anything else under root()."""
+def remove(path: Path) -> bool:
+    """Remove a snapshot (read-only directories included), or anything else under root() or
+    work_root(): a writable copy's commands may have left a directory unreadable (mode 000), so
+    each directory is made accessible before it is listed, never through a symlink (#17).
+    Returns whether it is gone."""
     try:
         if path.is_symlink() or not path.is_dir():
             path.unlink(missing_ok=True)
-            return
-        for d, _, _ in os.walk(path):
-            os.chmod(d, 0o700)
+            return True
+        todo = [str(path)]
+        while todo:
+            d = todo.pop()
+            try:
+                os.chmod(d, 0o700, follow_symlinks=False)
+                with os.scandir(d) as it:
+                    todo += [e.path for e in it if e.is_dir(follow_symlinks=False)]
+            except OSError:
+                pass
         shutil.rmtree(path, ignore_errors=True)
     except OSError:
         pass
+    return not os.path.lexists(path)
+
+
+def work_root() -> Path:
+    """Where writable copies go (#17): beside agent-bus's state, not in it, so a turn's commands
+    can be kept out of the state (its database, other threads' snapshots) and out of this
+    directory as a whole, with only their own copy writable.  Per bus database, like root()."""
+    state = cfg.state_dir()
+    return state.with_name(state.name + "-work") / root().name
 
 
 def work_copy(snap: Snapshot, thread_id: str) -> str:
     """A new disposable, writable copy of ``snap`` (a full one) for one peer CLI run that may run
-    commands (#17): ``<root>/<thread>/.work/<random>``, in agent-bus's state, never the system
-    temp directory.  The snapshot's own symlinks (all inside it, see _write) are kept as links.
-    The caller removes it with ``remove`` once the run's processes are gone; a crashed worker's
-    copy goes with the thread's other snapshots in ``sweep``, which skips a thread a worker still
-    holds (``hold``).  Raises OSError if it can't be made."""
+    commands (#17): ``<work_root>/<thread>/<random>``, never the system temp directory.  The
+    snapshot's own symlinks (all inside it, see _write) are kept as links.  The caller removes it
+    with ``remove`` once the run's processes are gone; a crashed worker's copy goes in ``sweep``
+    with the thread's snapshots, never while a worker holds the thread (``hold``).  Raises
+    OSError if it can't be made."""
     if not (snap.path and _ID.fullmatch(thread_id)):
         raise OSError("no snapshot to copy")
-    work = root() / thread_id / ".work"
+    work = work_root() / thread_id
     work.mkdir(parents=True, exist_ok=True, mode=0o700)
     dest = work / uuid.uuid4().hex
     try:
@@ -543,12 +562,10 @@ def release(fd: int | None) -> None:
 
 
 def sweep(bus, only: str | None = None) -> None:
-    """Remove the snapshots of every thread that no longer needs them (or of ``only``),
-    except one a worker holds."""
-    top = root()
-    if not top.is_dir():
-        return
-    for p in top.iterdir():
+    """Remove the snapshots and writable copies of every thread that no longer needs them (or of
+    ``only``), except one a worker holds."""
+    dirs = [p for top in (root(), work_root()) if top.is_dir() for p in top.iterdir()]
+    for p in dirs:
         if p.name.startswith(".") or (only is not None and p.name != only):
             continue
         with _locked(p.name, wait=0) as mine:  # the decision and the removal, together
