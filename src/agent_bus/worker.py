@@ -2243,19 +2243,34 @@ class Worker:
                   "change is ready once all of them approve the same head. Earlier verdicts from the others "
                   f"and {t['initiator']}'s replies are below: check whether those findings are fixed"
                   + ("." if earlier else " and look for problems not already raised.")
-                  if refs.get("reviewers") else ""),
+                  if refs.get("reviewers") else "") + self.review_short(refs, snap),
             focus=self.review_notes(t, refs, notes, focus),
             overview=self.review_overview(t, refs, diff, "change"),
             reading=self.reading_note(refs, snap, diff=diff, mention=mention),
-            time_limit=self.time_limit_note(),
+            time_limit="",  # in review_short
             severity=prompts.SEVERITY, converge=converge,
             diff_heading=heading, diff=diff, verdict_format=verdict_format(prior or {}, bool(refs.get("review_only"))))
 
-    def time_limit_note(self) -> str:
-        """The reviewer's time limit, as turn() will set it (#93)."""
+    def review_short(self, refs: dict, snap: snapshot.Snapshot | None) -> str:
+        """The short block under a full review prompt's commit lines (#265): where the reviewer
+        reads files, its time limit (in place of TIME_LIMIT), output and verdict fields."""
+        try:
+            ad = ADAPTERS[self.config.harness_of(refs["reviewer"])]
+        except (KeyError, ValueError):
+            ad = None
+        where = (prompts.SHORT_HEAD if not self.in_snapshot(refs["reviewer"], snap, refs["repo"])
+                 else prompts.SHORT_CWD if ad is None or ad.lists_files else prompts.SHORT_PATHS)
+        return prompts.REVIEW_SHORT.format(where=where, limit=self.time_limit(),
+                                           output=prompts.SHORT_OUTPUT if ad is not None and ad.shell else "")
+
+    def time_limit(self) -> str:
+        """The reviewer's time limit, as turn() will set it (#93): "N minutes"."""
         timeout = max(30.0, min(self.config.turn_timeout_s, self.deadline_left()))
         minutes = max(1, int(timeout // 60))
-        return prompts.TIME_LIMIT.format(limit=f"{minutes} minute{'s' if minutes != 1 else ''}")
+        return f"{minutes} minute{'s' if minutes != 1 else ''}"
+
+    def time_limit_note(self) -> str:
+        return prompts.TIME_LIMIT.format(limit=self.time_limit())
 
     def pin_snapshot(self, t: dict, refs: dict) -> snapshot.Snapshot:
         """The read-only snapshot of the pinned head the reviewer reads files from (#111),
@@ -2519,8 +2534,8 @@ class Worker:
         """After the copy's path: that it is the turn's working directory, when it is (#249).
         Relative paths and searches only for a peer that can search; one that can't (agy) is
         told to read by absolute path (#253).  ``moved``: a resumed pass whose earlier pass ran
-        elsewhere, so a peer with a shell is told its working directory moved and to pass the
-        copy's path as its commands' (#253, #265), a peer that may run commands too.  ``resumed``:
+        elsewhere, so a peer with a shell is told its working directory moved to the copy's
+        path (#253, #265), a peer that may run commands too.  ``resumed``:
         any resumed pass (a brief prompt), whose earlier pass a peer that may run commands ran in
         another copy, even on the same head: each turn gets a new one (run_cli, #273)."""
         if not self.in_snapshot(reviewer, snap, repo):
@@ -3738,8 +3753,11 @@ def verdict_format(prior: dict[str, dict], review_only: bool = False, brief: boo
     # carried-over finding with updated text was one too many (#196).
     # The list to fill in, prefilled with every open id (#265): reviewers rebuilt it by hand.
     template = json.dumps([{"id": i, "status": "fixed | withdrawn | still_blocking", "note": "..."} for i in ids])
+    # Just the entry of one whose text and line change (codex in #272, #276, #282: when "note" alone is enough).
+    kept = json.dumps({"id": first, "status": "still_blocking", "note": "Half fixed: why it still blocks.",
+                       "comment": "What is still wrong.", "line": 48})
     return base + prompts.VERDICT_FOLLOWUP.format(ids=", ".join(ids), example=first, still=json.dumps(still),
-                                                  template=template) + tail
+                                                  template=template, kept=kept) + tail
 
 
 def settle_earlier(v: dict | None, prior: dict[str, dict], reusable: set[str] = frozenset()) -> dict | None:

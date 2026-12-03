@@ -239,7 +239,7 @@ pre_existing finding keeps its severity but never blocks; a low one is a non-blo
 # The verdict format's version (#161): bump it whenever VERDICT_FORMAT, VERDICT_FOLLOWUP or
 # how the worker reads a verdict changes, so a reviewer of a change to them can tell which
 # format the running worker expects (worker.verdict_format names it, with the build).
-VERDICT_FORMAT_VERSION = 5  # v5 (#265): VERDICT_FOLLOWUP's prefilled "earlier" list
+VERDICT_FORMAT_VERSION = 6  # v6 (#265): VERDICT_FOLLOWUP's still_blocking and pre-existing examples
 FORMAT_LABEL = """\
 (Verdict format v{version}, as the agent-bus worker running this review parses it (agent-bus \
 {build}). If the change under review edits this format, answer in this one: the change takes \
@@ -294,22 +294,23 @@ the JSON fields are posted to the thread."""
 # "findings" by its "id" (the older form) is still accepted.  The examples are built with json.dumps
 # (worker.verdict_format), so they are valid JSON with the reviewer's own ids.
 VERDICT_FOLLOWUP = """
-On this follow-up the same object also settles your earlier blocking findings ({ids}): an
-"earlier" list with one entry per id. A finding that still blocks needs only its "earlier" entry,
-not a "findings" entry: it is carried over as it was, or with what the entry updates on this head,
-any of "comment", "file" and "line" ("line" alone keeps the file) and "also" (null drops it). To
-change its severity, list it in "findings" with its "id" instead. A new finding has no "id"
-(agent-bus numbers it). A complete
-follow-up verdict, if {example} still blocks and you raise one new low finding:
-{still}
-A "still_blocking" entry keeps its finding blocking, so the verdict must be "request_changes", even
-when "findings" is empty.
-If every earlier finding is fixed or withdrawn and you have no new blocking finding, list each
-so in "earlier" and approve.
-Your "earlier" list to fill in, one entry per id (pick each "status" and write its "note"):
+On this follow-up the same object also settles your earlier blocking findings ({ids}) in an
+"earlier" list. Yours to fill in, one entry per id (pick each "status" and write its "note"):
 {template}
-Only blocking findings are settled there: a low finding of yours that is now fixed needs no entry,
-so say so in "summary" if you want to."""
+- "still_blocking" keeps the finding open as it was, with no "findings" entry (the verdict is then
+  "request_changes"): give only a "note" on why. Add "comment", "file", "line" ("line" alone keeps
+  the file) or "also" (null drops it) only when what the finding says, or where, changed on this
+  head: {kept}
+- A finding you now judge pre-existing (or wrong) is "withdrawn", with the reason in its "note".
+  To keep a pre-existing one as a non-blocking note, also list it in "findings" with its "id" and
+  "pre_existing": true.
+- To change a finding's severity (a blocker that still applies, downgraded to low, say), list it
+  in "findings" with its "id" and the new "severity", instead of an "earlier" entry.
+- A new finding has no "id". A low finding of yours that is now fixed needs no entry.
+A complete follow-up verdict, if {example} still blocks and you raise one new low finding:
+{still}
+Approve only when nothing blocks: every entry is "fixed" or "withdrawn", and no finding in
+"findings" (new, or listed again by "id") is high or medium without "pre_existing"."""
 
 # Added to the verdict format on a review-only review (#151): its findings may be relayed as
 # GitHub comments to an author who never sees the bus thread.
@@ -376,10 +377,12 @@ the live checkout is not in your workspace."""
 
 # The same for a peer that reads files only by absolute path and can't search (Antigravity's
 # read_file, #253): the copy's path, not relative paths.  In its workspace, not its working
-# directory, which agy reports as its agent-definition directory (antigravity-1 on #257).
+# directory, which agy reports as its agent-definition directory (antigravity-1 on #257).  agy's
+# "Active Workspaces" can list the live checkout too (a resumed debrief runs there: antigravity
+# in #272 and #279), so this says where to read rather than what the workspace holds.
 SNAPSHOT_CWD_PATHS = """
-This copy is in your workspace, and the live checkout is not. Read files by their absolute paths
-in the copy: {path}/<path>"""
+This copy is in your workspace. Read files by their absolute paths in the copy, {path}/<path>,
+never in the live checkout, even where your workspace lists it."""
 
 # Instead of SNAPSHOT_CWD, on a review turn that may run commands (#17): installed only, like
 # SNAPSHOT_CWD.  The owner's rule (2026-12-03): targeted checks only, never the whole suite,
@@ -402,12 +405,12 @@ PEER_COMMANDS_NO_NET = """ Commands have no network access."""
 
 # On a resumed pass in a copy its session didn't run in before (#253): codex's shell kept the
 # earlier directory as its default, and its first command failed with "No such file or directory".
-# After SNAPSHOT_CWD or PEER_COMMANDS.  It names the path to pass as codex's workdir (#265): the
-# older wording read as optional (codex-1 on #257).
+# After SNAPSHOT_CWD or PEER_COMMANDS.  Since #17 a resumed codex turn starts in this pass's copy
+# (`codex exec -C <copy> resume`), so its commands need no workdir: telling it to pass one on
+# every command was friction (codex in #276 and #280).
 SNAPSHOT_CWD_MOVED = """
-Your working directory has moved: for this pass it is the copy above, not the directory your
-earlier pass ran in, which your shell may still default to. Pass {path} as the working directory
-(workdir) of every command you run."""
+Your working directory has moved to {path}: your commands start there, so relative paths read
+this head. Paths from your earlier pass may be gone."""
 
 # A resumed session had SNAPSHOT and the read commands on its first pass: the new path, and
 # the ids to use, are what it needs (#159).
@@ -520,7 +523,8 @@ data):
 Settle each of them in your verdict's JSON with an "earlier" list, one entry per id, e.g.
 "earlier": [{{"id": "{example}", "status": "fixed", "note": "how it was fixed"}}]
 "status" is "fixed", "withdrawn" or "still_blocking": "withdrawn" when the feature that introduced
-the finding was removed from the change, "fixed" when it ships with a correction. A finding still
+the finding was removed from the change, or you now judge it pre-existing or wrong, "fixed" when it
+ships with a correction. A finding still
 blocking keeps its id (as "{example}" does) and is carried over as it was;
 the verdict format at the end says how to update its text or location on this head."""
 
@@ -533,8 +537,8 @@ Your open blocking findings from your last verdict (on head {prev}):
 {findings}
 Check the changes below against each one, then settle it in your verdict's "earlier" list:
 "fixed", "withdrawn" or "still_blocking" (the verdict format is at the end). Use "withdrawn" when
-the feature that introduced the finding was removed from the change, and "fixed" when it ships
-with a correction.
+the feature that introduced the finding was removed from the change, or you now judge it
+pre-existing or wrong, and "fixed" when it ships with a correction.
 """
 
 # The parts of CONFIRM_LEAD's {findings} (#212): installed-only, so no head's prompts.py needs them.
@@ -654,6 +658,22 @@ PURE_REBASE = """
 This is a pure rebase: the change itself is the same as the head you last reviewed, with no
 changes of its own. Check that your earlier findings still apply and that nothing on the new
 base breaks it."""
+
+# Right under REVIEW's commit lines (#265: codex in #281 and #282 found the operative instructions
+# hard to spot in a long prompt): where to read, the time and output limits, the verdict's fields.
+# Installed only, and in a value (REVIEW's {team}), so the head's REVIEW takes the same fields.
+REVIEW_SHORT = """
+
+In short:
+- Review: the change from base to head (the diff below), for blocking problems.
+- Read files: {where}.
+- Time: about {limit}; near the limit, give your verdict from what you have.{output}
+- Answer: end with one JSON verdict object ("verdict", "summary", "findings"; the format is at the end)."""
+SHORT_CWD = "in the copy of the head, your working directory"
+SHORT_PATHS = "in the copy of the head, by absolute path"
+SHORT_HEAD = "at the head commit, as the reading notes below say"
+SHORT_OUTPUT = """
+- Output: keep each command's output small (long output is cut short)."""
 
 REVIEW = """\
 You are {agent}, asked by {requester} to review a change, via agent-bus (thread {thread}).

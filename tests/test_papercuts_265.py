@@ -37,7 +37,7 @@ def test_the_follow_up_format_prefills_the_earlier_list():
     text = verdict_format({"codex-1": {"id": "codex-1"}, "codex-4": {"id": "codex-4"}}, brief=True)
     template = re.search(r"one entry per id \(pick each \"status\" and write its \"note\"\):\n(.*)\n", text)[1]
     assert [e["id"] for e in json.loads(template)] == ["codex-1", "codex-4"]
-    assert "a low finding of yours that is now fixed needs no entry" in text
+    assert "A low finding of yours that is now fixed needs no entry." in text
     # Left as it is, the placeholder status settles nothing.
     v = normalize_verdict({"verdict": "approve", "summary": "s", "earlier": json.loads(template)})
     assert v["earlier"] == []
@@ -90,7 +90,9 @@ def test_a_resumed_pass_that_runs_commands_is_told_its_directory_moved(env, no_s
     c = calls(env)[-1]
     assert "resume" in c["argv"] and c["cwd"].startswith(str(snapshot.work_root() / tid) + os.sep)
     assert prompts.SNAPSHOT_CWD_MOVED.format(path=c["cwd"]) in c["prompt"]
-    assert f"Pass {c['cwd']} as the working directory\n(workdir) of every command" in c["prompt"]
+    # It starts there (`codex exec -C`), so it is no longer told to pass a workdir (codex in #276, #280).
+    assert f"Your working directory has moved to {c['cwd']}: your commands start there" in c["prompt"]
+    assert "-C" in c["argv"] and c["argv"][c["argv"].index("-C") + 1] == c["cwd"] and "workdir" not in c["prompt"]
 
 
 def test_a_revised_proposal_says_what_changed_and_a_vote_can_keep_backing_one():
@@ -126,3 +128,40 @@ def test_agy_isolation_check_reports_a_config_file_that_isnt_utf8(env, tmp_path)
     with pytest.raises(PeerSetupError, match="can't read .*mcp_config.json"):
         adapter("antigravity", cfg.Config.load()).check_isolation()
 
+
+
+def test_a_first_review_prompt_starts_with_a_short_block(env, no_spawn, monkeypatch):
+    """codex in #281 and #282: the operative instructions were hard to spot in a long prompt."""
+    bus, repo = env["bus"], env["repo"]
+    base, commit = git_repo(repo)
+    head = commit("one\n")
+    monkeypatch.setenv("FAKE_APPROVE", "codex,antigravity")
+    tid = Service(bus, HUMAN).request_review(None, str(repo), base, head, reviewers=["codex", "antigravity"])[
+        "thread"]["id"]
+    Worker(bus, bus.jobs(tid)[-1]["id"]).run()
+    by = {c["agent"]: c["prompt"] for c in calls(env)}
+    for agent, where in (("codex", prompts.SHORT_CWD), ("antigravity", prompts.SHORT_PATHS)):
+        p = by[agent]
+        block = p[p.index("Copy of the head: "):p.index("Changed files in this change:")]
+        assert f"\n- Read files: {where}.\n- Time: about " in block and '("verdict", "summary", "findings"' in block
+        assert (prompts.SHORT_OUTPUT in block) == (agent == "codex")  # only a shell's output is cut short
+        assert "time limit" not in p  # said once, in the block
+
+
+def test_the_follow_up_format_shows_a_kept_entry_and_how_to_settle_a_pre_existing_finding():
+    """codex in #272, #276 and #282: when "note" alone is enough, and how to settle a finding
+    accepted as pre-existing, since "withdrawn" read as only for a removed feature."""
+    text = verdict_format({"codex-2": {"id": "codex-2"}})
+    kept = json.loads(re.search(r"changed on this\n  head: (.*)\n", text)[1])
+    assert kept["id"] == "codex-2" and kept["status"] == "still_blocking" and {"comment", "line"} <= set(kept)
+    assert 'judge pre-existing (or wrong) is "withdrawn"' in text
+    # codex-3: a finding listed again by id with a blocking severity still blocks approval.
+    assert 'no finding in\n"findings" (new, or listed again by "id") is high or medium' in text
+    # Settled that way, it approves, and the finding stays as a pre-existing note with its id.
+    prior = {"codex-2": {"id": "codex-2", "file": "a.py", "line": 3, "severity": "high", "comment": "c"}}
+    v = worker.settle_earlier(normalize_verdict({
+        "verdict": "approve", "summary": "s", "earlier": [{"id": "codex-2", "status": "withdrawn", "note": "In base."}],
+        "findings": [{"id": "codex-2", "file": "a.py", "line": 3, "severity": "high", "comment": "c",
+                      "pre_existing": True}]}), prior)
+    assert worker.settlement_problem(v, prior) is None and worker.verdict_problem(v) is None
+    assert [(f["id"], f["pre_existing"]) for f in v["findings"]] == [("codex-2", True)]

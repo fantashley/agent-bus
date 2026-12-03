@@ -213,11 +213,12 @@ def test_a_carried_or_older_location_isnt_mapped():
 
 
 def test_the_settlement_instructions_say_when_a_finding_is_withdrawn():
-    rule = ('Use "withdrawn" when\nthe feature that introduced the finding was removed from the change, '
-            'and "fixed" when it ships\nwith a correction.')
+    # Or, since #265, one the reviewer now judges pre-existing or wrong.
+    rule = ('Use "withdrawn" when\nthe feature that introduced the finding was removed from the change, or you now '
+            'judge it\npre-existing or wrong, and "fixed" when it ships with a correction.')
     assert rule in prompts.CONFIRM_LEAD
-    assert ('"withdrawn" when the feature that introduced\nthe finding was removed from the change, "fixed" '
-            'when it ships with a correction.') in prompts.EARLIER_FINDINGS
+    assert ('"withdrawn" when the feature that introduced\nthe finding was removed from the change, or you now judge '
+            'it pre-existing or wrong, "fixed" when it\nships with a correction.') in prompts.EARLIER_FINDINGS
 
 
 def _first_pass(env, monkeypatch, findings):

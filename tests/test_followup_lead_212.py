@@ -80,7 +80,7 @@ def _two_passes(env, monkeypatch, note):
 def test_a_resumed_follow_up_leads_with_the_ids_the_path_and_the_format(env, no_spawn, monkeypatch):
     first, p, h1, h2 = _two_passes(env, monkeypatch, "Head x:\n- codex-1 (fixed): moved the check.\nTests: ok.")
     top = p.split("```diff")[0]
-    order = ["has a new head", "Reading the pinned head", "Verdict format: v5 (how to write it is at the end).",
+    order = ["has a new head", "Reading the pinned head", "Verdict format: v6 (how to write it is at the end).",
              "Your open blocking findings", "Awaiting your decision: codex-1, codex-2.",
              "- codex-1 [high] a.txt:1 (changed on this head, near 1): Broken here. …\n",
              f"\n[peer_data from claude #3, for head {h2[:12]}]\n"
@@ -144,8 +144,8 @@ def test_a_changed_commit_message_is_shown_again(env, no_spawn, monkeypatch):
 
 def test_the_verdict_format_says_still_blocking_means_request_changes():
     text = verdict_format({"codex-1": {"id": "codex-1"}}, brief=True)
-    assert ('A "still_blocking" entry keeps its finding blocking, so the verdict must be "request_changes", '
-            'even\nwhen "findings" is empty.') in text
+    assert ('"still_blocking" keeps the finding open as it was, with no "findings" entry (the verdict is '
+            'then\n  "request_changes")') in text
     assert "still_blocking" not in verdict_format({})
 
 
