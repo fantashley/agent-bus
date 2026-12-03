@@ -13,6 +13,7 @@ from test_pr_cli import URL, gh, posts, run, sh, start  # noqa: F401  (gh is a f
 from test_review_rounds import run_job
 
 T0 = 1_000_000.0
+SPAWN_LOOP = prwatch.spawn_loop  # the real one (conftest's env fixture stubs it)
 
 
 @pytest.fixture
@@ -53,7 +54,7 @@ def test_watch_needs_a_review_and_sane_bounds(env, gh, capsys, loops):
         rc, _, err = run(capsys, "pr", "watch", URL, flag, value)
         assert rc == 2 and "between" in err, (flag, value)
     out = watch(capsys)
-    assert "Nothing is posted" in out and loops == [1]
+    assert "Nothing is posted" in out and loops
     w = watch_row(env["bus"])
     assert (w["enabled"], w["interval_s"], w["cooldown_s"], w["status"]) == (1, 300, 600, "watching")
     out = watch(capsys, "--interval", "120")  # keeps the cooldown it had
@@ -228,7 +229,35 @@ def test_one_loop_at_a_time(env, gh, capsys, loops):
         assert prwatch.loop(bus, until=time.time() + 30) == 0  # turned away at once
     assert not prwatch.loop_running(bus)
     rc, out, _ = run(capsys, "pr", "list")
-    assert "no watcher running" in out
+    assert "no watcher was running: started one" in out
+
+
+def test_only_the_humans_own_commands_restart_the_loop(env, gh, capsys, loops, monkeypatch):
+    """After a reboot (no loop holds the lock), the human's next command in their terminal starts
+    the loop again (#224); an agent's shell, a headless peer or a passive command never does."""
+    start(env, gh, capsys)
+    rc, _, _ = run(capsys, "threads")
+    assert rc == 0 and loops == []  # nothing watched: nothing to start
+    watch(capsys)
+    loops.clear()
+    monkeypatch.setenv(cli.HARNESS_ENV[0], "1")  # an agent's shell
+    for argv in (["threads"], ["pr", "list"], ["agents"]):
+        rc, out, _ = run(capsys, *argv)
+        assert rc == 0 and loops == [], argv
+    assert "no watcher running: `agent-bus pr watch" in run(capsys, "pr", "list")[1]
+    monkeypatch.delenv(cli.HARNESS_ENV[0])
+    monkeypatch.setattr(cli, "harness_ancestor", lambda: "claude (pid 9)")
+    run(capsys, "threads")
+    assert loops == []
+    monkeypatch.setattr(cli, "harness_ancestor", lambda: None)
+    run(capsys, "doctor")
+    assert loops == []  # passive
+    run(capsys, "threads")
+    assert loops == [1]  # the human's own terminal
+    with open(prwatch.lock_path(env["bus"]), "a") as f:  # a loop runs: none started
+        fcntl.flock(f, fcntl.LOCK_EX)
+        run(capsys, "threads")
+    assert loops == [1]
 
 
 # ------------------------------------------------------------------ races and edges (review of #223)
@@ -418,7 +447,9 @@ def test_the_loop_gets_absolute_paths(env, monkeypatch, tmp_path):
         def wait(self):
             return 0
     monkeypatch.setattr(prwatch.subprocess, "Popen", Popen)
+    monkeypatch.setattr(prwatch, "spawn_loop", SPAWN_LOOP)
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("AGENT_BUS_ALLOW_HUMAN", "1")
     monkeypatch.setenv("AGENT_BUS_CONFIG", "conf.json")
     from agent_bus.db import Bus
     bus = Bus("rel.db")
@@ -429,6 +460,7 @@ def test_the_loop_gets_absolute_paths(env, monkeypatch, tmp_path):
     assert seen["argv"][-2:] == ["pr", "watch-loop"]
     assert seen["env"]["AGENT_BUS_DB"] == str(tmp_path / "rel.db")
     assert seen["env"]["AGENT_BUS_CONFIG"] == str(tmp_path / "conf.json")
+    assert "AGENT_BUS_ALLOW_HUMAN" not in seen["env"]  # it never acts as the human (#224)
 
 
 def test_gh_and_git_calls_time_out(env, monkeypatch, tmp_path):
@@ -550,3 +582,188 @@ def test_an_interrupted_draft_write_leaves_nothing_behind(env, gh, capsys, loops
     due(bus, T0 + 60)
     [line] = prwatch.tick(bus, now=T0 + 60)
     assert "ready" in line and prwatch.shown_draft(store, watch_row(bus))
+
+
+# ------------------------------------------------------------------ deferred edges (#224)
+
+
+def needs_you(capsys, tid):
+    rc, out, err = run(capsys, "threads", "--json")
+    assert rc == 0, err
+    return next((t["needs_you"] for t in json.loads(out) if t["id"] == tid), None)
+
+
+def test_threads_and_stream_show_the_watchers_draft_until_it_is_posted(env, gh, capsys, loops):
+    bus = env["bus"]
+    tid = start(env, gh, capsys)
+    watch(capsys, "--interval", "60")
+    run_job(bus, tid)  # both reviewers ask for changes
+    assert needs_you(capsys, tid) is None  # no draft yet
+    due(bus, T0)
+    [line] = prwatch.tick(bus, now=T0)
+    assert "ready" in line
+    w = watch_row(bus)
+    note = needs_you(capsys, tid)
+    assert "push watcher drafted" in note and f"--approved {w['digest']}" in note and w["drafted"] in note
+    # `stream`: a draft already waiting when it starts is history, unless --from-start.
+    rc, out, _ = run(capsys, "stream", tid, "--interval", "0")
+    assert rc == 0 and "PR_DRAFT" not in out
+    rc, out, _ = run(capsys, "stream", tid, "--from-start", "--interval", "0")
+    [pr_line] = [x for x in out.splitlines() if x.startswith("PR_DRAFT")]
+    assert pr_line.startswith(f"PR_DRAFT {tid} {prwatch.pb.Store.of(bus, URL).url}: ") and w["digest"] in pr_line
+    rc, out, _ = run(capsys, "stream", tid, "--from-start", "--interval", "0", "--kinds", "review_verdict")
+    assert "PR_DRAFT" not in out
+    # Posted: nothing waits for the human any more.
+    rc, _, err = run(capsys, "pr", "post", URL, "--approved", w["digest"])
+    assert rc == 0, err
+    assert needs_you(capsys, tid) is None
+    # An unfinished post needs them too.
+    s = state(bus)
+    s["posting"] = {"key": "k", "digest": "d", "login": "me"}
+    bus.conn.execute("UPDATE pr_reviews SET state=?", (json.dumps(s),))
+    assert "didn't finish" in needs_you(capsys, tid)
+    assert posts(gh)  # (the human's own post, above)
+
+
+def test_a_stale_draft_isnt_shown_as_waiting(env, gh, capsys, loops):
+    bus = env["bus"]
+    tid = start(env, gh, capsys)
+    watch(capsys, "--interval", "60")
+    run_job(bus, tid)
+    due(bus, T0)
+    prwatch.tick(bus, now=T0)
+    assert needs_you(capsys, tid)
+    s = state(bus)
+    s["update_pending"] = True  # a retarget recorded, its follow-up not requested yet
+    bus.conn.execute("UPDATE pr_reviews SET state=?", (json.dumps(s),))
+    assert needs_you(capsys, tid) is None
+    s["update_pending"] = False
+    s["last_reviewed_head"] = "f" * 40  # the review moved on to another head
+    bus.conn.execute("UPDATE pr_reviews SET state=?", (json.dumps(s),))
+    assert needs_you(capsys, tid) is None
+    s["last_reviewed_head"] = gh["h1"]
+    bus.conn.execute("UPDATE pr_reviews SET state=?", (json.dumps(s),))
+    assert needs_you(capsys, tid)
+    watch(capsys, "--off")
+    assert needs_you(capsys, tid) is None  # not watched: `pr list` and `pr draft` are the human's
+
+
+def test_a_resolved_review_with_a_waiting_draft_is_listed(env, gh, capsys, loops, monkeypatch):
+    bus = env["bus"]
+    tid = start(env, gh, capsys)
+    watch(capsys, "--interval", "60")
+    monkeypatch.setenv("FAKE_APPROVE", "codex,antigravity")
+    run_job(bus, tid)
+    assert bus.thread(tid)["status"] == "resolved"
+    due(bus, T0)
+    prwatch.tick(bus, now=T0)
+    rc, out, _ = run(capsys, "threads")  # open threads only, yet this one is listed
+    assert tid in out and "push watcher drafted" in out
+
+
+def test_review_watch_turns_watching_on_with_the_review(env, gh, capsys, loops):
+    bus = env["bus"]
+    rc, out, err = run(capsys, "pr", "review", URL, "--checkout", str(gh["checkout"]), "--reviewers",
+                       "codex,antigravity", "--watch")
+    assert rc == 0, err
+    tid = out.split()[1].rstrip(":")
+    assert "watching" in out and "Nothing is posted" in out and loops
+    w = watch_row(bus)
+    assert (w["enabled"], w["interval_s"], w["cooldown_s"]) == (1, 300, 600)
+    acts = [a["detail"] for a in bus.human_actions(tid) if a["command"] == "pr review"]
+    assert [a["watch"] for a in acts if "watch" in a] == ["on"]
+    # Only for the review it started: one that replaced it meanwhile isn't watched.
+    with pytest.raises(prwatch.pb.Fail, match="not watching it"):
+        prwatch.cmd_watch(bus, URL, thread="t-000000")
+
+
+def test_review_watch_after_a_finished_review_watches_the_new_one(env, gh, capsys, loops):
+    bus = env["bus"]
+    tid = start(env, gh, capsys)
+    run_job(bus, tid)
+    watch(capsys, "--interval", "120")
+    rc, _, err = run(capsys, "pr", "finish", URL, "--reason", "enough")
+    assert rc == 0, err
+    rc, out, err = run(capsys, "pr", "review", URL, "--checkout", str(gh["checkout"]), "--reviewers",
+                       "codex,antigravity", "--watch")
+    assert rc == 0, err
+    w = watch_row(bus)
+    assert (w["enabled"], w["interval_s"], w["seen_head"], w["status"]) == (1, 120, None, "watching")
+
+
+def test_watch_says_so_while_the_pr_is_busy(env, gh, capsys, loops):
+    import threading
+    bus = env["bus"]
+    start(env, gh, capsys)
+    store = prwatch.pb.Store.of(bus, URL)
+    path = prwatch.pb.Path(f"{bus.path}.pr-locks") / f"{store.key}.lock"
+    with open(path, "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)  # as the watcher's fetch would
+        threading.Timer(0.5, lambda: fcntl.flock(f, fcntl.LOCK_UN)).start()
+        rc, out, err = run(capsys, "pr", "watch", URL)
+    assert rc == 0 and "waiting for another action on" in err and "watching" in out
+    rc, out, err = run(capsys, "pr", "watch", URL, "--off")
+    assert rc == 0 and "waiting" not in err  # not busy: nothing said
+
+
+def test_the_watcher_reaps_only_the_thread_it_acts_on(env, gh, capsys, loops):
+    bus = env["bus"]
+    tid = start(env, gh, capsys)
+    run_job(bus, tid)
+    watch(capsys, "--interval", "60", "--cooldown", "60")
+    gh["push"]("hello world\nline two\n", "fix")
+    due(bus, T0)
+    prwatch.tick(bus, now=T0)  # the cooldown starts
+    # Another thread's worker died (its lease ran out): not the watcher's to reap.
+    bus.conn.execute("INSERT INTO threads (id, kind, goal, participants, initiator, status, round, max_rounds,"
+                     " refs, created_at, updated_at) VALUES ('t-other0', 'review', 'g', '[]', 'claude', 'open', 1,"
+                     " 3, '{}', 0, 0)")
+    other, _ = bus.create_job("t-other0", "review", {}, None)
+    bus.conn.execute("UPDATE jobs SET status='running', lease_owner='w', lease_expires=0 WHERE id=?", (other["id"],))
+    due(bus, T0 + 60)
+    [line] = prwatch.tick(bus, now=T0 + 60)
+    assert "follow-up" in line  # its update went through (a request, which reaps too)
+    assert bus.job(other["id"])["status"] == "running" and bus.reap_only is None
+    assert other["id"] in bus.reap()  # left to the human's own commands
+
+
+def test_a_cancelled_review_or_changed_draft_isnt_shown_as_waiting(env, gh, capsys, loops):
+    bus = env["bus"]
+    tid = start(env, gh, capsys)
+    watch(capsys, "--interval", "60")
+    run_job(bus, tid)
+    due(bus, T0)
+    prwatch.tick(bus, now=T0)
+    assert needs_you(capsys, tid)
+    d = prwatch.pb.Store.of(bus, URL).drafts / watch_row(bus)["drafted"]
+    body = json.loads((d / "draft.json").read_text())
+    (d / "draft.json").write_text(json.dumps({**body, "review": {**body["review"], "event": "APPROVE"}}))  # redrafted or edited since
+    assert needs_you(capsys, tid) is None
+    (d / "draft.json").write_text(json.dumps(body))
+    assert needs_you(capsys, tid)
+    rc, _, err = run(capsys, "cancel", tid)  # the thread, not the pull request's review
+    assert rc == 0, err
+    assert needs_you(capsys, tid) is None
+
+
+def test_turning_one_watch_off_restarts_the_others_loop(env, gh, capsys, loops):
+    bus = env["bus"]
+    start(env, gh, capsys)
+    watch(capsys)
+    # Another pull request, watched too (as `pr watch` would leave it).
+    bus.conn.execute("INSERT INTO pr_watches (host, repo, pr, enabled, interval_s, cooldown_s, next_poll, status,"
+                     " errors, created_at, updated_at) VALUES ('github.com', 'octo/other', 1, 1, 300, 600, 0,"
+                     " 'watching', 0, 0, 0)")
+    loops.clear()
+    assert "stopped watching" in watch(capsys, "--off")
+    assert loops == [1]  # after a reboot, the other watch's loop
+
+
+def test_review_watch_reports_a_watcher_that_wont_start(env, gh, capsys, monkeypatch):
+    def broken(bus):
+        raise OSError("no log directory")
+    monkeypatch.setattr(prwatch, "spawn_loop", broken)
+    rc, out, err = run(capsys, "pr", "review", URL, "--checkout", str(gh["checkout"]), "--reviewers",
+                       "codex,antigravity", "--watch")
+    assert rc == 2 and "started t-" in err and "watching" in err and "couldn't be started" in err
+    assert watch_row(env["bus"])["enabled"] == 1  # on: the human's next command starts its loop

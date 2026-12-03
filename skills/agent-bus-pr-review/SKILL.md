@@ -208,7 +208,8 @@ the kept copy is what the retry sends. Only if that rerun can't finish
 post didn't record isn't tracked after that.
 
 To follow the author's pushes without asking each time, run `agent-bus pr watch "$PR"` when the
-user asks for it (`--off` stops it). Once a new head has stayed unchanged for the
+user asks for it (`--off` stops it), or start the review with `agent-bus pr review ... --watch`
+when they ask for both at once. Once a new head has stayed unchanged for the
 cooldown (10 minutes by default), it updates and drafts by itself. It never posts:
 `agent-bus pr list` shows the watcher's latest draft, its `draft.md` and digest, for you to show
 the user. Before you do, check that it is current: its directory's name,
