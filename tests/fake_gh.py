@@ -6,6 +6,9 @@ The state holds the pull request (`pr`, as GraphQL returns it), the posting acco
 merge base GitHub reports (`merge_base`, `base_sha`), and what has been "posted": `reviews`,
 `comments` (inline comments and replies) and `threads` (resolved or not).  `fail_review` makes the
 next review POST fail: "422" as GitHub refusing it, "lost" as a dropped connection after it landed.
+`deleted` lists comment ids deleted on GitHub (a reply to one, or reading it, is a 404), and
+`fail_reply` maps a comment id to the error every reply POST to it gets, and `hidden` lists comment
+ids that answer 404 when read alone but are still listed (#216).
 """
 import json
 import os
@@ -104,8 +107,18 @@ if endpoint.startswith(f"{base}/reviews/") and endpoint.endswith("/comments"):
     rid = int(endpoint.split("/")[-2])
     out([c for c in st.get("comments", []) if c.get("review") == rid])
 if endpoint == f"{base}/comments" and method == "GET":
-    out(st.get("comments", []))
+    out([c for c in st.get("comments", []) if c["id"] not in st.get("deleted", [])])
+if endpoint.startswith(f"repos/{repo}/pulls/comments/") and method == "GET":
+    cid = int(endpoint.split("/")[-1])
+    if cid in st.get("deleted", []) + st.get("hidden", []) or not any(c["id"] == cid for c in st.get("comments", [])):
+        fail("gh: Not Found (HTTP 404)")
+    out(next(c for c in st["comments"] if c["id"] == cid))
 if endpoint.startswith(f"{base}/comments/") and endpoint.endswith("/replies") and method == "POST":
+    parent = endpoint.split("/")[-2]
+    if parent in st.get("fail_reply", {}):
+        fail(st["fail_reply"][parent])
+    if int(parent) in st.get("deleted", []):
+        fail("gh: Not Found (HTTP 404)")
     cid = 1000 + len(st.setdefault("comments", []))
     st["comments"].append({"id": cid, "node_id": f"N{cid}", "body": body["body"], "user": {"login": st["me"]},
                            "in_reply_to_id": int(endpoint.split("/")[-2])})

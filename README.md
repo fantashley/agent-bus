@@ -529,7 +529,11 @@ agent-bus pr list
   author's push, a newer pass or a moved merge base has made stale. It then retries safely:
   it finds what already landed by its hidden markers, and it never sends a review twice on a guess.
   An unfinished post blocks `update` until you rerun it, or, once the author has pushed, until
-  you run `update --abandon-unfinished`.
+  you run `update --abandon-unfinished`. A reply whose comment was deleted on GitHub (the reply
+  and a read of the comment both get a 404) is skipped, so the post can finish; its result lists
+  it under `replies_refused`, and later drafts report that finding in the review body while it
+  stays open (a skipped settlement isn't sent again). Any other
+  refusal (a rate limit or a permission, say) leaves the post unfinished, for a rerun.
 - **`update`** relays new replies on the finding threads to the reviewers. They arrive from
   `github:pr`, fenced as untrusted data and never with your trust. `update` then requests the
   follow-up for the author's new head, or the same head again so the reviewers reconsider.
@@ -543,8 +547,9 @@ agent-bus pr list
   helper's `reviewed --abandon-unfinished`. A file whose thread already has a follow-up the
   file never recorded is caught up with the thread's head. A file from before the host was
   recorded can be posted only after an `update`.
-- **`finish`** ends the review. A finished review posts nothing more, and this version doesn't
-  start a second review of the same pull request.
+- **`finish`** ends the review. A finished review posts nothing more. `review` reviews the pull
+  request again on a new thread: the drafts of the finished review, approved or not, can't be
+  posted any more, and a push watch is left off (`watch` turns it on again).
 - **`watch`** (opt-in, per pull request) runs `update` and `draft` for you after the author pushes;
   it never posts. A detached `agent-bus pr watch-loop` polls GitHub read-only (`--interval`,
   default 300 s, at least 60). A new head starts a cooldown (`--cooldown`, default 600 s, at least
