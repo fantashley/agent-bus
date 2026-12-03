@@ -1629,6 +1629,17 @@ nix develop -c pytest -n auto   # the same in parallel (pytest-xdist, in the dev
 nix build                  # package (runs the tests)
 ```
 
+CI runs `nix flake check -L` and pushes the paths it builds itself (the package and the
+checks, not what comes from cache.nixos.org) to the public
+[agent-bus.cachix.org](https://agent-bus.cachix.org) cache, so later runs, `main` after a
+merge included, substitute them instead of building them again; a check whose output is
+already in the cache isn't run again. The push token is a repository secret, so only runs
+on branches of this repository push (anyone with write access is trusted to publish
+there); pull requests from forks only read the cache. To use it locally,
+`cachix use agent-bus`, or add `https://agent-bus.cachix.org` to `extra-substituters` and
+`agent-bus.cachix.org-1:2vy8byP4K3ui6ewJfI2YRa1eSBLoSgQQt6b1yrKN5oE=` to
+`extra-trusted-public-keys`.
+
 `tests/data/streams/` holds scrubbed real start and resume streams from Claude Code, Codex and
 Antigravity, replayed through the production adapters by
 `tests/test_fixtures.py`, which also checks every key, value and reassembled streamed text for
