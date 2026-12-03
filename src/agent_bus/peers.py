@@ -1330,8 +1330,9 @@ _CODEX_COMMAND_KEYS = {"default_permissions", "permission_profile", "permissions
                        "network_proxy", "network_proxy."}
 
 
-def _toml_table(d: dict[str, str]) -> str:
-    """An inline TOML table of string keys and values (JSON's string escapes are TOML's)."""
+def _toml_table(d: dict[str, str | int]) -> str:
+    """An inline TOML table of string keys and string or integer values (JSON's string escapes
+    are TOML's)."""
     return "{" + ", ".join(f"{json.dumps(k, ensure_ascii=False)}={json.dumps(v, ensure_ascii=False)}"
                            for k, v in d.items()) + "}"
 
@@ -1388,6 +1389,37 @@ def _codex_project_check(cwd: str) -> None:
 
 # Characters that make a Codex permission path a glob pattern (codex 0.173.0).
 _GLOB_CHARS = re.compile(r"[*?\[\]]")
+
+
+def _codex_glob_mask(path: str) -> tuple[str, int] | None:
+    """A deny pattern that codex 0.173.0 matches to ``path``, a path with a glob character, and
+    nothing else, and how many levels below its search root ``path`` lies; None if no pattern
+    can (#277).  Codex reads any such key as a pattern (`contains_glob`, there's no literal form).
+    On Linux it masks the regular files the pattern matches when a command starts, found by
+    walking the directory before the first glob character, which it takes literally
+    (`split_glob_pattern`, codex-rs/linux-sandbox/src/bwrap.rs), comparing names
+    case-sensitively after trimming the pattern's trailing whitespace (the ignore crate's
+    gitignore rules); its own read checks and macOS's Seatbelt read the whole pattern as a glob,
+    in which a backslash escapes.  So only an existing regular file, spelled as its directories
+    list it: not a directory, whose files the pattern wouldn't mask, nor a path that doesn't
+    exist, which may appear as a directory or, in a case-insensitive directory, under another
+    spelling; and no backslash or brace in the walked directory, no trailing whitespace and no
+    control character."""
+    if not os.path.isfile(path) or os.path.islink(path) or path != path.rstrip() or not path.isprintable():
+        return None
+    parts = path.split("/")
+    first = next(i for i, part in enumerate(parts) if _GLOB_CHARS.search(part))
+    root = "/".join(parts[:first])
+    if not root or re.search(r"[\\{}]", root):  # codex won't walk from `/`
+        return None
+    # A case-insensitive directory finds a name spelled otherwise; the walk doesn't.
+    try:
+        if any(parts[i] not in os.listdir("/".join(parts[:i])) for i in range(first, len(parts))):
+            return None
+    except OSError:
+        return None
+    rest = "/".join(re.sub(r"([*?\[\]{}\\])", r"\\\1", part) for part in parts[first:])
+    return f"{root}/{rest}", len(parts) - first
 
 
 class CodexAdapter(Adapter):
@@ -1642,16 +1674,26 @@ class CodexAdapter(Adapter):
         c = self.commands or {}
         p = CODEX_PROFILE
         env = {**os.environ, **self.child_env()}  # the turn's CODEX_HOME, HOME and the rest
-        fs = {":root": "read"}
-        masks = credential_paths(env, also=self.other_envs())
-        # Codex reads a path with a glob character as a pattern (codex 0.173.0), which may mask
-        # other paths and not this one, so such a path can't be masked as itself (#277).
-        if any(_GLOB_CHARS.search(m) for m in masks):
-            raise PeerSetupError(
-                "PEER_SETUP: a credential path to hide from the reviewer's commands has *, ?, [ or ] in it, which "
-                "Codex would read as a pattern; refusing to run the turn. Rename it, or turn peer_commands off "
-                "for this repo.")
-        fs.update({path: "none" for path in masks})
+        fs: dict[str, str | int] = {":root": "read"}
+        depth = 0
+        for path in credential_paths(env, also=self.other_envs()):
+            if not _GLOB_CHARS.search(path):
+                fs[path] = "none"
+                continue
+            # Codex reads a path with a glob character as a pattern (codex 0.173.0), so it goes in
+            # escaped, or the turn is refused: the bare path might mask other paths, not this one.
+            glob = _codex_glob_mask(path)
+            if glob is None:
+                raise PeerSetupError(
+                    "PEER_SETUP: a credential path to hide from the reviewer's commands has *, ?, [ or ] in it, "
+                    "and Codex can't mask it exactly (a directory, for one: see the README); refusing to run the "
+                    "turn. Rename it, or turn peer_commands off for this repo.")
+            fs[glob[0]] = "none"
+            depth = max(depth, glob[1])
+        if depth:
+            # Codex walks each pattern's directory when a command starts, without a limit unless
+            # this sets one: deep enough to reach every masked file, and no deeper.
+            fs["glob_scan_max_depth"] = depth
         # By its real location, as the masks are: a symlinked XDG_STATE_HOME would otherwise put
         # the grant and the work root's mask on unrelated paths (#17).
         fs[os.path.realpath(c["copy"])] = "write"

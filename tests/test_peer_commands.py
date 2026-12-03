@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import time
+import tomllib
 
 import pytest
 
@@ -78,11 +79,7 @@ def codex_argv(env, commands, resume_id=None, args=None):
 
 def filesystem(configs):
     table = next(c for c in configs if c.startswith(f"permissions.{CODEX_PROFILE}.filesystem="))
-    fs = {}
-    for part in table.split("=", 1)[1].strip("{}").split(", "):
-        k, v = part.rsplit("=", 1)
-        fs[json.loads(k)] = json.loads(v)
-    return fs
+    return tomllib.loads("fs = " + table.split("=", 1)[1])["fs"]
 
 
 def test_codex_runs_commands_under_agent_bus_profile(env):
@@ -198,22 +195,55 @@ def test_keyrings_cargo_and_named_startup_files_are_masked(env, tmp_path):
     assert str(rc / "bash_env") in got and str(rc / "sh_env") in got
 
 
-def test_a_mask_codex_would_read_as_a_glob_refuses_the_commands_turn(env, tmp_path, monkeypatch):
+def test_a_mask_with_a_glob_character_goes_to_codex_escaped_or_the_turn_is_refused(env, tmp_path, monkeypatch):
     commands = {"copy": str(snapshot.work_root() / "t-x" / "copy"), "network": False}
-    codex_argv(env, commands)  # no glob characters: runs
-    # Braces are literal to codex.
-    monkeypatch.setenv("BASH_ENV", str(tmp_path / "rc{1}"))
-    codex_argv(env, commands)
-    # A linked target found by the scan, or a path from the environment, with a glob character.
+    tmp = os.path.realpath(tmp_path)
+    configs = lambda: filesystem(flag_values(codex_argv(env, commands), "-c"))  # noqa: E731
+    assert "glob_scan_max_depth" not in configs()  # no glob characters: as before
+    # Braces are literal to codex outside a pattern.
+    monkeypatch.setenv("BASH_ENV", f"{tmp}/rc{{1}}")
+    assert configs()[f"{tmp}/rc{{1}}"] == "none"
+    # A regular file, here a linked target found by the scan, goes in as a pattern that matches
+    # only it: every glob character, brace and backslash after the directory codex walks escaped.
     keyrings = tmp_path / "data" / "keyrings"
     keyrings.mkdir(parents=True)
-    (tmp_path / "login[old].keyring").write_text("x")
-    os.symlink(tmp_path / "login[old].keyring", keyrings / "login.keyring")
-    for var, value in (("XDG_DATA_HOME", str(tmp_path / "data")), ("CARGO_HOME", str(tmp_path / "rust?"))):
+    (tmp_path / "login[old]{1}\\.keyring").write_text("x")
+    os.symlink(tmp_path / "login[old]{1}\\.keyring", keyrings / "login.keyring")
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    fs = configs()
+    assert fs[f"{tmp}/login\\[old\\]\\{{1\\}}\\\\.keyring"] == "none" and fs["glob_scan_max_depth"] == 1
+    assert not any(k.startswith(f"{tmp}/login[") for k in fs)
+    # Deeper: the walk reaches it.
+    (tmp_path / "rust?").mkdir()
+    for name in ("credentials", "credentials.toml"):
+        (tmp_path / "rust?" / name).write_text("x")
+    monkeypatch.setenv("CARGO_HOME", f"{tmp}/rust?")
+    fs = configs()
+    assert fs[f"{tmp}/rust\\?/credentials"] == fs[f"{tmp}/rust\\?/credentials.toml"] == "none"
+    assert fs["glob_scan_max_depth"] == 2 and f"{tmp}/rust?/credentials" not in fs
+    # Refused: a directory (codex would mask none of its files); a path that doesn't exist (it
+    # may appear as a directory, or under another spelling); a brace or backslash in the
+    # directory codex walks, which it takes literally while its read checks don't; trailing
+    # whitespace or a control character, which the walk's pattern loses.
+    (tmp_path / "gpg[1]").mkdir()
+    (tmp_path / "{a}").mkdir()
+    (tmp_path / "{a}" / "n*").write_text("x")
+    (tmp_path / "b\\c").mkdir()
+    (tmp_path / "b\\c" / "n*").write_text("x")
+    (tmp_path / "aws[1]\t").write_text("x")
+    (tmp_path / "n[1] ").write_text("x")
+    for var, value in (("GNUPGHOME", f"{tmp}/gpg[1]"), ("NETRC", f"{tmp}/missing[1]"),
+                       ("NETRC", f"{tmp}/{{a}}/n*"), ("NETRC", f"{tmp}/b\\c/n*"),
+                       ("AWS_SHARED_CREDENTIALS_FILE", f"{tmp}/aws[1]\t"), ("NETRC", f"{tmp}/n[1] ")):
         with monkeypatch.context() as m:
             m.setenv(var, value)
-            with pytest.raises(PeerSetupError, match="pattern"):
-                codex_argv(env, commands)
+            with pytest.raises(PeerSetupError, match="can't mask it exactly"):
+                configs()
+    # A name a case-insensitive directory found under another spelling: the walk wouldn't.
+    (tmp_path / "k[1]").write_text("x")
+    assert peers._codex_glob_mask(f"{tmp}/k[1]") is not None
+    monkeypatch.setattr(peers.os, "listdir", lambda d: ["K[1]"])
+    assert peers._codex_glob_mask(f"{tmp}/k[1]") is None
 
 
 def test_a_provider_named_in_args_keeps_its_key(env):

@@ -883,8 +883,14 @@ pinned head (issue #17). It is off unless a `repos` entry covering the repo sets
   also in `$ZDOTDIR` and at `$BASH_ENV` and `$ENV` (an absolute path, literal or with plain
   `$NAME`/`${NAME}` references; no `~` or other shell expansion is followed);
   and agent-bus's config, its whole state (the database and every thread's snapshots) and every
-  other writable copy. If one of these paths has `*`, `?`, `[` or `]` in it, the turn is refused
-  (`PEER_SETUP`): codex would take it for a pattern and might mask other paths instead.
+  other writable copy. Codex reads a path with `*`, `?`, `[` or `]` in it as a pattern, so such a
+  path goes to it escaped if it is an existing file, spelled as its directories list it (a
+  case-insensitive directory finds other spellings), as long as the directory above its first
+  such character has no `\`, `{` or `}` in it and isn't `/`, and the path doesn't end in
+  whitespace or hold a control character. Codex masks the file it finds there when each
+  command starts (and refuses to run the command if it can't scan that directory). Any other
+  such path, a directory or a path that doesn't exist among them, has the turn refused
+  (`PEER_SETUP`): codex can't mask it exactly.
 - **Network:** follows [web search](#web-search): with it off for the participant, the repo or
   any read repo, commands have no network. With it on, they go through codex's managed proxy
   with every public host allowed: loopback, private and link-local addresses (127.0.0.1,
