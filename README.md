@@ -871,7 +871,8 @@ pinned head (issue #17). It is off unless a `repos` entry covering the repo sets
   `$XDG_CONFIG_HOME`, and wherever the turn's environment, the worker's or another configured
   participant's points a tool (`GH_CONFIG_DIR`,
   `AWS_SHARED_CREDENTIALS_FILE`, `GOOGLE_APPLICATION_CREDENTIALS`, `KUBECONFIG`, …), a symlink's
-  target and a path's real location included; the agent CLIs' homes (`CODEX_HOME` and every
+  target and a path's real location included, and the targets of symlinks inside those
+  directories (two levels deep, e.g. a linked `~/.aws/credentials`); the agent CLIs' homes (`CODEX_HOME` and every
   participant's `codex_home`, `~/.claude`, `~/.gemini`, `~/.copilot`); the shells' startup files;
   and agent-bus's config, its whole state (the database and every thread's snapshots) and every
   other writable copy.

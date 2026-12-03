@@ -5,6 +5,7 @@ user's credentials."""
 import json
 import os
 import re
+import sys
 import time
 
 import pytest
@@ -154,6 +155,23 @@ def test_credential_paths_follow_the_turns_environment(env, tmp_path):
     assert str(tmp_path / "deep" / "gh") in paths or not (tmp_path / "deep" / "gh").exists()
     (tmp_path / "deep" / "gh").mkdir()
     assert str(tmp_path / "deep" / "gh") in credential_paths({"GH_CONFIG_DIR": f"{tmp_path}/jump/../gh"})
+    # A credential file linked from elsewhere into a masked directory: its target too.
+    aws = home / ".aws"
+    aws.mkdir()
+    (tmp_path / "secrets").mkdir()
+    (tmp_path / "secrets" / "aws-creds").write_text("x")
+    os.symlink(tmp_path / "secrets" / "aws-creds", aws / "credentials")
+    import socket
+    sock_path = f"/tmp/ab-{os.getpid()}.sock"  # short: AF_UNIX paths are limited
+    srv = socket.socket(socket.AF_UNIX)
+    srv.bind(sock_path)
+    try:
+        os.symlink(sock_path, aws / "daemon.sock")  # bwrap can't mask a socket: left out
+        got = credential_paths({"HOME": str(home)})
+    finally:
+        srv.close()
+        os.unlink(sock_path)
+    assert str(tmp_path / "secrets" / "aws-creds") in got and sock_path not in got
     # The database is inside the state: only the outermost goes (codex can't mask nested paths).
     assert str(cfg.db_path()) not in paths
     assert all(not (q != p and p.startswith(q + os.sep)) for p in paths for q in paths)
@@ -307,18 +325,22 @@ def test_a_head_build_must_name_peer_commands_when_config_uses_it(tmp_path, monk
     assert "peer_commands" in headbuild.FEATURES
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the fallback goes through /proc/self/fd")
 def test_remove_works_without_chmod_on_a_symlink(env, monkeypatch):
-    # Python < 3.13 or a kernel without fchmodat2 refuses follow_symlinks=False on Linux.
+    # Python < 3.13 or a kernel without fchmodat2 refuses follow_symlinks=False on Linux:
+    # NotImplementedError, or ValueError with dir_fd.
     real = os.chmod
 
     def chmod(path, mode, *, dir_fd=None, follow_symlinks=True):
         if not follow_symlinks:
+            if dir_fd is not None:
+                raise ValueError("chmod: cannot use fd and follow_symlinks together")
             raise NotImplementedError("chmod: follow_symlinks unavailable on this platform")
         real(path, mode)
 
     monkeypatch.setattr(snapshot.os, "chmod", chmod)
     d, outside = env["tmp"] / "locked", env["tmp"] / "outside"
-    (d / "a").mkdir(parents=True)
+    (d / "a" / "b").mkdir(parents=True)  # a nested directory: chmod with dir_fd
     outside.mkdir(mode=0o500)
     os.symlink(outside, d / "link")  # a command's symlink: its target's mode is left alone
     real(d / "a", 0)

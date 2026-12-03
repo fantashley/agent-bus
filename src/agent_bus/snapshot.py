@@ -456,7 +456,9 @@ def _unlock(parent: int | None, name: str) -> None:
     try:
         try:
             os.chmod(name, 0o700, dir_fd=parent, follow_symlinks=False)
-        except NotImplementedError:  # Linux without fchmodat2 (Python < 3.13, an older kernel)
+        except (NotImplementedError, ValueError):
+            # Linux without fchmodat2 (Python < 3.13, an older kernel): NotImplementedError, or
+            # ValueError when dir_fd is given too.
             fd = os.open(name, getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
             try:
                 os.chmod(f"/proc/self/fd/{fd}", 0o700)  # that very directory, never a symlink's target

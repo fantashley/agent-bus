@@ -964,6 +964,7 @@ def credential_paths(env: dict[str, str] | None = None, extra: tuple[str, ...] =
     inside one it already masked (codex 0.173.0: bwrap "Can't create file")."""
     envs = [dict(os.environ if env is None else env), dict(os.environ), *map(dict, also)]
     paths = [p for e in envs for p in _env_credential_paths(e)]
+    paths += _linked_targets(paths)
     db = cfg.db_path()
     paths += [str(cfg.state_dir()), str(cfg.config_path()), str(db), f"{db}-wal", f"{db}-shm", f"{db}-journal",
               str(cfg.state_dir().with_name(cfg.state_dir().name + "-work")), *extra]
@@ -972,6 +973,35 @@ def credential_paths(env: dict[str, str] | None = None, extra: tuple[str, ...] =
     # Home Manager ~/.bash_profile), while masking its target makes it unreadable too.
     paths = list(dict.fromkeys(os.path.realpath(p) for p in paths))
     return [p for p in paths if not any(q != p and _within_path(p, q) for q in paths)]
+
+
+def _linked_targets(paths: list[str], depth: int = 2, limit: int = 2000) -> list[str]:
+    """The targets of symlinks inside the credential directories (a ``~/.aws/credentials`` or
+    ``~/.ssh/id_ed25519`` linked from elsewhere): masking the directory leaves a target outside
+    it readable.  Credential files sit at the top of their directories, or one level down
+    (``~/.config/gcloud/legacy_credentials/<account>``): ``depth`` levels are looked at, at
+    most ``limit`` entries per directory (an agent CLI's home holds session logs)."""
+    out = []
+    todo = [(top, depth) for top in dict.fromkeys(paths) if not os.path.islink(top) and os.path.isdir(top)]
+    while todo:
+        d, left = todo.pop()
+        try:
+            with os.scandir(d) as it:
+                for n, e in enumerate(it):
+                    if n >= limit:
+                        break
+                    if e.is_symlink():
+                        # Files and directories only: bwrap can't mask a socket (codex 0.173.0:
+                        # "Can't create file", e.g. ~/.codex's daemon sockets), and commands
+                        # can't connect to one anyway.
+                        target = os.path.realpath(e.path)
+                        if os.path.isfile(target) or os.path.isdir(target):
+                            out.append(target)
+                    elif left > 1 and e.is_dir(follow_symlinks=False):
+                        todo.append((e.path, left - 1))
+        except OSError:
+            continue
+    return out
 
 
 def _env_credential_paths(env: dict[str, str]) -> list[str]:
