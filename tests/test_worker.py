@@ -35,7 +35,7 @@ def test_human_ask_reaches_consensus_with_all_three(env, no_spawn):
     resumed = {a: cs[1]["argv"] for a, cs in second.items() if len(cs) > 1}
     assert len(resumed) >= 2
     checks = {"claude": lambda a: "--resume" in a,
-              "codex": lambda a: a[:3] == ["exec", "resume", "--json"],
+              "codex": lambda a: a[:1] + a[3:5] == ["exec", "resume", "--json"],
               "antigravity": lambda a: "--conversation" in a}
     for agent, argv in resumed.items():
         assert checks[agent](argv), (agent, argv)

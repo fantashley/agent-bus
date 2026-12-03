@@ -27,7 +27,8 @@ def calls(env):
 
 def without_prompt(argv):
     """The argv minus the prompt itself (agy takes it as --print's value; the others on stdin),
-    and minus a review's snapshot directory (#111), which is gone once the thread is finished."""
+    and minus a review's snapshot directory (#111), which is gone once the thread is finished,
+    and codex's -C: a resumed session is told the directory it runs in now (#17)."""
     if "--print" in argv:
         i = argv.index("--print")
         argv = argv[:i] + argv[i + 2:]
@@ -36,6 +37,8 @@ def without_prompt(argv):
         if a == "--add-dir" and i + 1 < len(argv) and "/snapshots/" in argv[i + 1]:
             continue
         if i and argv[i - 1] == "--add-dir" and "/snapshots/" in a:
+            continue
+        if a == "-C" or (i and argv[i - 1] == "-C"):
             continue
         out.append(a)
     return out

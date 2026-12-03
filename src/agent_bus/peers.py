@@ -13,6 +13,7 @@ import re
 import shutil
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
@@ -133,6 +134,13 @@ class Adapter:
     # Variables removed from the CLI's environment: ones that would widen what a headless
     # turn may do, whatever its flags say.
     drop_env: tuple[str, ...] = ()
+    # The CLI's own model credentials, which ``scrubbed`` keeps on a turn that runs commands.
+    model_auth_env: tuple[str, ...] = ()
+
+    def model_auth_keep(self) -> tuple[str, ...]:
+        """The variables the CLI's own model authentication reads, kept on a turn that runs
+        commands (#17); the CLI keeps them from the commands it runs."""
+        return self.model_auth_env
     # The headless turn can run read-only shell commands (git), so a review prompt can give
     # it commands to read the pinned head (#93).
     shell: bool = False
@@ -144,6 +152,13 @@ class Adapter:
     # copy of its own, and debriefs run in the checkout.  Claude Code keeps sessions per
     # project directory; Copilot's resume from another directory is untested.
     snapshot_cwd: bool = False
+    # The harness can run a review's commands confined to a disposable writable copy of its head,
+    # with network to public hosts only (#17): a repo's ``peer_commands`` applies to it.
+    runs_commands: bool = False
+    # Set by the worker on a review turn that may run commands (#17): {"copy": the writable copy,
+    # the turn's working directory; "network": shell access to public hosts; "tag": the turn's
+    # AGENT_BUS_PEER}.  None: today's read-only turn.
+    commands: dict | None = None
     # Set by the worker on a turn that runs somewhere other than the checkout it would otherwise
     # run in (a review's snapshot, #249): the command, a relative or empty PATH entry and a
     # configured relative directory still resolve from here, never from the reviewed tree.
@@ -298,8 +313,13 @@ class Adapter:
         # Any agent-bus MCP server the peer CLI launches sees this and refuses every tool,
         # so a headless peer can't post, start jobs, or read blind proposals.
         # drop_env goes last: a participant's configured env can't put one of them back.
-        env = self.anchored({k: v for k, v in {**os.environ, **self.child_env()}.items() if k not in self.drop_env})
+        merged = {**os.environ, **self.child_env()}
+        if self.commands:  # a configured env can't put a credential back either (#17)
+            merged = scrubbed(merged, self.model_auth_keep())
+        env = self.anchored({k: v for k, v in merged.items() if k not in self.drop_env})
         env["AGENT_BUS_PEER"] = peer_tag
+        if self.commands:
+            env["GIT_TERMINAL_PROMPT"] = "0"
         try:
             proc = subprocess.Popen(
                 [self.executable(), *inv.argv[1:]] if self.launch_dir else inv.argv, cwd=cwd, stdin=subprocess.PIPE if inv.stdin is not None else subprocess.DEVNULL,
@@ -318,6 +338,11 @@ class Adapter:
             while not killer_done.wait(1.0):
                 if time.time() > end or cancelled():
                     timed_out = time.time() > end
+                    _killpg(proc)
+                    return
+                if self.commands and proc.poll() is not None:
+                    # The CLI is gone, but a command it left in the background may hold its
+                    # stdout open (and keep writing in the copy): end the group (#17).
                     _killpg(proc)
                     return
 
@@ -345,6 +370,27 @@ class Adapter:
         if inv.stdin is not None:
             threading.Thread(target=feed_stdin, daemon=True).start()
         assert proc.stdout
+        try:
+            rc = self._read_stream(proc, st, emit)
+        except BaseException:
+            # Nothing of the turn may outlive a failed read: the worker removes a writable copy
+            # once this returns (#17).
+            _killpg(proc)
+            killer_done.set()
+            raise
+        if self.commands:
+            # A command the peer started in the background may outlive the CLI: none may still
+            # run (and write) once the worker removes the copy (#17).
+            _killpg(proc)
+        killer_done.set()
+        # A watchdog already stopping the turn finishes first: the leader can exit on SIGTERM
+        # while a child that ignores it waits for the SIGKILL after the grace period, and a
+        # worker that exits once this returns would take that SIGKILL with it (#120).
+        killer.join()
+        return self._result(st, rc, timed_out, stderr_tail, emit)
+
+    def _read_stream(self, proc: subprocess.Popen, st: StreamState, emit: Emit) -> int:
+        """Parse the CLI's stdout until it ends (or the stream aborts the turn); its exit code."""
         for line in proc.stdout:
             line = line.strip()
             if not line:
@@ -371,12 +417,10 @@ class Adapter:
                     st.error = st.error or st.abort
                     _killpg(proc)
                     break
-        rc = proc.wait()
-        killer_done.set()
-        # A watchdog already stopping the turn finishes first: the leader can exit on SIGTERM
-        # while a child that ignores it waits for the SIGKILL after the grace period, and a
-        # worker that exits once this returns would take that SIGKILL with it (#120).
-        killer.join()
+        return proc.wait()
+
+    def _result(self, st: StreamState, rc: int, timed_out: bool, stderr_tail: list[str], emit: Emit) -> TurnResult:
+        """The turn's result, from what its stream and exit showed."""
         if not isinstance(st.external_id, str) or not st.external_id.strip():
             st.external_id = None  # only a non-empty string can be pinned and resumed
         if not isinstance(st.final, str):
@@ -840,6 +884,11 @@ def _config_key(override: str) -> str:
     return override.split("=", 1)[0].strip() if "=" in override else ""
 
 
+def _key_in(key: str, keys: set[str]) -> bool:
+    """``key`` is one of ``keys``, or inside a table named by one ending in a dot."""
+    return key in keys or any(k.endswith(".") and key.startswith(k) for k in keys)
+
+
 def _strip_flags(args: list[str], flags: set[str], config_keys: set[str] = frozenset()) -> list[str]:
     """Remove options in ``flags`` (``--flag val``, ``--flag=val``, short ``-xval``)
     and ``-c``/``--config`` overrides for ``config_keys`` from an argv slice."""
@@ -862,23 +911,125 @@ def _strip_flags(args: list[str], flags: set[str], config_keys: set[str] = froze
             continue
         if config_keys:
             if a in ("-c", "--config"):
-                if i + 1 < len(args) and _config_key(args[i + 1]) in config_keys:
+                if i + 1 < len(args) and _key_in(_config_key(args[i + 1]), config_keys):
                     i += 2
                     continue
                 out.extend(args[i : i + 2])
                 i += 2
                 continue
-            if a.startswith("--config=") and _config_key(a.split("=", 1)[1]) in config_keys:
+            if a.startswith("--config=") and _key_in(_config_key(a.split("=", 1)[1]), config_keys):
                 i += 1
                 continue
             if a.startswith("-c") and len(a) > 2 and not a.startswith("--"):
                 rest = a[3:] if a.startswith("-c=") else a[2:]
-                if _config_key(rest) in config_keys:
+                if _key_in(_config_key(rest), config_keys):
                     i += 1
                     continue
         out.append(a)
         i += 1
     return out
+
+
+# Credentials a turn that runs commands must not hand to them (#17): with a shell and network a
+# peer holding one could act as the user (push, comment, call a cloud API).  Removed from the
+# CLI's own environment, before the participant's configured ``env`` goes on top; any other
+# name that looks like a secret goes too, except the CLI's own model credentials.
+COMMAND_ENV_DROP = frozenset({
+    "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_HOST", "GH_CONFIG_DIR",
+    "SSH_AUTH_SOCK", "SSH_AGENT_PID", "GPG_AGENT_INFO", "GIT_ASKPASS", "SSH_ASKPASS", "GIT_SSH", "GIT_SSH_COMMAND",
+    "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GOOGLE_APPLICATION_CREDENTIALS", "KUBECONFIG", "NETRC",
+    "DOCKER_CONFIG", "DOCKER_AUTH_CONFIG", "NPM_CONFIG_USERCONFIG", "VAULT_ADDR"})
+COMMAND_ENV_PREFIXES = ("AWS_", "AZURE_", "ARM_", "CLOUDSDK_", "GCLOUD_", "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_",
+                        "OP_", "VAULT_")
+
+
+def scrubbed(env, keep: tuple[str, ...] = ()) -> dict[str, str]:
+    """``env`` without the credentials a turn that runs commands must not see (#17)."""
+    def secret(name: str) -> bool:
+        up = name.upper()
+        return (up in COMMAND_ENV_DROP or up.startswith(COMMAND_ENV_PREFIXES) or up in cfg._SECRET_NAMES
+                or bool(cfg._SECRET_NAME.search(name)))
+    return {k: v for k, v in env.items() if k in keep or not secret(k)}
+
+
+def credential_paths(env: dict[str, str] | None = None, extra: tuple[str, ...] = (),
+                     also: tuple[dict[str, str], ...] = ()) -> list[str]:
+    """Paths a turn's commands may not read (#17): the user's credential stores (at their default
+    places under each home the turn may use, under ``XDG_CONFIG_HOME``, and wherever ``env``, the
+    worker's own environment or any of ``also`` (other participants' environments) points a
+    tool, e.g. ``GH_CONFIG_DIR``), the agent CLIs' homes (their auth), the shells' startup
+    files (#17: one could export a credential), and agent-bus's config, state (its database,
+    every thread's snapshots) and writable copies (another turn's).  A symlink's target, and a
+    path's real location, too.  Only the outermost of nested paths: codex can't mask a path
+    inside one it already masked (codex 0.173.0: bwrap "Can't create file")."""
+    envs = [dict(os.environ if env is None else env), dict(os.environ), *map(dict, also)]
+    paths = [p for e in envs for p in _env_credential_paths(e)]
+    paths += _linked_targets(paths)
+    db = cfg.db_path()
+    paths += [str(cfg.state_dir()), str(cfg.config_path()), str(db), f"{db}-wal", f"{db}-shm", f"{db}-journal",
+              str(cfg.state_dir().with_name(cfg.state_dir().name + "-work")), *extra]
+    # Each by its real location only: `a/link/..` isn't `a` when `link` is a symlink, and bwrap
+    # can't mask a symlink itself ("Can't mount on symlink destination", codex 0.173.0, e.g. a
+    # Home Manager ~/.bash_profile), while masking its target makes it unreadable too.
+    paths = list(dict.fromkeys(os.path.realpath(p) for p in paths))
+    return [p for p in paths if not any(q != p and _within_path(p, q) for q in paths)]
+
+
+def _linked_targets(paths: list[str], depth: int = 3, limit: int = 2000) -> list[str]:
+    """The targets of symlinks inside the credential directories (a ``~/.aws/credentials`` or
+    ``~/.ssh/id_ed25519`` linked from elsewhere): masking the directory leaves a target outside
+    it readable.  Credential files sit at the top of their directories, or up to two levels
+    down (``~/.config/gcloud/legacy_credentials/<account>/adc.json``): ``depth`` levels are
+    looked at, at most ``limit`` entries per directory (an agent CLI's home holds session
+    logs).  A linked directory (``~/.aws`` -> a dotfiles checkout) is scanned at its target."""
+    out = []
+    tops = dict.fromkeys(os.path.realpath(p) for p in paths)
+    todo = [(top, depth) for top in tops if os.path.isdir(top)]
+    while todo:
+        d, left = todo.pop()
+        try:
+            with os.scandir(d) as it:
+                for n, e in enumerate(it):
+                    if n >= limit:
+                        break
+                    if e.is_symlink():
+                        # Files and directories only: bwrap can't mask a socket (codex 0.173.0:
+                        # "Can't create file", e.g. ~/.codex's daemon sockets), and commands
+                        # can't connect to one anyway.
+                        target = os.path.realpath(e.path)
+                        if os.path.isfile(target) or os.path.isdir(target):
+                            out.append(target)
+                    elif left > 1 and e.is_dir(follow_symlinks=False):
+                        todo.append((e.path, left - 1))
+        except OSError:
+            continue
+    return out
+
+
+def _env_credential_paths(env: dict[str, str]) -> list[str]:
+    homes = {str(Path.home())} | ({env["HOME"]} if os.path.isabs(env.get("HOME") or "") else set())
+    rel = (".ssh", ".gnupg", ".config/gh", ".config/git/credentials", ".config/gcloud", ".config/hub",
+           ".config/github-copilot", ".config/agent-bus", ".aws", ".azure", ".kube", ".docker", ".netrc",
+           ".git-credentials", ".npmrc", ".pypirc", ".cargo/credentials", ".cargo/credentials.toml", ".password-store",
+           ".local/share/keyrings", ".codex", ".claude", ".claude.json", ".gemini", ".copilot",
+           ".config/fish", ".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".profile", ".zshenv",
+           ".zprofile", ".zshrc", ".zlogin", ".zlogout", ".kshrc", ".mkshrc", ".cshrc", ".tcshrc", ".login")
+    paths = [os.path.join(h, r) for h in homes for r in rel]
+    xdg = env.get("XDG_CONFIG_HOME")
+    if xdg and os.path.isabs(xdg):
+        paths += [os.path.join(xdg, r) for r in ("gh", "git/credentials", "gcloud", "hub", "github-copilot",
+                                                 "agent-bus", "fish")]
+    for var in ("GH_CONFIG_DIR", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "AGY_CONFIG_DIR", "COPILOT_HOME",
+                "AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE", "GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_CONFIG",
+                "AZURE_CONFIG_DIR", "DOCKER_CONFIG", "NETRC", "NPM_CONFIG_USERCONFIG", "GNUPGHOME", "PASSWORD_STORE_DIR"):
+        if os.path.isabs(env.get(var) or ""):
+            paths.append(env[var])
+    paths += [p for p in (env.get("KUBECONFIG") or "").split(os.pathsep) if os.path.isabs(p)]
+    return paths
+
+
+def _within_path(path: str, top: str) -> bool:
+    return os.path.commonpath([path, top]) == top
 
 
 class ClaudeAdapter(Adapter):
@@ -1130,6 +1281,24 @@ _CODEX_SANDBOX_BOOL_FLAGS = {"--dangerously-bypass-approvals-and-sandbox", "--yo
                              "--ignore-rules"}
 
 
+# A review turn that runs commands (#17): its permission profile's name, and what a configured
+# arg may not set, since ours decides (a later -c can't be relied on to replace a whole table,
+# and another profile, sandbox mode or writable directory would widen it).
+CODEX_PROFILE = "agent_bus_review"
+_CODEX_COMMAND_FLAGS = {"-P", "--permission-profile", "--add-dir", "-p", "--profile"}
+_CODEX_COMMAND_KEYS = {"default_permissions", "permission_profile", "permissions", "permissions.", "sandbox_mode",
+                       "features", "allow_login_shell",
+                       "sandbox_workspace_write", "sandbox_workspace_write.", "shell_environment_policy",
+                       "shell_environment_policy.", "features.network_proxy", "features.network_proxy.",
+                       "network_proxy", "network_proxy."}
+
+
+def _toml_table(d: dict[str, str]) -> str:
+    """An inline TOML table of string keys and values (JSON's string escapes are TOML's)."""
+    return "{" + ", ".join(f"{json.dumps(k, ensure_ascii=False)}={json.dumps(v, ensure_ascii=False)}"
+                           for k, v in d.items()) + "}"
+
+
 def _repo_dirs(start: str) -> list[Path]:
     """``start`` and its parents up to the repository root (only ``start`` outside a repo).
     The parents are walked from the normalized path (no ``..``) and, when a symlink leads
@@ -1192,7 +1361,10 @@ class CodexAdapter(Adapter):
     # 6: a review turn runs in its head's full snapshot, its CLI and PATH still resolved from
     # the checkout (launch_dir); `exec resume` looks the session up by id and takes the new directory (live probe, codex
     # 0.172.0, 2026-11-23: a session resumed from another directory ran there; #249).
-    recipe = "6"
+    # 7: a review turn in a repo with peer_commands runs commands in a writable copy, under a
+    # permission profile of agent-bus's own and without ~/.codex/config.toml; every resume
+    # names its directory (`exec -C <dir> resume`: 0.173.0 resumed in the old one) (#17).
+    recipe = "7"
     known_events = frozenset({"thread.started", "turn.started", "item.started", "item.updated", "item.completed",
                               "turn.completed", "turn.failed", "error"})
     default_command = cfg.AGENT_INFO["codex"]["cli"]
@@ -1202,6 +1374,8 @@ class CodexAdapter(Adapter):
     # Commands run in codex's read-only sandbox.
     shell = True
     snapshot_cwd = True
+    runs_commands = True
+    model_auth_env = ("OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL")
 
     def mcp_servers(self, cwd: str) -> list[str]:
         """Live MCP servers as codex would load them in ``cwd`` (project config included).
@@ -1214,9 +1388,14 @@ class CodexAdapter(Adapter):
         off = [arg for feature in CODEX_FEATURES_OFF for arg in ("-c", f"features.{feature}=false")]
         argv = [self.executable(), *_codex_config_args(self.extra_args()), *off, "mcp", "list", "--json"]
         try:
-            # With the turn's CODEX_HOME too: another home has its own config.toml (#66).
-            out = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=30,
-                                 env=self.anchored({**os.environ, **self.child_env()}))
+            # With the turn's CODEX_HOME too: another home has its own config.toml (#66).  A turn
+            # that runs commands reads none (--ignore-user-config, which `mcp list` lacks), so it
+            # is listed with an empty home: switching off a server the turn doesn't load would
+            # leave a half-defined one, which codex rejects.
+            with tempfile.TemporaryDirectory(prefix="agent-bus-codex-") as empty:
+                home = {"CODEX_HOME": empty} if self.commands else {}
+                out = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=30,
+                                     env=self.anchored({**os.environ, **self.child_env(), **home}))
             if out.returncode != 0:
                 raise PeerSetupError(f"`codex mcp list` failed: {out.stderr.strip()[:300]}")
             data = json.loads(out.stdout)
@@ -1275,7 +1454,14 @@ class CodexAdapter(Adapter):
             keys.add("model_reasoning_effort")
         if not self.web_search:
             keys.add("web_search")
+        if self.commands:
+            # Ours is the only permission profile, network policy and shell environment, and
+            # nothing else is writable (--add-dir) (#17).
+            flags |= _CODEX_COMMAND_FLAGS
+            keys |= _CODEX_COMMAND_KEYS
         out = _drop_bool_flags(_strip_flags(self.extra, flags, keys), _CODEX_SANDBOX_BOOL_FLAGS)
+        if self.commands:  # ours, once (codex rejects it twice); and no shell snapshot (#17)
+            out = _drop_codex_feature(_drop_bool_flags(out, {"--ignore-user-config"}), "shell_snapshot")
         for feature in CODEX_FEATURES_OFF:
             out = _drop_codex_feature(out, feature)
         return out
@@ -1293,11 +1479,16 @@ class CodexAdapter(Adapter):
         # allowing `touch` let the turn create a file the sandbox otherwise blocks; #98).  Your
         # own rules don't load either: a peer turn runs nothing outside the sandbox.
         common = ["--json", "--skip-git-repo-check", "--ignore-rules"]
+        if self.commands:
+            # No layer of ~/.codex/config.toml (profiles, proxy, environment policy, providers,
+            # project trust) can widen a turn that runs commands; auth still comes from CODEX_HOME.
+            common.append("--ignore-user-config")
         common += self.setting_args()
         extra = self.extra_args()
         # After the configured args, since a later -c wins (a features table, or a server
         # table, merges with it or would replace an earlier dotted key).
-        last = ["-c", 'sandbox_mode="read-only"', "-c", 'approval_policy="never"']
+        last = (self.command_args() if self.commands else ["-c", 'sandbox_mode="read-only"']) + [
+            "-c", 'approval_policy="never"']
         for feature in CODEX_FEATURES_OFF:
             last += ["-c", f"features.{feature}=false"]
         # The read-only sandbox doesn't cover MCP side effects, so switch every server off.
@@ -1322,7 +1513,10 @@ class CodexAdapter(Adapter):
         # A profile goes before `exec`: `exec resume` rejects --profile (codex 0.171.0).
         profile, extra = _codex_split_profile(extra)
         if resume_id:
-            argv = [self.command, *profile, "exec", "resume", *common, *extra, resume_id, "-"]
+            # A resumed session runs where it ran before unless told otherwise (codex 0.173.0,
+            # checked against a local model stub, 2026-12-03), and that directory may be gone (an
+            # earlier writable copy, or another head's snapshot): name this turn's (#17).
+            argv = [self.command, *profile, "exec", "-C", cwd, "resume", *common, *extra, resume_id, "-"]
         else:
             argv = [self.command, *profile, "exec", *common, "-C", cwd, *extra, "-"]
         return Invocation(argv=argv, stdin=self.headless + prompt, external_id=resume_id)
@@ -1394,7 +1588,82 @@ class CodexAdapter(Adapter):
                                   else None, w.get("window_minutes"), w.get("resets_at")))
         return [{**w, "observed_at": seen} for w in out if w] or None
 
+    def command_args(self) -> list[str]:
+        """The permission profile of a turn that runs commands (#17), checked with `codex sandbox`
+        and with `codex exec` against a local model stub (codex 0.173.0, 2026-12-03): the whole
+        filesystem readable except ``credential_paths``, writes only in the copy (not /tmp, not
+        $TMPDIR, not the checkout), and with network on, the managed proxy for any public host:
+        loopback, private and link-local addresses get 403, and a direct connection that skips
+        the proxy fails.  Commands get codex's core environment variables and the headless-peer
+        guard, and no login shell (a profile could export a credential).  The turn ignores
+        ~/.codex/config.toml (``--ignore-user-config``, see ``invocation``), so no layer of it
+        can widen the profile, the proxy or the environment."""
+        c = self.commands or {}
+        p = CODEX_PROFILE
+        env = {**os.environ, **self.child_env()}  # the turn's CODEX_HOME, HOME and the rest
+        fs = {":root": "read"}
+        fs.update({path: "none" for path in credential_paths(env, also=self.other_envs())})
+        # By its real location, as the masks are: a symlinked XDG_STATE_HOME would otherwise put
+        # the grant and the work root's mask on unrelated paths (#17).
+        fs[os.path.realpath(c["copy"])] = "write"
+        args = ["-c", f'default_permissions="{p}"', "-c", f"permissions.{p}.filesystem={_toml_table(fs)}"]
+        if c.get("network"):
+            args += ["-c", f"permissions.{p}.network.enabled=true", "-c", "features.network_proxy.enabled=true",
+                     "-c", "features.network_proxy.allow_local_binding=false",
+                     "-c", f'permissions.{p}.network.domains={{"*"="allow"}}']
+        else:
+            args += ["-c", f"permissions.{p}.network.enabled=false"]
+        # No shell startup file runs (one could export a credential): codex's shell snapshot,
+        # which sources ~/.bashrc and the like into every command (codex 0.173.0, stub run
+        # 2026-12-03), is off; zsh reads $ZDOTDIR/.zshenv (here a path inside the masked work
+        # root, which never exists), bash -c reads $BASH_ENV and sh $ENV (empty: none); and the
+        # files themselves are masked (credential_paths).
+        guard = {"AGENT_BUS_PEER": str(c.get("tag") or "1"), "GIT_TERMINAL_PROMPT": "0",
+                 "ZDOTDIR": c["copy"] + ".no-startup-files", "BASH_ENV": "", "ENV": ""}
+        return args + ["-c", "allow_login_shell=false", "-c", "features.shell_snapshot=false",
+                       "-c", 'shell_environment_policy.inherit="core"',
+                       "-c", f"shell_environment_policy.set={_toml_table(guard)}"]
+
+    def other_envs(self) -> tuple[dict[str, str], ...]:
+        """Every configured participant's environment as its turns get it (its ``env`` and
+        ``codex_home``): its credential stores are masked from this turn's commands too."""
+        out = []
+        for name in self.config.participant_map():
+            try:
+                e = {**os.environ, **self.config.peer_env(name)}
+                home = self.config.codex_home(name)
+            except (KeyError, ValueError):
+                continue
+            if home:
+                e["CODEX_HOME"] = home
+            out.append(e)
+        return tuple(out)
+
+    def model_auth_keep(self) -> tuple[str, ...]:
+        """codex's own key variables, and any a provider in ``peers.codex.args`` names with
+        ``env_key`` (the turn reads no config.toml, so only those can define one)."""
+        keys = list(self.model_auth_env)
+        for o in _codex_overrides(self.extra):
+            key = _config_key(o)
+            value = _codex_value(o) if "=" in o else None
+            if key.endswith(".env_key") and isinstance(value, str):
+                keys.append(value)
+            elif isinstance(value, dict):
+                todo = [value]
+                while todo:
+                    d = todo.pop()
+                    for k, v in d.items():
+                        if k == "env_key" and isinstance(v, str):
+                            keys.append(v)
+                        elif isinstance(v, dict):
+                            todo.append(v)
+        return tuple(dict.fromkeys(keys))
+
     def isolation_request(self):
+        if self.commands:
+            return {"write": ["--ignore-rules", "--ignore-user-config", f'-c default_permissions="{CODEX_PROFILE}"',
+                              '-c approval_policy="never"', '-c shell_environment_policy.inherit="core"'],
+                    "mcp": ["-c mcp_servers.<name>.enabled=false"]}
         mcp_features = ("apps", "plugins")  # each brings MCP servers of its own
         return {"write": ["--ignore-rules", '-c sandbox_mode="read-only"', '-c approval_policy="never"',
                           *(f"-c features.{f}=false" for f in CODEX_FEATURES_OFF if f not in mcp_features)],

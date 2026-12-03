@@ -9,6 +9,7 @@ import pytest
 
 from agent_bus.service import Service
 from agent_bus.worker import Worker
+from fake_peer_argv import resumed
 
 BOTH = ["codex", "antigravity"]
 
@@ -103,7 +104,7 @@ def test_pure_rebase_says_so_and_leaves_out_mains_changes(env, no_spawn, repo):
     f2 = repo.commit({"b.txt": "FEATURE\n"}, "change", parent=m2)
     before = repo.objects()
     last = followup(env, claude, bus, tid, repo, m2, f2, f1)
-    assert last["argv"][:3] == ["exec", "resume", "--json"]  # the session is kept
+    assert resumed(last["argv"]) is True  # the session is kept
     p = last["prompt"]
     assert FOLLOWUP in p and f"you last reviewed {f1}" in p
     assert f"base moved from {repo.m1} to {m2}" in p and "pure rebase" in p
@@ -119,7 +120,7 @@ def test_rebase_with_a_change_of_its_own_shows_only_that(env, no_spawn, repo):
     f2 = repo.commit({"b.txt": "FEATURE-V2\n"}, "change", parent=m2)
     last = followup(env, claude, bus, tid, repo, m2, f2, f1)
     p = last["prompt"]
-    assert last["argv"][:3] == ["exec", "resume", "--json"] and FOLLOWUP in p
+    assert resumed(last["argv"]) is True and FOLLOWUP in p
     assert "Interdiff since the head you last reviewed (rebase-aware: old head" in p and f"base moved from {repo.m1}" in p
     assert "-FEATURE\n+FEATURE-V2" in p and "MAIN-CHANGE" not in p and "pure rebase" not in p
     # The commits, old against new (#135): this one is rewritten, so it is dropped and added.
@@ -183,7 +184,7 @@ def prompts_range_diff():
 
 
 def assert_full_diff(env, bus, tid, last, why):
-    assert last["argv"][:3] != ["exec", "resume", "--json"]
+    assert resumed(last["argv"]) is False
     assert FOLLOWUP not in last["prompt"] and "Diff from base to head" in last["prompt"]
     notice = [m for m in bus.history(tid)["messages"] if m["sender"] == "system" and "requested from" in m["body"]]
     assert f"Full diff: the base changed and {why}" in notice[-1]["body"]

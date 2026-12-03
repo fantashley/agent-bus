@@ -54,9 +54,10 @@ let
   listed = harness: cfg.agents == null || lib.elem harness cfg.agents
     || lib.any (name: lib.elem name cfg.agents)
       (lib.attrNames (lib.filterAttrs (_: p: p.harness == harness) cfg.participants));
-  # Repo entries with web_search left null are written as plain paths.
+  # Repo entries with web_search and peer_commands left null are written as plain paths.
   repos = map (r: if lib.isString r then r
-    else if r.web_search == null then r.path else { inherit (r) path web_search; }) cfg.repos;
+    else let set = lib.filterAttrs (_: x: x != null) { inherit (r) web_search peer_commands; };
+    in if set == { } then r.path else { inherit (r) path; } // set) cfg.repos;
   # Only the keys that are set, so the harness's defaults apply otherwise.
   participants = lib.mapAttrs (_: v: lib.filterAttrs (_: x: x != null) v) cfg.participants;
   # Only the keys that are set, so the CLI's defaults apply otherwise.
@@ -103,6 +104,17 @@ in
               false: peers working in this repo may not search the web, whatever their own
               `web_search` says. An entry can only turn it off (null or true: as configured
               per agent), so any entry covering a repo that sets false wins.
+            '';
+          };
+          peer_commands = lib.mkOption {
+            type = lib.types.nullOr lib.types.bool;
+            default = null;
+            example = true;
+            description = ''
+              true: reviewers whose CLI supports it (Codex) may run commands in a disposable,
+              writable copy of the pinned head, with network access to public hosts only when
+              web search is on. Off unless an entry covering the repo sets true and none sets
+              false. See "Commands in reviews" in the README.
             '';
           };
         };

@@ -8,6 +8,7 @@ from agent_bus.peers import TurnResult
 from agent_bus.service import Service, thread_summary
 from agent_bus.worker import Worker, verdict_problem
 from test_review_rounds import BOTH, calls, git_repo, run_job
+from fake_peer_argv import resumed
 
 
 def set_config(env, **kw):
@@ -43,7 +44,7 @@ def test_pushback_on_the_same_head_reruns_the_blocking_reviewer(env, no_spawn, m
     monkeypatch.setenv("FAKE_APPROVE", "codex,antigravity")
     run_job(bus, tid)
     codex2 = calls(env)[1]
-    assert codex2["agent"] == "codex" and codex2["argv"][:3] == ["exec", "resume", "--json"]
+    assert codex2["agent"] == "codex" and resumed(codex2["argv"]) is True
     assert "has not changed the code" in codex2["prompt"] and "PUSHBACK" in codex2["prompt"]
     assert "```diff" not in codex2["prompt"]
     st = bus.review_standings(tid)

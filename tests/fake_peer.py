@@ -96,6 +96,7 @@ log = os.environ.get("FAKE_LOG")
 if log:
     with open(log, "a") as f:
         f.write(json.dumps({"agent": agent, "argv": argv, "prompt": prompt, "cwd": os.getcwd(),
+                            "cwd_writable": os.access(os.getcwd(), os.W_OK),
                             "peer_env": os.environ.get("AGENT_BUS_PEER"),
                             "codex_home": os.environ.get("CODEX_HOME"),
                             "env": {k: os.environ.get(k) for k in os.environ.get("FAKE_LOG_ENV", "").split(",") if k}})

@@ -9,6 +9,7 @@ import pytest
 from agent_bus.db import HUMAN, BusError
 from agent_bus.service import Service
 from agent_bus.worker import Worker
+from fake_peer_argv import resumed
 
 BOTH = ["codex", "antigravity"]
 
@@ -81,7 +82,7 @@ def test_two_required_reviewers_acceptance(env, no_spawn, monkeypatch):
     assert "Required reviewers: codex, antigravity" in agy["prompt"]
     # codex resumes its own conversation with the interdiff since the head it last saw,
     # plus antigravity's verdict and the note.
-    assert codex2["argv"][:3] == ["exec", "resume", "--json"]
+    assert resumed(codex2["argv"]) is True
     assert "Interdiff" in codex2["prompt"] and "-helo world" in codex2["prompt"]
     assert "FIX-NOTE" in codex2["prompt"] and "from antigravity" in codex2["prompt"]
 

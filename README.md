@@ -813,11 +813,86 @@ What's left is trusted:
 Pages a peer reads are untrusted. A peer's reply already reaches you and the other agents as
 `peer_data`, and a peer can't write files, use the network from a shell, or run commands at
 all except Codex's inside its read-only sandbox (Claude has no shell tool, and Antigravity's
-are denied). Text a page injects can still steer both what the peer says and what it searches
+are denied), unless the repo opts in to [commands in reviews](#commands-in-reviews). Text a page injects can still steer both what the peer says and what it searches
 or fetches next. Web tools are an outbound path:
 a search query or a fetched URL can carry whatever the peer has read, including private code
 in a review, to the search provider or to the site it names. If that matters for an agent, turn
 its web search off, or turn it off for the repo.
+
+## Commands in reviews
+
+A repo can let its reviewers run commands (a targeted test, a small repro script, `rg`, a build
+of one target, a `git clone` of a public repo to search) in a disposable, writable copy of the
+pinned head (issue #17). It is off unless a `repos` entry covering the repo sets
+`peer_commands: true` and none sets it false: `{"path": "~/src/app", "peer_commands": true}` in
+`config.json`, or the same attrset in `local.agentBus.repos`. A request can't turn it on.
+
+- **Who:** only review turns (a pass, its retry or repair) of a reviewer whose CLI can confine
+  them, which for now is Codex. Claude, Antigravity and Copilot reviewers in such a repo, and
+  every discussion and debrief, stay read-only as described under [Web search](#web-search).
+  A review that names `read_repos` stays read-only too, for every reviewer: the read repos'
+  copies are in agent-bus's state, which commands can't read, and codex can't grant read access
+  to a directory inside one it masks.
+- **The copy:** for each run of the CLI, the head's full snapshot is copied to a new directory
+  beside agent-bus's state (`$XDG_STATE_HOME/agent-bus-work/…/<thread>/`, never the system temp
+  directory). It is the turn's working directory, and the prompt names it wherever it would name
+  the snapshot. Once the CLI exits, whatever it left running is ended (its whole process
+  group, also when a read of its output fails), and the copy is removed, unreadable directories
+  a command left included. A crashed worker's copy goes with the thread's snapshots once no job
+  runs on it. With a sparse snapshot, or none, the turn is read-only. The approved head is still
+  the pinned commit: what a peer writes in its copy is never kept.
+- **What the prompt says:** the copy is disposable and only it is writable, the verdict is about
+  the pinned head as committed, and the peer runs only targeted checks needed to confirm or rule
+  out a specific finding (a single test file or test, a small repro script, `rg`/`grep`, a quick
+  build of one target), never the project's whole test suite or `nix flake check`, which the
+  author and CI already run.
+- **Codex's confinement** (codex 0.173.0, checked 2026-12-03 with `codex sandbox` and with
+  `codex exec` against a local model stub, no paid turns): instead of the read-only sandbox, a
+  permission profile of agent-bus's own (`default_permissions`, `permissions.agent_bus_review`)
+  makes the filesystem readable except the paths below, writable only in the copy (not `/tmp`,
+  not the checkout, not `$HOME`). Commands get only codex's core environment variables
+  (`shell_environment_policy.inherit = "core"`) plus `AGENT_BUS_PEER` and `GIT_TERMINAL_PROMPT=0`,
+  and no shell startup file runs (one could export a credential): no login shell, no shell
+  snapshot (`features.shell_snapshot`, which sources `~/.bashrc` into commands), an empty
+  `BASH_ENV` and `ENV`, a `ZDOTDIR` that doesn't exist, and the startup files (`~/.bashrc`,
+  `~/.profile`, `~/.zshenv`, fish's config, …) unreadable. The turn passes
+  `--ignore-user-config`, so no part of `~/.codex/config.toml` (an environment policy, proxy
+  setting, profile, provider or `cli_auth_credentials_store`) applies to it: put the model and
+  any provider settings in `peers.codex.args` or the participant's settings. Codex's
+  system-wide configuration (e.g. `/etc/codex`) still applies: agent-bus trusts it as the
+  machine administrator's, like the CLI itself. A profile, sandbox mode, writable directory
+  (`--add-dir`), `--profile`, environment policy, login shell or proxy setting in
+  `peers.codex.args` is dropped. Every resumed codex session, read-only ones too, is pointed at
+  the directory its turn runs in (`codex exec -C <dir> resume`): codex otherwise runs it where it
+  ran before, which may be gone.
+- **Unreadable to commands:** `~/.ssh`, `~/.gnupg`, `~/.config/gh`, `~/.aws`, `~/.azure`,
+  `~/.config/gcloud`, `~/.kube`, `~/.docker`, `~/.netrc`, git, npm, PyPI and cargo credentials,
+  the password store and keyrings, under each home the turn may use and under
+  `$XDG_CONFIG_HOME`, and wherever the turn's environment, the worker's or another configured
+  participant's points a tool (`GH_CONFIG_DIR`,
+  `AWS_SHARED_CREDENTIALS_FILE`, `GOOGLE_APPLICATION_CREDENTIALS`, `KUBECONFIG`, …), a symlink's
+  target and a path's real location included, and the targets of symlinks inside those
+  directories (two levels deep, e.g. a linked `~/.aws/credentials`); the agent CLIs' homes (`CODEX_HOME` and every
+  participant's `codex_home`, `~/.claude`, `~/.gemini`, `~/.copilot`); the shells' startup files;
+  and agent-bus's config, its whole state (the database and every thread's snapshots) and every
+  other writable copy.
+- **Network:** follows [web search](#web-search): with it off for the participant, the repo or
+  any read repo, commands have no network. With it on, they go through codex's managed proxy
+  with every public host allowed: loopback, private and link-local addresses (127.0.0.1,
+  localhost, the machine's LAN address, 169.254.169.254) are refused, and a connection that skips
+  the proxy fails. A peer with a shell and network can send what it reads, private code included,
+  to any public host, so turn web search off for a repo where that matters.
+- **Credentials in the environment:** the CLI itself starts without `GH_TOKEN`, `GITHUB_TOKEN`,
+  `SSH_AUTH_SOCK`, `GIT_ASKPASS`, `GIT_CONFIG_*`, cloud variables (`AWS_*`, `AZURE_*`,
+  `CLOUDSDK_*`, `GOOGLE_APPLICATION_CREDENTIALS`, …) or any other variable named like a secret,
+  a participant's configured `env` included, except its own model credentials (`OPENAI_API_KEY`,
+  `CODEX_API_KEY`, and a key a provider in `peers.codex.args` names with `env_key`), which its
+  commands don't get.
+- **Limits:** the turn's timeout and cancellation, as for any turn; agent-bus sets no separate
+  limit per command.
+- **Self-hosted reviews:** a config that sets `peer_commands` anywhere can't be loaded by a
+  worker from before it, so such a review runs on the head's build only if that build's
+  `self-host-info` names the `peer_commands` feature.
 
 ## Out of usage
 
