@@ -975,14 +975,16 @@ def credential_paths(env: dict[str, str] | None = None, extra: tuple[str, ...] =
     return [p for p in paths if not any(q != p and _within_path(p, q) for q in paths)]
 
 
-def _linked_targets(paths: list[str], depth: int = 2, limit: int = 2000) -> list[str]:
+def _linked_targets(paths: list[str], depth: int = 3, limit: int = 2000) -> list[str]:
     """The targets of symlinks inside the credential directories (a ``~/.aws/credentials`` or
     ``~/.ssh/id_ed25519`` linked from elsewhere): masking the directory leaves a target outside
-    it readable.  Credential files sit at the top of their directories, or one level down
-    (``~/.config/gcloud/legacy_credentials/<account>``): ``depth`` levels are looked at, at
-    most ``limit`` entries per directory (an agent CLI's home holds session logs)."""
+    it readable.  Credential files sit at the top of their directories, or up to two levels
+    down (``~/.config/gcloud/legacy_credentials/<account>/adc.json``): ``depth`` levels are
+    looked at, at most ``limit`` entries per directory (an agent CLI's home holds session
+    logs).  A linked directory (``~/.aws`` -> a dotfiles checkout) is scanned at its target."""
     out = []
-    todo = [(top, depth) for top in dict.fromkeys(paths) if not os.path.islink(top) and os.path.isdir(top)]
+    tops = dict.fromkeys(os.path.realpath(p) for p in paths)
+    todo = [(top, depth) for top in tops if os.path.isdir(top)]
     while todo:
         d, left = todo.pop()
         try:
@@ -1458,6 +1460,8 @@ class CodexAdapter(Adapter):
             flags |= _CODEX_COMMAND_FLAGS
             keys |= _CODEX_COMMAND_KEYS
         out = _drop_bool_flags(_strip_flags(self.extra, flags, keys), _CODEX_SANDBOX_BOOL_FLAGS)
+        if self.commands:  # ours, once (codex rejects it twice); and no shell snapshot (#17)
+            out = _drop_codex_feature(_drop_bool_flags(out, {"--ignore-user-config"}), "shell_snapshot")
         for feature in CODEX_FEATURES_OFF:
             out = _drop_codex_feature(out, feature)
         return out
@@ -1599,7 +1603,9 @@ class CodexAdapter(Adapter):
         env = {**os.environ, **self.child_env()}  # the turn's CODEX_HOME, HOME and the rest
         fs = {":root": "read"}
         fs.update({path: "none" for path in credential_paths(env, also=self.other_envs())})
-        fs[c["copy"]] = "write"
+        # By its real location, as the masks are: a symlinked XDG_STATE_HOME would otherwise put
+        # the grant and the work root's mask on unrelated paths (#17).
+        fs[os.path.realpath(c["copy"])] = "write"
         args = ["-c", f'default_permissions="{p}"', "-c", f"permissions.{p}.filesystem={_toml_table(fs)}"]
         if c.get("network"):
             args += ["-c", f"permissions.{p}.network.enabled=true", "-c", "features.network_proxy.enabled=true",

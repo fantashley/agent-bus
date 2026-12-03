@@ -355,3 +355,43 @@ def test_another_participants_codex_home_is_masked(env, tmp_path):
     copy = str(snapshot.work_root() / "t-x" / "copy")
     fs = filesystem(flag_values(codex_argv(env, {"copy": copy, "network": False}), "-c"))
     assert fs[str(tmp_path / "home-b")] == "none"
+
+
+def test_a_symlinked_state_home_puts_the_copy_under_its_real_mask(env, tmp_path, monkeypatch):
+    real = tmp_path / "persist-state"
+    real.mkdir()
+    os.symlink(real, tmp_path / "state-link")
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state-link"))
+    src = tmp_path / "snap"
+    src.mkdir()
+    copy = snapshot.work_copy(snapshot.Snapshot(head="h", path=str(src), mode="full"), "t-ln")
+    assert copy.startswith(str(real) + os.sep)
+    fs = filesystem(flag_values(codex_argv(env, {"copy": copy, "network": False}), "-c"))
+    assert fs[copy] == "write"
+    masked = [p for p, v in fs.items() if v == "none" and copy.startswith(p + os.sep)]
+    assert masked and all(p.startswith(str(real)) for p in masked)
+
+
+def test_a_linked_credential_directory_is_scanned_at_its_target(tmp_path):
+    home, dots, secrets = tmp_path / "h", tmp_path / "dotfiles" / "aws", tmp_path / "run-secrets"
+    home.mkdir()
+    dots.mkdir(parents=True)
+    secrets.mkdir()
+    (secrets / "aws-creds").write_text("x")
+    os.symlink(dots, home / ".aws")
+    os.symlink(secrets / "aws-creds", dots / "credentials")
+    # Two levels below the directory too (gcloud's legacy_credentials/<account>/adc.json).
+    acct = home / ".config" / "gcloud" / "legacy_credentials" / "me"
+    acct.mkdir(parents=True)
+    (secrets / "adc").write_text("x")
+    os.symlink(secrets / "adc", acct / "adc.json")
+    paths = credential_paths({"HOME": str(home)})
+    assert str(secrets / "aws-creds") in paths and str(secrets / "adc") in paths
+
+
+def test_configured_args_cant_repeat_ignore_user_config_or_enable_shell_snapshot(env):
+    copy = str(snapshot.work_root() / "t-x" / "copy")
+    a = codex_argv(env, {"copy": copy, "network": False},
+                   args=["--ignore-user-config", "--enable", "shell_snapshot", "--enable=shell_snapshot"])
+    assert a.count("--ignore-user-config") == 1 and "shell_snapshot" not in " ".join(a).replace(
+        "features.shell_snapshot=false", "")

@@ -524,7 +524,8 @@ def work_copy(snap: Snapshot, thread_id: str) -> str:
     except (OSError, shutil.Error) as e:
         remove(dest)
         raise OSError(f"the writable copy could not be made: {e}") from e
-    return str(dest)
+    # Its real location: the turn's masks are by real location too (#17).
+    return os.path.realpath(dest)
 
 
 def stale(bus, thread_id: str) -> bool:
