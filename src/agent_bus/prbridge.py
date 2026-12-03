@@ -68,12 +68,14 @@ def actor(bus: Bus) -> str:
     """Who this `agent-bus pr` run acts as on the review's thread (#151): the human user only
     from their own terminal, a provenance record (#108) with nothing flagged; anything else (an
     agent's shell, a detached or tty-less process, no record) is PR_AGENT, whose words are peer
-    data.  A record whose parent chain was cut short is no proof either, so the guard's own
-    check (cli.agent_shell, which reads the whole chain) must find no harness too.  The push
-    watcher acts as PR_WATCH (see update_locked)."""
+    data.  A record whose parent chain was cut short, or has an ancestor whose command line
+    couldn't be read (it could be the harness), is no proof either, and the guard's own check
+    (cli.agent_shell, which reads the whole chain) must find no harness too.  The push watcher
+    acts as PR_WATCH (see update_locked)."""
     from .cli import agent_shell
     rec = bus.human_provenance
-    clean = rec is not None and not provenance.flags(rec) and not rec.get("ancestry_truncated")
+    clean = (rec is not None and not provenance.flags(rec) and not rec.get("ancestry_truncated")
+             and all(a.get("argv") for a in rec["ancestry"]))
     return HUMAN if clean and agent_shell() is None else PR_AGENT
 
 
@@ -1095,13 +1097,15 @@ def cmd_review(bus: Bus, url: str, checkout: str, reviewers: list[str] | None = 
                 focus=focus_for(store.repo, store.pr), evidence=pr_evidence(store.repo, store.pr, info))
             thread = res["thread"]["id"]
             note = f"started {thread}: {', '.join(reviewers)} review {store.label} at {head[:12]}"
+        by = actor(bus) if adopt else None
         try:
-            store.insert(new_state(store.host, store.repo, store.pr, thread, co, info["baseRefName"], base, head))
+            with bus.tx():  # an adopt's mapping and its record are one transaction
+                store.insert(new_state(store.host, store.repo, store.pr, thread, co, info["baseRefName"], base, head))
+                if adopt:  # (a new review's opening is recorded with its thread, see Service._fresh_reviews)
+                    bus.record_human_action(thread, detail={"pr": store.label, "actor": by, "adopt": adopt})
         except Exception as e:
             raise Fail(f"{note}, but recording it failed ({e}): map it with `agent-bus pr review {store.url} "
                        f"--checkout {shlex.quote(co)} --adopt {thread}`") from e
-        if adopt:  # (a new review's opening is recorded with its thread, see Service._fresh_reviews)
-            bus.record_human_action(thread, detail={"pr": store.label, "actor": actor(bus), "adopt": adopt})
     return (f"{note}\nnext: `agent-bus tail {thread}`; once every reviewer has a verdict, "
             f"`agent-bus pr draft {store.url}`")
 

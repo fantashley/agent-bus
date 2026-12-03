@@ -260,6 +260,28 @@ def test_update_is_bound_to_the_head_that_cooled(env, gh, capsys, loops, monkeyp
     assert (w["seen_head"], w["seen_at"]) == (None, None)
 
 
+def test_the_watchers_update_is_audited_before_it_acts(env, gh, capsys, loops, monkeypatch):
+    """#260 (antigravity-4): the loop records its `pr watch-loop` update first, as `pr update`
+    does, so a failure partway still leaves the attempt audited."""
+    from agent_bus import provenance
+    from agent_bus.db import PR_WATCH
+    bus = env["bus"]
+    tid = start(env, gh, capsys)
+    run_job(bus, tid)
+    watch(capsys, "--interval", "60", "--cooldown", "60")
+    h2 = gh["push"]("hello world\nline two\n", "fix")
+    due(bus, T0)
+    prwatch.tick(bus, now=T0)  # h2's cooldown starts
+    bus.human_provenance = provenance.collect("pr watch-loop")
+
+    def broken(*a, **kw):
+        raise RuntimeError("failed partway")
+    monkeypatch.setattr(prwatch.pb, "update_locked", broken)
+    prwatch.tick(bus, now=T0 + 60)
+    acts = [a["detail"] for a in bus.human_actions(tid) if a["command"] == "pr watch-loop"]
+    assert acts == [{"pr": "github.com/octo/widgets#7", "watch": "update", "head": h2, "actor": PR_WATCH}]
+
+
 def test_a_stopped_watch_isnt_written_over_and_doesnt_act(env, gh, capsys, loops):
     bus = env["bus"]
     tid = start(env, gh, capsys)

@@ -262,13 +262,14 @@ def update(bus: Bus, store: pb.Store, gen: int, state: dict, head: str, base_ref
     """The cooldown is over: request the follow-up for the head it was waited out on, and only
     that one.  If the PR moved on meanwhile (GitHub or the fetch says another head), whatever it
     is at now waits out a cooldown of its own."""
+    # Recorded first, as `pr update` records its own: a failure partway still leaves the attempt audited.
+    bus.record_human_action(state["thread"], detail={"pr": store.label, "watch": "update", "head": head,
+                                                     "actor": PR_WATCH})
     try:
         out = pb.update_locked(bus, store, expect=(head, base_ref), by=PR_WATCH)
     except pb.Moved as e:
         set_fields(bus, store, gen, seen_head=None, seen_base_ref=None, seen_at=None)
         return "watching", f"{e}: its cooldown starts at the next poll"
-    bus.record_human_action(state["thread"], detail={"pr": store.label, "watch": "update", "head": head,
-                                                     "actor": PR_WATCH})
     return "watching", out.replace("\n", "; ")
 
 
