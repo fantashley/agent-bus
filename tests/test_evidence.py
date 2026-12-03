@@ -174,23 +174,133 @@ def test_single_reviewer_evidence_kept_on_followup_and_pushback(env, no_spawn, r
     assert bus.thread(tid)["refs"]["evidence"] == ITEMS
 
 
-def test_followup_cannot_add_evidence(env, no_spawn):
+MORE = [{"title": "Issue text", "text": "Acceptance: EVIDENCE-REPLACED"}, {"title": "replay", "text": "EVIDENCE-NEW"}]
+
+
+@pytest.mark.parametrize("several", [False, True])
+def test_a_followup_amends_the_evidence(env, no_spawn, several):
+    """#265: a later request's item with an existing title replaces it, any other is added; the
+    resumed reviewer gets those in full and the rest as unchanged; a repeat of the request
+    can't change it, since no pass would show it."""
     bus, repo = env["bus"], env["repo"]
     base, commit = git_repo(repo)
     h1 = commit("one\n")
     claude = Service(bus, "claude", bus.register_session("claude"))
-    one = claude.request_review("codex", str(repo), base, h1, evidence=ITEMS)["thread"]["id"]
-    many = claude.request_review(None, str(repo), base, h1, reviewers=BOTH)["thread"]["id"]
-    run_job(bus, one)
-    run_job(bus, many)
+    kw = {"reviewer": None, "reviewers": BOTH} if several else {"reviewer": "codex"}
+    tid = claude.request_review(repo=str(repo), base_commit_id=base, head_commit_id=h1, evidence=ITEMS,
+                                **kw)["thread"]["id"]
+    run_job(bus, tid)  # codex asks for changes
     h2 = commit("two\n")
-    for kw, tid in (({"reviewer": "codex"}, one), ({"reviewer": None, "reviewers": BOTH}, many)):
-        with pytest.raises(ValueError) as e:
-            claude.request_review(repo=str(repo), base_commit_id=base, head_commit_id=h2, prev_head_commit_id=h1,
-                                  evidence=[{"title": "more", "text": "x"}], **kw)
-        assert "isn't supported yet" in str(e.value) and tid in str(e.value)
-        assert len(bus.jobs(tid)) == 1
-    assert bus.thread(one)["refs"]["evidence"] == ITEMS and "evidence" not in bus.thread(many)["refs"]
+    claude.request_review(repo=str(repo), base_commit_id=base, head_commit_id=h2, prev_head_commit_id=h1,
+                          evidence=MORE, **kw)
+    stored = bus.thread(tid)["refs"]["evidence"]
+    assert stored[0] == ITEMS[0]  # untouched, as the first request gave it
+    assert [(i["title"], i["text"], i["head"]) for i in stored[1:]] == [
+        ("Issue text", "Acceptance: EVIDENCE-REPLACED", h2), ("replay", "EVIDENCE-NEW", h2)]
+    # A repeat of that request runs no new pass: other evidence is refused, the same is fine.
+    with pytest.raises(ValueError) as e:
+        claude.request_review(repo=str(repo), base_commit_id=base, head_commit_id=h2, prev_head_commit_id=h1,
+                              evidence=[{"title": "late", "text": "x"}], **kw)
+    assert "no new pass" in str(e.value) and tid in str(e.value)
+    claude.request_review(repo=str(repo), base_commit_id=base, head_commit_id=h2, prev_head_commit_id=h1,
+                          evidence=MORE, **kw)
+    if several:  # antigravity's first pass, in a fresh session: all of it
+        run_job(bus, tid)
+        assert calls(env)[-1]["agent"] == "antigravity" and "EVIDENCE-ONE" in calls(env)[-1]["prompt"]
+        h3 = commit("three\n")
+        claude.request_review(repo=str(repo), base_commit_id=base, head_commit_id=h3, prev_head_commit_id=h2, **kw)
+    run_job(bus, tid)  # codex resumes, its last verdict from before the new items
+    p = calls(env)[-1]["prompt"]
+    assert calls(env)[-1]["agent"] == "codex" and resumed(calls(env)[-1]["argv"]) is True
+    assert f"Evidence unchanged: the other 1 item claude attached at head {h1[:12]} is the one" in p
+    assert "Evidence claude added or replaced since your last verdict" in p
+    # Labelled with the head they came with, when the reviewer is on a later one.
+    assert (f"Evidence 2 of 3 (attached at head {h2[:12]}; it may" if several else "Evidence 2 of 3:\n[peer_data") in p
+    assert "EVIDENCE-REPLACED" in p and "EVIDENCE-NEW" in p
+    assert "EVIDENCE-ONE" not in p and "EVIDENCE-TWO" not in p
+    if several:
+        return
+    # The next pass has seen them all.
+    h3 = commit("three\n")
+    claude.request_review(repo=str(repo), base_commit_id=base, head_commit_id=h3, prev_head_commit_id=h2, **kw)
+    run_job(bus, tid)
+    p = calls(env)[-1]["prompt"]
+    assert "Evidence unchanged: the 3 items claude attached are the ones" in p and "EVIDENCE-NEW" not in p
+
+
+def test_a_fresh_session_labels_each_item_with_its_head(env, no_spawn, monkeypatch):
+    bus, repo = env["bus"], env["repo"]
+    base, commit = git_repo(repo)
+    h1 = commit("one\n")
+    claude = Service(bus, "claude", bus.register_session("claude"))
+    tid = claude.request_review(None, str(repo), base, h1, reviewers=BOTH, evidence=ITEMS)["thread"]["id"]
+    run_job(bus, tid)  # codex asks for changes
+    h2 = commit("two\n")
+    monkeypatch.setenv("FAKE_APPROVE", "codex")
+    claude.request_review(None, str(repo), base, h2, prev_head_commit_id=h1, reviewers=BOTH, evidence=MORE)
+    run_job(bus, tid)  # codex approves
+    run_job(bus, tid)  # antigravity's first pass
+    agy = calls(env)[-1]
+    assert agy["agent"] == "antigravity"
+    p = agy["prompt"]
+    assert "Evidence attached by claude (read-only" in p
+    assert (f"Evidence 1 of 3 (attached at head {h1[:12]}; it may describe that head rather than this one):"
+            in p)
+    assert "Evidence 2 of 3:\n" in p and "EVIDENCE-REPLACED" in p and "EVIDENCE-TWO" not in p
+
+
+def test_amended_evidence_keeps_the_caps_and_a_retry_refuses_it(env, no_spawn):
+    bus, repo = env["bus"], env["repo"]
+    base, commit = git_repo(repo)
+    h1 = commit("one\n")
+    claude = Service(bus, "claude", bus.register_session("claude"))
+    tid = claude.request_review("codex", str(repo), base, h1, evidence=ITEMS)["thread"]["id"]
+    run_job(bus, tid)
+    h2 = commit("two\n")
+    big = [{"title": f"t{i}", "text": "x" * (evidence.MAX_TEXT - 10)} for i in range(3)]  # within the caps alone
+    with pytest.raises(ValueError) as e:
+        claude.request_review("codex", str(repo), base, h2, prev_head_commit_id=h1, evidence=big)
+    assert "already has" in str(e.value) and "Nothing was changed" in str(e.value)
+    assert bus.thread(tid)["refs"]["evidence"] == ITEMS and len(bus.jobs(tid)) == 1
+    with pytest.raises(ValueError) as e:  # a retry reruns the failed pass as it was
+        claude.request_review("codex", str(repo), base, h1, prev_head_commit_id=h1, thread=tid, evidence=MORE)
+    assert "retry" in str(e.value)
+    assert evidence.amend(ITEMS, ITEMS, "h", 1) is None  # the same items again change nothing
+    # codex-2: titles name the items to replace, so a request's must be unique; a replacement
+    # replaces every item of its title (a first request may have had two).
+    with pytest.raises(ValueError) as e:
+        evidence.amend(ITEMS, [{"title": "x", "text": "1"}, {"title": "x", "text": "2"}], "h", 1)
+    assert "two items titled 'x'" in str(e.value)
+    twice = [{"title": "x", "text": "1"}, {"title": "y", "text": "y"}, {"title": "x", "text": "2"}]
+    got = evidence.amend(twice, [{"title": "x", "text": "3"}], "h", 1)
+    assert [(i["title"], i["text"]) for i in got] == [("x", "3"), ("y", "y")]
+    assert evidence.amend(got, [{"title": "x", "text": "3"}], "h2", 2) is None
+
+
+@pytest.mark.parametrize("several", [False, True])
+def test_a_pushback_cant_change_the_evidence(env, no_spawn, several):
+    """codex-3: approvals of a head stand on the evidence they were given, so only a new head
+    (which makes them stale) changes it."""
+    bus, repo = env["bus"], env["repo"]
+    base, commit = git_repo(repo)
+    h1 = commit("one\n")
+    claude = Service(bus, "claude", bus.register_session("claude"))
+    kw = {"reviewer": None, "reviewers": BOTH} if several else {"reviewer": "codex"}
+    tid = claude.request_review(repo=str(repo), base_commit_id=base, head_commit_id=h1, evidence=ITEMS,
+                                **kw)["thread"]["id"]
+    run_job(bus, tid)  # codex asks for changes
+    claude.send("PUSHBACK: intended", thread=tid)
+    with pytest.raises(ValueError) as e:
+        claude.request_review(repo=str(repo), base_commit_id=base, head_commit_id=h1, prev_head_commit_id=h1,
+                              evidence=MORE, **kw)
+    assert "only with a new head" in str(e.value)
+    assert bus.thread(tid)["refs"]["evidence"] == ITEMS and len(bus.jobs(tid)) == 1
+
+
+def test_a_head_build_runs_an_amended_review_only_if_it_handles_amendments():
+    """codex-1: an older head's worker would call the new items unchanged."""
+    from agent_bus import headbuild
+    assert "evidence_amends" in headbuild.FEATURES
 
 
 @pytest.mark.parametrize("several", [False, True])

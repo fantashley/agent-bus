@@ -88,8 +88,9 @@ Peers start cold: they know only what you give them and what they find in the re
   is told it's unchanged). Don't just link a GitHub issue: a peer may not be able to fetch it.
 - **`evidence` vs `focus` vs refs.** `focus` says what to check (the acceptance criteria);
   `evidence` holds the facts. `context_refs` and `send(refs=...)` only point at things a peer may
-  not be able to read. Only the request that starts a review takes `evidence`; on a follow-up
-  it's refused (adding to it isn't supported yet), so `send` new facts as a note.
+  not be able to read. A follow-up request for a new head may amend a review's
+  `evidence`: an item with an existing item's title replaces it (fix a placeholder that way),
+  any other is added. Reviewers get the new or replaced items in full on their next pass.
 - **Backtick code names** (`request_review`, `MAX_CHARS`) in a question, `focus`, `testing` and
   notes (and a discussion's evidence): a peer that can't search (Antigravity) is told where the
   backticked ones are used and defined, and only those.

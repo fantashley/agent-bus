@@ -88,7 +88,8 @@ def format_evidence(t: dict, color: bool) -> str | None:
     lines = [_color(t["initiator"], f"evidence from {who} ({len(items)} item{'s' if len(items) != 1 else ''}, "
                                     "shown to every peer):", color)]
     for i, it in enumerate(items, 1):
-        lines.append(_color(t["initiator"], provenance.printable(f"  [{i}] {it['title']}"), color))
+        at = f" (added at head {str(it['head'])[:12]})" if it.get("head") else ""  # by a later request (#265)
+        lines.append(_color(t["initiator"], provenance.printable(f"  [{i}] {it['title']}{at}"), color))
         # Terminal controls in pasted output (a captured log's escape sequences) are shown as "?".
         body = "\n".join(provenance.printable(line.replace("\t", "    ").rstrip())
                          for line in it["text"].strip("\r\n").splitlines())
