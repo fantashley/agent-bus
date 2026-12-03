@@ -219,7 +219,7 @@ def test_every_reviewer_reads_the_snapshot(env, no_spawn, monkeypatch):
     # read_file takes absolute paths, so it gets the copy's (#253).
     assert "relative paths, searches and globs" in by["codex"]["prompt"]
     assert "relative paths, searches and globs" not in by["antigravity"]["prompt"]
-    assert f"Read files by their absolute paths\nin the copy: {path}/<path>" in by["antigravity"]["prompt"]
+    assert f"Read files by their absolute paths in the copy, {path}/<path>," in by["antigravity"]["prompt"]
     assert "\nsrc/other.py\n" in by["antigravity"]["prompt"] and "dep.js" not in by["antigravity"]["prompt"]
     assert f"git -C {repo} --no-replace-objects log" in by["codex"]["prompt"] and "For history and the other pinned commits" in by["codex"]["prompt"]
     # The thread is resolved: its snapshot is gone.
@@ -346,7 +346,7 @@ def test_follow_up_names_the_new_heads_snapshot(env, no_spawn, monkeypatch):
     third = calls(env)[-1]["prompt"]
     assert "--conversation" in calls(env)[-1]["argv"] and "Files in the copy (" not in third
     # agy has no shell to keep a default directory: no note that it moved (#253).
-    assert "Read files by their absolute paths\nin the copy" in third and "has moved" not in third
+    assert "Read files by their absolute paths in the copy" in third and "has moved" not in third
     assert f"Added since head {h2[:12]}:\nb.txt\nRemoved since head {h2[:12]}:\na.txt" in third
 
 

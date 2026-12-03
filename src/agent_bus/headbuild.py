@@ -216,6 +216,47 @@ def _added(stmt: tuple[str, ...], taken: set[str], tables: set[str]) -> str | No
     return name.lower()
 
 
+def _new_attribute(stmt: ast.stmt, known: set[str]) -> bool:
+    """Whether ``stmt`` only stores a constant in an attribute of ``self`` that the installed
+    build's ``Bus`` never names (not in ``known``): ``self.reap_only = None``, say."""
+    if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+        target, value = stmt.targets[0], stmt.value
+    elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+        target, value = stmt.target, stmt.value
+    else:
+        return False
+    return (isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id == "self"
+            and target.attr not in known and isinstance(value, ast.Constant))
+
+
+def _bus_names(source: str) -> set[str]:
+    """Every name ``Bus`` in ``source`` binds in its class body or reads or sets on ``self``."""
+    for node in ast.parse(source).body:
+        if isinstance(node, ast.ClassDef) and node.name == "Bus":
+            out = {n.attr for n in ast.walk(node) if isinstance(n, ast.Attribute)}
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    out.add(item.name)
+                elif isinstance(item, (ast.Assign, ast.AnnAssign)):
+                    for t in item.targets if isinstance(item, ast.Assign) else [item.target]:
+                        out |= {n.id for n in ast.walk(t) if isinstance(n, ast.Name)}
+            return out
+    return set()
+
+
+def _same_init(mine: ast.AST, theirs: ast.AST, known: set[str]) -> bool:
+    """Whether the head's ``Bus.__init__`` (``theirs``) is the installed build's (``mine``) with
+    at most some ``_new_attribute`` statements added (#265: a plain attribute in it made #282's
+    first pass fall back to the installed build).  Everything else, order included, must match."""
+    if not isinstance(theirs, ast.FunctionDef):
+        return False
+    kept = [s for s in theirs.body if not _new_attribute(s, known)]
+    if len(kept) == len(theirs.body):
+        return False
+    return ast.dump(mine) == ast.dump(ast.FunctionDef(**{**{f: getattr(theirs, f) for f in theirs._fields},
+                                                         "body": kept}))
+
+
 def schema_change(installed: str, head: str) -> tuple[str | None, set[str]]:
     """Whether a build whose ``db.py`` is ``head`` can share the database a build with
     ``installed`` keeps (#217): (None, the names of the tables and indexes it adds) if it
@@ -225,9 +266,13 @@ def schema_change(installed: str, head: str) -> tuple[str | None, set[str]]:
     shared database: the head's worker opens it with ``Bus(migrate=False)`` (the same
     constructor and guard), which refuses rows of any table the database didn't have when
     it opened, so code of the head's that queries a new table fails rather than reading
-    anything, even if another build creates a table of that name meanwhile.  Raises Unusable when a source can't be read."""
+    anything, even if another build creates a table of that name meanwhile.  ``Bus.__init__``
+    may also add attributes the installed build never names (``_same_init``).  Raises
+    Unusable when a source can't be read."""
     mine, theirs = _parts(installed), _parts(head)
     for n in (*SCHEMA_NAMES, *BUS_NAMES):
+        if n == "__init__" and _same_init(mine[n], theirs[n], _bus_names(installed)):
+            continue
         if n != "SCHEMA" and ast.dump(mine[n]) != ast.dump(theirs[n]):
             return f"it changes {CHANGES.get(n, 'the database schema or its migrations')}: {n}", set()
     if ast.dump(mine["SCHEMA"]) == ast.dump(theirs["SCHEMA"]):
@@ -284,7 +329,7 @@ def refusal(head: str, base: Callable[[], str | None] | None = None) -> tuple[st
         source = base()
         if source is None or schema_fingerprint(source) != schema_fingerprint(head):
             return why, added
-        newer = schema_change(source, installed)[0] is None
+        newer = bool(schema_change(source, installed)[1])  # tables, not only a new attribute
     except Unusable:
         return why, added
     # Only an installed build that adds tables to the base's tells a direction (codex-3).

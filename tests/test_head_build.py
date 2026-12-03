@@ -167,6 +167,34 @@ def test_the_suffix_and_a_bases_difference_go_by_structure(tmp_path):
     assert headbuild.refusal(added, lambda: added)[0].startswith("this base's database schema or migrations")
 
 
+def test_a_new_plain_attribute_in_the_constructor_keeps_the_heads_build():
+    """#265: a constant stored on self in Bus.__init__ (#282's first pass) isn't a schema change,
+    when the installed build's Bus never names that attribute."""
+    anchor = "\n        self._read_only = False\n"  # the constructor's (a newline first: not tx's)
+    for line in ("        self.watch_only = None\n", "        self.note: str | None = 'x'\n"):
+        head = DB_SOURCE.replace(anchor, anchor + line)
+        assert headbuild.schema_change(DB_SOURCE, head) == (None, set())
+        # The fingerprint (a head's source against its build, or a base's) still sees it.
+        assert headbuild.schema_fingerprint(head) != headbuild.schema_fingerprint(DB_SOURCE)
+    # Anything that computes its value or stores it elsewhere still counts; so does a value for
+    # an attribute the installed Bus names anywhere (codex-1: tx() reads _depth;
+    # antigravity-1: SESSION_COLUMNS, conn; reap_only is a class attribute now), a dropped or moved statement, and any such line
+    # in another method.
+    init = "it changes the database schema or its migrations: __init__"
+    for line in ("        self.watch_only = frozenset()\n", "        self.reap_only = None\n", "        self.conn.x = 1\n", "        x = 1\n",
+                 "        self.a = self.b = 1\n", "        self._depth = 1\n", "        self._read_only = 0\n",
+                 "        self.SESSION_COLUMNS = ''\n", "        self.conn = None\n", "        self.path = 'x'\n"):
+        assert headbuild.schema_change(DB_SOURCE, DB_SOURCE.replace(anchor, anchor + line))[0] == init, line
+    assert headbuild.schema_change(DB_SOURCE, DB_SOURCE.replace(anchor, "\n"))[0] == init
+    moved = DB_SOURCE.replace(anchor, "\n").replace("        if migrate:\n            self.conn.executescript(SCHEMA)",
+                                                     "        self._read_only = False\n        if migrate:\n"
+                                                     "            self.conn.executescript(SCHEMA)")
+    assert moved != DB_SOURCE and headbuild.schema_change(DB_SOURCE, moved)[0] == init
+    migrate = "        if not self._needs_migration():\n            return\n"
+    assert headbuild.schema_change(DB_SOURCE, DB_SOURCE.replace(migrate, migrate + "        self.x = 1\n"))[0] == (
+        "it changes the database schema or its migrations: _migrate")
+
+
 def test_a_new_table_and_its_indexes_keep_the_heads_build():
     assert headbuild.schema_change(DB_SOURCE, DB_SOURCE) == (None, set())
     assert headbuild.schema_change(DB_SOURCE, with_schema(NEW_TABLE)) == (None, {"widgets", "widgets_name"})
