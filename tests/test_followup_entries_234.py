@@ -37,7 +37,8 @@ def test_a_line_naming_several_ids_moves_once_under_the_first():
     lead = confirm_lead("codex", "h" * 40, PRIOR, [msg(5, SHARED)], {5: "c" * 40})
     assert lead.count("all three are about item 4") == 1
     assert lead.index("- codex-1 [medium]") < lead.index("all three") < lead.index("- codex-2 [medium]")
-    assert lead.count("  claude #5 also names it in its part under codex-1.") == 2
+    # #265: one line after the entries, not one under each other id.
+    assert lead.count("claude #5's part under codex-1 also names codex-2, codex-3.") == 1
     assert "No note in this prompt names" not in lead
     replies = render_replies([msg(5, SHARED)], {5: "c" * 40}, {5: s}, list(PRIOR))
     assert replies.startswith("#5 [message, before the pass on head cccccccccccc; its parts naming codex-1, "
@@ -70,7 +71,7 @@ def test_blocks_keep_their_continuation_and_nested_lines():
     # A long block stays whole, and its entry points at the note.
     long = split_note(msg(3, "codex-1: " + "word " * 400), list(PRIOR))
     assert long.moved == [] and long.named == ["codex-1"]
-    assert "  Also named in claude #3 (below)." in confirm_lead("codex", "h" * 40, PRIOR, [msg(3, long.rest)])
+    assert "- claude #3 (below the diff) names codex-1." in confirm_lead("codex", "h" * 40, PRIOR, [msg(3, long.rest)])
     # codex-7: a part goes under the id it names first, whatever the verdict's order.
     assert split_note(msg(4, "- codex-2, then codex-1"), list(PRIOR)).moved[0][1] == ["codex-2", "codex-1"]
 
@@ -105,8 +106,8 @@ def test_another_reviewers_verdict_is_pointed_at_with_its_head():
     old = msg(9, "Verdict: approve\n\ncodex-3 looks fine.", sender="antigravity", kind="review_verdict",
               head_commit_id="e" * 40)
     lead = confirm_lead("codex", "h" * 40, PRIOR, [v, old], head="d" * 40)
-    assert "  Also named in antigravity's verdict #8 on this head (below)." in lead
-    assert "  Also named in antigravity's verdict #9 on head eeeeeeeeeeee (below)." in lead
+    assert "- antigravity's verdict #8 on this head (below the diff) names codex-2." in lead
+    assert "- antigravity's verdict #9 on head eeeeeeeeeeee (below the diff) names codex-3." in lead
     assert "No note in this prompt names codex-1." in lead and "fixed by the new lock" not in lead
 
 

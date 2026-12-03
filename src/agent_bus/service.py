@@ -745,7 +745,7 @@ class Service:
         if testing is not None and (not isinstance(testing, str) or len(testing) > MAX_TESTING_NOTE):
             raise ValueError(f"testing must be a note of at most {MAX_TESTING_NOTE} characters")
         testing = (testing.strip() or None) if testing is not None else None
-        # Read-only items shown to every reviewer of the thread (#114); only a new review takes them.
+        # Read-only items shown to every reviewer of the thread (#114); a later request may amend them (#265).
         evidence = ev.check(evidence)
         if reviewers is not None:
             if reviewer is not None:
@@ -806,7 +806,8 @@ class Service:
             if previous:
                 t = previous
                 old = t["refs"] or {}
-                self._no_followup_evidence(t, evidence)
+                # Merged into what it has when this request runs a new pass (#265).
+                amended = self._amended_evidence(t, evidence, head_commit_id, t["round"] + 1)
                 self._no_followup_read(t, read)
                 self._same_review_only(t, review_only)
                 refs.pop("evidence", None)
@@ -836,6 +837,8 @@ class Service:
                             self._note_since(t, mine["id"]) is not None
                             or (fresh and self._new_focus(focus, old.get("focus")))):
                         repeat, same = False, None
+                if repeat and amended is not None:
+                    self._repeat_evidence(t)
                 if repeat and same is None:
                     # Pinned to this request with no pass for it (a thread #59 left without
                     # one): queue that pass now, or report the one already running.
@@ -887,6 +890,10 @@ class Service:
                     if focus:
                         self.bus.post(t["id"], self.agent, focus, session_id=self.session_id, recipient=reviewer)
                     refs["heads"] = [*self._heads(t), head_commit_id]
+                    if amended is not None:
+                        if (old.get("base_commit_id"), current) == (base_commit_id, head_commit_id):
+                            self._repeat_evidence(t, same_head=True)
+                        refs["evidence"] = amended
                     if kept or override:
                         refs["peer_settings"] = {reviewer: {**kept, **override}}
                     for k in ("auto_resumes", "debrief_after", "retried"):  # these still count for this thread
@@ -941,11 +948,27 @@ class Service:
 
     @staticmethod
     def _no_followup_evidence(t: dict, evidence: list | None) -> None:
-        """Evidence attaches when a review starts (#114); a follow-up can't add to it yet."""
-        if evidence:
-            raise ValueError(f"evidence attaches only to a new review; {t['id']} keeps the evidence it "
-                             "started with (adding to it isn't supported yet). Post anything new as a note "
-                             f"with send(thread=\"{t['id']}\", ...) or in focus")
+        """A retry reruns the failed pass with the evidence it had (#114)."""
+        if evidence and ev.amend(ev.of(t), evidence, "", 0) is not None:
+            raise ValueError(f"a retry reruns {t['id']}'s failed pass with the evidence it had; send new "
+                             "evidence with your next head")
+
+    @staticmethod
+    def _amended_evidence(t: dict, evidence: list | None, head: str, round_: int) -> list | None:
+        """A later request's ``evidence`` merged into the review's (#265): an item with a title
+        it has replaces that one, any other is added; None when it changes nothing."""
+        return ev.amend(ev.of(t), evidence, head, round_)
+
+    @staticmethod
+    def _repeat_evidence(t: dict, same_head: bool = False) -> None:
+        """New evidence goes only with a new head (#265): a repeat of the request that pinned
+        the current pass runs no new pass, and a pushback on the same head would change what an
+        approval of that head was given (codex-3)."""
+        why = ("a pushback reruns only the reviewer that asked for changes, while approvals of this head "
+               "stand on the evidence they were given" if same_head else
+               f"this repeats the request {t['id']}'s current pass was made for, and no new pass would show it")
+        raise ValueError(f"evidence changes only with a new head: {why}. Send it with your next head, or post "
+                         f"it with send(thread=\"{t['id']}\", ...)")
 
     @staticmethod
     def _same_review_only(t: dict, review_only: bool | None) -> None:
@@ -1302,11 +1325,10 @@ class Service:
                 t = self._previous_review_set(order, repo_path, prev_head_commit_id, base_commit_id, head_commit_id,
                                               change_id, thread, review_only)
                 if t:
-                    self._no_followup_evidence(t, evidence)
                     self._no_followup_read(t, read)
                     self._same_review_only(t, review_only)
                     job_row, created = self._followup_reviews(t, order, request, settings, focus, goal, change_id,
-                                                              testing)
+                                                              testing, evidence)
                 else:  # no lineage: a fresh review that happens to name a previous head
                     t, job_row, created = self._fresh_reviews(order, repo_path, request, settings, focus, goal,
                                                               change_id, testing, evidence, review_only, read)
@@ -1384,21 +1406,27 @@ class Service:
 
     def _followup_reviews(self, t: dict, order: list[str], request: list, settings: dict,
                           focus: str | None, goal: str, change_id: str | None,
-                          testing: str | None = None) -> tuple[dict | None, bool]:
+                          testing: str | None = None, evidence: list | None = None) -> tuple[dict | None, bool]:
         base, prev, head = request
         old = t["refs"]
+        # Merged into what it has when this request runs a new pass (#265).
+        amended = self._amended_evidence(t, evidence, head, t["round"] + 1)
         current = old.get("head_commit_id")
         active = self.bus._one("SELECT * FROM jobs WHERE thread_id=? AND status IN ('queued','running')", t["id"])
         # Idempotent only as a repeat of the request that pinned the thread's current
         # revision; an older request (say, going back to an earlier base) is new work.
         repeat = old.get("request") == request
         if repeat and old.get("request_job") is None:
+            if amended is not None:
+                self._repeat_evidence(t)
             return None, False  # it pinned a revision with nothing to run
         same = self._revision_job(t) if repeat else None
         if same and self._pass_gave_verdict(t, same) and prev == head and self._new_pushback(t, focus):
             # The same head again, after its pass asked for changes and the author sent
             # evidence: a pushback (#71), not a repeat of the request that pinned it.
             same = None
+        if same and amended is not None:
+            self._repeat_evidence(t)
         if same and same["status"] in ("queued", "running", "done"):
             return same, False
         if same and self.bus.review_standings(t["id"])["complete"]:
@@ -1437,6 +1465,10 @@ class Service:
                 "change_id": change_id if change_id is not None else old.get("change_id"),
                 "revision": revision, "request": request,
                 "heads": heads if head in heads else [*heads, head]}
+        if amended is not None:
+            if not new_revision:
+                self._repeat_evidence(t, same_head=True)
+            refs["evidence"] = amended
         # Who asked for this pass, when not the initiator (#151): the human, PR_AGENT or PR_WATCH
         # continuing a pull request's review someone else started.  Its reviewers are told.
         refs.pop("requested_by", None)
@@ -1456,7 +1488,9 @@ class Service:
         if nxt is None:
             # Everyone has approved this revision (so base and head are unchanged): leave the
             # thread pinned to the request that got it there, and resolve it if a worker died
-            # before doing so.
+            # before doing so.  No pass would show new evidence.
+            if amended is not None:
+                self._repeat_evidence(t)
             self.bus.set_thread(t["id"], refs=json.dumps(old))
             return self._finish_complete(t, head), False
         self._quota_check(nxt, "reviewer", merged.get(nxt))

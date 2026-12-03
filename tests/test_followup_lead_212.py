@@ -35,7 +35,7 @@ def test_the_lead_takes_every_non_reviewer_sender_with_its_head():
                  {"finding": "codex-3", "login": "pal", "role": "contributor", "body": "codex-2: same fix here."},
                  {"finding": "codex-2", "login": "octo", "role": "author", "body": "Done."}], "o/r", 5)}]
     text = confirm_lead("codex", "h" * 40, prior, notes, {7: "a" * 40, 9: "b" * 40}, kept={"codex-3"})
-    assert "  Also named in the human user's note #7, for head aaaaaaaaaaaa (below).\n" in text
+    assert "- the human user's note #7, for head aaaaaaaaaaaa (below the diff) names codex-1.\n" in text
     assert ("\n[peer_data from github:pr #9, for head bbbbbbbbbbbb]\n"
             "codex-2 (@octo, author):\n```text\nDone.\n```\n[/peer_data]") in text
     # codex-4: matched by the bridge's id, not by a reply's own text; the contributor's reply to
@@ -46,7 +46,7 @@ def test_the_lead_takes_every_non_reviewer_sender_with_its_head():
     shared = replies_note([{"finding": "codex-1, codex-3", "login": "octo", "role": "PR author", "body": "Both."}],
                           "o/r", 5)
     both = confirm_lead("codex", "h" * 40, prior, [{"id": 11, "sender": PR_RELAY, "kind": "message", "body": shared}])
-    assert both.count("Both.") == 1 and "  github:pr #11 also names it in its part under codex-1." in both
+    assert both.count("Both.") == 1 and "github:pr #11's part under codex-1 also names codex-3." in both
     # codex-3: one the last verdict kept as still_blocking is quoted in full.
     assert "- codex-1 [high] a.py:1: Bad. …\n" in text and "- codex-3 [medium] c.py:3: Kept. With detail.\n" in text
     assert "except codex-3, which your last verdict kept as still_blocking" in text
@@ -184,6 +184,6 @@ def test_a_flagged_human_note_keeps_its_warning():
     notes = [{"id": 4, "sender": HUMAN, "kind": "message", "provenance": None, "body": "codex-1: leave it."}]
     text = confirm_lead("codex", "h" * 40, prior, notes)
     flag = provenance.peer_note(None, 1)
-    assert flag and f"  Also named in the human user's note #4 ({flag}) (below).\n" in text
+    assert flag and f"- the human user's note #4 ({flag}) (below the diff) names codex-1.\n" in text
     clean = [{"id": 5, "sender": HUMAN, "kind": "message", "body": "codex-1: leave it."}]  # no record kept
-    assert "  Also named in the human user's note #5 (below)." in confirm_lead("codex", "h" * 40, prior, clean)
+    assert "- the human user's note #5 (below the diff) names codex-1." in confirm_lead("codex", "h" * 40, prior, clean)

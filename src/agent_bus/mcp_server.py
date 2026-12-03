@@ -339,8 +339,9 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
         output, another repo's code, an issue's text), as [{"title": ..., "text": ...}]: at most
         8 items, 20,000 characters each and 60,000 in all (over that is refused, never cut). It
         is stored on the thread and every reviewer gets it in full on its first pass (and in any
-        fresh session), fenced as data from you. Only the request that starts a review takes it;
-        a follow-up keeps it (passing it again is refused): post anything new with send.
+        fresh session), fenced as data from you. A follow-up request for a new head may amend it:
+        an item with an existing item's title replaces that one, any other is added (within the
+        same caps), and each reviewer gets those in full on its next pass.
         `focus` says what to check; `evidence` holds the facts to check it against.
 
         `review_only=true` is for a change you didn't write and won't fix (a colleague's pull

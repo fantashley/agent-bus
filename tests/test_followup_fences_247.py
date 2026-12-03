@@ -83,8 +83,8 @@ def test_relayed_replies_and_shared_parts_in_short_fences():
     lead = confirm_lead("codex", "h" * 40, PRIOR, [shared, relay, msg(7, "codex-2: no.", sender=HUMAN)],
                         {6: "a" * 40, 9: "b" * 40})
     assert "[peer_data from github:pr #9, for head bbbbbbbbbbbb]\ncodex-2 (@octo, author):\n" in lead
-    assert lead.count("  claude #6 also names it in its part under codex-1.") == 1
+    assert lead.count("claude #6's part under codex-1 also names codex-2.") == 1
     assert "[peer_data from claude #6, for head aaaaaaaaaaaa]\n- codex-1, codex-2: both fixed.\n\n" in lead
     # The human user's note never moves: it is pointed at, whole below.
-    assert "  Also named in the human user's note #7 (below)." in lead
+    assert "- the human user's note #7 (below the diff) names codex-2." in lead
     assert prompts.LEAD_IDS.count("[peer_data from ...]") == 1

@@ -111,9 +111,13 @@ The evidence is stored once on the thread. Every self-contained prompt shows it 
 as data from the initiator, title and text (`[peer_data from …]`, the human user's too): round 1 of a
 discussion, each reviewer's first pass, and any turn that starts a fresh session. A resumed
 session, which already has it, gets a one-line "Evidence unchanged" note instead. `history`
-(and `agent-bus history`, `history --json` and `tail`) show it. Only the request that starts a
-review takes evidence: a follow-up keeps it, and passing more there is refused (adding to it
-isn't supported yet); `send` anything new as a note.
+(and `agent-bus history`, `history --json` and `tail`) show it. A review's request for a new head
+may amend it: an item with the title of one already there replaces it (titles must be unique in
+the request), any other is added, within the same caps. Each such item is labelled with the head
+it came with, and a resumed session gets the ones added or replaced since its last verdict in
+full. A new head makes every approval stale, so every reviewer sees them before the review can
+complete. Any other request (a pushback on the same head, a repeat, or a retry) refuses new
+evidence: no pass would show it to every reviewer.
 
 How it relates to the other fields: `focus` (reviews) says what to check, such as the
 acceptance criteria; `evidence` holds the facts to check it against. `context_refs`

@@ -1562,7 +1562,8 @@ class Worker:
             # An older head's worker would ignore read repos (#118), and can't load a config that
             # sets peer_commands anywhere (#17).
             needs = (("read_repos",) if refs.get("read_repos") else ()) + (
-                ("peer_commands",) if self.config.uses_peer_commands() else ())
+                ("peer_commands",) if self.config.uses_peer_commands() else ()) + (
+                ("evidence_amends",) if any("round" in it for it in ev.of(t)) else ())
             if needs:
                 headbuild.probe(out, needs)
             else:
@@ -1973,7 +1974,7 @@ class Worker:
                                                     time_limit=self.time_limit_note(), earlier=earlier_note,
                                                     testing=("\n" + self.testing_note(t, refs) + "\n"
                                                              if self.testing_note(t, refs) else "")
-                                                    + ev.unchanged(t),
+                                                    + ev.unchanged(t, mine.get("round") or 0),
                                                     verdict_format=verdict_format(prior, bool(refs.get("review_only")),
                                                                                   brief=True))
         elif resume:
@@ -2035,7 +2036,8 @@ class Worker:
                 # The resumed session had the severity rules and the verdict format in full (#196).
                 severity=severity_brief(), budget=budget_note(t),
                 time_limit=self.time_limit_note(),
-                overview=self.review_overview(t, refs, inter, "interdiff", given=self.commits_baseline(reviewer)),
+                overview=self.review_overview(t, refs, inter, "interdiff", given=self.commits_baseline(reviewer),
+                                              seen_round=mine.get("round") or 0),
                 diff_heading=inter_heading, diff=inter,
                 verdict_format=verdict_format(prior, bool(refs.get("review_only")), brief=True))
         else:
@@ -2121,17 +2123,9 @@ class Worker:
             lines += [f"- {e['id']} {e['status'].replace('_', ' ')}" + (f": {e['note']}" if e["note"] else "")
                       for e in verdict["earlier"]]
         # Problems already in the base are listed apart, and never block (#145).
-        introduced = [f for f in verdict["findings"] if not f.get("pre_existing")]
-        pre = [f for f in verdict["findings"] if f.get("pre_existing")]
-        if verdict["earlier"] and introduced:
+        if verdict["earlier"] and any(not f.get("pre_existing") for f in verdict["findings"]):
             lines += ["", "Findings:"]
-        for f in introduced:
-            lines.append(f"- [{severity_tag(f['severity'])}] {f['id']} {location(f)}: {f['comment']}")
-        if pre:
-            lines += ["", "Pre-existing (already in the base, not introduced by this change; non-blocking):"]
-        for f in pre:
-            tag = severity_tag(f["severity"], pre_existing=True)
-            lines.append(f"- [{tag}] {f['id']} {location(f)}: {f['comment']}")
+        lines += verdict_rows(verdict["findings"])
         # The outlines the session that gave the verdict has (#196), for its next resumed pass.
         self.record_outlines(refs, outlines, fresh_turn, gave.external_id)
         self.record_commits(refs, resume, fresh_turn, gave.external_id)
@@ -2231,10 +2225,11 @@ class Worker:
         if earlier:
             converge = "\n" + (prompts.CONVERGE + prompts.PUSHBACK_NOTE + earlier_note if pushback else framing)
         converge += budget_note(t)  # every pass, a reviewer's first one too
-        notes = "\n\n".join(prompts.render_message(m, (labels or {}).get(m["id"])) for m in replies)
+        # A finding carried over from verdict to verdict is quoted once (#265).
+        notes = "\n\n".join(prompts.render_message(m, (labels or {}).get(m["id"])) for m in trim_carried(replies))
         if earlier:
             notes = ("Your earlier verdicts on this change (from a session that could not be resumed):\n\n"
-                     + "\n\n".join(prompts.render_message(m) for m in earlier)
+                     + "\n\n".join(prompts.render_message(m) for m in trim_carried(earlier))
                      + ("\n\n" + notes if notes else ""))
         return prompts.REVIEW.format(
             agent=refs["reviewer"], requester=t["initiator"], thread=t["id"], repo=refs["repo"],
@@ -2548,11 +2543,13 @@ class Worker:
             return ""
         return prompts.SNAPSHOT_CWD_MOVED.format(path=snap.path)
 
-    def review_overview(self, t: dict, refs: dict, diff: str, what: str, given: dict | None = None) -> str:
+    def review_overview(self, t: dict, refs: dict, diff: str, what: str, given: dict | None = None,
+                        seen_round: int | None = None) -> str:
         """What comes before the diff (#93): the changed files, the change's commit messages
         and any testing note from the author.  ``given``: for a resumed session, the commit
         messages it was given (see commits_baseline): when they read the same now, they are
-        named, not repeated (#212).  Which messages this prompt gives is kept in
+        named, not repeated (#212).  ``seen_round``: that session's last verdict's round, for
+        the evidence added since (#265).  Which messages this prompt gives is kept in
         ``commits_shown`` ("fresh" or "resumed") for record_commits."""
         parts = []
         files = diff.overview if isinstance(diff, Diff) else diff_overview(diff)
@@ -2573,7 +2570,7 @@ class Worker:
             parts.append(testing)
         # The whole change goes to a self-contained prompt, so the evidence goes in full; an
         # interdiff goes to a resumed session, which had it already (#114).
-        shared = (ev.full(t) if what == "change" else ev.unchanged(t)).strip("\n")
+        shared = (ev.full(t) if what == "change" else ev.unchanged(t, seen_round)).strip("\n")
         if shared:
             parts.append(shared)
         return "".join(f"\n{p}\n" for p in parts)
@@ -3400,6 +3397,13 @@ def note_blocks(body: str) -> list[list[str]]:
     return blocks + [[b] for b in blanks]
 
 
+def headed_by(text: str, fid: str) -> bool:
+    """Whether ``text`` starts with finding id ``fid``, after any list markup and bold
+    (``- codex-1: ...``, ``**codex-1** ...``, #265)."""
+    head = _ITEM.sub("", text, count=1).lstrip().removeprefix("**")
+    return bool(id_pattern(fid).match(head))
+
+
 class NoteSplit:
     """How a note since the reviewer's last verdict sits in its follow-up's lead (#234):
     ``moved``, its parts shown under the entries of the open ids they name, as (text, ids);
@@ -3442,7 +3446,10 @@ def split_note(m: dict, ids: list[str]) -> NoteSplit:
     for lines in note_blocks(m["body"]):
         text = "\n".join(lines)
         own = naming(text) if text.strip() else []
-        if own and len(text) <= LEAD_BLOCK_MAX:
+        # A part naming several open ids moves only when it is headed by one (``- codex-1,
+        # codex-2: ...``): one that only mentions them (a scope note, "settle codex-1 and
+        # codex-2 in earlier") is about them all, and stays in the note (#265).
+        if own and len(text) <= LEAD_BLOCK_MAX and (len(own) == 1 or headed_by(text, own[0])):
             moved.append((text, own))
             gap = not out or not out[-1].strip()
             continue
@@ -3531,9 +3538,10 @@ def head_note(file: str, line: int | None, maps: dict[str, FileMap]) -> str | No
         return None
     if f.deleted:
         return "deleted on this head"
-    path = f"{f.new}:" if f.new != file else ""
+    # Its control characters escaped, as in location (shown_path): a row stays one line (#265).
+    path = f"{shown_path(f.new)}:" if f.new != file else ""
     if line is None:
-        return f"now {f.new}" if path else None
+        return f"now {shown_path(f.new)}" if path else None
     delta = 0
     for o, n, ops in f.hunks:
         if line < o:
@@ -3602,6 +3610,10 @@ def confirm_lead(reviewer: str, prev: str, prior: dict[str, dict], notes: list[d
         return f"{who(m)}, for head {h[:12]}" if h and m["kind"] != "review_verdict" else who(m)
 
     parts: dict[str, list[str]] = {fid: [] for fid in prior}
+    # Where else a note names them: one line per note after the entries, not one per entry (#265).
+    elsewhere: list[str] = []
+    mentioned: set[str] = set()
+    in_order = lambda ids: [fid for fid in prior if fid in ids]  # noqa: E731
     for m in notes:
         s = splits.get(m["id"])
         if s is None:
@@ -3613,11 +3625,16 @@ def confirm_lead(reviewer: str, prev: str, prior: dict[str, dict], notes: list[d
             texts.setdefault(ids[0], []).append(text)
         for first, said in texts.items():
             parts[first].append(prompts.fence_peer(sent(m), "\n\n".join(said)))
-        shared = {(fid, ids[0]): None for _, ids in s.moved for fid in ids[1:]}
-        for fid, first in shared:
-            parts[fid].append(prompts.LEAD_SHARED.format(who=who(m), first=first))
-        for fid in s.named:
-            parts[fid].append(prompts.LEAD_POINTER.format(what=sent(m)))
+        shared: dict[str, set[str]] = {}
+        for _, ids in s.moved:
+            shared.setdefault(ids[0], set()).update(fid for fid in ids[1:] if fid != ids[0])
+        for first, ids in shared.items():
+            if ids:
+                elsewhere.append(prompts.LEAD_SHARED.format(who=who(m), first=first, ids=", ".join(in_order(ids))))
+                mentioned |= ids
+        if s.named:
+            elsewhere.append(prompts.LEAD_POINTER.format(what=sent(m), ids=", ".join(in_order(s.named))))
+            mentioned |= set(s.named)
 
     # The kept ones in full, within EARLIER_TEXT_CAP in all (#265, codex-7 of #222).
     whole = capped_texts({fid: " ".join(str(f.get("comment") or "").split()) for fid, f in prior.items()
@@ -3634,7 +3651,9 @@ def confirm_lead(reviewer: str, prev: str, prior: dict[str, dict], notes: list[d
         loc = head_location(f, maps, placed is None or fid in placed, new_ids is None or fid in new_ids)
         row = f"- {fid} [{f.get('severity')}] {loc}: {text_of(fid, f)}"
         text += "\n" + "\n".join([prompts.fence_peer(reviewer, row), *parts[fid]])
-    unsaid = [fid for fid in prior if not parts[fid]]
+    if elsewhere:
+        text += "\n" + "\n".join([prompts.LEAD_ELSEWHERE, *elsewhere])
+    unsaid = [fid for fid in prior if not parts[fid] and fid not in mentioned]
     if unsaid:
         text += "\n" + prompts.LEAD_NO_NOTE.format(ids=", ".join(unsaid))
     return prompts.CONFIRM_LEAD.format(prev=prev, findings=text)
@@ -3657,7 +3676,7 @@ def render_replies(msgs: list[dict], labels: dict[int, str], splits: dict[int, N
     (#186); a note whose parts moved to the lead's entries (``splits``, #234) with what is left
     of it, and which of the open ids (in ``order``) the moved parts are under."""
     out = []
-    for m in msgs:
+    for m in trim_carried(msgs):  # a verdict's parts never move (split_note): its text may be cut
         s = (splits or {}).get(m["id"])
         if s is not None and s.moved:
             moved = [fid for fid in order if any(fid in ids for _, ids in s.moved)]
@@ -3825,6 +3844,61 @@ def verdict_problem(v: dict) -> str | None:
     if v["verdict"] == "approve" and blocking:
         return "a high or medium finding blocks approval; request changes, or downgrade it to low"
     return None
+
+
+def finding_line(f: dict, comment: str | None = None) -> str:
+    """A finding's line in a verdict's text: severity, id, location and ``comment`` (its own
+    when None)."""
+    tag = severity_tag(f["severity"], pre_existing=bool(f.get("pre_existing")))
+    return f"- [{tag}] {f['id']} {location(f)}: {f['comment'] if comment is None else comment}"
+
+
+PRE_EXISTING_HEAD = "Pre-existing (already in the base, not introduced by this change; non-blocking):"
+
+
+def verdict_rows(findings: list[dict], comments: dict[int, str] | None = None) -> list[str]:
+    """The lines a verdict's text ends with: its findings, then its pre-existing ones under
+    their heading.  ``comments``: other text for some of them, by position in ``findings``."""
+    comments = comments or {}
+    rows = [finding_line(f, comments.get(i)) for i, f in enumerate(findings) if not f.get("pre_existing")]
+    pre = [finding_line(f, comments.get(i)) for i, f in enumerate(findings) if f.get("pre_existing")]
+    return rows + (["", PRE_EXISTING_HEAD, *pre] if pre else [])
+
+
+def trim_carried(msgs: list[dict]) -> list[dict]:
+    """``msgs`` with each verdict's finding whose text an earlier verdict of the same reviewer
+    in ``msgs`` already shows (one carried over as still blocking, say) cut to a pointer to it
+    (#265: a prompt quoted the same text once per round).  Only in the findings the verdict's
+    text ends with, as this build writes them (verdict_rows): its summary is left as it is, and
+    so is a verdict whose text doesn't end that way (codex-4)."""
+    shown: dict[tuple[str, str], tuple[str, int]] = {}  # (reviewer, id): (comment, message id)
+    out = []
+    for m in msgs:
+        findings = (m.get("data") or {}).get("findings") if m.get("kind") == "review_verdict" else None
+        if not (isinstance(findings, list) and findings
+                and all(isinstance(f, dict) and isinstance(f.get("comment"), str) for f in findings)):
+            out.append(m)
+            continue
+        try:
+            tail = "\n".join(verdict_rows(findings)).rstrip()
+        except (KeyError, TypeError):
+            out.append(m)
+            continue
+        if not (m["body"].endswith("\n" + tail) or m["body"] == tail):
+            out.append(m)
+            continue
+        cut: dict[int, str] = {}
+        for i, f in enumerate(findings):
+            key = (m["sender"], f.get("id"))
+            before = shown.get(key) if isinstance(f.get("id"), str) else None
+            if before and before[0] == f["comment"]:
+                cut[i] = f"text as in #{before[1]} above."
+            elif isinstance(f.get("id"), str):
+                shown[key] = (f["comment"], m["id"])
+        if cut:
+            m = {**m, "body": m["body"][:len(m["body"]) - len(tail)] + "\n".join(verdict_rows(findings, cut)).rstrip()}
+        out.append(m)
+    return out
 
 
 def severity_tag(severity: str, pre_existing: bool = False) -> str:

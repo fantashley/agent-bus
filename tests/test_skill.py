@@ -131,5 +131,5 @@ def test_skill_signatures_name_every_mcp_parameter(env):
 
 def test_skill_says_when_to_use_evidence_rather_than_focus():
     text = skill_text()
-    for phrase in ("`evidence` vs `focus`", "fenced as data", "isn't supported yet"):
+    for phrase in ("`evidence` vs `focus`", "fenced as data", "replaces it"):
         assert phrase in text, phrase

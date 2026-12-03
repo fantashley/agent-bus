@@ -51,8 +51,10 @@ PROTOCOL = 2
 # that needs one runs on the installed build when the head's build doesn't name it (an older
 # build would ignore it).  "read_repos": a thread's other repositories to read (#118).
 # "peer_commands": the repos key that lets reviewers run commands in a writable copy (#17); a
-# build without it refuses the config such a key is in.
-FEATURES = ("read_repos", "peer_commands")
+# build without it refuses the config such a key is in.  "evidence_amends": evidence items a
+# later request added or replaced, stamped with their round (#265); an older worker would tell a
+# resumed reviewer they are unchanged, and its verdict would then count them as seen.
+FEATURES = ("read_repos", "peer_commands", "evidence_amends")
 ENV = "AGENT_BUS_HANDOFF"
 # What the head's schema adds to the installed build's (#217), for its worker's database guard
 # to refuse whatever another build may have created under those names since check_live.
