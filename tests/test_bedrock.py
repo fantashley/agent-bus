@@ -360,18 +360,48 @@ def test_path_is_not_a_peer_env_variable(env):
 def test_antigravity_mcp_check_follows_the_peer_env(env, tmp_path):
     from agent_bus.peers import PeerSetupError
     data = json.loads(config_path(env).read_text())
-    for bad in ({"AGY_CONFIG_DIR": "relative/agy"}, {"AGY_CONFIG_DIR": "~/agy"}, {"HOME": ""}):
+    for bad in ({"HOME": "relative/home"}, {"HOME": "~/home"}, {"HOME": ""}):
         data["peers"]["antigravity"]["env"] = bad
         config_path(env).write_text(json.dumps(data))
-        with pytest.raises(PeerSetupError, match="must be absolute"):
+        with pytest.raises(PeerSetupError, match="must be an absolute"):
             adapter("antigravity", cfg.Config.load()).check_isolation()
-    other = tmp_path / "other-agy"
-    other.mkdir()
-    (other / "mcp_config.json").write_text(json.dumps({"mcpServers": {"github": {}}}))
-    data["peers"]["antigravity"]["env"] = {"AGY_CONFIG_DIR": str(other)}
+    other = tmp_path / "other-home"
+    (other / ".gemini" / "config").mkdir(parents=True)
+    (other / ".gemini" / "config" / "mcp_config.json").write_text(json.dumps({"mcpServers": {"github": {}}}))
+    data["peers"]["antigravity"]["env"] = {"HOME": str(other)}
     config_path(env).write_text(json.dumps(data))
     with pytest.raises(PeerSetupError, match="github"):  # the child's directory, not the worker's
         adapter("antigravity", cfg.Config.load()).check_isolation()
+
+
+def test_antigravity_mcp_check_reads_home_and_refuses_another_agy_config_dir(env, tmp_path, monkeypatch):
+    """#286: agy reads $HOME/.gemini/config whatever AGY_CONFIG_DIR says, and so does the check;
+    set anywhere else, a launcher could still use it, so the turn is refused (codex-1)."""
+    from agent_bus.peers import PeerSetupError
+    data = json.loads(config_path(env).read_text())
+    data["peers"]["antigravity"]["env"] = {"AGY_CONFIG_DIR": str(env["agy"])}  # the same directory
+    config_path(env).write_text(json.dumps(data))
+    adapter("antigravity", cfg.Config.load()).check_isolation()
+    (env["agy"] / "mcp_config.json").write_text(json.dumps({"mcpServers": {"github": {}}}))
+    with pytest.raises(PeerSetupError, match="github"):  # HOME's config, not an empty one elsewhere
+        adapter("antigravity", cfg.Config.load()).check_isolation()
+    (env["agy"] / "mcp_config.json").unlink()
+    data["peers"]["antigravity"]["env"] = {"AGY_CONFIG_DIR": ""}  # empty: unset
+    config_path(env).write_text(json.dumps(data))
+    adapter("antigravity", cfg.Config.load()).check_isolation()
+    for value in (str(tmp_path / "launcher-home" / ".gemini" / "config"), "relative/agy"):
+        data["peers"]["antigravity"]["env"] = {"AGY_CONFIG_DIR": value}
+        config_path(env).write_text(json.dumps(data))
+        with pytest.raises(PeerSetupError, match="AGY_CONFIG_DIR is set to"):
+            adapter("antigravity", cfg.Config.load()).check_isolation()
+    del data["peers"]["antigravity"]["env"]
+    config_path(env).write_text(json.dumps(data))
+    monkeypatch.setenv("AGY_CONFIG_DIR", "/srv/agy")  # the worker's own env reaches the launcher too
+    with pytest.raises(PeerSetupError, match="AGY_CONFIG_DIR is set to"):
+        adapter("antigravity", cfg.Config.load()).check_isolation()
+    data["peers"]["antigravity"]["allow_mcp"] = True
+    config_path(env).write_text(json.dumps(data))
+    adapter("antigravity", cfg.Config.load()).check_isolation()
 
 
 def test_aliases_scope_by_the_configured_model_and_hints_use_the_config_file(env):

@@ -116,15 +116,9 @@ def test_doctor_stops_its_mcp_config_scan_at_double_dash(env, passive, capsys): 
     assert rep["agents"]["claude"]["mcp_isolation"]["status"] == "waived"
 
 
-def test_agy_isolation_check_reports_a_config_file_that_isnt_utf8(env, tmp_path):
+def test_agy_isolation_check_reports_a_config_file_that_isnt_utf8(env):
     """antigravity-6 on #214: a UnicodeDecodeError escaped check_isolation."""
-    path = env["tmp"] / "config" / "agent-bus" / "config.json"
-    data = json.loads(path.read_text())
-    conf_dir = tmp_path / "agy-config"
-    conf_dir.mkdir()
-    (conf_dir / "mcp_config.json").write_bytes(b'{"mcpServers": {"\xff": {}}}')
-    data["peers"]["antigravity"]["env"] = {"AGY_CONFIG_DIR": str(conf_dir)}
-    path.write_text(json.dumps(data))
+    (env["agy"] / "mcp_config.json").write_bytes(b'{"mcpServers": {"\xff": {}}}')
     with pytest.raises(PeerSetupError, match="can't read .*mcp_config.json"):
         adapter("antigravity", cfg.Config.load()).check_isolation()
 

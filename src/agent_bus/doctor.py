@@ -281,6 +281,9 @@ def inspect(bus, conf: Config, participant: str, repo: str) -> dict:
         inv = codex_mcp_inventory(ad, repo)
         mcp["inventory"] = inv
     elif harness == "antigravity":
+        if conf.effective_env(participant, "AGY_CONFIG_DIR"):
+            out["notes"] = ["AGY_CONFIG_DIR is set but has no effect on agy itself, which reads its config from "
+                            "$HOME/.gemini/config, as agent-bus's MCP check does"]
         if conf.launch(participant).get("allow_mcp"):
             mcp.update(status=WAIVED, detail=f"participants.{participant}.allow_mcp is set: its configured MCP "
                                              "servers stay live in peer turns (unsafe)")
@@ -342,6 +345,8 @@ def format_report(rep: dict) -> str:
                                                             else ""))
         lines.append(f"  version      {a['version']}")
         lines.append(f"  recipe       {a['recipe']}")
+        for note in a.get("notes", []):
+            lines.append(f"  note         {note}")
         for label, cap in (("write", a["write_isolation"]), ("mcp", a["mcp_isolation"])):
             lines.append(f"  {label:<12} {cap['status'].upper()}: "
                          + (", ".join(cap["requested"]) if cap["requested"] else "no flag"))

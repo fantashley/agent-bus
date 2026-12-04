@@ -198,7 +198,7 @@ def test_agy_switched_off_or_empty_customizations_are_fine(env):
     write(env["repo"] / ".agents" / "rules" / "style.md", "# rules are only text")
     write(env["repo"] / ".agents" / "skills" / "s" / "SKILL.md", "---\nname: s\n---\n")
     a = invocation(env, "antigravity").argv
-    assert "--print" in a and adapter("antigravity", cfg.Config.load()).recipe == "17"
+    assert "--print" in a and adapter("antigravity", cfg.Config.load()).recipe == "18"
 
 
 @pytest.mark.parametrize("content", ["{not json", "[1]"])
@@ -316,7 +316,7 @@ def test_copilot_refuses_an_added_directorys_hooks(env, tmp_path):
 def test_agy_user_plugins_mcp_json_servers_count_even_disabled(env):
     # agy's own config: an Agent Plugins plugin declares its servers in mcp.json, and agy ignores
     # "disabled" there (`agy plugin validate`, agy 1.5.21, #54); in mcp_config.json it counts.
-    agy = env["tmp"] / "agy"
+    agy = env["agy"]
     write(agy / "plugins" / "native" / "mcp_config.json", {"mcpServers": {"off": {"command": "x", "disabled": True}}})
     adapter("antigravity", cfg.Config.load()).check_isolation()
     write(agy / "plugins" / "spec" / "mcp.json", {"mcpServers": {"spec-server": {"command": "x", "disabled": True}}})

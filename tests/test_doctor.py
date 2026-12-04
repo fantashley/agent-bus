@@ -63,7 +63,7 @@ def test_doctor_reports_each_agent_without_turns_or_listings(env, passive, capsy
     rc, out = run(capsys, "--repo", str(env["repo"]))
     assert rc == 0
     assert "passive: no agent turns, no network" in out
-    for agent, recipe in (("claude", "6"), ("codex", "7"), ("antigravity", "17"), ("copilot", "3")):
+    for agent, recipe in (("claude", "6"), ("codex", "7"), ("antigravity", "18"), ("copilot", "3")):
         assert f"fake-{agent} 0.0.0" in out and f"recipe       {agent}/{recipe}" in out
     assert 'INCONCLUSIVE: --ignore-rules, -c sandbox_mode="read-only"' in out
     assert "INCONCLUSIVE: --permission-mode dontAsk" in out
@@ -260,7 +260,7 @@ def test_codex_checkout_config_that_writes_outside_the_sandbox_fails(env, passiv
 
 
 def test_antigravity_configured_mcp_server_is_a_known_failed_check(env, passive, capsys):
-    (env["tmp"] / "agy" / "mcp_config.json").write_text(json.dumps({"mcpServers": {"github": {"command": "x"}}}))
+    (env["agy"] / "mcp_config.json").write_text(json.dumps({"mcpServers": {"github": {"command": "x"}}}))
     rc, out = run(capsys, "--json", "--repo", str(env["repo"]))
     rep = json.loads(out)
     agy = rep["agents"]["antigravity"]
@@ -269,8 +269,21 @@ def test_antigravity_configured_mcp_server_is_a_known_failed_check(env, passive,
     assert "github" in agy["failed_checks"][0]["detail"]
 
 
+def test_antigravity_agy_config_dir_is_noted_as_having_no_effect(env, passive, capsys, monkeypatch):
+    """#286: agy reads $HOME/.gemini/config, never AGY_CONFIG_DIR."""
+    rc, out = run(capsys, "--json", "--repo", str(env["repo"]), "--agent", "antigravity")
+    assert "notes" not in json.loads(out)["agents"]["antigravity"]
+    set_config(env, peers={"antigravity": {"env": {"AGY_CONFIG_DIR": str(env["tmp"] / "elsewhere")}}})
+    rc, out = run(capsys, "--repo", str(env["repo"]), "--agent", "antigravity")
+    assert "note         AGY_CONFIG_DIR is set but has no effect" in out
+    set_config(env, peers={"antigravity": {"env": {}}})
+    monkeypatch.setenv("AGY_CONFIG_DIR", "/elsewhere")  # the worker's own env reaches agy too
+    rc, out = run(capsys, "--json", "--repo", str(env["repo"]), "--agent", "antigravity")
+    assert "has no effect" in json.loads(out)["agents"]["antigravity"]["notes"][0]
+
+
 def test_antigravity_allow_mcp_is_reported_as_waived(env, passive, capsys):
-    (env["tmp"] / "agy" / "mcp_config.json").write_text(json.dumps({"mcpServers": {"github": {"command": "x"}}}))
+    (env["agy"] / "mcp_config.json").write_text(json.dumps({"mcpServers": {"github": {"command": "x"}}}))
     set_config(env, peers={"antigravity": {"allow_mcp": True}})
     rc, out = run(capsys, "--json", "--repo", str(env["repo"]), "--agent", "antigravity")
     agy = json.loads(out)["agents"]["antigravity"]
@@ -337,7 +350,7 @@ def test_antigravity_configured_add_dir_is_checked(env, passive, capsys):
 
 
 def test_antigravity_mcp_servers_of_the_wrong_shape_are_a_failed_check(env, passive, capsys):
-    (env["tmp"] / "agy" / "mcp_config.json").write_text(json.dumps({"mcpServers": ["x"]}))
+    (env["agy"] / "mcp_config.json").write_text(json.dumps({"mcpServers": ["x"]}))
     rc, out = run(capsys, "--json", "--repo", str(env["repo"]), "--agent", "antigravity")
     assert rc == 1 and "isn't an object" in json.loads(out)["agents"]["antigravity"]["failed_checks"][0]["detail"]
 
