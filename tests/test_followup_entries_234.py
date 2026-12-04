@@ -40,10 +40,17 @@ def test_a_line_naming_several_ids_moves_once_under_the_first():
     # #265: one line after the entries, not one under each other id.
     assert lead.count("claude #5's part under codex-1 also names codex-2, codex-3.") == 1
     assert "No note in this prompt names" not in lead
-    replies = render_replies([msg(5, SHARED)], {5: "c" * 40}, {5: s}, list(PRIOR))
-    assert replies.startswith("#5 [message, before the pass on head cccccccccccc; its parts naming codex-1, "
-                              "codex-2, codex-3 are under them at the top] round 1 from claude:\n[peer_data")
-    assert "codex-4 (low)" in replies and "all three" not in replies
+    # #265: the rest of the note follows the entries, and isn't repeated below the diff.
+    assert ("The rest of those notes:\n[peer_data from claude #5, for head cccccccccccc]\n"
+            f"{s.rest}\n[/peer_data]") in lead and lead.count("codex-4 (low)") == 1
+    other = msg(6, "Later.", sender="antigravity", kind="review_verdict", head_commit_id="d" * 40)
+    replies = render_replies([msg(5, SHARED), other], {5: "c" * 40}, {5: s, 6: split_note(other, list(PRIOR))})
+    assert replies.startswith("#6 [review_verdict on head dddddddddddd]") and "#5" not in replies
+    assert render_replies([msg(5, SHARED)], {5: "c" * 40}, {5: s}) == prompts.REPLIES_IN_LEAD
+    # A rest that names open ids without being headed by one is pointed at above, not below.
+    scope = msg(7, "- codex-1: done.\n\nPlease settle codex-2 and codex-3 in earlier.")
+    lead = confirm_lead("codex", "h" * 40, PRIOR, [scope], {7: "c" * 40})
+    assert "- claude #7, for head cccccccccccc (its rest, above) names codex-2, codex-3." in lead
 
 
 def test_blocks_keep_their_continuation_and_nested_lines():
@@ -97,7 +104,7 @@ def test_a_note_naming_no_open_id_and_the_human_users_stay_whole():
     human = msg(2, "codex-1: leave it.", sender=HUMAN)
     s = split_note(human, list(PRIOR))
     assert s.moved == [] and s.named == ["codex-1"] and s.rest == human["body"]
-    assert render_replies([human], {}, {2: s}, list(PRIOR)).endswith("from the human user:\ncodex-1: leave it.")
+    assert render_replies([human], {}, {2: s}).endswith("from the human user:\ncodex-1: leave it.")
 
 
 def test_another_reviewers_verdict_is_pointed_at_with_its_head():
