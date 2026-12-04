@@ -2033,7 +2033,8 @@ class AntigravityAdapter(Adapter):
     # search_web.
     # agy 1.5.13's registry also has list_dir, grep_search and find_by_name (an agent may list
     # them), but no mode declares them to the model (live probes 2026-11-24,
-    # issues #93 and #117: listed in the agent's tools, the model still sees only read_file);
+    # issues #93 and #117: listed in the agent's tools, the model still sees only read_file;
+    # unchanged on agy 1.5.21, live probe 2026-12-04, #232);
     # search would need run_command, which stays denied.  So agent-bus searches for it: a
     # review prompt shows where the names the change touches are used (usages.py).
     agent_tools = ("read_file",)

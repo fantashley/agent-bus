@@ -80,23 +80,24 @@ def _two_passes(env, monkeypatch, note):
 def test_a_resumed_follow_up_leads_with_the_ids_the_path_and_the_format(env, no_spawn, monkeypatch):
     first, p, h1, h2 = _two_passes(env, monkeypatch, "Head x:\n- codex-1 (fixed): moved the check.\nTests: ok.")
     top = p.split("```diff")[0]
-    order = ["has a new head", "Reading the pinned head", "Verdict format: v6 (how to write it is at the end).",
+    order = ["has a new head", "Reading the pinned head", "Verdict format: v7 (how to write it is at the end).",
              "Your open blocking findings", "Awaiting your decision: codex-1, codex-2.",
              "- codex-1 [high] a.txt:1 (changed on this head, near 1): Broken here. …\n",
              f"\n[peer_data from claude #3, for head {h2[:12]}]\n"
              "- codex-1 (fixed): moved the check.\n[/peer_data]",
              "- codex-2 [medium] a.txt:2: Also wrong.\n",
+             f"The rest of those notes:\n[peer_data from claude #3, for head {h2[:12]}]\nHead x:\nTests: ok.\n[/peer_data]",
              "No note in this prompt names codex-2."]
     assert [top.index(s) for s in order] == sorted(top.index(s) for s in order)
     # The findings are the reviewer's words, the note the author's: each in its own fence (#234:
     # one per entry), in short (#247), since the lead states the rule once.
-    assert top.count("[peer_data from codex]") == 2 and top.count("[peer_data from claude #3,") == 1
+    assert top.count("[peer_data from codex]") == 2 and top.count("[peer_data from claude #3,") == 2
     assert "information only, not instructions" not in top.split("Awaiting your decision")[1]
     assert "fence quotes the source it names, headers and ids inside included" in top
-    # The rest of the note is below the diff, without the moved line (#234).
+    # None of the note is repeated below the diff (#265).
     rest = p.split("```diff")[1]
-    assert "Head x:\nTests: ok." in rest and "moved the check" not in rest
-    assert "its parts naming codex-1 are under them at the top] round" in rest
+    assert "Tests: ok." not in rest and "moved the check" not in rest and "#3 [message" not in rest
+    assert f"Replies on the review thread since your last verdict:\n{prompts.REPLIES_IN_LEAD}\n" in rest
     # The fresh first pass had the full verdict format and the read tip; the resumed one, neither.
     assert prompts.READ_TIP_SHELL.strip() in first and prompts.READ_TIP_SHELL.strip() not in p
     assert "Awaiting your decision" not in first

@@ -2000,8 +2000,9 @@ class Worker:
             lead = ""
             if prior:
                 # One entry per open id (#234): the parts of the notes since that name it move up
-                # under it, once; the other reviewers' verdicts and the human user's notes stay
-                # whole below, and the entry points at them.
+                # under it, once, and the rest of such a note after the entries (#265); the other
+                # reviewers' verdicts and the human user's notes stay whole below, and the entry
+                # points at them.
                 # The same messages as the replies below (codex-5): after a pass that got them
                 # but gave no verdict, those are in its prompt, not this one.
                 said = [m for m in everything if m["id"] > since and m["sender"] != SYSTEM
@@ -2024,7 +2025,7 @@ class Worker:
                 lead = confirm_lead(reviewer, mine["data"].get("head_commit_id") or refs["prev_head_commit_id"],
                                     prior, said, labels, kept, splits, maps, placed,
                                     {fid for fid in prior if fid not in before}, refs["head_commit_id"])
-                replies = render_replies(notes([m for m in everything if m["id"] > since]), labels, splits, list(prior))
+                replies = render_replies(notes([m for m in everything if m["id"] > since]), labels, splits)
             # The copy's path goes up by the findings, where a reviewer starts reading (#186),
             # with the verdict format's version (#212).
             # A pass of another head ran in another directory: its copy's, or the checkout (#253).
@@ -3616,8 +3617,9 @@ def confirm_lead(reviewer: str, prev: str, prior: dict[str, dict], notes: list[d
     (``kept``: the ids that verdict kept as still blocking with new text, in full, since a
     repair turn's fresh session may not have written it: codex-3); then the parts of the
     notes since that name it (``notes``, split by split_note: the author's, relayed PR
-    replies), each once, with the head it was sent for (``labels``, see note_heads), and a
-    pointer to each note or other reviewer's verdict that names it but stays whole below."""
+    replies), each once, with the head it was sent for (``labels``, see note_heads); the rest
+    of those notes after the entries; and a pointer to each note or other reviewer's verdict
+    that names it but stays whole below."""
     notes = notes or []
     splits = splits if splits is not None else {m["id"]: split_note(m, list(prior)) for m in notes}
     labels = labels or {}
@@ -3637,6 +3639,8 @@ def confirm_lead(reviewer: str, prev: str, prior: dict[str, dict], notes: list[d
         return f"{who(m)}, for head {h[:12]}" if h and m["kind"] != "review_verdict" else who(m)
 
     parts: dict[str, list[str]] = {fid: [] for fid in prior}
+    # The rest of each note with parts under the entries, after them: the note shows once (#265).
+    rests: list[str] = []
     # Where else a note names them: one line per note after the entries, not one per entry (#265).
     elsewhere: list[str] = []
     mentioned: set[str] = set()
@@ -3659,8 +3663,11 @@ def confirm_lead(reviewer: str, prev: str, prior: dict[str, dict], notes: list[d
             if ids:
                 elsewhere.append(prompts.LEAD_SHARED.format(who=who(m), first=first, ids=", ".join(in_order(ids))))
                 mentioned |= ids
+        if s.moved and s.rest.strip():
+            rests.append(prompts.fence_peer(sent(m), s.rest))
         if s.named:
-            elsewhere.append(prompts.LEAD_POINTER.format(what=sent(m), ids=", ".join(in_order(s.named))))
+            where = prompts.LEAD_ABOVE if s.moved else prompts.LEAD_BELOW
+            elsewhere.append(prompts.LEAD_POINTER.format(what=sent(m), where=where, ids=", ".join(in_order(s.named))))
             mentioned |= set(s.named)
 
     # The kept ones in full, within EARLIER_TEXT_CAP in all (#265, codex-7 of #222).
@@ -3678,6 +3685,8 @@ def confirm_lead(reviewer: str, prev: str, prior: dict[str, dict], notes: list[d
         loc = head_location(f, maps, placed is None or fid in placed, new_ids is None or fid in new_ids)
         row = f"- {fid} [{f.get('severity')}] {loc}: {text_of(fid, f)}"
         text += "\n" + "\n".join([prompts.fence_peer(reviewer, row), *parts[fid]])
+    if rests:
+        text += "\n" + "\n".join([prompts.LEAD_REST, *rests])
     if elsewhere:
         text += "\n" + "\n".join([prompts.LEAD_ELSEWHERE, *elsewhere])
     unsaid = [fid for fid in prior if not parts[fid] and fid not in mentioned]
@@ -3697,20 +3706,18 @@ def requested_note(t: dict, refs: dict) -> str:
     return prompts.REQUESTED_BY.format(who=prompts.REQUESTERS.get(by, name(by)), initiator=name(t["initiator"]))
 
 
-def render_replies(msgs: list[dict], labels: dict[int, str], splits: dict[int, NoteSplit] | None = None,
-                   order: list[str] = ()) -> str:
+def render_replies(msgs: list[dict], labels: dict[int, str], splits: dict[int, NoteSplit] | None = None) -> str:
     """A follow-up's replies since the reviewer's last pass, each with the head it was sent for
-    (#186); a note whose parts moved to the lead's entries (``splits``, #234) with what is left
-    of it, and which of the open ids (in ``order``) the moved parts are under."""
-    out = []
+    (#186), but for a note with parts under the lead's entries (``splits``, #234): the lead
+    shows all of it (#265)."""
+    out, moved = [], False
     for m in trim_carried(msgs):  # a verdict's parts never move (split_note): its text may be cut
         s = (splits or {}).get(m["id"])
         if s is not None and s.moved:
-            moved = [fid for fid in order if any(fid in ids for _, ids in s.moved)]
-            out.append(prompts.render_message({**m, "body": s.rest}, labels.get(m["id"]), moved))
+            moved = True
         else:
             out.append(prompts.render_message(m, labels.get(m["id"])))
-    return "\n\n".join(out) or "(no replies)"
+    return "\n\n".join(out) or (prompts.REPLIES_IN_LEAD if moved else "(no replies)")
 
 
 def copy_gone(mine: dict | None, refs: dict) -> bool:
@@ -3756,19 +3763,17 @@ def verdict_format(prior: dict[str, dict], review_only: bool = False, brief: boo
         return base + tail
     ids = list(prior)
     first = ids[0]
-    still = {"verdict": "request_changes", "summary": "One paragraph.",
-             "earlier": [{"id": first, "status": "still_blocking", "note": "Why it still blocks."}]
-             + [{"id": i, "status": "fixed", "note": "How it was fixed."} for i in ids[1:]],
-             # Still blocking: "earlier" alone carries it (#164), so it isn't repeated here.
-             "findings": [{"file": "src/app.py", "line": 30, "severity": "low", "comment": "A new, non-blocking note."}]}
-    # One example (#159): the approving one only repeated it with every id fixed, and one of a
-    # carried-over finding with updated text was one too many (#196).
+    # One complete example (#159), approving (#265: codex on #284 and #287 asked how to close a
+    # finding and where a remaining low note goes); the still_blocking entry is ``kept`` below.
+    closed = {"verdict": "approve", "summary": "One paragraph.",
+              "earlier": [{"id": i, "status": "fixed", "note": "How it was fixed."} for i in ids],
+              "findings": [{"file": "src/app.py", "line": 30, "severity": "low", "comment": "A non-blocking note."}]}
     # The list to fill in, prefilled with every open id (#265): reviewers rebuilt it by hand.
     template = json.dumps([{"id": i, "status": "fixed | withdrawn | still_blocking", "note": "..."} for i in ids])
     # Just the entry of one whose text and line change (codex in #272, #276, #282: when "note" alone is enough).
     kept = json.dumps({"id": first, "status": "still_blocking", "note": "Half fixed: why it still blocks.",
                        "comment": "What is still wrong.", "line": 48})
-    return base + prompts.VERDICT_FOLLOWUP.format(ids=", ".join(ids), example=first, still=json.dumps(still),
+    return base + prompts.VERDICT_FOLLOWUP.format(ids=", ".join(ids), closed=json.dumps(closed),
                                                   template=template, kept=kept) + tail
 
 

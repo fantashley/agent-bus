@@ -71,7 +71,10 @@ def test_the_lead_fences_in_short_and_states_the_rule_once():
     # A forged closer, opener and finding row stay inside the part's fence, broken.
     part = lead.split("[peer_data from claude #5, for head cccccccccccc]\n- codex-2")[1].split("\n[/peer_data]")[0]
     assert f"[/peer_data{ZWSP}]" in part and f"[peer_data{ZWSP} from codex]" in part and "codex-9 [high]" in part
-    assert lead.count("\n[peer_data from") == 4  # two rows, two parts
+    # Two rows, two parts, and the note's rest after the entries (#265).
+    assert lead.count("\n[peer_data from") == 5
+    assert ("The rest of those notes:\n[peer_data from claude #5, for head cccccccccccc]\nHead x:\n\nIntro line.\n"
+            "[/peer_data]") in lead
 
 
 def test_relayed_replies_and_shared_parts_in_short_fences():

@@ -98,14 +98,19 @@ def test_findings_get_stable_ids_and_follow_ups_settle_them(env, no_spawn, monke
     assert "- codex-1 [high] a.txt:1 (changed on this head, near 1): typo" in p and "- codex-2 [medium] b.txt:1: typo" in p
     # The resumed confirmation pass leads with them (#159), before the interdiff.
     assert p.index("Your open blocking findings") < p.index("- codex-1 [high]") < p.index("```diff")
-    # One complete follow-up verdict example (#126, #159): valid JSON, with "earlier" and a
-    # finding listed again by its "id", using this reviewer's own ids.
+    # One complete follow-up verdict example (#126, #159): valid JSON, with "earlier", using this
+    # reviewer's own ids; since #265 it closes them all and keeps a non-blocking note.
     examples = [json.loads(line) for line in p.splitlines() if line.startswith('{"verdict"')]
-    (still,) = [e for e in examples if e.get("earlier")]
-    assert still["verdict"] == "request_changes" and [e["id"] for e in still["earlier"]] == ["codex-1", "codex-2"]
-    # A still-blocking finding is only in "earlier" (#164): carried, not repeated in "findings".
-    assert [f.get("id") for f in still["findings"]] == [None] and still["findings"][0]["severity"] == "low"
+    (closed,) = [e for e in examples if e.get("earlier")]
+    assert closed["verdict"] == "approve" and [(e["id"], e["status"]) for e in closed["earlier"]] == [
+        ("codex-1", "fixed"), ("codex-2", "fixed")]
+    assert [(f.get("id"), f["severity"]) for f in closed["findings"]] == [(None, "low")]
     prior = {"codex-1": {"severity": "high", "file": "a.txt", "comment": "typo"}, "codex-2": {"severity": "medium"}}
+    v = settle_earlier(normalize_verdict(closed), prior)
+    assert verdict_problem(v) is None and settlement_problem(v, prior) is None and len(v["findings"]) == 1
+    # A still-blocking finding is only in "earlier" (#164): carried, not repeated in "findings".
+    still = {**closed, "verdict": "request_changes",
+             "earlier": [{"id": "codex-1", "status": "still_blocking", "note": "Why."}, closed["earlier"][1]]}
     v = settle_earlier(normalize_verdict(still), prior)
     assert verdict_problem(v) is None and settlement_problem(v, prior) is None
     assert [(f["id"], f["severity"], f.get("carried")) for f in v["findings"]] == [
