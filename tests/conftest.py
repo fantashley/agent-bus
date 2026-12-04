@@ -57,8 +57,11 @@ def env(tmp_path, monkeypatch):
     monkeypatch.delenv("AGENT_BUS_CONFIG", raising=False)
     monkeypatch.delenv("REX_SESSION", raising=False)
     monkeypatch.delenv("AGENT_BUS_PEER", raising=False)
-    (tmp_path / "agy").mkdir()
-    monkeypatch.setenv("AGY_CONFIG_DIR", str(tmp_path / "agy"))
+    # agy reads its config from $HOME/.gemini/config, never AGY_CONFIG_DIR (#286): a scratch
+    # HOME keeps the owner's own MCP servers out of the Antigravity isolation check.
+    (tmp_path / "home" / ".gemini" / "config").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("AGY_CONFIG_DIR", raising=False)
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))  # rollout files (usage limits)
     bindir = tmp_path / "bin"
     bindir.mkdir()
@@ -86,7 +89,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(prwatch, "spawn_loop", lambda bus: watch_loops.append(1))
     bus = Bus()
     yield {"waiters": waiters, "tmp": tmp_path, "bus": bus, "repo": repo, "log": tmp_path / "fake.log",
-           "watch_loops": watch_loops}
+           "watch_loops": watch_loops, "agy": tmp_path / "home" / ".gemini" / "config"}
     bus.close()
 
 

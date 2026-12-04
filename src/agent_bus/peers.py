@@ -2003,7 +2003,9 @@ class AntigravityAdapter(Adapter):
     # own store and takes the turn's workspace directories afresh (agy 1.5.13 logs).
     # 17: an Agent Plugins plugin's mcp.json counts as MCP servers, in the workspace and in
     # agy's own config (#54).
-    recipe = "17"
+    # 18: the MCP check reads agy's config under the turn's HOME only, and refuses a turn with
+    # AGY_CONFIG_DIR set elsewhere (#286).
+    recipe = "18"
     snapshot_cwd = True
     # agy 1.5.13 declares search_web (Google-grounded search, run server side) but no page
     # fetch.  `search_web(*)` and `read_url(*)` deny rules are ignored, but a custom
@@ -2068,16 +2070,24 @@ class AntigravityAdapter(Adapter):
                 f"{self.participant} runs Antigravity with its own command, args or env, so agent-bus can't check "
                 f"which MCP servers it loads; set participants.{self.participant}.allow_mcp = true to run it "
                 "anyway")
-        # Where the child will look: its own env first (#36).  A relative directory would be
-        # resolved from the turn's working directory, which this check can't stand in for.
-        # The child doesn't expand ~ in them, so neither does this check.
-        conf_dir = self.config.effective_env(self.participant, "AGY_CONFIG_DIR")
+        # Where the child will look: $HOME/.gemini/config, with HOME from its own env first
+        # (#36).  agy has no variable for that directory: AGY_CONFIG_DIR isn't in its binary
+        # and doesn't move it (agy 1.5.13 and 1.5.21, #286).  A relative HOME would be resolved
+        # from the turn's working directory, which this check can't stand in for, and the child
+        # doesn't expand ~ in it, so neither does this check.
         home = self.config.effective_env(self.participant, "HOME")
         home = str(Path.home()) if home is None else home
-        if (conf_dir and not os.path.isabs(conf_dir)) or not os.path.isabs(home):
-            raise PeerSetupError("AGY_CONFIG_DIR and HOME must be absolute paths for agent-bus to check "
-                                 "Antigravity's MCP servers")
-        base = Path(conf_dir) if conf_dir else Path(home) / ".gemini" / "config"
+        if not os.path.isabs(home):
+            raise PeerSetupError("HOME must be an absolute path for agent-bus to check Antigravity's MCP servers")
+        base = Path(home) / ".gemini" / "config"
+        # agy ignores AGY_CONFIG_DIR, but a configured launcher may not (codex-1 on #286): set to
+        # anywhere else, the turn could load a config this check can't see, so it fails closed.
+        named = self.config.effective_env(self.participant, "AGY_CONFIG_DIR")
+        if named and named != str(base):  # empty is unset, as a shell ${VAR:-...} reads it
+            raise PeerSetupError(
+                f"AGY_CONFIG_DIR is set to {named!r}: agy itself ignores it and reads {base}, which agent-bus "
+                "checks, but a launcher could use it to load MCP servers agent-bus can't see. Unset it, or set "
+                "peers.antigravity.allow_mcp = true to accept that.")
         # An Agent Plugins plugin declares its servers in mcp.json, where agy ignores "disabled"
         # (`agy plugin validate`, agy 1.5.21; #54).  Every server there counts, one keyed
         # `agent-bus` too: the shipped agent-bus plugin uses mcp_config.json, so such a key in

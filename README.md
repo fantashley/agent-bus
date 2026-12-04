@@ -23,9 +23,11 @@ directly, instead of a human relaying messages between windows. Designed in
   Read/Grep/Glob/web tools; Codex has every live MCP server disabled (and the turn fails if they
   can't be listed) and its `apps` feature switched off; Antigravity gets session-only deny rules
   for commands and file writes, and since it has no per-session switch for MCP servers, its turns
-  are refused while it has any MCP server besides agent-bus configured (a plugin's
-  `mcp_config.json` included, and an Agent Plugins plugin's `mcp.json`, where agy ignores
-  `disabled`), unless `peers.antigravity.allow_mcp` is set. Copilot CLI sees only its file viewing and search
+  are refused while it has any MCP server besides agent-bus configured under
+  `$HOME/.gemini/config`, with the turn's `HOME` (a plugin's `mcp_config.json` included, and an
+  Agent Plugins plugin's `mcp.json`, where agy ignores `disabled`), or while `AGY_CONFIG_DIR`
+  names another directory (agy ignores it, but a launcher might not), unless
+  `peers.antigravity.allow_mcp` is set. Copilot CLI sees only its file viewing and search
   tools (`--available-tools`), with shell, writes and memory denied, every MCP server it lists
   switched off, and the turn stopped if one comes up live anyway. Any
   agent-bus MCP server a peer launches sees `AGENT_BUS_PEER` and refuses every call. The repo
@@ -1165,7 +1167,8 @@ yet: run from `/` and not cached. For each agent it shows:
 - **known failed checks**, separately: a pre-launch check a peer turn would fail (a checkout's
   Codex config that writes outside the sandbox, an Antigravity MCP server, a checkout's
   Antigravity or Copilot hooks), or one that can't read the files it checks. Antigravity's
-  `allow_mcp`, and a `--mcp-config` in Claude's configured args, show as `waived` (unsafe);
+  `allow_mcp`, and a `--mcp-config` in Claude's configured args, show as `waived` (unsafe). A
+  set `AGY_CONFIG_DIR` gets a note that it has no effect on agy, which reads `$HOME/.gemini/config`;
 - **Codex's MCP servers, read from its config files**: `/etc/codex/config.toml`, the
   participant's `CODEX_HOME/config.toml` (from its launch environment), each
   `.codex/config.toml` from the repository root down to the checkout, and the configured

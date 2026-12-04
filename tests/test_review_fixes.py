@@ -257,7 +257,7 @@ def test_codex_fails_closed_when_mcp_list_fails(env, tmp_path):
 
 def test_antigravity_refuses_unisolatable_mcp(env, monkeypatch):
     from agent_bus.peers import AntigravityAdapter
-    agy = env["tmp"] / "agy"
+    agy = env["agy"]
     (agy / "mcp_config.json").write_text('{"mcpServers": {"github": {"command": "gh-mcp"}}}')
     res = AntigravityAdapter(Config.load()).run("hi", str(env["tmp"]), 10, lambda k, t: None)
     assert not res.ok and "github" in res.error
