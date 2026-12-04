@@ -1,5 +1,37 @@
 # Changelog
 
+## [0.6.0](https://github.com/fantashley/agent-bus/compare/v0.5.0...v0.6.0) (2026-12-04)
+
+
+### Features
+
+* let review and discussion peers read other allow-listed repos ([#268](https://github.com/fantashley/agent-bus/issues/268)) ([721610f](https://github.com/fantashley/agent-bus/commit/721610f9be0275f8123acfe43d4aa9d1e041cc0a))
+* **pr:** review a finished PR again, and skip replies to deleted comments ([#281](https://github.com/fantashley/agent-bus/issues/281)) ([fa9c945](https://github.com/fantashley/agent-bus/commit/fa9c9453c8405ff0dfdf6f6361b80304f6a833c7))
+* **pr:** surface the push watcher's drafts, restart it lazily, and pr review --watch ([#282](https://github.com/fantashley/agent-bus/issues/282)) ([f0a6422](https://github.com/fantashley/agent-bus/commit/f0a6422355274eced0df10020564a342f1968ea6))
+* **review:** let Codex reviewers run commands in a disposable writable copy ([#269](https://github.com/fantashley/agent-bus/issues/269)) ([7c2cdbb](https://github.com/fantashley/agent-bus/commit/7c2cdbbe5ccc1bead7634627d31c50793924f036))
+* **review:** rank other-file outlines by the files the thread names, and outline constant-heavy files ([#284](https://github.com/fantashley/agent-bus/issues/284)) ([1edde3e](https://github.com/fantashley/agent-bus/commit/1edde3e82c0866e0ab7a768988091dea51ef0834))
+* **usages:** outline the long unchanged files a change calls into ([#280](https://github.com/fantashley/agent-bus/issues/280)) ([26067f3](https://github.com/fantashley/agent-bus/commit/26067f33bbc4113a588167031e318f294bbd25d7))
+
+
+### Bug Fixes
+
+* **antigravity:** check agy's MCP servers under $HOME, not AGY_CONFIG_DIR ([#287](https://github.com/fantashley/agent-bus/issues/287)) ([5dca798](https://github.com/fantashley/agent-bus/commit/5dca7987961b4272f9300fe7e2671bf72186060d))
+* **antigravity:** count an Agent Plugins plugin's mcp.json servers, and record the [#54](https://github.com/fantashley/agent-bus/issues/54) tool audit ([#285](https://github.com/fantashley/agent-bus/issues/285)) ([d943b25](https://github.com/fantashley/agent-bus/commit/d943b25d0aa6f7a615d8f622a428e6052f80f479))
+* clear a batch of review, discussion and doctor papercuts ([#272](https://github.com/fantashley/agent-bus/issues/272)) ([0a7fefd](https://github.com/fantashley/agent-bus/commit/0a7fefd5b6ae62404835ab142b7fe6e8e19a952c))
+* **pr:** fail closed on unreadable ancestry; audit adopts and watch updates first ([#264](https://github.com/fantashley/agent-bus/issues/264)) ([02889fe](https://github.com/fantashley/agent-bus/commit/02889fea6c063049a0ba4a666f0b7760b08252dc))
+* **review:** clear a third batch of review papercuts ([#283](https://github.com/fantashley/agent-bus/issues/283)) ([c17f4df](https://github.com/fantashley/agent-bus/commit/c17f4dff52efc685a275afea5228b6e190e2e79f))
+* **review:** mask credential files with glob characters for codex by escaping them ([#278](https://github.com/fantashley/agent-bus/issues/278)) ([cd5cb15](https://github.com/fantashley/agent-bus/commit/cd5cb15d3b9441b6d92ba14655ac2415a7d64715))
+* **review:** mask keyrings, cargo credentials and env-named startup files from peer commands ([#276](https://github.com/fantashley/agent-bus/issues/276)) ([a3677e5](https://github.com/fantashley/agent-bus/commit/a3677e589806b2d61e53163e197c82eeed866e88))
+* **review:** show each author note once in follow-up prompts ([#288](https://github.com/fantashley/agent-bus/issues/288)) ([22e941d](https://github.com/fantashley/agent-bus/commit/22e941dcdd3fb42f276888b309a423e94af62ac4))
+* **review:** show each open finding once in follow-ups, and let a later request amend evidence ([#279](https://github.com/fantashley/agent-bus/issues/279)) ([8dec46e](https://github.com/fantashley/agent-bus/commit/8dec46eaf88c6e174af5d1b3cb3c546b1baa3fc5))
+* **review:** tell resumed same-head turns that run commands where their copy is ([#274](https://github.com/fantashley/agent-bus/issues/274)) ([ab3d546](https://github.com/fantashley/agent-bus/commit/ab3d54617e06ccf63ca0aa0a585b0b9b72021a30))
+* **usages:** drop path and word noise from the names searched, and search class attributes ([#275](https://github.com/fantashley/agent-bus/issues/275)) ([1ea0fdb](https://github.com/fantashley/agent-bus/commit/1ea0fdbd865fe5bbeda56fa1c2d2dea2c2238139))
+
+
+### Performance Improvements
+
+* **nix:** run the build's tests in parallel and build only from the files it reads ([#271](https://github.com/fantashley/agent-bus/issues/271)) ([13527f7](https://github.com/fantashley/agent-bus/commit/13527f7d65661ee86be00caad85797fc4b778ce4))
+
 ## [0.5.0](https://github.com/fantashley/agent-bus/compare/v0.4.1...v0.5.0) (2026-12-02)
 
 
