@@ -342,7 +342,9 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
         fresh session), fenced as data from you. A follow-up request for a new head may amend it:
         an item with an existing item's title replaces that one, any other is added (within the
         same caps), and each reviewer gets those in full on its next pass.
-        `focus` says what to check; `evidence` holds the facts to check it against.
+        `focus` says what to check; `evidence` holds the facts to check it against. Host facts
+        a reviewer can't check without a shell (what a built binary defaults to, a unit's
+        effective hardening, kernel config) belong in `evidence` as the command plus its output.
 
         `review_only=true` is for a change you didn't write and won't fix (a colleague's pull
         request): a request for changes then waits for the author's next head (`next_action`

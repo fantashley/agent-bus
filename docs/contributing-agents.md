@@ -112,7 +112,8 @@ request_review(
 - **`focus`** carries the acceptance criteria in one to three lines, plus where to start
   reading (the functions or files the change is about). Reviewers start cold.
 - **`evidence`** holds facts the reviewers can't read themselves: the issue text, command
-  output, another repo's code. Proofread it on the first request; a follow-up request may add
+  output, another repo's code. A host fact the change relies on (a binary's default, a unit's
+  effective hardening, kernel config) goes there as the command plus its output. Proofread it on the first request; a follow-up request may add
   items or replace one by giving its title again.
 - **Waiting.** Make one `wait(thread)` call at a time. A review pass often takes several
   minutes, so keep waiting while `next_action` starts with `wait:`. On `retry:` (a reviewer's

@@ -123,7 +123,10 @@ complete. Any other request (a pushback on the same head, a repeat, or a retry) 
 evidence: no pass would show it to every reviewer.
 
 How it relates to the other fields: `focus` (reviews) says what to check, such as the
-acceptance criteria; `evidence` holds the facts to check it against. `context_refs`
+acceptance criteria; `evidence` holds the facts to check it against. Facts about the host that a
+peer can't check without a shell (what a built binary defaults to, a unit's effective hardening,
+kernel config) belong there too, as the command plus its output: peers otherwise search the web
+for them, and can spend a whole turn on it. `context_refs`
 (discussions) and `send(refs=...)` only point at things (a path, a branch, a PR URL) a peer may
 or may not be able to read; `evidence` carries the content itself.
 
@@ -880,7 +883,11 @@ pinned head (issue #17). It is off unless a `repos` entry covering the repo sets
   the pinned head as committed, and the peer runs only targeted checks needed to confirm or rule
   out a specific finding (a single test file or test, a small repro script, `rg`/`grep`, a quick
   build of one target), never the project's whole test suite or `nix flake check`, which the
-  author and CI already run.
+  author and CI already run. It also says there's no need to clean up: Codex's own command
+  policy refuses `rm -f` style commands under `approval_policy="never"`, in the copy too
+  (codex 0.174.0: "rm -f style commands are not permitted"). agent-bus leaves that refusal as it
+  is rather than loosen codex's policy (the turn loads no execpolicy rules, `--ignore-rules`,
+  #98): nothing in the copy needs removing, since the copy goes after the pass.
 - **Codex's confinement** (codex 0.173.0, checked 2026-12-03 with `codex sandbox` and with
   `codex exec` against a local model stub, no paid turns): instead of the read-only sandbox, a
   permission profile of agent-bus's own (`default_permissions`, `permissions.agent_bus_review`)
