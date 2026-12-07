@@ -86,6 +86,11 @@ Peers start cold: they know only what you give them and what they find in the re
   in all; over that is refused, never cut). Every peer gets it in full, fenced as data from
   you, before round 1 or its first review pass, and it stays on the thread (a resumed session
   is told it's unchanged). Don't just link a GitHub issue: a peer may not be able to fetch it.
+- **Host facts go in `evidence` too, as command plus output.** A reviewer without a shell can't
+  check what a built binary defaults to, a unit's effective hardening or the kernel config, and
+  web searches about it can contradict each other. If the change relies on such a fact, run the
+  command and paste it with its output (`lastcomm --help`, `systemd-analyze security <unit>`):
+  one line of output can save a reviewer a whole pass of searching.
 - **`evidence` vs `focus` vs refs.** `focus` says what to check (the acceptance criteria);
   `evidence` holds the facts. `context_refs` and `send(refs=...)` only point at things a peer may
   not be able to read. A follow-up request for a new head may amend a review's

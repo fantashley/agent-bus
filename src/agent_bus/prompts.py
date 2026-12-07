@@ -20,6 +20,8 @@ Rules:
   You may read files{repo_note}{web_note} if that helps you answer.
 - Your reply is posted to the thread for you. Do not call agent-bus tools yourself.
 - Be concise and concrete. Disagree when you have a reason; agree when the proposal is good enough.
+- If a few web searches don't turn up a primary source for a fact (documentation, source code, a
+  spec), stop searching: state it as an unverified assumption and go on with your answer.
 """
 
 # The thread's other repositories to read (#118), in every review, discussion and debrief
@@ -387,7 +389,10 @@ never in the live checkout, even where your workspace lists it."""
 
 # Instead of SNAPSHOT_CWD, on a review turn that may run commands (#17): installed only, like
 # SNAPSHOT_CWD.  The owner's rule (2026-12-03): targeted checks only, never the whole suite,
-# which the author and CI already run.
+# which the author and CI already run.  The `rm -f` refusal is codex's, not agent-bus's (#289): its
+# built-in dangerous-command check rejects them under approval_policy="never" ("rm -f style commands
+# are not permitted", codex 0.174.0).  Left as it is, rather than loosen codex's policy (the turn
+# loads no execpolicy rules: --ignore-rules, #98): nothing needs removing in a copy deleted after the pass.
 PEER_COMMANDS = """
 That copy is also your working directory, made for this pass and deleted when the pass ends, and
 the live checkout is not in your workspace. In this copy, and only there, the rule that you are
@@ -396,7 +401,9 @@ may write files in it, but nothing you write is kept (files from an earlier pass
 nothing outside it is writable. Your verdict is about the pinned head as committed, not about
 files you changed. Run only targeted checks needed to confirm or rule out a specific finding (a
 single test file or test, a small repro script, rg/grep, a quick build of one target). Never run
-the project's whole test suite or `nix flake check`: the author and CI already run them.{network}"""
+the project's whole test suite or `nix flake check`: the author and CI already run them. Your
+harness may refuse `rm -f` style commands even in this copy (Codex's own command policy does);
+there is no need to clean up, since the copy is deleted when the pass ends.{network}"""
 
 PEER_COMMANDS_NET = """ Commands may reach public hosts (to fetch documentation, or git clone a public repo into the
 copy and search it); local and private network addresses are blocked, and no credentials are
@@ -496,11 +503,14 @@ This is a follow-up pass, so converge rather than re-review from scratch: first 
 blocking finding you raised earlier, whether it is fixed, withdrawn, or still blocking. """ + NEW_FINDINGS
 
 # For a reviewer's first pass on a change (#135): reviewers raised new blocking edge cases of
-# the same change on each pass, using up the follow-up budget.
+# the same change on each pass, using up the follow-up budget.  The filesystem-step walk (#289):
+# codex raised a new interruption finding of one rotation script on each of three heads.
 FIRST_PASS = """
 This is your first pass on this change: report every blocking finding you can find in this one
 pass, not just the first few, including the edge cases around each one (its neighbouring paths
-and inputs), so that later passes mostly confirm fixes."""
+and inputs), so that later passes mostly confirm fixes. For code that changes state on disk (a
+rotation or cleanup script, a migration), take each filesystem step in turn and ask what the next
+run sees if the process stops right after it."""
 
 # The framing for a pass after this reviewer's last verdict approved (#101): it has no blocking
 # findings to settle, whether another reviewer's fix or the author's own change moved the head.
@@ -692,6 +702,9 @@ Rules:
 - You are read-only. Do not edit files or run builds. The diff is below; read files in the
   repository if you need more context.
 - Your verdict is posted for you. Do not call agent-bus tools yourself.
+- If a few web searches don't turn up a primary source for a fact (documentation, source code, a
+  spec), stop searching: state it as an unverified assumption, or ask about it in a low finding,
+  and go on with the review. Don't hold your verdict on it.
 
 Repository: {repo}
 Change: {change_id}
