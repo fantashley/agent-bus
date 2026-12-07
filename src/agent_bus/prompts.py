@@ -163,7 +163,8 @@ HEADLESS = _HEADLESS + "\n\n"
 # Copilot CLI's harness asks for progress updates and short replies (debriefs, #110); no flag
 # drops those instructions (copilot 1.0.108's documented options).
 COPILOT_HEADLESS = _HEADLESS + (
-    " Post no progress updates, and don't cut your reply short to keep it brief: give your whole "
+    " Post no progress updates (except one-line \"Progress:\" notes, where the instructions below ask "
+    "for them), and don't cut your reply short to keep it brief: give your whole "
     "answer in that final message, in the format the instructions below ask for.\n\n")
 
 # Prepended to every headless Antigravity turn, resumed ones included.  agy auto-denies
@@ -488,9 +489,13 @@ Reading files: the repository's working copy may have moved on since these commi
 pinned, so a file you read from disk may not match the head commit. The diff below is the
 authoritative record of the change; read files for surrounding context."""
 
+# Since #289, {limit} carries the wall-clock times (Worker.time_limit), and the peer is asked for
+# progress notes, which `wait` shows the requester (Service.progress).
 TIME_LIMIT = """
 This turn has a time limit of about {limit}. If you come close to it, give your
-verdict from what you have rather than reading further."""
+verdict from what you have rather than reading further. Before each batch of tool calls, write
+one line of its own, "Progress: <what is done>; <what is left>; about N minutes left": agent-bus
+shows the latest one to the requester while you work."""
 
 # How every follow-up pass judges new findings (#71).
 NEW_FINDINGS = """A new blocking finding must come from behavior introduced or exposed since your last pass, unless it
@@ -595,6 +600,15 @@ The severity and follow-up rules above still apply as they are: a finding that w
 before (a real bug is medium or high) still blocks. Only defer what doesn't block: nice-to-haves
 go in as low, for a follow-up issue."""
 
+# After a review pass timed out with no verdict (#289): one short turn in the same session, so
+# the work done isn't lost (antigravity spent a 20-minute pass on web searches and gave none).
+# Installed only, like REVIEW_SHORT.
+WRAPUP = """Time is up: this pass's time limit of about {limit} has passed, and agent-bus stopped your turn.
+Make no more tool calls: no more reading, searching or commands. Give your verdict now, from what
+you have already checked. State anything you couldn't confirm as an unverified assumption, or ask
+about it in a low finding. You have about {wrapup} for this reply. End it with the JSON verdict
+object, in the format this pass's prompt gave, and nothing after it."""
+
 # The order (#159): where the head's copy is (#186) and the verdict format's version, then the
 # open findings to settle (together at the top: #212), the interdiff, then the author's notes and
 # testing, then how to read the head and the rules.
@@ -685,7 +699,9 @@ REVIEW_SHORT = """
 In short:
 - Review: the change from base to head (the diff below), for blocking problems.
 - Read files: {where}.
-- Time: about {limit}; near the limit, give your verdict from what you have.{output}
+- Time: about {limit}; near the limit, give your verdict from what you have.
+- Progress: before each batch of tool calls, write one line of its own, "Progress: <what is
+  done>; <what is left>; about N minutes left". agent-bus shows the latest one to the requester.{output}
 - Answer: end with one JSON verdict object ("verdict", "summary", "findings"; the format is at the end)."""
 SHORT_CWD = "in the copy of the head, your working directory"
 SHORT_PATHS = "in the copy of the head, by absolute path"

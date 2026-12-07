@@ -752,6 +752,31 @@ def _short(text: str, n: int = 240) -> str:
     return text if len(text) <= n else text[: n - 1] + "…"
 
 
+# A peer's one-line progress note (#289): a line of its own that starts "Progress:", in the
+# assistant's own streamed text (not its reasoning), maybe behind list or emphasis markup.
+_PROGRESS_LINE = re.compile(r"^[ \t>*_`-]*progress\s*:[*_`]*[ \t]*(\S.*)$", re.IGNORECASE | re.MULTILINE)
+PROGRESS_NOTE_MAX = 200
+
+
+def progress_notes(text: str) -> list[str]:
+    """The "Progress:" notes in ``text``, each one line of printable text, at most
+    PROGRESS_NOTE_MAX characters."""
+    out = []
+    for m in _PROGRESS_LINE.finditer(text):
+        note = re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", " ", m.group(1)).strip().strip("*_`").strip()
+        if note:
+            out.append(_short(note, PROGRESS_NOTE_MAX))
+    return out
+
+
+def emit_text(emit: Emit, text: str) -> None:
+    """A text event for the assistant's own words, then a progress_note event per progress note
+    in them (#289), cut from the whole text before the text event is shortened."""
+    emit("text", _short(text))
+    for note in progress_notes(text):
+        emit("progress_note", note)
+
+
 def _tool_text(content) -> str:
     """A Claude tool_result's content as text: a string, or its text blocks joined."""
     if isinstance(content, str):
@@ -1153,7 +1178,7 @@ class ClaudeAdapter(Adapter):
             for block in obj.get("message", {}).get("content", []) or []:
                 if block.get("type") == "text" and block.get("text"):
                     st.text_parts.append(block["text"])
-                    emit("text", _short(block["text"]))
+                    emit_text(emit, block["text"])
                 elif block.get("type") == "tool_use":
                     inp = block.get("input") or {}
                     hint = (inp.get("command") or inp.get("file_path") or inp.get("pattern") or inp.get("query")
@@ -1608,7 +1633,7 @@ class CodexAdapter(Adapter):
             itype = item.get("type")
             if itype == "agent_message" and typ == "item.completed":
                 st.final = item.get("text", "")
-                emit("text", _short(st.final))
+                emit_text(emit, st.final)
             elif itype == "reasoning" and typ == "item.completed" and item.get("text"):
                 emit("text", _short(item["text"]))
             elif itype == "command_execution" and typ == "item.started":
@@ -2236,7 +2261,7 @@ class AntigravityAdapter(Adapter):
                              + (f" over {secs:.0f}s" if isinstance(secs, (int, float)) else ""))
                     text = "".join(st.step_text.pop(idx, []))
                     if text.strip():
-                        emit("text", _short(text))
+                        emit_text(emit, text)
             elif state == "ACTIVE" and kind not in (None, "user_input"):
                 # A long-running step can send several ACTIVE frames; report it once.
                 key = ("active", idx)
@@ -2621,7 +2646,7 @@ class CopilotAdapter(Adapter):
             content = data.get("content")
             if isinstance(content, str) and content.strip():
                 st.final = content  # the last message with text is the reply
-                emit("text", _short(content))
+                emit_text(emit, content)
         elif typ == "tool.execution_start":
             args = data.get("arguments") if isinstance(data.get("arguments"), dict) else {}
             hint = next((args[k] for k in ("path", "pattern", "query", "url") if isinstance(args.get(k), str)), "")

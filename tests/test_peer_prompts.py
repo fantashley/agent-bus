@@ -1,6 +1,7 @@
 """#93: what headless peers are shown, as the peers themselves reported it."""
 import json
 import shutil
+import re
 import string
 import subprocess
 
@@ -185,7 +186,9 @@ def test_review_prompt_leads_with_files_commits_and_testing(env, no_spawn, monke
     assert f"{head[:12]} changed" in p and "Commit messages, base..head" in p
     assert f"Testing done on head {head[:12]}, as claude reports it" in p and "pytest -q: 400 passed" in p
     assert f"Diff from base to head (base {base[:12]} to head {head[:12]}), the whole change, because this is your first pass" in p
-    assert "- Time: about 1 minute; near the limit" in p and "time limit" not in p  # in the short block (#265)
+    # In the short block (#265), with its wall-clock times (#289).
+    assert re.search(r"- Time: about 1 minute \(from \d\d:\d\d to about \d\d:\d\d UTC\); near the limit", p)
+    assert "time limit" not in p
     # codex has a shell: copyable read-only commands for the pinned head.
     assert f"git -C {repo} --no-replace-objects show {head}:<path>" in p
     assert "jj -R" not in p  # a plain git repo: no jj commands (#76)

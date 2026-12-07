@@ -30,7 +30,8 @@ and every agent-bus tool refuses you with `PEER_READ_ONLY`.
   reviews produce verdicts.
 - **One `wait` at a time.** `wait(thread)` blocks for up to 55 s and returns as soon as
   something for you arrives. On timeout it returns the thread's state and `progress` (each
-  working peer's turn state, elapsed time, latest activity, tool calls). Reviews and rounds
+  working peer's turn state, elapsed time, time left, latest activity, tool calls, and on a
+  review the reviewer's latest one-line progress `note`, fenced as peer_data). Reviews and rounds
   often take several minutes, so call it again **while the thread is `open` and a peer is
   working or due**. Stop waiting once the thread is `resolved`, `needs_human` or `cancelled`
   (or `waiting_for_human` is true), or a review's `next_action` says `fix:`, `await_head:`, `retry:` or `done:`,
