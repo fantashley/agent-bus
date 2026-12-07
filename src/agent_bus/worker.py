@@ -38,6 +38,8 @@ from .peers import (ADAPTERS, Adapter, TurnResult, adapter, cli_version, extract
                     format_usage)
 
 LEASE_S = 120
+# The longest wrap-up turn after a review pass timed out without a verdict (#289).
+WRAPUP_S = 180.0
 
 
 def spawn(job_id: str) -> int:
@@ -657,7 +659,7 @@ class Worker:
 
     def turn(self, agent: str, prompt: str, resume: bool = True, fresh_prompt: str | None = None,
              resume_only: bool = False, snap: snapshot.Snapshot | None = None, purpose: str = "pass",
-             stage: str | None = None) -> TurnResult:
+             stage: str | None = None, timeout: float | None = None, read_only: bool = False) -> TurnResult:
         """Run one headless turn, resuming the peer's conversation when possible.
 
         If the resume fails, the turn is retried in a fresh session with
@@ -669,8 +671,11 @@ class Worker:
         scratch directory.  ``purpose`` (#161): why the turn runs, recorded on its
         turn_start event: "pass" (a review pass or discussion round), "repair" (asking again
         for a usable reply), "retry" (a pass or round run again: a review's retry, or one whose
-        earlier turn gave nothing) or "debrief".  ``stage`` names an extra turn within a
+        earlier turn gave nothing), "wrapup" (a timed-out review pass asked for its verdict,
+        #289) or "debrief".  ``stage`` names an extra turn within a
         discussion round (#234's "reconcile"), so it isn't taken for a retry of that round.
+        ``timeout``: the turn's own time limit in place of turn_timeout_s (a wrap-up's).  ``read_only``: no
+        commands, even where the repo lets its reviewers run them (a wrap-up runs no tools).
         """
         self.check()
         self.config.require_available(agent, "peer")
@@ -691,7 +696,7 @@ class Worker:
             return self.drifted(agent, drift)
         read = self.read_copies(t)
         ad = adapter(agent, self.config, settings, repo=t["repo"], read_repos=self.read_repo_paths(t))
-        commands = self.commands_on(agent, snap, launch_dir)
+        commands = not read_only and self.commands_on(agent, snap, launch_dir)
         if self.in_snapshot(agent, snap, launch_dir):
             # The CLI, and what it runs by a relative path, are still found from the checkout.
             # The scratch directory stays the first added one, for agy's spilled prompt parts.
@@ -728,14 +733,19 @@ class Worker:
             # review's retry comes from its job's mode: a pass on a new head with no verdict
             # yet has the same label, codex-8.)
             purpose = "retry"
-        if purpose in ("repair", "retry"):
+        if purpose in ("repair", "retry", "wrapup"):
             label += f" {purpose}"
         self.event("turn_start", label + (" (resumed)" if resume_id else "") + shown
                    + f" · {version} · recipe {ad.agent}/{ad.recipe}"
                    + (" · near its usage limit: " + "; ".join(map(quota.describe_window, near)) if near else ""),
                    agent, purpose=purpose)
-        emit = lambda kind, text: self.event(kind, text, agent)  # noqa: E731
+        # A peer's progress notes are kept on a review only (#289): a discussion's round 1 is
+        # blind, and a debrief's turn isn't timed work anyone waits on.
+        notes = t["kind"] == "review" and not self.debriefing
+        emit = lambda kind, text: (None if kind == "progress_note" and not notes  # noqa: E731
+                                   else self.event(kind, text, agent))
         tag = self.job["id"]
+        limit = self.config.turn_timeout_s if timeout is None else timeout
         row = self.begin_usage(ad, model, resume_id)
         fresh = False  # whether the fresh-session fallback below ran
         # Checked last, just before the hand-off to the CLI: only a turn started in time may
@@ -745,7 +755,9 @@ class Worker:
             self.drop_usage(row)
             self.event("turn_end", "failed: the discussion's deadline passed before the turn started", agent)
             return TurnResult(ok=False, error="the discussion's deadline passed before the turn started")
-        res = self.run_cli(ad, commands, snap, prompt, cwd, max(30.0, min(self.config.turn_timeout_s, left)), emit,
+        # The turn's time limit, for wait's countdown (Service.progress, #289).
+        self.event("turn_limit", f"{round(max(30.0, min(limit, left)))} s", agent)
+        res = self.run_cli(ad, commands, snap, prompt, cwd, max(30.0, min(limit, left)), emit,
                            resume_id=resume_id, add_dirs=add_dirs, cancelled=self.cancelled, peer_tag=tag)
         self.settle_usage(ad, model, res, resumed=bool(resume_id), row=row)
         # A fresh session can't fix running out of usage; it would only spend more.  Check
@@ -766,8 +778,9 @@ class Worker:
             row = self.begin_usage(ad, model, None)
             left = self.deadline_left()  # again just before the hand-off (#74)
             if left > 0:
+                self.event("turn_limit", f"{round(max(30.0, min(limit, left)))} s", agent)
                 res = self.run_cli(ad, commands, snap, fresh_prompt or prompt, cwd,
-                                   max(30.0, min(self.config.turn_timeout_s, left)), emit,
+                                   max(30.0, min(limit, left)), emit,
                                    add_dirs=add_dirs, cancelled=self.cancelled, peer_tag=tag)
                 self.settle_usage(ad, model, res, resumed=False, row=row)
                 fresh = True
@@ -2066,18 +2079,37 @@ class Worker:
             # (or once the adapter handles the new format).  A reset can resume it by itself.
             self.park_human_only(reviewer, res.quota)
             return None
-        if res.ok or res.text:
-            self.mark_delivered(reviewer, upto)
-            self.record_listing(refs, snap, resume and pushback)
-        fresh_turn = bool(getattr(self, "turn_fresh", None))  # a fresh session had the fresh prompt
-        raw = extract_reply(res.text, "summary") if res.text else None
         # Its earlier pre-existing findings keep their ids when it lists them again (#145).
         reusable = {f["id"] for m in earlier for f in m["data"].get("findings") or []
                     if isinstance(f, dict) and f.get("pre_existing") and isinstance(f.get("id"), str)}
+        delivered = bool(res.ok or res.text)
+        if delivered:
+            self.mark_delivered(reviewer, upto)
+            self.record_listing(refs, snap, resume and pushback)
+        # Whether a fresh session had the fresh prompt: the pass's own turn, which a wrap-up
+        # (always a resume of that turn's session) doesn't change (codex-3).
+        fresh_turn = bool(getattr(self, "turn_fresh", None))
+        wrapped = False
+        if res.timed_out and res.external_id and not self.usable_verdict(res.text, prior, reusable):
+            # Timed out with no usable verdict (#289): one short turn in the same session asks
+            # for the verdict from what it has.  Only that session (resume_only): a fresh one
+            # would know nothing, and one that can't be resumed leaves the pass to park as before.
+            res, wrapped = self.wrap_up_pass(reviewer, snap), True
+            if res.quota or res.format_changed or res.config_error:
+                self.park_human_only(reviewer, res.quota)
+                return None
+            if not delivered and (res.ok or res.text):
+                # The session took the pass's prompt, so a timed-out turn that wrote nothing
+                # had it delivered all the same.  Recorded as the pass's own (not the wrap-up's
+                # freshness, codex-3).
+                self.turn_fresh = fresh_turn
+                self.mark_delivered(reviewer, upto)
+                self.record_listing(refs, snap, resume and pushback)
+        raw = extract_reply(res.text, "summary") if res.text else None
         verdict = settle_earlier(normalize_verdict(raw), prior, reusable)
         gave = res  # the turn the verdict came from
         problem = (verdict_problem(verdict) or settlement_problem(verdict, prior)) if verdict else None
-        if (verdict is None or problem) and res.ok:
+        if (verdict is None or problem) and res.ok and not wrapped:  # a wrap-up gets no repair turn
             # Why a repair turn runs, for `agent-bus tail` (#93).
             self.event("repair", f"asking again for the verdict: {repair_reason(raw, problem, res.text)}", reviewer)
             ask = (f"Your verdict is inconsistent: {problem}. Reply again with only the corrected JSON "
@@ -2115,6 +2147,8 @@ class Worker:
                    "did not return a usable verdict: its reply was a refusal, with no JSON verdict"
                    if not gave.error and is_refusal(gave.text) else  # one turn's result (#156)
                    f"did not return a usable verdict: {clause(gave.error or 'no valid JSON verdict')}")
+            if wrapped:
+                why += " (its pass timed out, and this was the wrap-up turn that asked for its verdict)"
             # A refusal to run it at all (PEER_SETUP, #100) would only be refused again.
             self.park_failed_pass(reviewer, why, retryable=not gave.refused)
             return None
@@ -2160,6 +2194,25 @@ class Worker:
                     self.bus.set_thread(self.thread_id,
                                         refs=json.dumps({**now, "new_blocker_follow_ups": [*counted, used]}))
         return verdict
+
+    @staticmethod
+    def usable_verdict(text: str, prior: dict, reusable: set) -> bool:
+        """Whether ``text`` ends in a verdict the pass would accept as it is: one that parses,
+        is consistent and settles the earlier findings (as _review_round checks it)."""
+        verdict = settle_earlier(normalize_verdict(extract_reply(text, "summary") if text else None),
+                                 prior, reusable)
+        return verdict is not None and not (verdict_problem(verdict) or settlement_problem(verdict, prior))
+
+    def wrap_up_pass(self, reviewer: str, snap: snapshot.Snapshot | None) -> TurnResult:
+        """One short turn after ``reviewer``'s pass timed out without a verdict (#289): its
+        session, resumed, is told the time is up and asked for its verdict from what it has.
+        Read-only, with WRAPUP_S at most (a quarter of the turn's limit, at least a minute)."""
+        wrapup = min(WRAPUP_S, max(60.0, self.config.turn_timeout_s / 4))
+        self.system(f"{reviewer}'s pass timed out without a verdict; asking it for its verdict from what it "
+                    f"has (a wrap-up turn of up to {self.time_limit(timeout=wrapup)}).", quiet=True)
+        ask = prompts.WRAPUP.format(limit=self.time_limit(), wrapup=self.time_limit(timeout=wrapup))
+        return self.turn(reviewer, ask, resume_only=True, snap=snap, purpose="wrapup", timeout=wrapup,
+                         read_only=True)
 
     def interdiff_from(self, refs: dict, reviewer: str, mine: dict | None) -> str | None:
         """The head to send ``reviewer`` only the interdiff from, resuming its session, or
@@ -2268,17 +2321,25 @@ class Worker:
             ad = None
         where = (prompts.SHORT_HEAD if not self.in_snapshot(refs["reviewer"], snap, refs["repo"])
                  else prompts.SHORT_CWD if ad is None or ad.lists_files else prompts.SHORT_PATHS)
-        return prompts.REVIEW_SHORT.format(where=where, limit=self.time_limit(),
+        return prompts.REVIEW_SHORT.format(where=where, limit=self.time_limit(clock=True),
                                            output=prompts.SHORT_OUTPUT if ad is not None and ad.shell else "")
 
-    def time_limit(self) -> str:
-        """The reviewer's time limit, as turn() will set it (#93): "N minutes"."""
-        timeout = max(30.0, min(self.config.turn_timeout_s, self.deadline_left()))
+    def time_limit(self, clock: bool = False, timeout: float | None = None) -> str:
+        """The reviewer's time limit, as turn() will set it (#93): "N minutes".  ``clock``: with
+        the wall-clock time it ends (#289), "N minutes (from 14:02 to about 14:22 UTC)", since a
+        peer can't tell how long it has been working.  ``timeout``: a shorter limit (a wrap-up's)."""
+        limit = self.config.turn_timeout_s if timeout is None else timeout
+        timeout = max(30.0, min(limit, self.deadline_left()))
         minutes = max(1, int(timeout // 60))
-        return f"{minutes} minute{'s' if minutes != 1 else ''}"
+        out = f"{minutes} minute{'s' if minutes != 1 else ''}"
+        if clock:
+            now = time.time()
+            hm = lambda t: time.strftime("%H:%M", time.gmtime(t))  # noqa: E731
+            out += f" (from {hm(now)} to about {hm(now + timeout)} UTC)"
+        return out
 
     def time_limit_note(self) -> str:
-        return prompts.TIME_LIMIT.format(limit=self.time_limit())
+        return prompts.TIME_LIMIT.format(limit=self.time_limit(clock=True))
 
     def pin_snapshot(self, t: dict, refs: dict) -> snapshot.Snapshot:
         """The read-only snapshot of the pinned head the reviewer reads files from (#111),

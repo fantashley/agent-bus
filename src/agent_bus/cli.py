@@ -16,7 +16,7 @@ import time
 from . import config as cfg
 from . import evidence as ev
 from . import hooks, provenance, rex
-from .db import HUMAN, SYSTEM, Bus, BusError, format_progress, head_build_attempt, is_quiet
+from .db import HUMAN, SYSTEM, Bus, BusError, format_progress, head_build_attempt, is_quiet, wrap_peer
 from .service import Service, finished_line, present, thread_summary
 from .worker import format_review
 
@@ -208,8 +208,9 @@ def _escaped(text: str) -> str:
     return re.sub(r"[\x00-\x1f\x7f-\x9f]", lambda m: m.group().encode("unicode_escape").decode(), text)
 
 
-# The event kinds that carry a peer's own streamed words, which `tail --events-only` leaves out.
-PEER_OUTPUT = ("text", "thinking")
+# The event kinds that carry a peer's own streamed words, which `tail --events-only` leaves out
+# (a progress note, #289, is a line of its text).
+PEER_OUTPUT = ("text", "thinking", "progress_note")
 
 
 def cmd_tail(bus: Bus, args: argparse.Namespace) -> int:
@@ -282,7 +283,8 @@ def cmd_tail(bus: Bus, args: argparse.Namespace) -> int:
 
 def cmd_stream(bus: Bus, args: argparse.Namespace) -> int:
     """One line per notable event: verdicts, finals, status changes, failed jobs, the
-    push watcher's drafts (#224).
+    push watcher's drafts (#224), and with `progress` in --kinds, a reviewer's progress notes
+    (#289).
 
     Built for notification hooks (each stdout line is one event).  Starts from now
     unless --from-start; with --threads it exits once all of them are closed, failed or
@@ -292,6 +294,10 @@ def cmd_stream(bus: Bus, args: argparse.Namespace) -> int:
     wanted = set(args.threads or [])
     row = bus._one("SELECT COALESCE(MAX(id), 0) AS m FROM messages")
     last_msg = 0 if args.from_start else row["m"]
+    # A reviewer's progress notes (#289): opt in, since a long pass writes many.
+    progress = "progress" in kinds
+    last_note = 0 if args.from_start or not progress else bus._one(
+        "SELECT COALESCE(MAX(id), 0) AS m FROM events")["m"]
     status: dict[str, str] = {}
     # Failures that predate this stream are history; anything that fails after it starts,
     # including a dead worker this stream's own reap() discovers, is reported.
@@ -329,6 +335,16 @@ def cmd_stream(bus: Bus, args: argparse.Namespace) -> int:
             extra = m["data"].get("verdict") or m["data"].get("proposal_id") or ""
             print(one_line(f"{m['kind'].upper()} {m['thread_id']} {who} {extra}: {m['body']}", 300), flush=True)
 
+    def notes() -> None:
+        nonlocal last_note
+        for e in bus._all("SELECT * FROM events WHERE id>? AND kind='progress_note' ORDER BY id", last_note):
+            last_note = e["id"]
+            if (wanted and e["thread_id"] not in wanted) or not e["agent"]:
+                continue
+            # The note is peer text: fenced, on one line.
+            line = f"PROGRESS {e['thread_id']} {e['agent']}: {wrap_peer(e['agent'], e['text'] or '')}"
+            print(_escaped(one_line(line, 500)), flush=True)
+
     def failures() -> None:
         for tid in (wanted or [t["id"] for t in bus.threads(include_closed=True, limit=200)]):
             for j in bus.jobs(tid):
@@ -363,6 +379,8 @@ def cmd_stream(bus: Bus, args: argparse.Namespace) -> int:
             # a status change) is reported below before the stream exits.
             done = bool(wanted) and all(settled(t) for t in wanted)
             drain()
+            if progress:
+                notes()
             for t in bus.threads(include_closed=True, limit=200):
                 if wanted and t["id"] not in wanted:
                     continue
@@ -785,9 +803,9 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("threads", nargs="*", help="only these threads; exit once they're all closed, failed or "
                                               "(a review) waiting for the author's fix")
     s.add_argument("--kinds", default="review_verdict,final,mail,pr_draft",
-                   help="message kinds to report, plus `mail` for interactive sessions with unread mail and "
-                        "`pr_draft` for the push watcher's drafts of a pull request review "
-                        "(default: review_verdict,final,mail,pr_draft)")
+                   help="message kinds to report, plus `mail` for interactive sessions with unread mail, "
+                        "`pr_draft` for the push watcher's drafts of a pull request review and `progress` "
+                        "for reviewers' one-line progress notes (default: review_verdict,final,mail,pr_draft)")
     s.add_argument("--from-start", action="store_true", help="also report existing messages")
     s.add_argument("--interval", type=float, default=2.0)
 

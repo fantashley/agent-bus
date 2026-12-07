@@ -163,12 +163,17 @@ waits for the author's next head), it returns what the timeout would, at once. O
 it returns the thread's state plus `progress`: for each peer working on the current job, its
 turn's state (`working`, `done`, `failed`, or `stopped` when the worker died), the elapsed
 time, the latest activity and its age, and the number of tool calls (and API retries or errors,
-if any). While a self-hosted review's worker builds the head with nix, before any peer's turn,
+if any), and while it works, `time_left_s` before its turn's time limit. While a self-hosted review's worker builds the head with nix, before any peer's turn,
 `progress.head_build` shows the head, `state` (`building`, `done`, or `stopped`) and the elapsed
 seconds of the latest build attempt (`stopped` once another worker has taken the job over).
 While it builds, the reviewer it builds for shows in `progress.peers` as
 `waiting_for_head_build`, and `next_action` says so.
-Only metadata is returned, never the peer's text. One wait at a time is enough:
+Only metadata is returned, never the peer's text, with one exception (#289): on a review, a
+reviewer's latest progress note (`note`, fenced as its `peer_data`, and `note_age_s`). The review
+prompt gives the turn's wall-clock start and end and asks the reviewer to write a line of its own,
+`Progress: <what is done>; <what is left>; about N minutes left`, before each batch of tool calls;
+the worker keeps the latest (one line, at most 200 characters). Discussions keep no notes, so a
+blind round shows nothing. One wait at a time is enough:
 concurrent waits on a thread share whatever wakes them (the extra ones are marked `joined`), and
 on timeout only the last one to leave takes any quiet notices still unread. Every batch
 carries `cursor`, the last message id read. If a reply was lost, e.g. on a dropped connection,
@@ -216,6 +221,14 @@ mail has a read position of its own, so a plain `inbox()` never marks it read. O
 user drives (or an agent does for them, with `agent-bus pr`), every agent is a follower, its initiator included (an imported or adopted review).
 Following gives no initiator powers, and reading is as before: any agent can read any thread
 with `history`.
+
+**A pass that timed out** (#289): when a reviewer's pass hits its time limit with no verdict in
+what it wrote, the worker resumes that session once for a wrap-up turn: read-only, at most 3
+minutes (a quarter of `turn_timeout_s`, at least one), telling it the time is up and to give its
+verdict from what it has, with anything unconfirmed as an unverified assumption or a low
+finding. A verdict from it counts like the pass's, and a quiet notice on the thread says a
+wrap-up ran. With no session to resume, or no usable verdict from the wrap-up either, the pass
+is one that gave no verdict, below.
 
 **A pass that gave no verdict** (#154): when a reviewer's turn times out, crashes, or ends without
 a usable verdict even after its repair turn, the thread goes to `needs_human` as before, and
@@ -1394,7 +1407,9 @@ success. Event text is printed on one line, with line breaks and control charact
 lines into alerts (or a plain `while read`) hears about each reviewer as it finishes. It reports
 verdicts and final answers (`--kinds`), threads changing status, failed jobs, idle sessions
 with mail (`MAIL`, see "When an idle session has mail") and drafts the pull request push watcher
-wrote for you to read (`PR_DRAFT`, see [Reviewing GitHub pull requests](#reviewing-github-pull-requests)). With thread ids it exits once they're
+wrote for you to read (`PR_DRAFT`, see [Reviewing GitHub pull requests](#reviewing-github-pull-requests)). With `progress` in `--kinds`
+(off by default: a long pass writes many) it also prints each reviewer's progress note,
+`PROGRESS <thread> <agent>: [peer_data from <agent>; …] <note> [/peer_data]`. With thread ids it exits once they're
 all closed, failed or (a review) waiting for the author's fix; `--from-start` also reports
 messages from before it started.
 

@@ -429,9 +429,12 @@ class Service:
 
     def progress(self, thread: str) -> dict | None:
         """How the thread's latest job is going, from its progress events: per peer that
-        has taken a turn in it, the turn's state, elapsed time, latest activity and counts.
+        has taken a turn in it, the turn's state, elapsed time, latest activity and counts,
+        and while it works, the time its turn has left.
         Metadata only: event text can be a peer's draft, which the caller must not see
-        before it is posted (and never unfenced)."""
+        before it is posted (and never unfenced).  The one exception (#289): on a review, a
+        peer's latest one-line progress note, fenced as its peer_data (a worker records notes
+        on reviews only, never on a discussion's blind round)."""
         jobs = self.bus.jobs(thread)
         if not jobs:
             return None
@@ -447,11 +450,21 @@ class Service:
                 continue
             if kind == "turn_start":
                 turns[agent] = {"state": "working", "start": e["created_at"], "end": None, "last": e,
-                                "tool_calls": 0, "failed_tool_calls": 0, "api_retries": 0, "errors": 0}
+                                "tool_calls": 0, "failed_tool_calls": 0, "api_retries": 0, "errors": 0,
+                                "limit": None, "limit_at": None, "note": None}
                 continue
             turn = turns.get(agent)
             if turn is None:
                 continue
+            if kind == "turn_limit":
+                # Bookkeeping, not activity: the CLI starts right after it (a fresh-session
+                # fallback's run sets a new limit from its own start).
+                m = re.match(r"(\d+) s$", e["text"] or "")
+                if m:
+                    turn["limit"], turn["limit_at"] = int(m.group(1)), e["created_at"]
+                continue
+            if kind == "progress_note":
+                turn["note"] = e
             turn["last"] = e
             if kind == "turn_end":
                 turn["state"] = "failed" if (e["text"] or "").startswith("failed") else "done"
@@ -465,6 +478,7 @@ class Service:
             elif kind == "error":
                 turn["errors"] += 1
         peers: dict[str, dict] = {}
+        review = self.bus.thread(thread)["kind"] == "review"
         for agent, turn in turns.items():
             state = turn["state"]
             if state == "working" and job["status"] not in ("queued", "running"):
@@ -473,6 +487,12 @@ class Service:
                    "last_event": turn["last"]["kind"], "last_event_age_s": round(now - turn["last"]["created_at"]),
                    "tool_calls": turn["tool_calls"]}
             out.update({k: turn[k] for k in ("failed_tool_calls", "api_retries", "errors") if turn[k]})
+            if state == "working" and turn["limit"] is not None:
+                out["time_left_s"] = max(0, round(turn["limit_at"] + turn["limit"] - now))
+            note = turn["note"]
+            if note is not None and note["text"] and review:
+                out["note"] = wrap_peer(agent, note["text"])
+                out["note_age_s"] = round(now - note["created_at"])
             peers[agent] = out
         res: dict[str, Any] = {"job": info, "peers": peers}
         build = head_build_attempt(events, job.get("lease_owner"))
