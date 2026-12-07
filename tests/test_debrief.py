@@ -26,11 +26,15 @@ def calls(env):
 
 
 def without_prompt(argv):
-    """The argv minus the prompt itself (agy takes it as --print's value; the others on stdin),
+    """The argv minus the prompt itself (agy takes it as --print's value; the others on stdin, in
+    claude's review pass as stream-json),
     and minus a review's snapshot directory (#111), which is gone once the thread is finished,
     and codex's -C: a resumed session is told the directory it runs in now (#17)."""
     if "--print" in argv:
         i = argv.index("--print")
+        argv = argv[:i] + argv[i + 2:]
+    if "--input-format" in argv:  # a review pass with check-ins takes stream-json input (#292)
+        i = argv.index("--input-format")
         argv = argv[:i] + argv[i + 2:]
     out = []
     for i, a in enumerate(argv):
