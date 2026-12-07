@@ -173,7 +173,13 @@ reviewer's latest progress note (`note`, fenced as its `peer_data`, and `note_ag
 prompt gives the turn's wall-clock start and end and asks the reviewer to write a line of its own,
 `Progress: <what is done>; <what is left>; about N minutes left`, before each batch of tool calls;
 the worker keeps the latest (one line, at most 200 characters). Discussions keep no notes, so a
-blind round shows nothing. One wait at a time is enough:
+blind round shows nothing. At half and at 80% of a review pass's time limit (#292), the worker
+checks in: it tells the reviewer how much time is left, asks for a progress line, and to stop a
+lookup that a few searches haven't settled. Claude Code gets the check-in in its running turn
+(its stream-json input); Codex and Antigravity are stopped right after a tool call, and their
+session resumed with it, within the same time limit; Copilot gets none. `tail` shows a `checkin`
+event for each. See [docs/mid-turn-check-ins.md](docs/mid-turn-check-ins.md) for the live probes
+behind this. One wait at a time is enough:
 concurrent waits on a thread share whatever wakes them (the extra ones are marked `joined`), and
 on timeout only the last one to leave takes any quiet notices still unread. Every batch
 carries `cursor`, the last message id read. If a reply was lost, e.g. on a dropped connection,

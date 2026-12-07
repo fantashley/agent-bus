@@ -34,12 +34,14 @@ from . import evidence as ev
 from . import autoresume, headbuild, headprompts, procinfo, provenance, quota, snapshot, unvotable, usages
 from .headprompts import view as prompts  # the head's review prompt text, when opted in (#138)
 from .db import HUMAN, PR_ACTORS, PR_RELAY, SYSTEM, Bus, BusError, format_dissent, over_followup_limit, review_progress
-from .peers import (ADAPTERS, Adapter, TurnResult, adapter, cli_version, extract_reply, fenced_body,
+from .peers import (ADAPTERS, Adapter, CheckIns, TurnResult, adapter, cli_version, extract_reply, fenced_body,
                     format_usage)
 
 LEASE_S = 120
 # The longest wrap-up turn after a review pass timed out without a verdict (#289).
 WRAPUP_S = 180.0
+# When a review pass gets a check-in (#292): these shares of its time limit.
+CHECKIN_SHARES = (0.5, 0.8)
 
 
 def spawn(job_id: str) -> int:
@@ -757,8 +759,13 @@ class Worker:
             return TurnResult(ok=False, error="the discussion's deadline passed before the turn started")
         # The turn's time limit, for wait's countdown (Service.progress, #289).
         self.event("turn_limit", f"{round(max(30.0, min(limit, left)))} s", agent)
+        # Check-ins partway through a review pass (#292), never a discussion's (round 1 is blind,
+        # and notes aren't kept there), a debrief's, or a repair's or wrap-up's short turn.
+        checkins = (CheckIns(CHECKIN_SHARES, checkin_message)
+                    if notes and purpose in ("pass", "retry") else None)
         res = self.run_cli(ad, commands, snap, prompt, cwd, max(30.0, min(limit, left)), emit,
-                           resume_id=resume_id, add_dirs=add_dirs, cancelled=self.cancelled, peer_tag=tag)
+                           resume_id=resume_id, add_dirs=add_dirs, cancelled=self.cancelled, peer_tag=tag,
+                           checkins=checkins)
         self.settle_usage(ad, model, res, resumed=bool(resume_id), row=row)
         # A fresh session can't fix running out of usage; it would only spend more.  Check
         # again first: another worker may have found this agent out of usage meanwhile.
@@ -781,7 +788,7 @@ class Worker:
                 self.event("turn_limit", f"{round(max(30.0, min(limit, left)))} s", agent)
                 res = self.run_cli(ad, commands, snap, fresh_prompt or prompt, cwd,
                                    max(30.0, min(limit, left)), emit,
-                                   add_dirs=add_dirs, cancelled=self.cancelled, peer_tag=tag)
+                                   add_dirs=add_dirs, cancelled=self.cancelled, peer_tag=tag, checkins=checkins)
                 self.settle_usage(ad, model, res, resumed=False, row=row)
                 fresh = True
             else:
@@ -2994,6 +3001,16 @@ DISCUSSION_SEARCH_S = 15.0
 # The most commit messages a review prompt lists (#93).
 MAX_COMMITS = 20
 MAX_COMMIT_LOG = 6000
+
+
+def checkin_message(share: float, left: float, paused: bool) -> str:
+    """A review pass's check-in (#292) at ``share`` of its time limit, ``left`` seconds before it
+    ends; ``paused``: agent-bus stopped the turn for it and resumes the session with it."""
+    minutes = max(1, round(left / 60))
+    return prompts.CHECKIN.format(
+        used=f"{round(share * 100)}%", left=f"{minutes} minute{'s' if minutes != 1 else ''}",
+        end=time.strftime("%H:%M", time.gmtime(time.time() + left)),
+        paused=prompts.CHECKIN_PAUSED if paused else "", late=prompts.CHECKIN_LATE if share >= 0.8 else "")
 
 
 def messages_digest(log: str) -> str:

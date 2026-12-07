@@ -28,6 +28,10 @@ from .prompts import AGY_HEADLESS, AGY_HEADLESS_NO_WEB, COPILOT_HEADLESS, HEADLE
 
 # argv entries above this size go through stdin or a file instead.
 MAX_ARG = 100_000
+# Check-ins (#292): none with less than this left of the turn (the wrap-up turn covers a pass
+# that runs out), and how long a CLI with a stream-json stdin gets to exit after its result.
+CHECKIN_MIN_LEFT_S = 60.0
+STDIN_GRACE_S = 5.0
 
 
 class PeerSetupError(Exception):
@@ -79,6 +83,64 @@ class Invocation:
     argv: list[str]
     stdin: str | None = None
     external_id: str | None = None  # known up front (claude --session-id)
+    # stdin is the first message of a stream-json input, kept open for check-ins (#292).
+    keep_stdin: bool = False
+
+
+@dataclass
+class CheckIns:
+    """Check-ins partway through a turn (#292): at each share of its time limit (0.5 for half
+    way), the turn gets ``message(share, seconds left, paused)``, ``paused`` when agent-bus
+    stopped the turn for it and resumes its session with it."""
+    shares: tuple[float, ...]
+    message: Callable[[float, float, bool], str]
+
+
+def _minutes(seconds: float) -> str:
+    m = max(1, round(seconds / 60))
+    return f"{m} minute{'s' if m != 1 else ''}"
+
+
+class _CheckInPlan:
+    """One turn's check-ins as they fall due (``tick``, from the turn's watchdog): a "steer"
+    check-in is written to the CLI's stdin at once; a "resume" one is ``armed`` until the
+    stream shows a tool call's end, where the reader stops the CLI (``paused``) for
+    ``Adapter.run`` to resume its session with it."""
+
+    def __init__(self, mode: str, checkins: CheckIns, start: float, end: float, line: Callable[[str], str]):
+        self.mode, self.checkins, self.end, self.line = mode, checkins, end, line
+        self.due = sorted((start + s * (end - start), s) for s in checkins.shares if 0 < s < 1)
+        self.armed: float | None = None
+        self.paused: float | None = None
+        self._notes: list[str] = []
+        self._lock = threading.Lock()
+
+    def tick(self, now: float, send: Callable[[str, Callable[[bool], None]], None]) -> None:
+        """Fire the check-ins due by ``now``.  ``send(line, done)`` writes a "steer" one without
+        blocking the caller (the watchdog), and calls ``done(ok)`` once it is written or not."""
+        while self.due and now >= self.due[0][0]:
+            _, share = self.due.pop(0)
+            left = self.end - now
+            if left < CHECKIN_MIN_LEFT_S:
+                self.due.clear()
+                return
+            if self.mode == "resume":
+                self.armed = share  # a later share replaces one still waiting for a tool call's end
+                continue
+
+            def done(ok: bool, pct: int = round(share * 100), left: float = left) -> None:
+                with self._lock:
+                    self._notes.append(f"sent a check-in into the running turn at {pct}% of its time limit, "
+                                       f"about {_minutes(left)} left" if ok else
+                                       f"could not send the check-in at {pct}% of its time limit: the CLI's "
+                                       "input is closed")
+            send(self.line(self.checkins.message(share, left, False)), done)
+
+    def drain(self) -> list[str]:
+        """What happened since the last call, for the turn's events (the reader's thread posts them)."""
+        with self._lock:
+            out, self._notes = self._notes, []
+        return out
 
 
 @dataclass
@@ -105,6 +167,12 @@ class StreamState:
     # Set by an adapter's parser when the stream shows the turn can't run safely (say, an MCP
     # server it couldn't switch off went live): the CLI is stopped at once and the turn fails.
     abort: str | None = None
+    # Set by the parser on the line where a tool call ended (#292): a "resume" check-in stops the
+    # CLI there.  ``done``: the turn's result arrived (a stream-json stdin is closed then).
+    boundary: bool = False
+    done: bool = False
+    done_at: float | None = None
+    tools_running: set = field(default_factory=set)  # Codex: ids of tool items started, not yet completed
 
 
 Emit = Callable[[str, str], None]  # (kind, text)
@@ -167,6 +235,17 @@ class Adapter:
     # outrank the harness's own interactive-mode instructions (#110).  agy's is longer, and
     # its adapter adds it itself.
     headless: str = HEADLESS
+    # How a check-in reaches a running turn (#292, live probes in docs/mid-turn-check-ins.md):
+    # "steer" writes it to the CLI's stream-json stdin, which the model sees after its next tool
+    # call; "resume" stops the CLI after a tool call and resumes the session with it; None: the
+    # CLI gets none (the review prompt's clock and the wrap-up turn still apply, #289).
+    checkin_mode: str | None = None
+    # Set by run for invocation: this turn's prompt goes in as stream-json, stdin kept open.
+    stream_input: bool = False
+
+    def stdin_message(self, text: str) -> str:
+        """``text`` as one message of the CLI's stream-json input ("steer")."""
+        raise NotImplementedError
 
     def event_type(self, obj: dict) -> str | None:
         t = obj.get("type")
@@ -300,7 +379,15 @@ class Adapter:
 
     def run(self, prompt: str, cwd: str, timeout: float, emit: Emit, resume_id: str | None = None,
             add_dirs: list[str] | None = None, cancelled: Callable[[], bool] = lambda: False,
-            peer_tag: str = "1") -> TurnResult:
+            peer_tag: str = "1", checkins: CheckIns | None = None) -> TurnResult:
+        """One turn of the CLI, stopped at ``timeout`` seconds.  ``checkins`` (#292): check-ins at
+        shares of that time, as ``checkin_mode`` delivers them: sent into the running turn
+        ("steer"), or the turn stopped after a tool call and its session resumed with the
+        check-in ("resume"), within the same time limit.  None, or a CLI with no mode: none."""
+        start = time.time()
+        end = start + timeout
+        mode = self.checkin_mode if checkins is not None and checkins.shares else None
+        self.stream_input = mode == "steer"
         try:
             inv = self.invocation(prompt, resume_id, cwd, add_dirs or [])
         except PeerSetupError as e:
@@ -320,6 +407,39 @@ class Adapter:
         env["AGENT_BUS_PEER"] = peer_tag
         if self.commands:
             env["GIT_TERMINAL_PROMPT"] = "0"
+        plan = _CheckInPlan(mode, checkins, start, end, self.stdin_message) if mode else None
+        first = True
+        while True:
+            seg = self._segment(inv, cwd, env, st, emit, end, cancelled, plan)
+            if isinstance(seg, TurnResult):  # the CLI couldn't be started
+                if not first:  # an earlier run of this turn did start, in this session
+                    seg.launched, seg.external_id = True, st.external_id
+                return seg
+            first = False
+            rc, timed_out, stderr_tail = seg
+            if plan is None or plan.paused is None:
+                break
+            share, plan.paused = plan.paused, None
+            left = end - time.time()
+            # Shares that fell due meanwhile are covered by this check-in.
+            plan.due = [d for d in plan.due if d[0] > time.time()]
+            plan.armed = None
+            if cancelled() or left <= 0:  # stopped for the check-in, but the turn is over anyway
+                timed_out, rc = left <= 0, -signal.SIGTERM
+                break
+            emit("checkin", f"stopped the turn after a tool call at {round(share * 100)}% of its time limit; "
+                            f"resuming its session with a check-in, about {_minutes(left)} left")
+            try:
+                inv = self.invocation(plan.checkins.message(share, left, True), st.external_id, cwd,
+                                      add_dirs or [])
+            except PeerSetupError as e:
+                return TurnResult(ok=False, error=str(e), refused=True, external_id=st.external_id)
+        return self._result(st, rc, timed_out, stderr_tail, emit)
+
+    def _segment(self, inv: Invocation, cwd: str, env: dict[str, str], st: StreamState, emit: Emit, end: float,
+                 cancelled: Callable[[], bool], plan: _CheckInPlan | None) -> tuple[int, bool, list[str]] | TurnResult:
+        """One run of the CLI process, until it exits, ``end`` passes, the turn is cancelled, or
+        ``plan`` stops it for a check-in: (exit code, timed out, stderr's tail)."""
         try:
             proc = subprocess.Popen(
                 [self.executable(), *inv.argv[1:]] if self.launch_dir else inv.argv, cwd=cwd, stdin=subprocess.PIPE if inv.stdin is not None else subprocess.DEVNULL,
@@ -331,11 +451,30 @@ class Adapter:
         # writes stdout still hits the timeout and cancellation.
         timed_out = False
         killer_done = threading.Event()
+        # A stream-json stdin stays open for check-ins (#292) until the turn's result.
+        stdin_lock = threading.Lock()
+        fed = threading.Event()
+
+        def send(line: str, done: Callable[[bool], None]) -> None:
+            # In a thread of its own: a CLI that stops reading its stdin must never hold up the
+            # watchdog, which enforces the time limit.
+            def write() -> None:
+                ok = False
+                if fed.wait(30):  # after the prompt, never in the middle of it
+                    with stdin_lock:
+                        try:
+                            if proc.stdin is not None and not proc.stdin.closed:
+                                proc.stdin.write(line)
+                                proc.stdin.flush()
+                                ok = True
+                        except (BrokenPipeError, OSError, ValueError):
+                            pass
+                done(ok)
+            threading.Thread(target=write, daemon=True).start()
 
         def watchdog() -> None:
             nonlocal timed_out
-            end = time.time() + timeout
-            while not killer_done.wait(1.0):
+            while not killer_done.wait(0.5):
                 if time.time() > end or cancelled():
                     timed_out = time.time() > end
                     _killpg(proc)
@@ -345,6 +484,8 @@ class Adapter:
                     # stdout open (and keep writing in the copy): end the group (#17).
                     _killpg(proc)
                     return
+                if plan is not None and not st.done and plan.paused is None:
+                    plan.tick(time.time(), send)
 
         killer = threading.Thread(target=watchdog, daemon=True)
         killer.start()
@@ -362,35 +503,50 @@ class Adapter:
         def feed_stdin() -> None:
             assert proc.stdin
             try:
-                proc.stdin.write(inv.stdin or "")
-                proc.stdin.close()
+                with stdin_lock:
+                    proc.stdin.write(inv.stdin or "")
+                    if inv.keep_stdin:
+                        proc.stdin.flush()
+                    else:
+                        proc.stdin.close()
             except (BrokenPipeError, OSError, ValueError):
                 pass
+            finally:
+                fed.set()
 
         if inv.stdin is not None:
             threading.Thread(target=feed_stdin, daemon=True).start()
         assert proc.stdout
         try:
-            rc = self._read_stream(proc, st, emit)
+            rc = self._read_stream(proc, st, emit, plan, stdin_lock if inv.keep_stdin else None)
         except BaseException:
             # Nothing of the turn may outlive a failed read: the worker removes a writable copy
             # once this returns (#17).
             _killpg(proc)
             killer_done.set()
             raise
-        if self.commands:
+        if self.commands or (plan is not None and plan.paused is not None):
             # A command the peer started in the background may outlive the CLI: none may still
-            # run (and write) once the worker removes the copy (#17).
+            # run (and write) once the worker removes the copy (#17).  And a turn stopped for a
+            # check-in is over before its session resumes.
             _killpg(proc)
         killer_done.set()
         # A watchdog already stopping the turn finishes first: the leader can exit on SIGTERM
         # while a child that ignores it waits for the SIGKILL after the grace period, and a
         # worker that exits once this returns would take that SIGKILL with it (#120).
         killer.join()
-        return self._result(st, rc, timed_out, stderr_tail, emit)
+        if plan is not None:
+            for text in plan.drain():
+                emit("checkin", text)
+        if inv.keep_stdin and st.done_at is not None and st.done_at <= end:
+            # Its result came in time: the watchdog may still have stopped the CLI after it.
+            timed_out = False
+        return rc, timed_out, stderr_tail
 
-    def _read_stream(self, proc: subprocess.Popen, st: StreamState, emit: Emit) -> int:
-        """Parse the CLI's stdout until it ends (or the stream aborts the turn); its exit code."""
+    def _read_stream(self, proc: subprocess.Popen, st: StreamState, emit: Emit, plan: _CheckInPlan | None = None,
+                     stdin_lock: threading.Lock | None = None) -> int:
+        """Parse the CLI's stdout until it ends (or the stream aborts the turn, or ``plan`` stops
+        it for a check-in); its exit code."""
         for line in proc.stdout:
             line = line.strip()
             if not line:
@@ -406,6 +562,7 @@ class Adapter:
                 if typ not in self.known_events:
                     key = (typ or "(none)")[:40]
                     st.unknown[key] = st.unknown.get(key, 0) + 1
+                st.boundary = False
                 try:
                     self.parse_line(obj, st, emit)
                 except Exception as e:  # never let a format change kill the worker
@@ -417,6 +574,39 @@ class Adapter:
                     st.error = st.error or st.abort
                     _killpg(proc)
                     break
+                if plan is not None:
+                    for text in plan.drain():
+                        emit("checkin", text)
+                if stdin_lock is not None and st.done:
+                    # The turn's result (#292): no more input.  A check-in sent too late for this
+                    # turn would start a turn of its own once stdin ends, so the CLI gets a few
+                    # seconds to exit, and is stopped if it doesn't; whatever it writes after
+                    # its result isn't this turn's.
+                    held = stdin_lock.acquire(timeout=2)  # a check-in being written finishes first
+                    try:
+                        proc.stdin.close()
+                    except (BrokenPipeError, OSError, ValueError):
+                        pass
+                    finally:
+                        if held:
+                            stdin_lock.release()
+                    try:
+                        proc.wait(STDIN_GRACE_S)
+                    except subprocess.TimeoutExpired:
+                        _killpg(proc)
+                        proc.wait()
+                    # The result decides the turn (its own error is in st.error), never how the
+                    # process ended after it: a late check-in's turn may exit non-zero.
+                    return 0
+                if plan is not None and plan.armed is not None and st.boundary and st.external_id:
+                    if plan.end - time.time() < CHECKIN_MIN_LEFT_S:
+                        plan.armed = None  # too late now to be worth a restart: the turn goes on
+                        continue
+                    # A tool call just ended: stop here, between tool calls, for the check-in.
+                    plan.paused, plan.armed = plan.armed, None
+                    _killpg(proc)
+                    proc.wait()
+                    return 0
         return proc.wait()
 
     def _result(self, st: StreamState, rc: int, timed_out: bool, stderr_tail: list[str], emit: Emit) -> TurnResult:
@@ -1097,7 +1287,13 @@ class ClaudeAdapter(Adapter):
     # (#110).
     # 5: a review turn also gets its pinned head's read-only snapshot with --add-dir (#111).
     # 6: --setting-sources user: the checkout's own .claude/settings*.json don't load (#98).
-    recipe = "6"
+    # 7: a review pass with check-ins takes its prompt as stream-json input, and its stdin stays
+    # open for them until the result (#292).
+    recipe = "7"
+    # Claude Code 2.1.337 (live probe 2026-12-07, docs/mid-turn-check-ins.md): a user message
+    # written to the stream-json stdin mid-turn reaches the model after its next tool call, in
+    # the same turn, and it answered it there.
+    checkin_mode = "steer"
     known_events = frozenset({"system", "assistant", "user", "result", "rate_limit_event", "stream_event"})
     default_command = cfg.AGENT_INFO["claude"]["cli"]
     # Read-only tools only. No Bash at all: `jj`/`git` accept flags (--tool, --output,
@@ -1122,6 +1318,8 @@ class ClaudeAdapter(Adapter):
         argv = [self.command, "-p", "--output-format", "stream-json", "--verbose",
                 "--permission-mode", "dontAsk", "--strict-mcp-config", "--setting-sources", "user",
                 "--tools", tools, "--allowedTools", tools]
+        if self.stream_input:
+            argv += ["--input-format", "stream-json"]
         if not self.web_search:  # removed from the session, not just left unapproved
             argv += ["--disallowedTools", ",".join(self.web_tool_names)]
         for d in add_dirs:
@@ -1138,12 +1336,20 @@ class ClaudeAdapter(Adapter):
         # the credential refresh back on), the only permission mode (a later one wins) and the
         # only setting sources (one could load the checkout's settings again).
         argv += self.forwarded_args()
+        if self.stream_input:
+            return Invocation(argv=argv, stdin=self.stdin_message(self.headless + prompt), external_id=sid,
+                              keep_stdin=True)
         return Invocation(argv=argv, stdin=self.headless + prompt, external_id=sid)
+
+    def stdin_message(self, text: str) -> str:
+        return json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n"
 
     def forwarded_args(self) -> list[str]:
         """The configured args as a turn passes them: without the flags agent-bus sets itself
         (doctor scans these, #265 codex-2)."""
-        return _strip_flags(self.extra_args(), {"--tools", "--settings", "--permission-mode", "--setting-sources"})
+        # And the input format: a review pass with check-ins sets its own (#292).
+        return _strip_flags(self.extra_args(), {"--tools", "--settings", "--permission-mode", "--setting-sources",
+                                                "--input-format"})
 
     def tool_list(self) -> str:
         return ",".join(t for t in self.allowed_tools if self.web_search or t not in self.web_tool_names)
@@ -1192,6 +1398,8 @@ class ClaudeAdapter(Adapter):
             # tells it apart from one that worked (#161).
             content = (obj.get("message") or {}).get("content")
             for block in content if isinstance(content, list) else []:
+                if isinstance(block, dict) and block.get("type") == "tool_result":
+                    st.boundary = True
                 if isinstance(block, dict) and block.get("type") == "tool_result" and block.get("is_error") is True:
                     name = st.tool_names.get(block.get("tool_use_id"), "tool")
                     emit("tool_failed", _short(f"{name}: {_tool_text(block.get('content'))}", 200))
@@ -1204,6 +1412,7 @@ class ClaudeAdapter(Adapter):
             st.rate_limit = obj["rate_limit_info"]
             st.rate_limit_at = time.time()  # when the reading arrived, not when the turn ends
         elif typ == "result":
+            st.done, st.done_at = True, time.time()
             if obj.get("is_error") and _num(obj.get("api_error_status")) is not None:
                 st.api_status = obj["api_error_status"]
             st.usage = usage_from(obj.get("usage"), CLAUDE_USAGE)
@@ -1282,6 +1491,10 @@ CLAUDE_USAGE = {"input": "input_tokens", "output": "output_tokens", "cache_read"
                 "cache_write": "cache_creation_input_tokens"}
 CODEX_USAGE = {"input": "input_tokens", "output": "output_tokens", "cache_read": "cached_input_tokens",
                "cache_write": "cache_write_input_tokens", "thinking": "reasoning_output_tokens"}
+
+
+# Codex stream items that are tool calls: a "resume" check-in stops the turn once one completes (#292).
+_CODEX_TOOL_ITEMS = frozenset({"command_execution", "web_search", "mcp_tool_call", "file_change", "collab_tool_call"})
 
 
 def codex_usage(raw: object) -> dict | None:
@@ -1474,6 +1687,12 @@ class CodexAdapter(Adapter):
     # `turn.completed.usage` after `exec resume` counts every turn of the session so far
     # (codex 0.171.0, live probe 2026-11-23; tests/data/streams/codex-resume.jsonl too).
     session_usage = True
+    # No mid-turn input in `codex exec` (stdin is read to EOF; `codex queue` didn't reach a running
+    # exec), but a session stopped after a tool call and resumed with `exec resume` kept its
+    # context and answered the check-in (codex-cli 0.174.0, live probes 2026-12-07,
+    # docs/mid-turn-check-ins.md).  Its app server's turn/steer works too, but agent-bus doesn't
+    # drive codex through the app server.
+    checkin_mode = "resume"
     # Commands run in codex's read-only sandbox.
     shell = True
     snapshot_cwd = True
@@ -1631,6 +1850,15 @@ class CodexAdapter(Adapter):
         elif typ in ("item.started", "item.completed"):
             item = obj.get("item") or {}
             itype = item.get("type")
+            if itype in _CODEX_TOOL_ITEMS:
+                # Between tool calls only once none is still running: codex can run several at
+                # once (#292).  An item without an id can't be tracked: its end is a boundary.
+                iid = item.get("id") if isinstance(item.get("id"), str) else None
+                if typ == "item.started" and iid:
+                    st.tools_running.add(iid)
+                elif typ == "item.completed":
+                    st.tools_running.discard(iid)
+                    st.boundary = not st.tools_running
             if itype == "agent_message" and typ == "item.completed":
                 st.final = item.get("text", "")
                 emit_text(emit, st.final)
@@ -2072,6 +2300,11 @@ class AntigravityAdapter(Adapter):
     # without asking (live probes, agy 1.5.13, 2026-11-23).  execute_url is the browser subagent.
     deny_rules = ("command(*)", "write_file(*)", "execute_url(*)")
     known_events = frozenset({"init", "step_update", "result"})
+    # Its stream-json input runs a message sent mid-turn as a turn of its own, after the running
+    # one; a conversation stopped after a tool call and resumed with --conversation kept its
+    # context and answered the check-in (agy 1.5.21, live probes 2026-12-07,
+    # docs/mid-turn-check-ins.md).
+    checkin_mode = "resume"
 
     def event_type(self, obj):
         t = obj.get("event")
@@ -2237,6 +2470,9 @@ class AntigravityAdapter(Adapter):
                     st.pending[idx] = name or st.pending.get(idx) or "tool"
                 elif state:
                     prev = st.pending.pop(idx, None)
+                    # The tool call ended (DONE or ERROR): between tool calls once no other one
+                    # of its batch is still running (#292).
+                    st.boundary = not st.pending
                     if state == "ERROR":
                         st.failed_tools.add(_safe_name(name or prev or "tool"))
                         err = info.get("error") if isinstance(info.get("error"), dict) else {}

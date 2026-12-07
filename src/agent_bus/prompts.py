@@ -609,6 +609,21 @@ you have already checked. State anything you couldn't confirm as an unverified a
 about it in a low finding. You have about {wrapup} for this reply. End it with the JSON verdict
 object, in the format this pass's prompt gave, and nothing after it."""
 
+# A check-in partway through a review pass (#292): at shares of the turn's time limit, sent
+# into the running turn where the CLI takes a message mid-turn (Claude Code's stream-json
+# input), or as the prompt of the same session resumed right after agent-bus stopped the turn
+# at a tool call's end (Codex, Antigravity), so a reviewer stuck in a loop sees the clock.  The
+# reply's "Progress:" line becomes the pass's progress note.  Installed only, like WRAPUP.
+CHECKIN = """agent-bus check-in: {used} of this pass's time limit has passed; about {left} left (until about \
+{end} UTC).{paused}
+Write one line of its own now, "Progress: <what is done>; <what is left>; about N minutes left", \
+then carry on with the review. If a few searches haven't settled a fact, stop searching: state it as \
+an unverified assumption, or ask about it in a low finding.{late} End your final reply with the JSON \
+verdict object, in the format this pass's prompt gave."""
+CHECKIN_PAUSED = """ agent-bus paused your turn for this check-in, between tool calls, and resumed \
+it: if the result of your last tool call is missing, run it again."""
+CHECKIN_LATE = """ Leave yourself time to write the verdict: start wrapping up now."""
+
 # The order (#159): where the head's copy is (#186) and the verdict format's version, then the
 # open findings to settle (together at the top: #212), the interdiff, then the author's notes and
 # testing, then how to read the head and the rules.

@@ -87,8 +87,21 @@ if behaviour == "hang":
     import time
     time.sleep(60)  # never reads stdin, never writes stdout
 
+# Messages after the first on a stream-json stdin (claude's check-ins, #292), as they arrive.
+later_input = []
+stream_reader = None
 if agent == "antigravity":
     prompt = argv[argv.index("--print") + 1]
+elif agent == "claude" and "--input-format" in argv and argv[argv.index("--input-format") + 1] == "stream-json":
+    import threading
+    prompt = json.loads(sys.stdin.readline())["message"]["content"]
+
+    def read_rest():
+        for line in sys.stdin:
+            if line.strip():
+                later_input.append(json.loads(line)["message"]["content"])
+    stream_reader = threading.Thread(target=read_rest, daemon=True)
+    stream_reader.start()
 else:
     prompt = sys.stdin.read()
 
@@ -249,12 +262,57 @@ if agent == "antigravity" and behaviour in ("denied", "denied_reply", "denied_bl
         res["denied_actions"] = [{"action": "command", "display_name": "Bash"}]
     out({"event": "result", "result": res})
     sys.exit(0)
+# FAKE_TOOL_STEPS=N (FAKE_STEP_S apart, default 0.5): N tool calls before the reply, each ending
+# in the CLI's own tool-result event, where a "resume" check-in stops the turn (#292).  A claude
+# check-in that arrives on stdin is answered with a Progress line after the next tool call, in
+# the same turn; a turn resumed with a check-in writes one before its reply, and calls no tools.
+checked_in = "agent-bus check-in" in prompt
+answered = [0]  # claude check-ins answered in the turn
+
+
+def tool_steps():
+    import time
+    for i in range(0 if checked_in else int(os.environ.get("FAKE_TOOL_STEPS", "0"))):
+        time.sleep(float(os.environ.get("FAKE_STEP_S", "0.5")))
+        if agent == "claude":
+            out({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": f"t{i}", "name": "Read",
+                                                               "input": {"file_path": f"f{i}"}}]}, "session_id": sid})
+            out({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": f"t{i}",
+                                                          "content": "x"}]}, "session_id": sid})
+            if len(later_input) > answered[0]:
+                answered[0] = len(later_input)
+                out({"type": "assistant", "message": {"content": [{"type": "text", "text":
+                    f"Progress: {i + 1} files read; steered by the check-in"}]}, "session_id": sid})
+        elif agent == "codex":
+            out({"type": "item.started", "item": {"type": "command_execution", "command": f"cat f{i}"}})
+            out({"type": "item.completed", "item": {"type": "command_execution", "command": f"cat f{i}",
+                                                    "exit_code": 0, "status": "completed"}})
+        else:
+            tool = {"step_type": "tool", "tool_name": "read_file", "step_index": 10 + i,
+                    "tool_info": {"name": "read_file", "parameters": {"Path": f"f{i}"}}}
+            out({"event": "step_update", "step_update": {"conversation_id": sid, "state": "ACTIVE", **tool}})
+            out({"event": "step_update", "step_update": {"conversation_id": sid, "state": "DONE", **tool}})
+    time.sleep(float(os.environ.get("FAKE_REPLY_DELAY_S", "0")))
+    if checked_in:
+        note = "Progress: resumed after the check-in; writing the verdict; about 1 minute left"
+        if agent == "claude":
+            out({"type": "assistant", "message": {"content": [{"type": "text", "text": note}]}, "session_id": sid})
+        elif agent == "codex":
+            out({"type": "item.completed", "item": {"type": "agent_message", "text": note}})
+        else:
+            out({"event": "step_update", "step_update": {"conversation_id": sid, "state": "ACTIVE", "step_index": 99,
+                                                         "step_type": "agent_response", "text_delta": note}})
+            out({"event": "step_update", "step_update": {"conversation_id": sid, "state": "DONE", "step_index": 99,
+                                                         "step_type": "agent_response"}})
+
+
 if behaviour == "newevents":
     out({"type": "brand_new_event"} if agent != "antigravity" else {"event": "brand_new_event"})
     out({"type": "brand_new_event"} if agent != "antigravity" else {"event": "brand_new_event"})
 
 if agent == "claude":
     out({"type": "system", "subtype": "init", "session_id": sid})
+    tool_steps()
     out({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read", "input": {"file_path": "x"}}]}, "session_id": sid})
     out({"type": "assistant", "message": {"content": [{"type": "text", "text": reply}]}, "session_id": sid})
     used = float(os.environ.get("FAKE_CLAUDE_USED", "0.5"))
@@ -268,6 +326,7 @@ if agent == "claude":
                    "output_tokens_details": {"thinking_tokens": 3}}})
 elif agent == "codex":
     out({"type": "thread.started", "thread_id": sid})
+    tool_steps()
     out({"type": "item.started", "item": {"type": "command_execution", "command": "ls"}})
     out({"type": "item.completed", "item": {"type": "agent_message", "text": reply}})
     if os.environ.get("CODEX_HOME"):  # its rollout file, as codex 0.171.0 writes one
@@ -321,6 +380,7 @@ elif agent == "copilot":
         time.sleep(30)  # agent-bus must stop it
 else:
     out({"event": "init", "conversation_id": sid})
+    tool_steps()
     out({"event": "step_update", "step_update": {"conversation_id": sid, "state": "ACTIVE", "step_type": "agent_response", "text_delta": reply}})
     step = {"input_tokens": 30, "output_tokens": 7, "thinking_tokens": 5, "cache_read_tokens": 0}
     out({"event": "step_update", "step_update": {"conversation_id": sid, "state": "DONE", "step_type": "agent_response",
@@ -328,3 +388,15 @@ else:
     n = session_turns()  # like agy 1.5.13: result.usage is the conversation's running total
     out({"event": "result", "result": {"conversation_id": sid, "status": "SUCCESS", "response": reply,
                                        "num_turns": n, "usage": {k: v * n for k, v in step.items()}}})
+
+if stream_reader is not None:  # like claude with a stream-json stdin: it exits once its stdin ends
+    stream_reader.join(30)
+    if len(later_input) > answered[0]:
+        # A check-in that came too late for this turn: Claude Code runs it as a turn of its own
+        # (FAKE_LATE_EXIT: one that fails at once).
+        if os.environ.get("FAKE_LATE_EXIT"):
+            print("error: the second turn failed", file=sys.stderr)
+            sys.exit(int(os.environ["FAKE_LATE_EXIT"]))
+        import time
+        time.sleep(10)
+        out({"type": "result", "subtype": "success", "is_error": False, "result": "SECOND TURN", "session_id": sid})

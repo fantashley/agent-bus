@@ -47,7 +47,7 @@ def test_claude_loads_only_the_users_settings(env):
         assert flag_values(a, "--setting-sources") == ["user"]
         assert not [x for x in a if x.startswith("--setting-sources=")]
         assert "--verbose" in a
-    assert adapter("claude", cfg.Config.load()).recipe == "6"
+    assert adapter("claude", cfg.Config.load()).recipe == "7"
 
 
 # ------------------------------------------------------------------ Codex
