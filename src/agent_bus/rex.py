@@ -17,7 +17,8 @@ from . import config as cfg
 
 
 def in_rex() -> bool:
-    return bool(os.environ.get("REX_SESSION")) and shutil.which("rex") is not None
+    # REX_BLOCK is the signal: Rex 1.0.2+ no longer exports REX_SESSION into blocks.
+    return bool(os.environ.get("REX_BLOCK")) and shutil.which("rex") is not None
 
 
 def osc7501(state: str, msg: str | None = None, id: str | None = None, title: str | None = None,
@@ -64,11 +65,11 @@ def open_viewers(thread: str, peers: list[str] | None = None, location: dict | N
     if location is not None:
         if location.get("rex_reason"):
             return {"opened": [], "note": SHARED_DAEMON_NOTE.format(thread=thread)}
-        if not (location.get("rex_session") and location.get("rex_block")) or shutil.which("rex") is None:
+        if not location.get("rex_block") or shutil.which("rex") is None:
             return {"opened": [], "note": "this session has no recorded Rex location (or rex is not on PATH)"}
         anchor = location["rex_block"]
     elif not in_rex():
-        return {"opened": [], "note": "not running inside Rex (REX_SESSION unset or rex not on PATH)"}
+        return {"opened": [], "note": "not running inside Rex (REX_BLOCK unset or rex not on PATH)"}
     else:
         anchor = os.environ.get("REX_BLOCK")
     me = cfg.self_command()

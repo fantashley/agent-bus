@@ -133,12 +133,12 @@ def check(bus: Bus, session_id: str | None = None, block: str | None = None, age
             add("rex_env", FAIL, "no usable Rex location: this Codex session's MCP server was started by "
                 "Codex's shared app-server daemon, whose environment belongs to whichever block started the "
                 "daemon, not this window. Start Codex with `codex --no-daemon` for a Rex-aware session")
-        elif session["rex_session"] and session["rex_block"]:
-            add("rex_env", PASS, "REX_SESSION and REX_BLOCK were recorded when the session registered")
+        elif session["rex_block"]:
+            add("rex_env", PASS, "REX_BLOCK was recorded when the session registered")
         else:
             hint = (" (Codex needs env_vars on its agent-bus entry: run `agent-bus setup-codex`, then restart codex)"
                     if harness == "codex" else "")
-            add("rex_env", FAIL, "the session registered without REX_SESSION/REX_BLOCK: not started inside Rex, "
+            add("rex_env", FAIL, "the session registered without REX_BLOCK: not started inside Rex, "
                 "or its client didn't pass them to the MCP server" + hint)
     if harness not in APPS:
         raise ValueError("pass --agent (claude, codex, antigravity or copilot) with --block")
