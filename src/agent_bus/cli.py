@@ -216,7 +216,7 @@ PEER_OUTPUT = ("text", "thinking", "progress_note")
 def cmd_tail(bus: Bus, args: argparse.Namespace) -> int:
     color = rex.stdout_is_tty() and not args.no_color
     # OSC 7501 status is a Rex feature: only emit it inside Rex.
-    status = (not args.no_status) and rex.stdout_is_tty() and bool(os.environ.get("REX_SESSION"))
+    status = (not args.no_status) and rex.stdout_is_tty() and bool(os.environ.get("REX_BLOCK"))
     notify = args.notify and rex.stdout_is_tty()
     notices = hooks.MailNotices()
     last_msg = last_ev = last_act = 0

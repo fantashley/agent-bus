@@ -56,6 +56,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.delenv("AGENT_BUS_DB", raising=False)
     monkeypatch.delenv("AGENT_BUS_CONFIG", raising=False)
     monkeypatch.delenv("REX_SESSION", raising=False)
+    monkeypatch.delenv("REX_BLOCK", raising=False)
     monkeypatch.delenv("AGENT_BUS_PEER", raising=False)
     # agy reads its config from $HOME/.gemini/config, never AGY_CONFIG_DIR (#286): a scratch
     # HOME keeps the owner's own MCP servers out of the Antigravity isolation check.

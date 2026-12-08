@@ -197,3 +197,18 @@ def test_session_server_is_used_and_never_autostarted(env):
     run = fake_rex([rec()], 100)
     rexcheck.check(bus, block=BLOCK, agent="codex", run=run)
     assert all("-S" not in c for c in run.calls)
+
+
+def test_in_rex_needs_only_rex_block(env, monkeypatch):
+    """Rex 1.0.2 exports REX_BLOCK but no longer REX_SESSION: that is still inside Rex."""
+    from agent_bus import rex
+    monkeypatch.setattr(rex.shutil, "which", lambda name: "/bin/rex")
+    assert not rex.in_rex()
+    monkeypatch.setenv("REX_BLOCK", "block:1")
+    assert rex.in_rex()
+    loc = {"rex_session": None, "rex_block": "block:1", "rex_server": None, "rex_reason": None}
+    calls = []
+    monkeypatch.setattr(rex.subprocess, "run", lambda argv, **kw: calls.append(argv) or
+                        type("R", (), {"returncode": 0, "stdout": "{}", "stderr": ""})())
+    assert rex.open_viewers("t-1", location=loc)["opened"] == ["Agent Bus t-1"]
+    assert calls and "block:1" in calls[0]

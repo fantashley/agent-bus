@@ -1439,7 +1439,7 @@ agent-bus rex-check --block block:… --agent codex
 ```
 
 The checks are:
-- `rex_env`: REX_SESSION/REX_BLOCK were recorded when the session registered.
+- `rex_env`: REX_BLOCK was recorded when the session registered.
 - `mcp_server`: the session's server process is still running.
 - `block`: the block exists.
 - `app`: the expected client reports OSC 7501 status there.
