@@ -171,7 +171,7 @@ While it builds, the reviewer it builds for shows in `progress.peers` as
 Only metadata is returned, never the peer's text, with one exception (#289): on a review, a
 reviewer's latest progress note (`note`, fenced as its `peer_data`, and `note_age_s`). The review
 prompt gives the turn's wall-clock start and end and asks the reviewer to write a line of its own,
-`Progress: <what is done>; <what is left>; about N minutes left`, before each batch of tool calls;
+`Progress: <what is done>; <what is left>`, before its first tool call and at each check-in (#298);
 the worker keeps the latest (one line, at most 200 characters). Discussions keep no notes, so a
 blind round shows nothing. At half and at 80% of a review pass's time limit (#292), the worker
 checks in: it tells the reviewer how much time is left, asks for a progress line, and to stop a
@@ -898,7 +898,8 @@ pinned head (issue #17). It is off unless a `repos` entry covering the repo sets
   a command left included. A crashed worker's copy goes with the thread's snapshots once no job
   runs on it. With a sparse snapshot, or none, the turn is read-only. The approved head is still
   the pinned commit: what a peer writes in its copy is never kept.
-- **What the prompt says:** the copy is disposable and only it is writable, the verdict is about
+- **What the prompt says:** in its Rules, in place of the plain read-only rule, stated once
+  (#297): the copy is disposable and only it is writable, the verdict is about
   the pinned head as committed, and the peer runs only targeted checks needed to confirm or rule
   out a specific finding (a single test file or test, a small repro script, `rg`/`grep`, a quick
   build of one target), never the project's whole test suite or `nix flake check`, which the

@@ -2316,8 +2316,23 @@ class Worker:
             overview=self.review_overview(t, refs, diff, "change"),
             reading=self.reading_note(refs, snap, diff=diff, mention=mention),
             time_limit="",  # in review_short
+            access=self.access_rule(refs["reviewer"], snap, refs["repo"]),
             severity=prompts.SEVERITY, converge=converge,
-            diff_heading=heading, diff=diff, verdict_format=verdict_format(prior or {}, bool(refs.get("review_only"))))
+            diff_heading=heading, diff=diff, verdict_format=verdict_format(prior or {}, bool(refs.get("review_only")),
+                                                                         followup=bool(earlier)))
+
+    def access_rule(self, reviewer: str, snap: snapshot.Snapshot | None, repo: str) -> str:
+        """The Rules line on what a review turn may do (#297): read-only, or, on a turn that may
+        run commands in a disposable copy (#17), which commands, stated once."""
+        if not self.commands_on(reviewer, snap, repo):
+            return prompts.ACCESS_READ_ONLY
+        return prompts.ACCESS_COMMANDS.format(network=self.commands_network(reviewer))
+
+    def commands_network(self, reviewer: str) -> str:
+        """Whether a turn's commands may reach public hosts: only while its web search is on (#17)."""
+        t = self.thread()
+        ad = adapter(reviewer, self.config, repo=t["repo"], read_repos=self.read_repo_paths(t))
+        return prompts.PEER_COMMANDS_NET if ad.web_search else prompts.PEER_COMMANDS_NO_NET
 
     def review_short(self, refs: dict, snap: snapshot.Snapshot | None) -> str:
         """The short block under a full review prompt's commit lines (#265): where the reviewer
@@ -2327,6 +2342,7 @@ class Worker:
         except (KeyError, ValueError):
             ad = None
         where = (prompts.SHORT_HEAD if not self.in_snapshot(refs["reviewer"], snap, refs["repo"])
+                 else prompts.SHORT_COMMANDS if self.commands_on(refs["reviewer"], snap, refs["repo"])
                  else prompts.SHORT_CWD if ad is None or ad.lists_files else prompts.SHORT_PATHS)
         return prompts.REVIEW_SHORT.format(where=where, limit=self.time_limit(clock=True),
                                            output=prompts.SHORT_OUTPUT if ad is not None and ad.shell else "")
@@ -2622,11 +2638,11 @@ class Worker:
         if not self.in_snapshot(reviewer, snap, repo):
             return ""
         if self.commands_on(reviewer, snap, repo):
-            t = self.thread()
-            ad = adapter(reviewer, self.config, repo=t["repo"], read_repos=self.read_repo_paths(t))
-            return prompts.PEER_COMMANDS.format(
-                network=prompts.PEER_COMMANDS_NET if ad.web_search else prompts.PEER_COMMANDS_NO_NET
-            ) + (self.cwd_moved(reviewer, snap, repo) if moved or resumed else "")
+            # A resumed prompt has no Rules list, so it says what may run there, in short (#297).
+            if moved or resumed:
+                return (prompts.PEER_COMMANDS_BRIEF.format(network=self.commands_network(reviewer))
+                        + self.cwd_moved(reviewer, snap, repo))
+            return prompts.PEER_COMMANDS
         ad = ADAPTERS[self.config.harness_of(reviewer)]
         if not ad.lists_files:
             return prompts.SNAPSHOT_CWD_PATHS.format(path=snap.path)
@@ -3425,7 +3441,7 @@ def earlier_findings_note(reviewer: str, mine: dict | None, prior: dict[str, dic
     each with its full text within EARLIER_TEXT_CAP (#126)."""
     if not prior:
         return ""
-    return prompts.EARLIER_FINDINGS.format(head=mine["data"].get("head_commit_id"), example=next(iter(prior)),
+    return prompts.EARLIER_FINDINGS.format(head=mine["data"].get("head_commit_id"),
                                            findings=prompts.wrap_peer(reviewer, finding_rows(prior)))
 
 
@@ -3827,18 +3843,21 @@ def severity_brief() -> str:
     return prompts.SEVERITY if prompts.SEVERITY != headprompts.prompts.SEVERITY else prompts.SEVERITY_BRIEF
 
 
-def verdict_format(prior: dict[str, dict], review_only: bool = False, brief: bool = False) -> str:
+def verdict_format(prior: dict[str, dict], review_only: bool = False, brief: bool = False,
+                   followup: bool = False) -> str:
     """How the verdict ends (#93), with a complete follow-up example when it has earlier
     blocking findings to settle (#126): "earlier" entries and a finding reused by "id".  A
     review-only review adds how to write findings its author can read on GitHub (#151).
-    ``brief``: for a resumed session, which had the full format on its first pass (#196)."""
+    ``brief``: for a resumed session, which had the full format on its first pass (#196).
+    ``followup``: a pass after a verdict of this reviewer's, which says "earlier" is left out
+    when nothing of its own is open (#294); a resumed one always is."""
     label = (prompts.FORMAT_LABEL_HEAD.format(version=prompts.VERDICT_FORMAT_VERSION, head=HEAD_BUILD[:12],
                                               build=build_label()) if HEAD_BUILD else
              prompts.FORMAT_LABEL.format(version=prompts.VERDICT_FORMAT_VERSION, build=build_label()))
     tail = (prompts.REVIEW_ONLY if review_only else "") + "\n" + label + headprompts.note()
     base = prompts.VERDICT_BRIEF if brief else prompts.VERDICT_FORMAT
     if not prior:
-        return base + tail
+        return base + (prompts.VERDICT_NONE_OPEN if followup or brief else "") + tail
     ids = list(prior)
     first = ids[0]
     # One complete example (#159), approving (#265: codex on #284 and #287 asked how to close a

@@ -145,10 +145,13 @@ def test_the_prompt_gives_the_clock_and_asks_for_notes(env, no_spawn):
     run_job(bus, tid)
     p = re.sub(r"\s+", " ", calls(env)[0]["prompt"])
     assert re.search(r"- Time: about 1 minute \(from \d\d:\d\d to about \d\d:\d\d UTC\)", p)
-    assert ('- Progress: before each batch of tool calls, write one line of its own, "Progress: <what is done>; '
-            '<what is left>; about N minutes left". agent-bus shows the latest one to the requester.') in p
+    # Since #298 at the start and at each check-in, not before every batch, and with no estimate.
+    assert ('- Progress: before your first tool call, and when a check-in asks, one line of its own, "Progress: '
+            '<what is done>; <what is left>". agent-bus shows the latest one to the requester.') in p
+    assert "minutes left" not in p and "each batch" not in p
     # A resumed follow-up's time note asks for them too, and Copilot's preamble lets them through.
-    assert "Before each batch of tool calls, write one line of its own" in re.sub(r"\s+", " ", prompts.TIME_LIMIT)
+    assert ('Before your first tool call, and when a check-in asks, write one line of its own'
+            in re.sub(r"\s+", " ", prompts.TIME_LIMIT))
     assert 'Post no progress updates (except one-line "Progress:" notes' in prompts.COPILOT_HEADLESS
 
 

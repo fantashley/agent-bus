@@ -65,7 +65,7 @@ def test_verdict_example_is_valid_json_and_a_valid_verdict():
     example = next(l for l in prompts.VERDICT_FORMAT.splitlines() if l.startswith("{"))
     v = normalize_verdict(json.loads(example))
     assert v and verdict_problem(v) is None
-    assert "Only the JSON" in prompts.VERDICT_FORMAT and "|" not in prompts.VERDICT_FORMAT
+    assert "Only its fields are\nposted" in prompts.VERDICT_FORMAT and "|" not in prompts.VERDICT_FORMAT
     for template in (prompts.REPAIR, prompts.REPAIR_BLIND):
         for line in template.splitlines():
             if line.startswith("{"):
@@ -413,7 +413,7 @@ def test_a_confirmation_pass_leads_with_the_open_findings(env, no_spawn, monkeyp
     # The copy's path goes with the findings, before the interdiff (#186), and since #212 above
     # them; the note is labelled with the head it was sent for, and so is the testing note.
     order = ["Reading the pinned head", "Your open blocking findings", "Awaiting your decision: codex-1.",
-             "settle it in your verdict's", "(the verdict format is at the end)", "```diff", prompts.REPLIES_IN_LEAD,
+             "settle it in your verdict (the format is at the end)", "```diff", prompts.REPLIES_IN_LEAD,
              f"Testing done on head {h2[:12]}", "pytest: 12 passed",
              "settle the findings listed at the top", "End your reply with your verdict"]
     assert [p.index(s) for s in order] == sorted(p.index(s) for s in order)

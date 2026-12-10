@@ -35,13 +35,13 @@ def test_a_findings_path_stays_exact_and_its_row_one_line():
 def test_the_follow_up_format_prefills_the_earlier_list():
     """codex on #223, #264, #268: it rebuilt the "earlier" list by hand."""
     text = verdict_format({"codex-1": {"id": "codex-1"}, "codex-4": {"id": "codex-4"}}, brief=True)
-    template = re.search(r"one entry per id \(pick each \"status\" and write its \"note\"\):\n(.*)\n", text)[1]
+    template = re.search(r"in an \"earlier\" list, one entry each:\n(.*)\n", text)[1]
     assert [e["id"] for e in json.loads(template)] == ["codex-1", "codex-4"]
     assert "A low finding of yours that is now fixed needs no entry." in text
     # Left as it is, the placeholder status settles nothing.
     v = normalize_verdict({"verdict": "approve", "summary": "s", "earlier": json.loads(template)})
     assert v["earlier"] == []
-    assert "to fill in" not in verdict_format({})
+    assert '"earlier" list, one entry each' not in verdict_format({})
 
 
 def test_a_follow_up_lead_bounds_the_kept_findings_text():
@@ -137,7 +137,9 @@ def test_a_first_review_prompt_starts_with_a_short_block(env, no_spawn, monkeypa
     for agent, where in (("codex", prompts.SHORT_CWD), ("antigravity", prompts.SHORT_PATHS)):
         p = by[agent]
         block = p[p.index("Copy of the head: "):p.index("Changed files in this change:")]
-        assert f"\n- Read files: {where}.\n- Time: about " in block and '("verdict", "summary", "findings"' in block
+        # The verdict's format only at the end (#298): the block points there.
+        assert f"\n- Read files: {where}.\n- Time: about " in block and "- Answer: the JSON verdict, in the format at " \
+            "the end." in block and '"summary"' not in block
         assert (prompts.SHORT_OUTPUT in block) == (agent == "codex")  # only a shell's output is cut short
         assert "time limit" not in p  # said once, in the block
 
@@ -146,11 +148,11 @@ def test_the_follow_up_format_shows_a_kept_entry_and_how_to_settle_a_pre_existin
     """codex in #272, #276 and #282: when "note" alone is enough, and how to settle a finding
     accepted as pre-existing, since "withdrawn" read as only for a removed feature."""
     text = verdict_format({"codex-2": {"id": "codex-2"}})
-    kept = json.loads(re.search(r"changed on this\n  head: (.*)\n", text)[1])
+    kept = json.loads(re.search(r"\(null drops it\) on the entry: (.*)\n", text)[1])
     assert kept["id"] == "codex-2" and kept["status"] == "still_blocking" and {"comment", "line"} <= set(kept)
-    assert 'judge pre-existing (or wrong) is "withdrawn"' in text
+    assert '"withdrawn": the feature that introduced it was removed, or\n  you now judge it pre-existing or wrong' in text
     # codex-3: a finding listed again by id with a blocking severity still blocks approval.
-    assert 'no finding in\n"findings" (new, or listed again by "id") is high or medium' in text
+    assert 'nothing in "findings" is high or medium\nwithout "pre_existing"' in text
     # Settled that way, it approves, and the finding stays as a pre-existing note with its id.
     prior = {"codex-2": {"id": "codex-2", "file": "a.py", "line": 3, "severity": "high", "comment": "c"}}
     v = worker.settle_earlier(normalize_verdict({
