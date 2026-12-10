@@ -142,6 +142,21 @@ def clause(text: str) -> str:
     return text.rstrip().rstrip(".")
 
 
+def _utf8(text: str) -> bool:
+    """Whether ``text`` encodes as UTF-8: a path's bytes that aren't come back from os as
+    surrogate escapes, which SQLite and the prompts can't take."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _escaped(text: str) -> str:
+    """``text`` with any surrogate-escaped bytes shown as ``\\xNN``, safe to record."""
+    return text.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
+
+
 def commit_tools(repo: str) -> list[str]:
     """The tools that read commits in ``repo``, in the order the review diff tries them: jj
     and then git in a colocated jj repo (jj's --ignore-working-copy doesn't import plain git
@@ -2355,9 +2370,11 @@ class Worker:
                        else "is unreadable to commands (a credential store or agent-bus's state)"
                        if any(real == m or real.startswith(m.rstrip(os.sep) + os.sep) for m in masked)
                        else "has the PATH separator or a control character in its real location"
-                       if os.pathsep in real or any(ord(c) < 32 or ord(c) == 127 for c in real) else None)
+                       if os.pathsep in real or any(ord(c) < 32 or ord(c) == 127 for c in real)
+                       # Bytes that aren't UTF-8 (surrogate escapes) can't go in a prompt or an event.
+                       else "has bytes that aren't UTF-8 in its real location" if not _utf8(real) else None)
                 if why:
-                    skipped.append(f"{d} {why}")
+                    skipped.append(f"{_escaped(d)} {why}")
                 elif real not in usable:
                     usable.append(real)
             if skipped:
