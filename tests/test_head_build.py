@@ -1073,3 +1073,20 @@ def test_the_prediction_has_one_short_deadline(env, monkeypatch):
     base, h = agent_bus_repo(env["repo"], changed())
     monkeypatch.setattr(headbuild, "PREDICT_TIMEOUT_S", 0)
     assert headbuild._head_files(str(env["repo"]), h) is None
+
+
+def test_a_config_with_peer_commands_needs_a_head_with_read_slots(env, no_spawn, nix, monkeypatch):
+    """#17, codex-4: an older head's command turns wouldn't mask other jobs' read slots."""
+    write_config(env, self_hosted_reviews=[str(env["repo"])],
+                 repos=[{"path": str(env["repo"]), "peer_commands": True}])
+    asked = []
+
+    def probe(out, needs=()):
+        asked.append(tuple(needs))
+        raise headbuild.Unusable("its build lacks a feature")
+
+    monkeypatch.setattr(headbuild, "probe", probe)
+    nix["out"] = fake_build(env["tmp"] / "slots")
+    job, events, _, _ = review(env)
+    assert asked and {"peer_commands", "read_slots"} <= set(asked[0])
+    assert job["status"] == "done" and "its build lacks a feature" in events[0][1]

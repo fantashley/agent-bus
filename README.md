@@ -929,13 +929,19 @@ pinned head (issue #17). It is off unless a `repos` entry covering the repo sets
   bus database, and copies them there read-only (`r0/`, `r1/`, … and `u/`). Every reviewer of
   that job reads them there. The slots are made once and never removed, and a command turn's
   profile masks every slot but its own job's by exact path (all of them, for a turn without
-  one), so a copy another job puts in a slot during the turn stays hidden too. A slot is emptied
-  when a job takes it and when the job ends (a crashed worker's, by the next sweep or taker).
+  one), so a copy another job puts in a slot during the turn stays hidden too. A slot stays the
+  job's while its worker, or any CLI or command it started, holds the slot's lock (the turn's
+  processes inherit it), so a worker that dies mid-turn doesn't free it. A slot is emptied when a
+  job takes it and when the job ends (a crashed worker's, by the next sweep or taker); one that
+  can't be emptied, or isn't a directory of the user's own (a symlink), is passed over, as is
+  one in or holding a path commands can't read.
   The reviewers stay read-only for that job, with a `snapshot` event saying why, when every
   slot is taken, when the slots' directory lies under a path commands can't read, or when a read
   repo lies in, or holds, such a path (a tracked file there would become readable through its
   copy). A worker from before this change doesn't mask the slots in its own command turns,
-  which have no read repos: until every worker runs this build, such a turn can read them.
+  which have no read repos: until every worker runs this build, such a turn can read them. A
+  self-hosted review in a config that sets `peer_commands` runs on the head's build only if its
+  `self-host-info` names the `read_slots` feature, for the same reason.
 - **The copy:** for each run of the CLI, the head's full snapshot is copied to a new directory
   beside agent-bus's state (`$XDG_STATE_HOME/agent-bus-work/…/<thread>/`, never the system temp
   directory). It is the turn's working directory, and the prompt names it wherever it would name

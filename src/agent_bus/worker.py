@@ -153,6 +153,11 @@ def _utf8(text: str) -> bool:
     return True
 
 
+def _inside(path: str, top: str) -> bool:
+    """Whether ``path`` is ``top`` or under it (both real, absolute paths)."""
+    return path == top or path.startswith(top.rstrip(os.sep) + os.sep)
+
+
 def _escaped(text: str) -> str:
     """``text`` with any surrogate-escaped bytes shown as ``\\xNN``, safe to record."""
     return text.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
@@ -595,8 +600,11 @@ class Worker:
         why = self.slot_unsafe(t)
         slot = None
         if why is None:
+            # A slot in, or holding, a path commands can't read would be masked from its own turn
+            # too (codex-5): another one, then.
+            masked = credential_paths(also=participant_envs(self.config))
             try:
-                slot = snapshot.take_slot()
+                slot = snapshot.take_slot(lambda p: not any(_inside(p, m) or _inside(m, p) for m in masked))
                 if slot is None:
                     why = f"all {snapshot.READ_SLOTS} read slots are in use by other jobs"
             except OSError as e:
@@ -631,13 +639,12 @@ class Worker:
         would be under a path those turns can't read, or a read repo lies in or holds one (a
         tracked file there would become readable through its copy)."""
         masked = credential_paths(also=participant_envs(self.config))
-        inside = lambda p, m: p == m or p.startswith(m.rstrip(os.sep) + os.sep)  # noqa: E731
-        top = os.path.realpath(snapshot.slot_root())
-        if any(inside(top, m) for m in masked):
+        top = snapshot.slot_top()
+        if any(_inside(top, m) for m in masked):
             return f"the read slots ({_escaped(top)}) are under a path commands can't read"
         for r in self.read_repo_paths(t):
             real = os.path.realpath(r)
-            if any(inside(real, m) or inside(m, real) for m in masked):
+            if any(_inside(real, m) or _inside(m, real) for m in masked):
                 return f"read repo {_escaped(r)} is in, or holds, a path commands can't read"
         return None
 
@@ -794,7 +801,8 @@ class Worker:
         except OSError as e:
             return TurnResult(ok=False, error=str(e), refused=True, launched=False)
         ad.commands = {"copy": copy, "network": ad.web_search, "tag": kw.get("peer_tag"),
-                       "slot": self._slot.path if self._slot is not None else None}
+                       "slot": self._slot.path if self._slot is not None else None,
+                       "hold_fds": (self._slot.fd,) if self._slot is not None else ()}
         try:
             return ad.run(prompt.replace(snap.path, copy), copy, timeout, emit, **kw)
         finally:
@@ -1741,6 +1749,8 @@ class Worker:
             needs = (("read_repos",) if refs.get("read_repos") else ()) + (
                 ("upstream_sources",) if refs.get("upstream_sources") else ()) + (
                 ("peer_commands",) if self.config.uses_peer_commands() else ()) + (
+                # A command turn of a head from before the read slots wouldn't mask them (codex-4).
+                ("read_slots",) if self.config.uses_peer_commands() else ()) + (
                 ("review_path",) if self.config.uses_review_path() else ()) + (
                 ("evidence_amends",) if any("round" in it for it in ev.of(t)) else ()) + (
                 ("root_base",) if refs.get("base_commit_id") == snapshot.ROOT_COMMIT else ())

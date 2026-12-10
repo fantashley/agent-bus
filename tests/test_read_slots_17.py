@@ -158,3 +158,70 @@ def test_the_network_line_says_whether_a_loopback_test_can_run():
     on = " ".join(prompts.PEER_COMMANDS_NET.split())
     assert "start its own server on 127.0.0.1 if its client skips the proxy" in on and "Unix sockets" in on
     assert "a test that starts its own server can't run here" in " ".join(prompts.PEER_COMMANDS_NO_NET.split())
+
+
+def test_a_slot_that_cant_be_emptied_is_passed_over(env, monkeypatch):
+    # codex-2: a leftover a new job's names wouldn't replace must never reach its reviewer.
+    first = snapshot.take_slot()
+    snapshot.release(first.fd)  # its worker died with the slot full
+    monkeypatch.setattr(snapshot, "remove", lambda p: False)
+    (open(os.path.join(first.path, "u"), "w")).write("left over")
+    other = snapshot.take_slot()
+    assert other.path != first.path and os.path.exists(os.path.join(first.path, "u"))
+    snapshot.give_slot(other)
+
+
+def test_a_symlinked_slot_is_never_emptied_or_used(env, tmp_path):
+    # codex-3: emptying through a symlink would delete the target's files.
+    snapshot.make_slots()
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "keep.txt").write_text("mine")
+    slot0 = snapshot.slot_paths()[0]
+    os.rmdir(slot0)
+    os.symlink(victim, slot0)
+    snapshot.sweep_slots()
+    got = snapshot.take_slot()
+    assert got.path != slot0 and (victim / "keep.txt").read_text() == "mine"
+    snapshot.give_slot(got)
+
+
+def test_a_slot_holding_a_masked_path_is_passed_over(env, no_spawn, monkeypatch):
+    # codex-5: its own turn's profile would mask it.
+    lib, _, _ = library(env)
+    opt_in(env, str(lib))
+    snapshot.make_slots()
+    monkeypatch.setenv("GH_CONFIG_DIR", snapshot.slot_paths()[0])
+    seen = watch_turns(monkeypatch)
+    run_review(env, monkeypatch, reviewers=("codex",), read_repos=[str(lib)])
+    assert seen and seen[0]["slot"] == snapshot.slot_paths()[1]
+
+
+def test_the_cli_and_its_commands_hold_the_slot(env, no_spawn, monkeypatch):
+    # codex-1: a CLI (and its commands) still running when its worker dies keeps the job's slot.
+    import subprocess
+    import sys
+    from agent_bus import peers
+    lib, _, _ = library(env)
+    opt_in(env, str(lib))
+    passed = []
+    real = subprocess.Popen
+
+    def popen(*a, **kw):
+        if kw.get("pass_fds"):
+            passed.append(kw["pass_fds"])
+            # What the CLI would do: outlive the worker's own descriptor.
+            passed.append(real([sys.executable, "-c", "import time; time.sleep(30)"], pass_fds=kw["pass_fds"]))
+        return real(*a, **kw)
+
+    monkeypatch.setattr(peers.subprocess, "Popen", popen)
+    seen = watch_turns(monkeypatch)
+    run_review(env, monkeypatch, reviewers=("codex",), read_repos=[str(lib)])
+    fds, child = passed[0], passed[1]
+    assert len(fds) == 1
+    try:  # the job gave its slot back, but the surviving process still holds it
+        assert snapshot.take_slot(lambda p: p == seen[0]["slot"]) is None
+    finally:
+        child.kill()
+        child.wait()
+    assert snapshot.take_slot(lambda p: p == seen[0]["slot"]) is not None

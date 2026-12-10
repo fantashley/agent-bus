@@ -444,7 +444,11 @@ class Adapter:
         try:
             proc = subprocess.Popen(
                 [self.executable(), *inv.argv[1:]] if self.launch_dir else inv.argv, cwd=cwd, stdin=subprocess.PIPE if inv.stdin is not None else subprocess.DEVNULL,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True, env=env)
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True, env=env,
+                # A command turn's read slot lock (#17, codex-1): the CLI and its commands hold the
+                # slot too, so it isn't handed to another job while any of them lives, even if the
+                # worker dies first.
+                pass_fds=tuple((self.commands or {}).get("hold_fds") or ()))
         except OSError as e:
             return TurnResult(ok=False, error=f"could not start {inv.argv[0]}: {e}", launched=False)
 
@@ -2001,7 +2005,7 @@ class CodexAdapter(Adapter):
         except OSError:
             pass  # masked by path all the same
         if own is None:
-            return (os.path.realpath(snapshot.slot_root()),)
+            return (snapshot.slot_top(),)
         return tuple(p for p in snapshot.slot_paths() if p != own)
 
     def other_envs(self) -> tuple[dict[str, str], ...]:

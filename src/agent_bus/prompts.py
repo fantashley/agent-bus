@@ -471,8 +471,9 @@ PEER_COMMANDS_NO_NET = """
 - Network: none. No socket can be opened, so a test that starts its own server can't run here."""
 
 # The same on a resumed pass (#304), which had them in full on its first.
-PEER_COMMANDS_NET_BRIEF = """ They may reach public hosts, not local or private ones."""
-PEER_COMMANDS_NO_NET_BRIEF = """ They have no network access."""
+PEER_COMMANDS_NET_BRIEF = """ They may reach public hosts, not local or private ones (a test's own
+server on 127.0.0.1 works with NO_PROXY=127.0.0.1,localhost)."""
+PEER_COMMANDS_NO_NET_BRIEF = """ They have no network access: no socket can be opened."""
 
 # Instead of SNAPSHOT_CWD, on a review turn that may run commands (#17): installed only, like
 # SNAPSHOT_CWD.  What it may run is in the Rules (ACCESS_COMMANDS, #297).  The `rm -f` refusal is

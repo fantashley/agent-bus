@@ -57,7 +57,10 @@ PROTOCOL = 2
 # "root_base": a review of a repository's first commit, on the root base (#295); an older
 # worker would hand git the all-zero id.  "review_path": the repos key naming directories a
 # reviewer's commands may put on PATH (#307); a build without it refuses the config it is in.
-FEATURES = ("read_repos", "peer_commands", "evidence_amends", "root_base", "review_path", "upstream_sources")
+# "read_slots": a command turn masks the read slots of other jobs (#17); an older worker's
+# command turns would read them.
+FEATURES = ("read_repos", "peer_commands", "evidence_amends", "root_base", "review_path", "upstream_sources",
+            "read_slots")
 ENV = "AGENT_BUS_HANDOFF"
 # What the head's schema adds to the installed build's (#217), for its worker's database guard
 # to refuse whatever another build may have created under those names since check_live.
