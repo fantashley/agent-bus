@@ -473,7 +473,7 @@ from the text shown.)"""
 USAGES = """
 agent-bus searched head {head} for you (you have no search tool): where the names this change
 defines or edits appear (with its changed class fields, the other definitions of its changed
-methods, the calls it removes, and names in backticks in the thread's findings and notes since your last pass){capped},
+methods, the names and calls it removes, and names in backticks in the thread's findings and notes since your last pass){capped},
 then where the functions the added lines call are defined, and an outline of each changed Python
 file too long to read whole. Fewest hits first; a very common name is one line with its busiest files, and a name with no
 room for its lines is one line of where it appears (path:line numbers). Paths are relative to
