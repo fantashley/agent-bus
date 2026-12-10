@@ -255,6 +255,15 @@ _GENERIC = frozenset({"repo", "path", "paths", "line", "lines", "file", "files",
                       # log's `building`.  (Not `cache`: in a CI cache's review, its hits were
                       # where the reviewer read.)
                       "earlier", "building"})
+# English words authors backtick in prose (#304: `makes` and `worse` from a note took a mention's
+# place from `base_commit_id`): a mentioned plain word among these names nothing to look up.
+_PROSE_WORDS = frozenset({
+    "about", "after", "again", "also", "always", "another", "because", "before", "better", "both", "could",
+    "does", "done", "each", "either", "every", "fewer", "from", "good", "here", "instead", "into", "just",
+    "less", "made", "make", "makes", "many", "might", "more", "most", "much", "must", "neither", "never",
+    "only", "other", "others", "same", "several", "should", "since", "some", "still", "such", "than", "that",
+    "their", "them", "there", "these", "they", "those", "until", "very", "what", "when", "where", "which",
+    "will", "within", "without", "worse", "would", "wrong", "yet"})
 # Common standard-library modules: an attribute read off one (``os.O_RDWR``) is the module's
 # own.  Not every name in sys.stdlib_module_names: `queue.claim_next_job()` may well be a
 # project's own object (codex-11).
@@ -355,6 +364,13 @@ def _sharp(name: str, added: set[str]) -> bool:
     or is new in the change (#186): such a name is ranked before the generic ones."""
     last = name.rsplit(".", 1)[-1]
     return bool(_CONSTANT.fullmatch(last)) or last in added
+
+
+def _plain(name: str) -> bool:
+    """Whether ``name`` reads as a plain word rather than an identifier (#304): letters only, all
+    in one case (``owner``, ``HOME``; not ``base_commit_id``, ``codex-cli``, ``maxRetries``,
+    ``TurnResult``, ``v2`` or ``db.close``)."""
+    return name.isalpha() and (name.islower() or name.isupper())
 
 
 def _ok(name: str) -> bool:
@@ -976,6 +992,8 @@ def mentioned(texts: list[str], exclude: set[str] | frozenset[str] = frozenset()
             parts = m.group(1).split(".")
             if len(parts) == 1 and parts[0] in _KEYWORDS:
                 continue
+            if len(parts) == 1 and parts[0] in _PROSE_WORDS and not m.group(0).endswith("()`"):
+                continue  # a lowercase prose word; `make()` names a call, `Always` a symbol (codex-1)
             if len(parts) > 1 and parts[-1].lower() in _EXT:
                 continue
             if len(parts) > 1 and parts[0] in _STDLIB:
@@ -1038,7 +1056,9 @@ def terms(diff: str, mention: list[str] | None = None, limit: int = MAX_SYMBOLS,
     _, gone = _removed_words(diff, scopes)
     found = [Term(t.pattern, t.kind, t.owner, t.test, t.sharp, gone=True)
              if t.kind == "defined" and t.pattern in gone else t for t in found]
-    found += [Term(n, "gone" if bound else "gone_use", test=test, sharp=not bound)
+    # A plain word only the removed lines used (a Nix `packages`) isn't ranked as a constant is
+    # (#304): the author's backticked identifiers go first.
+    found += [Term(n, "gone" if bound else "gone_use", test=test, sharp=not bound and not _plain(n))
               for n, bound, test in removed_names(diff, scopes) if n not in have][:MAX_GONE]
     have = {t.pattern for t in found} | set(out)
     # By where the change touches them, then constant-like and new names first (#186).
@@ -1047,8 +1067,11 @@ def terms(diff: str, mention: list[str] | None = None, limit: int = MAX_SYMBOLS,
               for n in sorted(reads, key=lambda n: (first(n), not _sharp(n, added)))
               if n not in have and _specific(n)][:MAX_READ]
     have = {t.pattern for t in found}
+    # Constant-like and new names first (#186), then the author's identifiers before plain words
+    # (#304: a backticked `base_commit_id` was cut while a note's `owner` was searched).
     found += [Term(n, "mentioned", sharp=_sharp(n, added))
-              for n in sorted(mention or [], key=lambda n: not _sharp(n, added)) if n not in have][:MAX_MENTIONED]
+              for n in sorted(mention or [], key=lambda n: (not _sharp(n, added), _plain(n)))
+              if n not in have][:MAX_MENTIONED]
     return found
 
 
@@ -1646,10 +1669,16 @@ def long_python(repo: str, head: str, paths: list[str]) -> dict[tuple[str, str],
 
 def _ranked(u: Usages) -> list[str]:
     """``u``'s names in the order render gives them room: by priority, constant-like and new
-    names first within one (#186), then fewest hits, then as searched."""
+    names first within one (#186), and of those the identifiers before plain words (#304: a
+    removed line's `owner` before a backticked `base_commit_id`), then fewest hits, then as
+    searched."""
     index = {n: i for i, n in enumerate(u.names)}
-    return sorted(u.names, key=lambda n: (priority(u.terms.get(n) or Term(n)), not (u.terms.get(n) or Term(n)).sharp,
-                                          len(u.hits.get(n) or []), index[n]))
+
+    def key(n: str) -> tuple:
+        t = u.terms.get(n) or Term(n)
+        rank = priority(t)
+        return rank, not t.sharp, rank == KINDS["mentioned"] and _plain(n), len(u.hits.get(n) or []), index[n]
+    return sorted(u.names, key=key)
 
 
 def _needed_paths(u: Usages, changed: set[str] | frozenset[str] = frozenset()) -> list[str]:

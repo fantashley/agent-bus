@@ -44,6 +44,15 @@ def not_in_agent_shell(monkeypatch):
     monkeypatch.setattr(provenance, "terminal", lambda: ("/dev/pts/0", True))
 
 
+@pytest.fixture(autouse=True)
+def roomy_discussion_search(monkeypatch):
+    """A discussion's usage search gets DISCUSSION_SEARCH_S of wall-clock time (15 s), which a
+    busy CI runner running tests in parallel could use up, dropping the search a test asserts on
+    (#304).  Tests get far more; those about the limit set their own."""
+    from agent_bus import worker
+    monkeypatch.setattr(worker, "DISCUSSION_SEARCH_S", 600.0)
+
+
 # A human's terminal as tests' provenance records see it: a shell under a terminal emulator.
 CLEAN_CHAIN = [{"pid": 4120, "argv": "zsh"}, {"pid": 4100, "argv": "terminal"}]
 

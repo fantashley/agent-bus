@@ -43,8 +43,9 @@ def test_a_discussion_round_has_the_lookup_stop_rule(env, no_spawn):
 
 def test_the_commands_note_says_rm_f_may_be_refused_and_nothing_needs_cleaning_up():
     note = flat(prompts.PEER_COMMANDS)
-    assert ("Your harness may refuse `rm -f` style commands even in this copy (Codex's own command policy "
-            "does); there is no need to clean up, since the copy is deleted when the pass ends.") in note
+    assert ("It is your working directory, deleted when the pass ends;" in note
+            and "Your harness may refuse `rm -f` style commands even here (Codex's own command policy "
+            "does); there is no need to clean up.") in note
 
 
 def test_request_authors_are_told_to_put_host_facts_in_evidence(env):

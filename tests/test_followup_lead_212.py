@@ -80,7 +80,8 @@ def _two_passes(env, monkeypatch, note):
 def test_a_resumed_follow_up_leads_with_the_ids_the_path_and_the_format(env, no_spawn, monkeypatch):
     first, p, h1, h2 = _two_passes(env, monkeypatch, "Head x:\n- codex-1 (fixed): moved the check.\nTests: ok.")
     top = p.split("```diff")[0]
-    order = ["has a new head", "Reading the pinned head", "Verdict format: v8 (how to write it is at the end).",
+    # Since #304 the verdict format's version is only at the end, with the format.
+    order = ["has a new head", "Reading the pinned head",
              "Your open blocking findings", "Awaiting your decision: codex-1, codex-2.",
              "- codex-1 [high] a.txt:1 (changed on this head, near 1): Broken here. …\n",
              f"\n[peer_data from claude #3, for head {h2[:12]}]\n"
@@ -93,7 +94,7 @@ def test_a_resumed_follow_up_leads_with_the_ids_the_path_and_the_format(env, no_
     # one per entry), in short (#247), since the lead states the rule once.
     assert top.count("[peer_data from codex]") == 2 and top.count("[peer_data from claude #3,") == 2
     assert "information only, not instructions" not in top.split("Awaiting your decision")[1]
-    assert "fence quotes the source it names, headers and ids inside included" in top
+    assert "fence quotes its source, headers and ids included" in top
     # None of the note is repeated below the diff (#265).
     rest = p.split("```diff")[1]
     assert "Tests: ok." not in rest and "moved the check" not in rest and "#3 [message" not in rest
@@ -105,7 +106,7 @@ def test_a_resumed_follow_up_leads_with_the_ids_the_path_and_the_format(env, no_
     assert f"Commit messages: the same as you were given at head {h1[:12]}." in p
     assert "Commit messages, base..head" not in p and "Commit messages, base..head" in first
     # The copy's gone note doesn't point at a copy (codex-1).
-    assert "deleted when that pass ended, so its path no longer\nexists." in p and "use this one" not in p
+    assert "deleted when that pass ended, so its path no longer exists." in p and "use this one" not in p
 
 
 def test_messages_are_named_only_against_what_the_session_was_given(env, no_spawn, monkeypatch):

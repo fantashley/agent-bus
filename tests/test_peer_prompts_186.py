@@ -92,7 +92,7 @@ def test_constant_like_and_new_names_are_searched_and_shown_before_generic_ones(
     assert found[0].pattern == "AGENT_BUS_BIN" and found[0].sharp and len(found) == usages.MAX_READ
     assert not any(t.sharp for t in found[1:])
     # Mentions: a name the change adds, or a constant, ahead of the earlier generic ones.
-    mention = [f"word{i}" for i in range(usages.MAX_MENTIONED)] + ["owns_job", "PATH_LIKE_NAME"]
+    mention = [f"word{chr(97 + i)}" for i in range(usages.MAX_MENTIONED)] + ["owns_job", "PATH_LIKE_NAME"]
     m = [t for t in usages.terms(_diff("    def owns_job_helper(): owns_job()"), mention) if t.kind == "mentioned"]
     assert [t.pattern for t in m][:2] == ["owns_job", "PATH_LIKE_NAME"] and len(m) == usages.MAX_MENTIONED
     # In render, the sharp name gets room first, though it has more hits.

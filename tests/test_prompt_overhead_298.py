@@ -49,8 +49,10 @@ def test_a_resumed_pass_that_may_run_commands_gets_the_short_permission(env, no_
     c = calls(env)[-1]
     assert "resume" in c["argv"]
     # No Rules list in a resumed prompt, so the permission comes with the copy, once.
-    brief = prompts.PEER_COMMANDS_BRIEF.format(network=prompts.PEER_COMMANDS_NET)  # with its network (codex-1)
-    assert brief + prompts.SNAPSHOT_CWD_MOVED.format(path=c["cwd"]) in c["prompt"]
+    brief = prompts.PEER_COMMANDS_BRIEF.format(network=prompts.PEER_COMMANDS_NET_BRIEF)  # with its network (codex-1)
+    assert brief in c["prompt"] and prompts.SNAPSHOT_BRIEF_WRITABLE.format(path=c["cwd"], head=h2) in c["prompt"]
+    # One description of the copy (#304): writable, and no "read-only" for it, nor a moved note.
+    assert "read-only copy" not in c["prompt"] and "has moved to /" not in c["prompt"]
     assert prompts.PEER_COMMANDS not in c["prompt"] and "Rules:" not in c["prompt"]
 
 
