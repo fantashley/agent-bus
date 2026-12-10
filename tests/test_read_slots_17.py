@@ -234,3 +234,38 @@ def test_a_symlinked_pool_is_never_swept_or_used(env, tmp_path):
     snapshot.sweep_slots()
     assert snapshot.take_slot() is None
     assert (elsewhere / "0" / "keep.txt").read_text() == "mine"
+
+
+def test_a_cli_that_cant_be_recorded_is_ended_and_its_turn_failed(env, no_spawn, monkeypatch):
+    # codex-1: unrecorded, its slot could go to another job if the worker died.
+    from agent_bus.db import HUMAN
+    from agent_bus.service import Service
+    from test_review_rounds import git_repo
+    lib, _, _ = library(env)
+    opt_in(env, str(lib))
+
+    def broken(slot, pid):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(snapshot, "note_process", broken)
+    bus = env["bus"]
+    base, commit = git_repo(env["repo"])
+    head = commit("one\n")
+    tid = Service(bus, HUMAN).request_review("codex", str(env["repo"]), base, head,
+                                             read_repos=[str(lib)])["thread"]["id"]
+    Worker(bus, bus.jobs(tid)[-1]["id"]).run()
+    assert not bus.review_standings(tid)["complete"]
+    texts = [e["text"] for e in bus.events(tid)]
+    assert any("could not record the CLI as reading its read slot" in t for t in texts), texts
+
+
+def test_an_unreadable_or_garbled_record_keeps_the_slot_taken(env):
+    snapshot.make_slots()
+    p = snapshot._procs(0)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text("not-a-pid -\n")
+    assert snapshot.take_slot(lambda q: q == snapshot.slot_paths()[0]) is None
+    p.write_bytes(b"\xff\xfe")
+    assert snapshot.take_slot(lambda q: q == snapshot.slot_paths()[0]) is None
+    p.unlink()
+    assert snapshot.take_slot(lambda q: q == snapshot.slot_paths()[0]) is not None

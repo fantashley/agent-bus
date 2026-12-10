@@ -451,8 +451,14 @@ class Adapter:
         if spawned is not None:  # a command turn's read slot stays taken while it runs (#17, codex-1)
             try:
                 spawned(proc.pid)
-            except Exception:  # noqa: BLE001 (never what fails a turn: still taken by the job)
-                pass
+            except Exception as e:  # noqa: BLE001
+                # Unrecorded, the slot would be free to another job if this worker died while
+                # the CLI runs: end it at once (milliseconds in, it can't have run a command:
+                # that takes a model response first), and fail the turn.
+                _killpg(proc)
+                return TurnResult(ok=False, error=f"PEER_SETUP: could not record the CLI as reading its read slot "
+                                                  f"({e!r}); the turn was ended", refused=True,
+                                  external_id=st.external_id)
 
         # Supervision starts before any I/O, so a peer that never reads stdin or never
         # writes stdout still hits the timeout and cancellation.

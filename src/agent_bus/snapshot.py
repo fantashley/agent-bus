@@ -619,17 +619,20 @@ def note_process(slot: Slot, pid: int) -> None:
 
 
 def _busy(k: int) -> bool:
-    """Whether a CLI process recorded for slot ``k`` still runs."""
+    """Whether a CLI process recorded for slot ``k`` still runs, or can't be told: a record
+    that can't be read, or a line that isn't one, keeps the slot taken (codex-1)."""
     try:
         lines = _procs(k).read_text().splitlines()
-    except OSError:
+    except FileNotFoundError:
         return False
+    except (OSError, UnicodeError):
+        return True
     for line in lines:
         pid, _, start = line.partition(" ")
         try:
             pid_n = int(pid)
         except ValueError:
-            continue
+            return True
         if procinfo.alive(pid_n) and (start == "-" or procinfo.start_time(pid_n) == start):
             return True
     return False
