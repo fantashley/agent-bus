@@ -95,7 +95,8 @@ Peers start cold: they know only what you give them and what they find in the re
 - **Upstream source goes in `evidence` too.** When the change depends on how a third-party module
   or library behaves, paste the relevant upstream file: for a flake input, the file from the
   locked input's store path (`nix flake archive --json --dry-run` lists it). If that repo is
-  allow-listed, `read_repos` works instead. Web search gives peers summaries, not the lines.
+  allow-listed, `read_repos` works instead; if it is on GitHub, `upstream_sources` (below) fetches
+  the files for every peer. Web search gives peers summaries, not the lines.
 - **`evidence` vs `focus` vs refs.** `focus` says what to check (the acceptance criteria);
   `evidence` holds the facts. `context_refs` and `send(refs=...)` only point at things a peer may
   not be able to read. A follow-up request for a new head may amend a review's
@@ -117,10 +118,16 @@ Peers start cold: they know only what you give them and what they find in the re
   copy of that commit without tool configuration (`.github/`, `.claude/`, `AGENTS.md`, `.mcp.json`
   and the like) or symlinks. A read repo that turns web search off turns it off for the thread's
   peers. Only the request that starts a review takes them; follow-ups keep them.
+- **Upstream files to read** (`upstream_sources=["owner/repo@<full commit id>:path/to/file"]`,
+  at most 16): third-party files on GitHub the peers should read verbatim. agent-bus fetches them
+  from raw.githubusercontent.com (anonymously, 512 KiB each, 2 MiB in all) into a read-only copy
+  every peer reads, Antigravity included. A branch or tag isn't taken: pin its commit
+  (`git ls-remote https://github.com/OWNER/REPO REF`; for a flake input, its `flake.lock` rev).
+  Refused when the repo turns web search off. Start-only, like `read_repos`.
 
 ## Discussions
 
-`start_discussion(question, peers?, repo?, context_refs?, evidence?, read_repos?, max_rounds?,
+`start_discussion(question, peers?, repo?, context_refs?, evidence?, read_repos?, upstream_sources?, max_rounds?,
 deadline_minutes?, peer_settings?, watch?)`
 
 1. `peers` defaults to every other available agent (out-of-usage ones are left out and the
@@ -158,7 +165,7 @@ discussion.
 ## Reviews
 
 `request_review(repo, base_commit_id, head_commit_id, reviewer= | reviewers=[...], change_id?,
-prev_head_commit_id?, focus?, evidence?, read_repos?, testing?, thread?, model?, effort?, peer_settings?,
+prev_head_commit_id?, focus?, evidence?, read_repos?, upstream_sources?, testing?, thread?, model?, effort?, peer_settings?,
 review_only?)`
 
 - **Pin commit ids.** Use full ids: `git rev-parse HEAD`, or `jj log --no-graph -r @ -T

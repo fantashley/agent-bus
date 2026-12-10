@@ -129,8 +129,8 @@ kernel config) belong there too, as the command plus its output: peers otherwise
 for them, and can spend a whole turn on it. So does upstream source when the change depends on
 how a third-party module or library behaves (#300): paste the file itself (for a flake input,
 the file from the locked input's store path, which `nix flake archive --json --dry-run` lists),
-or name the repo in `read_repos` when it is allow-listed. A web search returns summaries, not the
-lines. `context_refs`
+or name the repo in `read_repos` when it is allow-listed, or the files in `upstream_sources` when
+they are on GitHub (below). A web search returns summaries, not the lines. `context_refs`
 (discussions) and `send(refs=...)` only point at things (a path, a branch, a PR URL) a peer may
 or may not be able to read; `evidence` carries the content itself.
 
@@ -158,6 +158,30 @@ in every prompt. A read repo whose `repos` entry turns web search off turns it o
 the thread's peers. In a `self_hosted_reviews` repo, a review with `read_repos` runs on the
 head's build only if that build handles them (its `self-host-info` names the `read_repos`
 feature).
+
+### Upstream files to read
+
+When the change depends on how a third-party file behaves (a library function, a Nix module from
+a flake input) and that repository isn't on this machine, name the files in `upstream_sources`
+on `start_discussion` or `request_review` (MCP only for now): at most 16 entries, each
+`owner/repo@<full commit id>:path/to/file` for a GitHub repository. Only a full commit id is
+taken, never a branch or tag, which can move: `git ls-remote https://github.com/OWNER/REPO REF`
+gives a ref's commit, and a flake input's is its `rev` in `flake.lock`. A path that is tool
+configuration (as above) is refused. Like `read_repos`, only the request that starts a review
+takes them, and a repeat of it must name the same files.
+
+Before the thread's first peer turn, the worker fetches each file from
+`https://raw.githubusercontent.com/<owner>/<repo>/<commit>/<path>` with an anonymous GET: no
+proxy from the environment, no redirects followed, no credentials or cookies. Each file may be
+at most 512 KiB, all of them 2 MiB (and no more than `max_snapshot_bytes`), fetched within 20
+seconds in all. The copy is all or nothing: every file, read-only, under the thread's snapshot
+directory (`.read/u-<digest>/<owner>/<repo>/<commit>/<path>`), removed with it; a later job on
+the thread fetches the same files again. Every prompt names each file, its commit and its full
+path in the copy, or why there is no copy (a 404, a file over the cap, the deadline), so every
+peer, Antigravity included, reads it with the tools it has. A request whose repo or read repo
+turns web search off (`"web_search": false` in its `repos` entry) is refused, and a thread whose
+config turned it off since gets no copy. A review that names upstream sources stays read-only
+for every reviewer, as with `read_repos`.
 
 `wait(thread)` blocks for up to 55 s (clients' tool-call timeouts don't allow more). It returns
 as soon as something for you arrives. Routine notices ("Round 2 of 3", "Review requested from
@@ -898,8 +922,8 @@ pinned head (issue #17). It is off unless a `repos` entry covering the repo sets
 - **Who:** only review turns (a pass, its retry or repair) of a reviewer whose CLI can confine
   them, which for now is Codex. Claude, Antigravity and Copilot reviewers in such a repo, and
   every discussion and debrief, stay read-only as described under [Web search](#web-search).
-  A review that names `read_repos` stays read-only too, for every reviewer: the read repos'
-  copies are in agent-bus's state, which commands can't read, and codex can't grant read access
+  A review that names `read_repos` or `upstream_sources` stays read-only too, for every reviewer:
+  the read repos' and upstream files' copies are in agent-bus's state, which commands can't read, and codex can't grant read access
   to a directory inside one it masks.
 - **The copy:** for each run of the CLI, the head's full snapshot is copied to a new directory
   beside agent-bus's state (`$XDG_STATE_HOME/agent-bus-work/…/<thread>/`, never the system temp

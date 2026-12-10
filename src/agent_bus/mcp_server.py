@@ -263,7 +263,8 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
                          context_refs: list[str] | None = None, max_rounds: int | None = None,
                          deadline_minutes: int | None = None, watch: bool = False,
                          peer_settings: dict | None = None, evidence: list[dict] | None = None,
-                         read_repos: list[str] | None = None) -> dict[str, Any]:
+                         read_repos: list[str] | None = None,
+                         upstream_sources: list[str] | None = None) -> dict[str, Any]:
         """Start a discussion with other agents that ends in agreement or documented dissent.
 
         peers: participant names to include (default: every other available agent). repo: an allow-listed repo the
@@ -277,11 +278,13 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
         in full with the question, fenced as data from you. context_refs only point at things.
         read_repos: optional other allow-listed repos the peers may read, as "path" or "path@rev"
         (default: the checked-out commit), at most 4; see request_review.
+        upstream_sources: optional third-party files for the peers to read verbatim, as
+        "owner/repo@<full commit id>:path/to/file" (GitHub), at most 16; see request_review.
         """
         return flag_stale(call(svc.start_discussion, question=question, peers=peers, repo=repo,
                                context_refs=context_refs, max_rounds=max_rounds, deadline_minutes=deadline_minutes,
                                watch=watch, peer_settings=peer_settings, evidence=evidence,
-                               read_repos=read_repos))
+                               read_repos=read_repos, upstream_sources=upstream_sources))
 
     @mcp.tool()
     def advance_discussion(thread: str) -> dict[str, Any]:
@@ -295,7 +298,8 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
                        model: str | None = None, effort: str | None = None,
                        peer_settings: dict | None = None, thread: str | None = None,
                        testing: str | None = None, evidence: list[dict] | None = None,
-                       review_only: bool | None = None, read_repos: list[str] | None = None) -> dict[str, Any]:
+                       review_only: bool | None = None, read_repos: list[str] | None = None,
+                       upstream_sources: list[str] | None = None) -> dict[str, Any]:
         """Ask other agents for a read-only review of a pinned change in an allow-listed repo.
 
         Pin full commit ids (`git rev-parse HEAD`, or `jj log --no-graph -r @ -T commit_id` in a jj
@@ -360,13 +364,22 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
         tree, without tool configuration (.github/, .claude/, AGENTS.md, .mcp.json and the like)
         or symlinks; a repo whose config turns web search off turns it off for them. Only the
         request that starts a review takes them; follow-ups keep them.
+
+        `upstream_sources` lists third-party files the reviewers should read verbatim when the
+        change depends on how they behave (a library function, a Nix module from a flake input):
+        "owner/repo@<full commit id>:path/to/file" for a GitHub repository, at most 16 files. A
+        branch or tag isn't taken (it moves): pin its commit (`git ls-remote URL REF`).
+        agent-bus fetches them from raw.githubusercontent.com (anonymously, 512 KiB each and
+        2 MiB in all) into a read-only copy every reviewer reads, Antigravity included. Refused
+        when the repo's config turns web search off. Only the request that starts a review
+        takes them; follow-ups keep them.
         """
         return flag_stale(call(svc.request_review, reviewer=reviewer, repo=repo, change_id=change_id,
                                base_commit_id=base_commit_id, head_commit_id=head_commit_id,
                                prev_head_commit_id=prev_head_commit_id, focus=focus, model=model, effort=effort,
                                reviewers=reviewers, peer_settings=peer_settings, thread=thread,
                                testing=testing, evidence=evidence, review_only=review_only,
-                               read_repos=read_repos))
+                               read_repos=read_repos, upstream_sources=upstream_sources))
 
     @mcp.tool()
     def finish_review(thread: str, reason: str) -> dict[str, Any]:

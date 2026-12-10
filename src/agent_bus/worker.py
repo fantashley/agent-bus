@@ -31,7 +31,7 @@ from typing import Iterator
 from . import __version__
 from . import config as cfg
 from . import evidence as ev
-from . import autoresume, headbuild, headprompts, procinfo, provenance, quota, snapshot, unvotable, usages
+from . import autoresume, headbuild, headprompts, procinfo, provenance, quota, snapshot, unvotable, upstream, usages
 from .headprompts import view as prompts  # the head's review prompt text, when opted in (#138)
 from .db import HUMAN, PR_ACTORS, PR_RELAY, SYSTEM, Bus, BusError, format_dissent, over_followup_limit, review_progress
 from .peers import (ADAPTERS, Adapter, CheckIns, TurnResult, adapter, cli_version, credential_paths, extract_reply,
@@ -140,6 +140,21 @@ _MISSING_ITEM = re.compile(r"([0-9a-f]+) \((base|head|previous head)\)")
 def clause(text: str) -> str:
     """``text`` without its closing full stop, to sit inside a sentence that adds its own (#100)."""
     return text.rstrip().rstrip(".")
+
+
+def _utf8(text: str) -> bool:
+    """Whether ``text`` encodes as UTF-8: a path's bytes that aren't come back from os as
+    surrogate escapes, which SQLite and the prompts can't take."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _escaped(text: str) -> str:
+    """``text`` with any surrogate-escaped bytes shown as ``\\xNN``, safe to record."""
+    return text.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
 
 
 def commit_tools(repo: str) -> list[str]:
@@ -575,7 +590,60 @@ class Worker:
             copies.append(copy)
         return copies
 
+    def upstream_copy(self, t: dict) -> snapshot.ReadCopy | None:
+        """The read-only copy of the thread's ``upstream_sources`` (#300), fetched or reused once
+        per job and held with the thread like the read repos' copies; None when it names none.
+        Best effort: a copy that can't be made says why, and the prompt passes that on."""
+        sources = (t.get("refs") or {}).get("upstream_sources") or []
+        if not sources:
+            return None
+        with self._read_lock:
+            if "_upstream_copy" not in self.__dict__:
+                self._upstream_copy = self._make_upstream_copy(t, sources)
+            return self._upstream_copy
+
+    def _make_upstream_copy(self, t: dict, sources: list[dict]) -> snapshot.ReadCopy:
+        off = [r for r in (t["repo"], *self.read_repo_paths(t)) if r and not self.config.repo_web_search(r)]
+        held = True
+        if not off and self._snap_hold is None and self.config.max_snapshot_bytes > 0:
+            self._snap_hold = snapshot.hold(t["id"], cancelled=self.cancelled)
+            held = self._snap_hold is not None
+        if off:  # turned off since the request: nothing is fetched, nor a fetched copy served
+            copy = snapshot.ReadCopy(repo="upstream sources", commit="", reason=f"web search is off for {off[0]}")
+        elif not held:
+            copy = snapshot.ReadCopy(repo="upstream sources", commit="", reason=(
+                "the job was cancelled" if self.cancelled() else "another worker is still removing it"))
+        else:
+            try:
+                copy = upstream.ensure(t["id"], sources, self.config.max_snapshot_bytes, cancelled=self.cancelled)
+            except Exception as e:  # noqa: BLE001 (never what fails a turn)
+                copy = snapshot.ReadCopy(repo="upstream sources", commit="", reason=f"it could not be made ({e!r})")
+        copy.reason = _escaped(copy.reason)
+        self.event("snapshot", f"copy of {len(sources)} upstream source files at {copy.path}" if copy.path
+                   else f"no copy of the upstream source files: {copy.reason}")
+        return copy
+
+    def upstream_note(self, t: dict) -> str:
+        """Where the peer reads the thread's upstream source files (#300), each by its full
+        path (at most upstream.MAX_SOURCES, so every peer gets the list), or why it can't."""
+        sources = (t.get("refs") or {}).get("upstream_sources") or []
+        if not sources:
+            return ""
+        copy = self.upstream_copy(t)
+        lines = [prompts.UPSTREAM_FILE.format(repo=s["repo"], commit=s["commit_id"], path=s["path"],
+                                              where=(prompts.UPSTREAM_AT.format(path=os.path.join(
+                                                  copy.path, upstream.local(s))) if copy is not None and copy.path
+                                                  else prompts.UPSTREAM_NONE))
+                 for s in sources]
+        reason = "" if copy is None or copy.path else prompts.UPSTREAM_WHY.format(
+            reason=copy.reason or "it could not be made")
+        return prompts.UPSTREAM_SOURCES.format(host=upstream.HOST, files="\n".join(lines), why=reason)
+
     def read_note(self, t: dict, lists_files: bool = True) -> str:
+        """The read repos' note (``_read_note``) and the upstream sources' (``upstream_note``)."""
+        return self._read_note(t, lists_files) + self.upstream_note(t)
+
+    def _read_note(self, t: dict, lists_files: bool = True) -> str:
         """Where the peer reads the thread's other repositories (#118): each one's commit and
         copy (or why there is none), with each copy's files for a peer that can't list
         directories, sharing one MAX_LISTING.  In every prompt, a resumed session's too: a copy
@@ -624,7 +692,8 @@ class Worker:
         Never a debrief, nor a discussion, nor a review with read repos: their copies are in
         agent-bus's state, which such a turn's commands can't read."""
         t = self.thread()
-        if t["kind"] != "review" or self.debriefing or self.read_repo_paths(t):
+        if t["kind"] != "review" or self.debriefing or self.read_repo_paths(t) \
+                or (t.get("refs") or {}).get("upstream_sources"):
             return False
         try:
             ad = ADAPTERS[self.config.harness_of(reviewer)]
@@ -710,6 +779,9 @@ class Worker:
             # After the scratch directory, which stays the first added one (agy spills long prompts
             # there): a discussion without a repo runs in it, so it is added as well (#118).
             add_dirs = (add_dirs or [cwd]) + [c.path for c in read if c.path]
+        fetched = self.upstream_copy(t)
+        if fetched is not None and fetched.path:  # the same, for the upstream source files (#300)
+            add_dirs = (add_dirs or [cwd]) + [fetched.path]
         resume_id = self.bus.peer_session(self.thread_id, agent) if resume else None
         if resume_only and resume_id is None:
             return TurnResult(ok=False, error=f"{agent} has no stored session on this thread to resume")
@@ -1586,6 +1658,7 @@ class Worker:
             # sets peer_commands or review_path anywhere (#17, #307), and can't diff from a root
             # base (#295).
             needs = (("read_repos",) if refs.get("read_repos") else ()) + (
+                ("upstream_sources",) if refs.get("upstream_sources") else ()) + (
                 ("peer_commands",) if self.config.uses_peer_commands() else ()) + (
                 ("review_path",) if self.config.uses_review_path() else ()) + (
                 ("evidence_amends",) if any("round" in it for it in ev.of(t)) else ()) + (
@@ -2355,9 +2428,11 @@ class Worker:
                        else "is unreadable to commands (a credential store or agent-bus's state)"
                        if any(real == m or real.startswith(m.rstrip(os.sep) + os.sep) for m in masked)
                        else "has the PATH separator or a control character in its real location"
-                       if os.pathsep in real or any(ord(c) < 32 or ord(c) == 127 for c in real) else None)
+                       if os.pathsep in real or any(ord(c) < 32 or ord(c) == 127 for c in real)
+                       # Bytes that aren't UTF-8 (surrogate escapes) can't go in a prompt or an event.
+                       else "has bytes that aren't UTF-8 in its real location" if not _utf8(real) else None)
                 if why:
-                    skipped.append(f"{d} {why}")
+                    skipped.append(f"{_escaped(d)} {why}")
                 elif real not in usable:
                     usable.append(real)
             if skipped:
@@ -2473,7 +2548,7 @@ class Worker:
             ad = ADAPTERS[self.config.harness_of(refs["reviewer"])]
         except (KeyError, ValueError):
             ad = None
-        if refs.get("read_repos"):  # the thread's other repositories (#118)
+        if refs.get("read_repos") or refs.get("upstream_sources"):  # other repos (#118), upstream files (#300)
             out += self.read_note(self.thread(), ad is None or ad.lists_files)
         if ad is not None and ad.shell and not brief:  # a resumed session had it (#212)
             out += prompts.READ_TIP_SHELL

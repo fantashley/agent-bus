@@ -182,3 +182,27 @@ def test_a_symlink_to_a_directory_with_a_control_character_is_left_out(env, no_s
     skipped = [e["text"] for e in env["bus"].events(tid, kind="review_path")]
     assert skipped == [f"left out of the reviewers' PATH prefix: {link} has the PATH separator or a control "
                        "character in its real location"]
+
+
+def test_a_symlink_to_a_directory_whose_name_is_not_utf8_is_left_out(env, no_spawn, monkeypatch):
+    # Its real location comes back from os with surrogate escapes, which pass the other checks
+    # but which SQLite can't encode when the event is recorded (codex's low finding on #308).
+    odd = os.path.join(os.fsencode(env["tmp"]), b"odd\xffname")
+    os.mkdir(odd)
+    link = env["tmp"] / "tools"
+    link.symlink_to(os.fsdecode(odd))
+    opt_in(env, review_path=[str(link)])
+    tid, by = run_review(env, monkeypatch, reviewers=("codex",))
+    assert "odd" not in by["codex"]["prompt"] and prompts.COMMANDS_TOOLS_NONE in by["codex"]["prompt"]
+    skipped = [e["text"] for e in env["bus"].events(tid, kind="review_path")]
+    assert skipped == [f"left out of the reviewers' PATH prefix: {link} has bytes that aren't UTF-8 in its real "
+                       "location"]
+
+
+def test_a_skipped_directory_s_own_odd_bytes_are_escaped_in_the_event(env, no_spawn, monkeypatch):
+    odd = os.fsdecode(os.path.join(os.fsencode(env["tmp"]), b"gone\xff"))  # missing, and not UTF-8
+    monkeypatch.setattr(cfg.Config, "review_path", lambda self, repo: [odd])
+    opt_in(env)
+    tid, by = run_review(env, monkeypatch, reviewers=("codex",))
+    skipped = [e["text"] for e in env["bus"].events(tid, kind="review_path")]
+    assert skipped == [f"left out of the reviewers' PATH prefix: {env['tmp']}/gone\\xff is not a directory"]
