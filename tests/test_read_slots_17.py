@@ -117,8 +117,8 @@ def test_a_full_pool_keeps_the_review_read_only(env, no_spawn, monkeypatch):
         snapshot.give_slot(other)
     assert 'sandbox_mode="read-only"' in flag_values(by["codex"]["argv"], "-c")
     assert str(snapshot.root()) in by["codex"]["prompt"]
-    assert any(e["text"] == "the reviewers can't run commands in this job: all 1 read slots are in use by other "
-               "jobs" for e in env["bus"].events(tid, kind="snapshot"))
+    assert any(e["text"].startswith("the reviewers can't run commands in this job: none of the 1 read slots is "
+                                    "free") for e in env["bus"].events(tid, kind="snapshot"))
 
 
 def test_a_read_repo_holding_a_masked_path_keeps_the_review_read_only(env, no_spawn, monkeypatch):
@@ -197,31 +197,40 @@ def test_a_slot_holding_a_masked_path_is_passed_over(env, no_spawn, monkeypatch)
     assert seen and seen[0]["slot"] == snapshot.slot_paths()[1]
 
 
-def test_the_cli_and_its_commands_hold_the_slot(env, no_spawn, monkeypatch):
-    # codex-1: a CLI (and its commands) still running when its worker dies keeps the job's slot.
+def test_a_turns_cli_keeps_the_slot_after_its_worker_is_gone(env, no_spawn, monkeypatch):
+    # codex-1: a CLI still running when its worker dies keeps the job's slot.  Recorded by pid in
+    # the masked state, not by a descriptor its commands could unlock.
     import subprocess
     import sys
-    from agent_bus import peers
     lib, _, _ = library(env)
     opt_in(env, str(lib))
-    passed = []
-    real = subprocess.Popen
-
-    def popen(*a, **kw):
-        if kw.get("pass_fds"):
-            passed.append(kw["pass_fds"])
-            # What the CLI would do: outlive the worker's own descriptor.
-            passed.append(real([sys.executable, "-c", "import time; time.sleep(30)"], pass_fds=kw["pass_fds"]))
-        return real(*a, **kw)
-
-    monkeypatch.setattr(peers.subprocess, "Popen", popen)
     seen = watch_turns(monkeypatch)
     run_review(env, monkeypatch, reviewers=("codex",), read_repos=[str(lib)])
-    fds, child = passed[0], passed[1]
-    assert len(fds) == 1
-    try:  # the job gave its slot back, but the surviving process still holds it
-        assert snapshot.take_slot(lambda p: p == seen[0]["slot"]) is None
+    slot = seen[0]["slot"]
+    k = snapshot.slot_paths().index(slot)
+    pids = [int(line.split()[0]) for line in snapshot._procs(k).read_text().splitlines()]
+    assert pids  # the fake CLI was recorded (it has exited since)
+    held = snapshot.take_slot(lambda p: p == slot)  # it has exited, so the slot is free again
+    assert held is not None
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        snapshot.note_process(held, child.pid)
+        snapshot.release(held.fd)  # the worker is gone; its CLI isn't
+        assert snapshot.take_slot(lambda p: p == slot) is None
+        snapshot.sweep_slots()
     finally:
         child.kill()
         child.wait()
-    assert snapshot.take_slot(lambda p: p == seen[0]["slot"]) is not None
+    assert snapshot.take_slot(lambda p: p == slot) is not None
+
+
+def test_a_symlinked_pool_is_never_swept_or_used(env, tmp_path):
+    # codex-3: the pool's own directory, not only each slot, must be agent-bus's.
+    elsewhere = tmp_path / "elsewhere"
+    (elsewhere / "0").mkdir(parents=True)
+    (elsewhere / "0" / "keep.txt").write_text("mine")
+    snapshot.slot_root().parent.mkdir(parents=True, exist_ok=True)
+    os.symlink(elsewhere, snapshot.slot_root())
+    snapshot.sweep_slots()
+    assert snapshot.take_slot() is None
+    assert (elsewhere / "0" / "keep.txt").read_text() == "mine"

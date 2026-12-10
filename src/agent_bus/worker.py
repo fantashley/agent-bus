@@ -606,7 +606,8 @@ class Worker:
             try:
                 slot = snapshot.take_slot(lambda p: not any(_inside(p, m) or _inside(m, p) for m in masked))
                 if slot is None:
-                    why = f"all {snapshot.READ_SLOTS} read slots are in use by other jobs"
+                    why = (f"none of the {snapshot.READ_SLOTS} read slots is free (in use by other jobs, "
+                           "or passed over: not emptied, or in or holding a path commands can't read)")
             except OSError as e:
                 why = f"the read slots could not be made ({_escaped(str(e))})"
         out, out_up = reads, up
@@ -802,7 +803,8 @@ class Worker:
             return TurnResult(ok=False, error=str(e), refused=True, launched=False)
         ad.commands = {"copy": copy, "network": ad.web_search, "tag": kw.get("peer_tag"),
                        "slot": self._slot.path if self._slot is not None else None,
-                       "hold_fds": (self._slot.fd,) if self._slot is not None else ()}
+                       "on_spawn": ((lambda pid, s=self._slot: snapshot.note_process(s, pid))
+                                    if self._slot is not None else None)}
         try:
             return ad.run(prompt.replace(snap.path, copy), copy, timeout, emit, **kw)
         finally:

@@ -444,13 +444,15 @@ class Adapter:
         try:
             proc = subprocess.Popen(
                 [self.executable(), *inv.argv[1:]] if self.launch_dir else inv.argv, cwd=cwd, stdin=subprocess.PIPE if inv.stdin is not None else subprocess.DEVNULL,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True, env=env,
-                # A command turn's read slot lock (#17, codex-1): the CLI and its commands hold the
-                # slot too, so it isn't handed to another job while any of them lives, even if the
-                # worker dies first.
-                pass_fds=tuple((self.commands or {}).get("hold_fds") or ()))
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True, env=env)
         except OSError as e:
             return TurnResult(ok=False, error=f"could not start {inv.argv[0]}: {e}", launched=False)
+        spawned = (self.commands or {}).get("on_spawn")
+        if spawned is not None:  # a command turn's read slot stays taken while it runs (#17, codex-1)
+            try:
+                spawned(proc.pid)
+            except Exception:  # noqa: BLE001 (never what fails a turn: still taken by the job)
+                pass
 
         # Supervision starts before any I/O, so a peer that never reads stdin or never
         # writes stdout still hits the timeout and cancellation.

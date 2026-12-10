@@ -930,10 +930,11 @@ pinned head (issue #17). It is off unless a `repos` entry covering the repo sets
   that job reads them there. The slots are made once and never removed, and a command turn's
   profile masks every slot but its own job's by exact path (all of them, for a turn without
   one), so a copy another job puts in a slot during the turn stays hidden too. A slot stays the
-  job's while its worker, or any CLI or command it started, holds the slot's lock (the turn's
-  processes inherit it), so a worker that dies mid-turn doesn't free it. A slot is emptied when a
-  job takes it and when the job ends (a crashed worker's, by the next sweep or taker); one that
-  can't be emptied, or isn't a directory of the user's own (a symlink), is passed over, as is
+  job's while its worker holds the slot's lock, or a CLI it started still runs (recorded by pid
+  and start time in agent-bus's state; codex's bubblewrap ends the commands with their CLI), so a
+  worker that dies mid-turn doesn't free it. A slot is emptied when a job takes it and when the
+  job ends (a crashed worker's, by the next sweep or taker); one that can't be emptied, or isn't
+  a directory of the user's own (a symlink; the slots' own directory too), is passed over, as is
   one in or holding a path commands can't read.
   The reviewers stay read-only for that job, with a `snapshot` event saying why, when every
   slot is taken, when the slots' directory lies under a path commands can't read, or when a read
