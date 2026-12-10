@@ -1581,11 +1581,12 @@ class Worker:
                 raise
             built("ready")
             headbuild.check_package(out, source)
-            # An older head's worker would ignore read repos (#118), and can't load a config that
-            # sets peer_commands anywhere (#17).
+            # An older head's worker would ignore read repos (#118), can't load a config that
+            # sets peer_commands anywhere (#17), and can't diff from a root base (#295).
             needs = (("read_repos",) if refs.get("read_repos") else ()) + (
                 ("peer_commands",) if self.config.uses_peer_commands() else ()) + (
-                ("evidence_amends",) if any("round" in it for it in ev.of(t)) else ())
+                ("evidence_amends",) if any("round" in it for it in ev.of(t)) else ()) + (
+                ("root_base",) if refs.get("base_commit_id") == snapshot.ROOT_COMMIT else ())
             if needs:
                 headbuild.probe(out, needs)
             else:
@@ -2301,7 +2302,9 @@ class Worker:
                      + ("\n\n" + notes if notes else ""))
         return prompts.REVIEW.format(
             agent=refs["reviewer"], requester=t["initiator"], thread=t["id"], repo=refs["repo"],
-            change_id=refs.get("change_id") or "-", base=refs["base_commit_id"], head=refs["head_commit_id"],
+            change_id=refs.get("change_id") or "-", head=refs["head_commit_id"],
+            base=(refs["base_commit_id"] if refs["base_commit_id"] != snapshot.ROOT_COMMIT else
+                  f"{snapshot.ROOT_COMMIT} (the root: the empty tree, so every file at the head is added)"),
             # The copy's path right by the head's id (#265, codex on #271); in the value, so the
             # head's own REVIEW template (headprompts) takes the same fields.
             prev=(f"\nCopy of the head: {snap.path}" if snap is not None and snap.path else "")
@@ -2582,9 +2585,11 @@ class Worker:
             ad = None
         shell, lists = (ad.shell, ad.lists_files) if ad else (False, True)
         kind = cfg.vcs(refs["repo"])
-        commands = ((prompts.READ_HEAD_GIT if git_readable(refs["repo"], kind) else "")
-                    + (prompts.READ_HEAD_JJ if kind == "jj" else ""))
         ids = {"repo": shlex.quote(refs["repo"]), "base": refs["base_commit_id"], "head": refs["head_commit_id"]}
+        git_cmds = prompts.READ_HEAD_GIT if git_readable(refs["repo"], kind) else ""
+        if ids["base"] == snapshot.ROOT_COMMIT and git_cmds:  # git diffs from the empty tree (#295)
+            git_cmds = git_cmds.replace(" {base}..{head}", " {head}").replace("{base}", snapshot.EMPTY_TREE)
+        commands = git_cmds + (prompts.READ_HEAD_JJ if kind == "jj" else "")
         if snap is None or not snap.path:
             reason = snap.reason.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace") \
                 if snap and snap.reason else ""
@@ -2621,7 +2626,9 @@ class Worker:
         if shell and commands and brief:
             tools = " and ".join(t for t, ok in (("git", git_readable(refs["repo"], kind)),
                                                  ("jj (with --ignore-working-copy)", kind == "jj")) if ok)
-            out += prompts.HISTORY_BRIEF.format(tools=tools, base=ids["base"], head=ids["head"])
+            base = (f"{ids['base']} (in git, the empty tree {snapshot.EMPTY_TREE})"
+                    if ids["base"] == snapshot.ROOT_COMMIT and git_readable(refs["repo"], kind) else ids["base"])
+            out += prompts.HISTORY_BRIEF.format(tools=tools, base=base, head=ids["head"])
         elif shell and commands:
             out += prompts.SNAPSHOT_HISTORY.format(commands=commands.format(**ids))
         return out
@@ -2708,7 +2715,8 @@ class Worker:
             # Replacement objects ignored, as in every read of the pinned ids (#111).
             attempts.append(["git", "--no-replace-objects", "-c", "i18n.logOutputEncoding=UTF-8", "log", "--no-color",
                              "--no-show-signature", "--no-mailmap", f"--max-count={MAX_COMMITS + 1}", "--format=%H%n%B%x00",
-                             f"{base}^{{commit}}..{head}^{{commit}}", "--"])
+                             *([] if base == snapshot.ROOT_COMMIT else [f"^{base}^{{commit}}"]), f"{head}^{{commit}}",
+                             "--"])
         if kind == "jj":
             attempts.append(["jj", "log", "--ignore-working-copy", "--no-graph", "--color=never",
                              "-n", str(MAX_COMMITS + 1), "-r", f"{base}..{head}",
@@ -2750,13 +2758,17 @@ class Worker:
                        f"{head[:12]}, same base {refs['base_commit_id'][:12]}):")
         else:
             frm = refs["base_commit_id"]
-            heading = f"Diff from base to head (base {frm[:12]} to head {head[:12]}), the whole change:"
+            heading = (f"Diff from base to head (base {frm[:12]} to head {head[:12]}), the whole change:"
+                       if frm != snapshot.ROOT_COMMIT else
+                       f"Diff from base to head (base: the empty tree, the repository's root, to head {head[:12]}), "
+                       "the whole change, with every file added:")
         tools = commit_tools(repo)
         jj_argv = ["jj", "diff", "--ignore-working-copy", "--color=never", "--git", "--from", frm, "--to", refs["head_commit_id"]]
         # ^{commit}: a tree or blob id is not a reviewable commit, even though git diff takes one.
         # The trailing "--" keeps an unresolvable id from being read as a path.
         git_argv = ["git", "--no-replace-objects", "diff", "--no-ext-diff", "--no-textconv",
-                    "--ignore-submodules=none", *DIFF_PREFIXES, f"{frm}^{{commit}}", f"{refs['head_commit_id']}^{{commit}}", "--"]
+                    "--ignore-submodules=none", *DIFF_PREFIXES, snapshot.git_base(frm), f"{refs['head_commit_id']}^{{commit}}",
+                    "--"]
         if not tools:
             raise RuntimeError(f"could not compute diff: {repo} is not a jj or git repository")
         # In a colocated repo, --ignore-working-copy skips importing plain git commits,
@@ -2816,6 +2828,8 @@ class Worker:
             except (OSError, subprocess.TimeoutExpired):
                 return None
 
+        if snapshot.ROOT_COMMIT in (old_base, refs["base_commit_id"]):
+            return None, "a base is the repository's root (the empty tree)"
         for sha in (old_base, refs["prev_head_commit_id"], refs["base_commit_id"], head):
             out = git("rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}")
             if out is None or out.returncode != 0:
@@ -2945,6 +2959,8 @@ class Worker:
         --quiet` exiting 1 rather than 128 for a fatal error such as bad config); any other
         failure is treated as found, so the caller reports the original diff error instead
         of a wrong diagnosis."""
+        if sha == snapshot.ROOT_COMMIT:  # a root base (#295): the empty tree, always there
+            return True
         for tool in tools:
             argv = (["jj", "log", "--ignore-working-copy", "--no-graph", "--color=never", "-r", sha, "-T", "commit_id"]
                     if tool == "jj" else ["git", "--no-replace-objects", "rev-parse", "--verify", "--quiet",

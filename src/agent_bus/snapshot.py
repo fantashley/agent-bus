@@ -51,6 +51,18 @@ from . import config as cfg
 MAX_FILES = 50_000
 # Commit and thread ids name directories, so only plain ones do.
 _ID = re.compile(r"[0-9A-Za-z_-]{1,128}")
+# A review of a repository's first commit (#295) is pinned on this base: jj's root() commit,
+# which git has no object for, so git diffs from its empty tree instead.
+ROOT_COMMIT = "0" * 40
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+
+def git_base(base: str) -> str:
+    """``base`` as git should diff from it: the empty tree for ROOT_COMMIT, else the commit
+    (``^{commit}``: a tree or blob id is not a reviewable commit)."""
+    return EMPTY_TREE if base == ROOT_COMMIT else f"{base}^{{commit}}"
+
+
 # How long a turn waits for another worker's build of its thread's snapshot.
 LOCK_WAIT_S = 60
 # How long the git commands that read the tree may take.
@@ -339,7 +351,7 @@ def _build(repo: str, tdir: Path, base: str, head: str, max_bytes: int, snap: Sn
     snap.tree_files = len(blobs)
     paths = {e.path for e in blobs}
     names = _git(repo, env, "diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv",
-                 f"{base}^{{commit}}", f"{head}^{{commit}}", "--")
+                 git_base(base), f"{head}^{{commit}}", "--")
     touched = [os.fsdecode(n) for n in (names or b"").split(b"\0") if n]
     snap.changed = sorted(p for p in touched if p in paths)
 

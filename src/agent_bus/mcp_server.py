@@ -303,6 +303,8 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
         extend a short id by hand. The commits are checked before anything is created: one the repo
         doesn't have fails with REVISION_NOT_FOUND, a prefix matching several with
         REVISION_AMBIGUOUS, and a base that isn't an ancestor of the head with REVISION_NOT_ANCESTOR.
+        To review a repository's first commit(s), pass base_commit_id "root": the diff is from the
+        empty tree, so every file at the head shows as added.
         change_id is an optional label: letters, digits, space and ._/#:+- (no parentheses), up to
         100 characters, e.g. a jj change id (qpvuntsm), a branch name or "PR #12". For a follow-up
         pass, pass the thread's current head as prev_head_commit_id: the request
