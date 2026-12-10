@@ -417,10 +417,24 @@ ACCESS_COMMANDS = """You may run commands to check what you review, in your work
   and your verdict is on the head as committed, not on files you change. Run only targeted checks
   that confirm or rule out a specific finding (a single test file or test, a small repro script,
   rg/grep, a quick build of one target), never the project's whole test suite or `nix flake check`:
-  the author and CI already run them.{network} Commands get agent-bus's PATH, not the project's
+  the author and CI already run them.{network}{tools} The diff is below."""
+
+# ACCESS_COMMANDS's {tools}: what the commands' PATH holds.  COMMANDS_TOOLS_NONE without a
+# review_path for the repo (#306's wording); COMMANDS_TOOLS with one (#307): directories the
+# owner set up (a venv's bin, a toolchain, a Nix package's bin), put on PATH by a prefix the
+# confined shell evaluates, never by the CLI's own environment (codex looks up its sandbox
+# launcher on that PATH before confinement: codex in t-d5a832).  {prefix}: PATH=<dirs>:"$PATH".
+COMMANDS_TOOLS_NONE = """ Commands get agent-bus's PATH, not the project's
   dev shell: its test runner may be missing (that Python has no pytest), and nix develop or nix
   build can't reach the Nix daemon here. Then check with a short script or by reading the test,
-  and say what you couldn't run. The diff is below."""
+  and say what you couldn't run."""
+COMMANDS_TOOLS = """ The project's test tools aren't on your PATH by default: the
+  owner set them up for reviewers in directories you put first on PATH by starting a command
+  with this prefix:
+  {prefix}
+  for example `{prefix} <test runner> <one test file>`. nix develop and nix build still can't
+  reach the Nix daemon here. If a tool is still missing, check with a short script or by reading
+  the test, and say what you couldn't run."""
 
 PEER_COMMANDS_NET = """ Commands may reach public hosts (documentation, or a git clone of a
   public repo into the copy); local and private addresses are blocked, and no credentials are
@@ -449,9 +463,15 @@ does); there is no need to clean up."""
 # an earlier pass are gone (SNAPSHOT_GONE and SNAPSHOT_CWD_MOVED said so at the top before).
 PEER_COMMANDS_BRIEF = """
 Commands: only targeted checks, in your working directory (never the whole test suite or `nix
-flake check`); nothing written there is kept, and your earlier pass's paths are gone. They run
+flake check`); nothing written there is kept, and your earlier pass's paths are gone.{network}{tools}"""
+
+# PEER_COMMANDS_BRIEF's {tools}, as ACCESS_COMMANDS's (#307).
+COMMANDS_TOOLS_NONE_BRIEF = """ They run
 with agent-bus's PATH, not the project's dev shell (pytest may be missing; nix develop can't run
-here).{network}"""
+here)."""
+COMMANDS_TOOLS_BRIEF = """ The project's
+test tools are on PATH when a command starts with this prefix (nix develop still can't run here):
+{prefix}"""
 
 # On a resumed pass in a copy its session didn't run in before (#253): codex's shell kept the
 # earlier directory as its default, and its first command failed with "No such file or directory".

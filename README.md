@@ -924,7 +924,8 @@ pinned head (issue #17). It is off unless a `repos` entry covering the repo sets
   test runner may be missing (the `python` there has no pytest), and `nix develop` or `nix
   build` can't run, since the sandbox blocks the Unix socket to the Nix daemon and `~/.cache`
   is read-only (codex 0.175.0, checked 2026-12-10 with `codex sandbox`). The reviewer then checks
-  with a short script or by reading the test, and says what it couldn't run.
+  with a short script or by reading the test, and says what it couldn't run. A repo whose entry
+  sets `review_path` gets a prefix that puts its test tools on `PATH` instead (below).
 - **Codex's confinement** (codex 0.173.0, checked 2026-12-03 with `codex sandbox` and with
   `codex exec` against a local model stub, no paid turns): instead of the read-only sandbox, a
   permission profile of agent-bus's own (`default_permissions`, `permissions.agent_bus_review`)
@@ -983,6 +984,43 @@ pinned head (issue #17). It is off unless a `repos` entry covering the repo sets
 - **Self-hosted reviews:** a config that sets `peer_commands` anywhere can't be loaded by a
   worker from before it, so such a review runs on the head's build only if that build's
   `self-host-info` names the `peer_commands` feature.
+
+### Test tools for reviewers
+
+A reviewer's commands get agent-bus's `PATH`, where the project's test runner is usually
+missing, and the sandbox can't reach a package manager's daemon or caches (`nix develop` fails
+there). So a repo entry can name directories holding the project's test tools, set up by you
+beforehand in whatever way suits the project (issue #307, agreed on thread t-d5a832):
+
+```json
+{"path": "~/src/app", "peer_commands": true, "review_path": ["~/.venvs/app/bin"]}
+```
+
+- **Any toolchain:** a virtualenv's `bin` (`python -m venv ~/.venvs/app && ~/.venvs/app/bin/pip
+  install -r requirements-dev.txt`), a Node, Go or Rust toolchain's `bin`, a directory of wrapper
+  scripts that set an environment variable a tool needs, or a Nix package's `bin` (in Home
+  Manager, `review_path = [ "${pkgs.python3.withPackages (ps: [ ps.pytest ])}/bin" ];`; this repo's
+  flake has `packages.<system>.review-tools` for its own tests). agent-bus builds, installs and
+  runs nothing for it: it only looks at the directories.
+- **How the turn uses them:** the reviewer's prompt gives a prefix to start a command with,
+  `PATH=/home/me/.venvs/app/bin:"$PATH"`, each directory by its real location and shell-quoted,
+  for one targeted test (`PATH=…:"$PATH" pytest -q tests/test_x.py`); the rule against running
+  the whole suite stays. The prefix is evaluated by the confined shell, so the directories are
+  never in the CLI's own environment: Codex looks up its sandbox launcher (`bwrap`) on that
+  `PATH` before confinement. They are readable to commands like the rest of the filesystem,
+  never writable, and nothing about credentials, network or the copy changes.
+- **Which entry:** only where `peer_commands` is on; the most specific entry covering the repo
+  that sets `review_path` wins, and an empty list clears a parent's. At most 32 absolute
+  directories (`~` expands), 4,096 characters in all, without `:` or control characters,
+  checked when the config loads.
+- **Unusable directories:** one that doesn't exist, or is inside a path the commands can't read
+  (a credential store, agent-bus's state or copies), is left out, with a `review_path` event
+  (`agent-bus tail`); with none left, the prompt says the test runner may be missing, as without
+  the key. Each job checks them once.
+- **Who:** the reviewers that run commands (Codex, for now). Claude, Antigravity and Copilot
+  reviewers stay read-only, and their prompts don't mention it.
+- **Self-hosted reviews:** a config that sets `review_path` anywhere runs a review on the head's
+  build only if its `self-host-info` names the `review_path` feature.
 
 ## Out of usage
 

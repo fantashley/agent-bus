@@ -340,7 +340,7 @@ def test_an_opted_in_review_runs_codex_in_a_writable_copy(env, no_spawn, monkeyp
     assert f'default_permissions="{CODEX_PROFILE}"' in flag_values(codex_call["argv"], "-c")
     # Web search is on, so the shell reaches public hosts.
     assert f"permissions.{CODEX_PROFILE}.network.enabled=true" in flag_values(codex_call["argv"], "-c")
-    rule = "- " + prompts.ACCESS_COMMANDS.format(network=prompts.PEER_COMMANDS_NET)
+    rule = "- " + prompts.ACCESS_COMMANDS.format(network=prompts.PEER_COMMANDS_NET, tools=prompts.COMMANDS_TOOLS_NONE)
     assert rule in codex_call["prompt"] and prompts.PEER_COMMANDS in codex_call["prompt"]
     assert prompts.SNAPSHOT_CWD not in codex_call["prompt"]
     # The read-only snapshot is out of the commands' reach: the prompt names the copy instead.
@@ -356,7 +356,7 @@ def test_web_search_off_means_no_network(env, no_spawn, monkeypatch):
     configs = flag_values(by["codex"]["argv"], "-c")
     assert f"permissions.{CODEX_PROFILE}.network.enabled=false" in configs
     assert "features.network_proxy.enabled=true" not in configs
-    assert prompts.ACCESS_COMMANDS.format(network=prompts.PEER_COMMANDS_NO_NET) in by["codex"]["prompt"]
+    assert prompts.ACCESS_COMMANDS.format(network=prompts.PEER_COMMANDS_NO_NET, tools=prompts.COMMANDS_TOOLS_NONE) in by["codex"]["prompt"]
 
 
 def test_without_the_opt_in_codex_stays_read_only(env, no_spawn, monkeypatch):

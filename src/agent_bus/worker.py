@@ -34,8 +34,8 @@ from . import evidence as ev
 from . import autoresume, headbuild, headprompts, procinfo, provenance, quota, snapshot, unvotable, usages
 from .headprompts import view as prompts  # the head's review prompt text, when opted in (#138)
 from .db import HUMAN, PR_ACTORS, PR_RELAY, SYSTEM, Bus, BusError, format_dissent, over_followup_limit, review_progress
-from .peers import (ADAPTERS, Adapter, CheckIns, TurnResult, adapter, cli_version, extract_reply, fenced_body,
-                    format_usage)
+from .peers import (ADAPTERS, Adapter, CheckIns, TurnResult, adapter, cli_version, credential_paths, extract_reply,
+                    fenced_body, format_usage, participant_envs)
 
 LEASE_S = 120
 # The longest wrap-up turn after a review pass timed out without a verdict (#289).
@@ -264,6 +264,7 @@ class Worker:
         self._snap_hold: int | None = None  # this job's hold on its thread's snapshot (#164)
         self._head_holds: dict[str, int] = {}  # and on each head's copy its turns read (#166)
         self._read_lock = threading.Lock()  # round 1's parallel turns make the read copies once (#118)
+        self._review_dirs: dict[str, list[str]] = {}  # each repo's usable review_path (#307), once a job
 
     # ------------------------------------------------------------------ plumbing
 
@@ -1582,9 +1583,11 @@ class Worker:
             built("ready")
             headbuild.check_package(out, source)
             # An older head's worker would ignore read repos (#118), can't load a config that
-            # sets peer_commands anywhere (#17), and can't diff from a root base (#295).
+            # sets peer_commands or review_path anywhere (#17, #307), and can't diff from a root
+            # base (#295).
             needs = (("read_repos",) if refs.get("read_repos") else ()) + (
                 ("peer_commands",) if self.config.uses_peer_commands() else ()) + (
+                ("review_path",) if self.config.uses_review_path() else ()) + (
                 ("evidence_amends",) if any("round" in it for it in ev.of(t)) else ()) + (
                 ("root_base",) if refs.get("base_commit_id") == snapshot.ROOT_COMMIT else ())
             if needs:
@@ -2329,7 +2332,50 @@ class Worker:
         run commands in a disposable copy (#17), which commands, stated once."""
         if not self.commands_on(reviewer, snap, repo):
             return prompts.ACCESS_READ_ONLY
-        return prompts.ACCESS_COMMANDS.format(network=self.commands_network(reviewer))
+        return prompts.ACCESS_COMMANDS.format(network=self.commands_network(reviewer), tools=self.commands_tools())
+
+    def review_dirs(self, repo: str) -> list[str]:
+        """The repo's ``review_path`` directories a command turn's prompt may put first on PATH
+        (#307): each by its real location, an existing directory outside the paths the commands
+        can't read (``credential_paths``: credential stores, agent-bus's state and copies).  One
+        that isn't is left out, with a ``review_path`` event, once a job.  agent-bus only looks at
+        them: the human provisions them (a venv, a toolchain, a Nix package)."""
+        if repo in self._review_dirs:
+            return self._review_dirs[repo]
+        configured = self.config.review_path(repo)
+        usable: list[str] = []
+        if configured:
+            # The same masks a command turn gets (CodexAdapter.command_args): every participant's
+            # env and codex_home (codex-1).
+            masked = credential_paths(also=participant_envs(self.config))
+            skipped = []
+            for d in configured:
+                real = os.path.realpath(d)
+                why = ("is not a directory" if not os.path.isdir(real)
+                       else "is unreadable to commands (a credential store or agent-bus's state)"
+                       if any(real == m or real.startswith(m.rstrip(os.sep) + os.sep) for m in masked)
+                       else "has the PATH separator or a control character in its real location"
+                       if os.pathsep in real or any(ord(c) < 32 or ord(c) == 127 for c in real) else None)
+                if why:
+                    skipped.append(f"{d} {why}")
+                elif real not in usable:
+                    usable.append(real)
+            if skipped:
+                self.event("review_path", "left out of the reviewers' PATH prefix: " + "; ".join(skipped))
+            if usable:
+                self.event("review_path", "reviewers' PATH prefix: " + os.pathsep.join(usable))
+        self._review_dirs[repo] = usable
+        return usable
+
+    def commands_tools(self, brief: bool = False) -> str:
+        """What a command turn's PATH holds (#307): the prefix that puts the repo's usable
+        ``review_path`` first, or that the project's tools may be missing.  ``brief``: for a
+        resumed pass."""
+        dirs = self.review_dirs(self.thread()["repo"])
+        if not dirs:
+            return prompts.COMMANDS_TOOLS_NONE_BRIEF if brief else prompts.COMMANDS_TOOLS_NONE
+        prefix = path_prefix(dirs)
+        return (prompts.COMMANDS_TOOLS_BRIEF if brief else prompts.COMMANDS_TOOLS).format(prefix=prefix)
 
     def commands_network(self, reviewer: str, brief: bool = False) -> str:
         """Whether a turn's commands may reach public hosts: only while its web search is on (#17).
@@ -2669,7 +2715,8 @@ class Worker:
             # SNAPSHOT_BRIEF_WRITABLE says the copy is its working directory, and this that the
             # earlier pass's paths are gone (#304).
             if moved or resumed:
-                return prompts.PEER_COMMANDS_BRIEF.format(network=self.commands_network(reviewer, brief=True))
+                return prompts.PEER_COMMANDS_BRIEF.format(network=self.commands_network(reviewer, brief=True),
+                                                          tools=self.commands_tools(brief=True))
             return prompts.PEER_COMMANDS
         ad = ADAPTERS[self.config.harness_of(reviewer)]
         if not ad.lists_files:
@@ -3890,6 +3937,13 @@ def settled_before(mine: dict | None) -> bool:
     """Whether the reviewer's last verdict settled earlier findings in an "earlier" list, so the
     session that wrote it had VERDICT_FOLLOWUP in full (#304)."""
     return bool(((mine or {}).get("data") or {}).get("earlier"))
+
+
+def path_prefix(dirs: list[str]) -> str:
+    """The shell prefix that puts ``dirs`` first on a command's PATH (#307), each quoted:
+    ``PATH=/a/bin:'/b c/bin':"$PATH"``.  Evaluated by the confined shell, so the sandbox's own
+    launcher never sees them (codex looks up bwrap on its PATH before confinement)."""
+    return "PATH=" + ":".join(shlex.quote(d) for d in dirs) + ':"$PATH"'
 
 
 def verdict_format(prior: dict[str, dict], review_only: bool = False, brief: bool = False,

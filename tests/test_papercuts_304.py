@@ -28,11 +28,11 @@ def test_a_command_turn_calls_its_copy_writable_and_a_read_only_turn_read_only(e
 
 
 def test_a_command_turn_is_told_what_it_cannot_run():
-    rule = flat(prompts.ACCESS_COMMANDS)
+    rule = flat(prompts.ACCESS_COMMANDS.format(network="", tools=prompts.COMMANDS_TOOLS_NONE))
     assert "Commands get agent-bus's PATH, not the project's dev shell" in rule
     assert "(that Python has no pytest)" in rule and "nix develop or nix build can't reach the Nix daemon" in rule
     assert "never the project's whole test suite" in rule  # still no whole-suite runs
-    brief = flat(prompts.PEER_COMMANDS_BRIEF)
+    brief = flat(prompts.PEER_COMMANDS_BRIEF.format(network="", tools=prompts.COMMANDS_TOOLS_NONE_BRIEF))
     assert "pytest may be missing; nix develop can't run here" in brief and "never the whole test suite" in brief
 
 
