@@ -485,7 +485,8 @@ finding (fixed, withdrawn or still blocking: `withdrawn` when the feature that i
 removed from the change, `fixed` when it ships with a correction), and a new blocking finding must come from behavior
 the latest changes introduced or exposed, unless it is a newly substantiated `high`, and say why
 it wasn't visible on the earlier head. A resumed pass with findings to settle is a lighter
-confirmation pass (#159): its prompt leads with the path of the head's copy, then the ids still
+confirmation pass (#159): its prompt leads with the path of the head's copy (in its short
+Commands block on a turn that may run commands, #311), then the ids still
 awaiting the reviewer's decision, one entry each (#234): its `path:line` and first sentence (the session has the
 full text in its own verdict; one it kept blocking with new text is quoted whole), where the
 same-base interdiff moved that line on the new head (`now 214`; not after a rebase, nor for a
@@ -963,7 +964,8 @@ pinned head (issue #17). It is off unless a `repos` entry covering the repo sets
   #98): nothing in the copy needs removing, since the copy goes after the pass. Wherever the
   prompt first names the copy, it calls it writable, never read-only (#304). Under the head
   commit, in place of the "Copy of the head:" line, one Commands block gives the copy's path,
-  the commands' `PATH` and their network. It says plainly
+  the commands' `PATH` and their network. A resumed pass (a follow-up or a pushback) gets the
+  same block in short under its new head, so it needn't look for them again (#311). It says plainly
   that commands get agent-bus's own `PATH`, not the project's development shell: the project's
   test runner may be missing (the `python` there has no pytest), and `nix develop` or `nix
   build` can't run, since the sandbox blocks the Unix socket to the Nix daemon and `~/.cache`
