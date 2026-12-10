@@ -54,7 +54,9 @@ PROTOCOL = 2
 # build without it refuses the config such a key is in.  "evidence_amends": evidence items a
 # later request added or replaced, stamped with their round (#265); an older worker would tell a
 # resumed reviewer they are unchanged, and its verdict would then count them as seen.
-FEATURES = ("read_repos", "peer_commands", "evidence_amends")
+# "root_base": a review of a repository's first commit, on the root base (#295); an older
+# worker would hand git the all-zero id.
+FEATURES = ("read_repos", "peer_commands", "evidence_amends", "root_base")
 ENV = "AGENT_BUS_HANDOFF"
 # What the head's schema adds to the installed build's (#217), for its worker's database guard
 # to refuse whatever another build may have created under those names since check_live.

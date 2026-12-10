@@ -160,7 +160,8 @@ review_only?)`
 - **Pin commit ids.** Use full ids: `git rev-parse HEAD`, or `jj log --no-graph -r @ -T
   commit_id` in a jj repo. An unambiguous prefix of at least 7 hex digits is resolved, but never
   extend a short id by hand. The base must be an ancestor of the head. The checks run before any
-  thread exists.
+  thread exists. For a repository's first commit, pass `base_commit_id="root"`: the diff is from
+  the empty tree, so every file shows as added.
 - **`change_id`** is a short label: a jj change id, a branch name or `PR #12` (letters, digits,
   space and `._/#:+-`, up to 100 characters, no parentheses).
 - **`focus`**: what the change must do (the acceptance criteria, in one to three lines) and

@@ -21,6 +21,13 @@ from .db import (HUMAN, PR_ACTORS, PR_AGENT, PR_RELAY, SYSTEM, Bus, BusError, de
 # A pinned commit id: the full 40 hex digits, or a prefix of at least 7 that request_review
 # resolves to one commit in the repo (#73).  Upper case is accepted and lowered.
 COMMIT_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+
+
+def _is_root(base: object) -> bool:
+    """Whether ``base`` names the root (#295), for a review of a repository's first commit:
+    "root", jj's root() id (all 40 zeros) or git's empty tree.  A shorter run of zeros is a
+    prefix like any other, which a real commit may share."""
+    return isinstance(base, str) and base.lower() in ("root", snapshot.ROOT_COMMIT, snapshot.EMPTY_TREE)
 FULL_ID_HINT = ("get full ids with `jj log --no-graph -r <rev> -T commit_id` or `git rev-parse <rev>`, "
                 "and never extend a short id by hand")
 # A label for the change under review: a jj change id, a git branch name, or e.g. "PR #12".
@@ -1241,9 +1248,12 @@ class Service:
     @staticmethod
     def _check_review_ids(base: str, head: str, prev: str | None, change_id: str | None) -> None:
         for name, value in (("base_commit_id", base), ("head_commit_id", head), ("prev_head_commit_id", prev)):
+            if name == "base_commit_id" and _is_root(value):
+                continue
             if value is not None and not (isinstance(value, str) and COMMIT_RE.fullmatch(value)):
                 raise ValueError(f"{name} must be a commit id: all 40 hex digits, or an unambiguous prefix of "
-                                 f"at least 7 (got {str(value)[:50]!r}); {FULL_ID_HINT}")
+                                 f"at least 7 (got {str(value)[:50]!r}); {FULL_ID_HINT}"
+                                 + ('; or "root" for a repository\'s first commit' if name == "base_commit_id" else ""))
         if change_id is not None and (not CHANGE_RE.fullmatch(change_id) or change_id != change_id.strip()):
             raise ValueError("change_id must be a short label: letters, digits, space and ._/#:+- only (no "
                              "parentheses or newlines), starting with a letter, digit or #, at most 100 "
@@ -1257,8 +1267,11 @@ class Service:
         and refuse a base that isn't an ancestor of the head, whose diff would also show
         unrelated changes.  A probe that gives no definite answer lets a full id through: the
         worker checks again and reports a missing commit on the thread."""
+        root = _is_root(base)
+        if root:  # the repository's first commit (#295): diffed from the empty tree
+            base = snapshot.ROOT_COMMIT
         tools = worker.commit_tools(repo)
-        given = (("base_commit_id", base), ("head_commit_id", head), ("prev_head_commit_id", prev))
+        given = (("base_commit_id", None if root else base), ("head_commit_id", head), ("prev_head_commit_id", prev))
         if not tools:  # not a jj or git repo: nothing to resolve in, and the worker reports it
             for name, value in given:
                 if value is not None and len(value) != 40:
@@ -1290,8 +1303,8 @@ class Service:
             else:
                 raise BusError("REVISION_NOT_FOUND", f"could not resolve {name} {value} in {repo}: pass the "
                                f"full id ({FULL_ID_HINT})")
-        base, head, prev = out
-        if worker.is_ancestor(repo, tools, base, head) is False:
+        base, head, prev = out[0] or base, out[1], out[2]
+        if not root and worker.is_ancestor(repo, tools, base, head) is False:
             raise BusError("REVISION_NOT_ANCESTOR", f"base {base[:12]} is not an ancestor of head {head[:12]} in "
                            f"{repo}, so the diff would also show changes that aren't part of this change; "
                            "nothing was created. Rebase the change onto that base, or pass the commit it is "

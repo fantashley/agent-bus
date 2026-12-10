@@ -203,7 +203,9 @@ parentheses).
 The request is checked before anything is created. Each commit id must be in the repo; an
 unambiguous prefix of at least 7 hex digits is resolved to the full id, and the thread records the
 full one. The base must be an ancestor of the head (otherwise the diff would also show unrelated
-changes). A failed check creates no thread and returns `REVISION_NOT_FOUND`,
+changes). To review a repository's first commit(s), pass `base_commit_id="root"` (or jj's
+`root()` id, all 40 zeros): the diff is from git's empty tree, so every file at the head is added, and
+the thread records the base as `0000000000000000000000000000000000000000`. A failed check creates no thread and returns `REVISION_NOT_FOUND`,
 `REVISION_AMBIGUOUS` or `REVISION_NOT_ANCESTOR`, with how to get the right id. In a jj repo a
 commit made with plain git is found through git, so `jj git import` is only needed when the repo
 has no `.git`. A commit that goes missing after the request (an amend and `git gc`, say) is still
