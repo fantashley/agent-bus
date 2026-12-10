@@ -922,9 +922,27 @@ pinned head (issue #17). It is off unless a `repos` entry covering the repo sets
 - **Who:** only review turns (a pass, its retry or repair) of a reviewer whose CLI can confine
   them, which for now is Codex. Claude, Antigravity and Copilot reviewers in such a repo, and
   every discussion and debrief, stay read-only as described under [Web search](#web-search).
-  A review that names `read_repos` or `upstream_sources` stays read-only too, for every reviewer:
-  the read repos' and upstream files' copies are in agent-bus's state, which commands can't read, and codex can't grant read access
-  to a directory inside one it masks.
+- **Read repos and upstream files** (design `t-a588ce`): their copies are made in agent-bus's
+  state, which commands can't read (and codex 0.175.0 doesn't re-expose a directory inside one
+  it masks). So a job of a review whose repo opts in, and whose reviewers include one that runs
+  commands, takes one of 16 read slots, `$XDG_STATE_HOME/agent-bus-read/<k>/`, shared by every
+  bus database, and copies them there read-only (`r0/`, `r1/`, … and `u/`). Every reviewer of
+  that job reads them there. The slots are made once and never removed, and a command turn's
+  profile masks every slot but its own job's by exact path (all of them, for a turn without
+  one), so a copy another job puts in a slot during the turn stays hidden too. A slot stays the
+  job's while its worker holds the slot's lock, or a CLI it started still runs (recorded by pid
+  and start time in agent-bus's state; codex's bubblewrap ends the commands with their CLI), so a
+  worker that dies mid-turn doesn't free it. A slot is emptied when a job takes it and when the
+  job ends (a crashed worker's, by the next sweep or taker); one that can't be emptied, or isn't
+  a directory of the user's own (a symlink; the slots' own directory too), is passed over, as is
+  one in or holding a path commands can't read.
+  The reviewers stay read-only for that job, with a `snapshot` event saying why, when every
+  slot is taken, when the slots' directory lies under a path commands can't read, or when a read
+  repo lies in, or holds, such a path (a tracked file there would become readable through its
+  copy). A worker from before this change doesn't mask the slots in its own command turns,
+  which have no read repos: until every worker runs this build, such a turn can read them. A
+  self-hosted review in a config that sets `peer_commands` runs on the head's build only if its
+  `self-host-info` names the `read_slots` feature, for the same reason.
 - **The copy:** for each run of the CLI, the head's full snapshot is copied to a new directory
   beside agent-bus's state (`$XDG_STATE_HOME/agent-bus-work/…/<thread>/`, never the system temp
   directory). It is the turn's working directory, and the prompt names it wherever it would name
@@ -943,7 +961,9 @@ pinned head (issue #17). It is off unless a `repos` entry covering the repo sets
   (codex 0.174.0: "rm -f style commands are not permitted"). agent-bus leaves that refusal as it
   is rather than loosen codex's policy (the turn loads no execpolicy rules, `--ignore-rules`,
   #98): nothing in the copy needs removing, since the copy goes after the pass. Wherever the
-  prompt first names the copy, it calls it writable, never read-only (#304). And it says plainly
+  prompt first names the copy, it calls it writable, never read-only (#304). Under the head
+  commit, in place of the "Copy of the head:" line, one Commands block gives the copy's path,
+  the commands' `PATH` and their network. It says plainly
   that commands get agent-bus's own `PATH`, not the project's development shell: the project's
   test runner may be missing (the `python` there has no pytest), and `nix develop` or `nix
   build` can't run, since the sandbox blocks the Unix socket to the Nix daemon and `~/.cache`
@@ -994,8 +1014,12 @@ pinned head (issue #17). It is off unless a `repos` entry covering the repo sets
 - **Network:** follows [web search](#web-search): with it off for the participant, the repo or
   any read repo, commands have no network. With it on, they go through codex's managed proxy
   with every public host allowed: loopback, private and link-local addresses (127.0.0.1,
-  localhost, the machine's LAN address, 169.254.169.254) are refused, and a connection that skips
-  the proxy fails. A peer with a shell and network can send what it reads, private code included,
+  localhost, the machine's LAN address, 169.254.169.254) are refused, and the host's own local
+  services can't be reached by skipping the proxy: commands run in a network namespace of their
+  own. A test that starts its own server on that namespace's 127.0.0.1 can reach it, with a client
+  that skips the proxy (`NO_PROXY=127.0.0.1,localhost`); through the proxy it gets 403. With
+  network off, commands can't open any TCP socket, so such a test can't run. Unix sockets are
+  refused either way (codex 0.175.0, checked 2026-12-10 with `codex sandbox`; the prompt says so). A peer with a shell and network can send what it reads, private code included,
   to any public host, so turn web search off for a repo where that matters.
 - **Credentials in the environment:** the CLI itself starts without `GH_TOKEN`, `GITHUB_TOKEN`,
   `SSH_AUTH_SOCK`, `GIT_ASKPASS`, `GIT_CONFIG_*`, cloud variables (`AWS_*`, `AZURE_*`,

@@ -36,6 +36,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import threading
 import time
@@ -46,6 +47,7 @@ from pathlib import Path, PurePosixPath
 from typing import Callable
 
 from . import config as cfg
+from . import procinfo
 
 # The most files a snapshot holds (the byte cap is config: max_snapshot_bytes).
 MAX_FILES = 50_000
@@ -491,8 +493,8 @@ def _unlock(parent: int | None, name: str) -> None:
 
 
 def remove(path: Path) -> bool:
-    """Remove a snapshot (read-only directories included), or anything else under root() or
-    work_root(): a writable copy's commands may have left a directory unreadable (mode 000), so
+    """Remove a snapshot (read-only directories included), or anything else under root(),
+    work_root() or a read slot: a writable copy's commands may have left a directory unreadable (mode 000), so
     each directory is made accessible first (``_unlock``).  Returns whether it is gone."""
     try:
         if path.is_symlink() or not path.is_dir():
@@ -538,6 +540,214 @@ def work_copy(snap: Snapshot, thread_id: str) -> str:
         raise OSError(f"the writable copy could not be made: {e}") from e
     # Its real location: the turn's masks are by real location too (#17).
     return os.path.realpath(dest)
+
+
+# ------------------------------------------------------------- read slots (#17, t-a588ce)
+#
+# A review turn that runs commands can't read agent-bus's state, where the read repos' and
+# upstream files' copies are (codex masks the whole state; a read grant under a mask isn't
+# re-exposed, codex 0.175.0).  So a job whose reviewers may run commands takes one of a fixed
+# pool of slots beside the state, shared by every bus database there, and puts copies of those
+# copies in it:
+#
+#     <state>-read/<k>/r<i>/   read repo i's files, read-only
+#     <state>-read/<k>/u/      the upstream source files, read-only
+#
+# The slots are made once and never removed, so a command turn's profile can mask every slot but
+# its own by exact path, and that mask also covers what another job publishes there later.  A
+# slot is a job's while its worker holds the slot's lock, or a CLI it started runs (both
+# recorded in the state, under ``read-slots``); it is emptied when
+# taken and when given back, so a crashed worker's leftovers go with the next job to take it, or
+# with a sweep.  One that can't be emptied, or isn't this user's own directory, is never used.
+
+# How many jobs at once may run commands with read repos or upstream files.
+READ_SLOTS = 16
+
+
+def slot_root() -> Path:
+    """The read slots' directory, beside agent-bus's state (not in it: the state is masked)."""
+    state = cfg.state_dir()
+    return state.with_name(state.name + "-read")
+
+
+def slot_top() -> str:
+    """The slots' directory by its real location (the masks are by real location), all but its
+    own name resolved: a symlink there is never followed (codex-3, ``_pool_ok``)."""
+    top = slot_root()
+    return os.path.join(os.path.realpath(top.parent), top.name)
+
+
+def slot_paths() -> list[str]:
+    """Every slot, by its real location."""
+    return [os.path.join(slot_top(), str(k)) for k in range(READ_SLOTS)]
+
+
+@dataclass
+class Slot:
+    """A read slot this job holds: ``path``, its number, and its lock's descriptor."""
+    path: str
+    fd: int = field(repr=False)
+    k: int = 0
+
+
+def _own_dir(path: str) -> bool:
+    """Whether ``path`` is a directory of this user's, not a symlink to one (codex-3): a slot
+    is only ever emptied, or handed out, if it is."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid()
+
+
+def _pool_ok() -> bool:
+    """Whether the slots' directory is this user's own, not a symlink to another (codex-3)."""
+    return _own_dir(slot_top())
+
+
+def _procs(k: int) -> Path:
+    return cfg.state_dir() / "read-slots" / f"{k}.procs"
+
+
+def note_process(slot: Slot, pid: int) -> None:
+    """Record a turn's CLI process (by pid and start time) as reading ``slot`` (codex-1): the
+    slot stays taken while it lives, even if the worker dies first.  Its commands can't outlive
+    it (codex's bubblewrap runs them in a pid namespace of their own, with --die-with-parent),
+    and can't reach this record (it is in the masked state), nor a lock they could release."""
+    with open(_procs(slot.k), "a") as f:
+        f.write(f"{pid} {procinfo.start_time(pid) or '-'}\n")
+
+
+def _busy(k: int) -> bool:
+    """Whether a CLI process recorded for slot ``k`` still runs, or can't be told: a record
+    that can't be read, or a line that isn't one, keeps the slot taken (codex-1)."""
+    try:
+        lines = _procs(k).read_text().splitlines()
+    except FileNotFoundError:
+        return False
+    except (OSError, UnicodeError):
+        return True
+    for line in lines:
+        pid, _, start = line.partition(" ")
+        try:
+            pid_n = int(pid)
+        except ValueError:
+            return True
+        if procinfo.alive(pid_n) and (start == "-" or procinfo.start_time(pid_n) == start):
+            return True
+    return False
+
+
+def _empty(path: str) -> bool:
+    """Remove everything in slot ``path`` (read-only directories included), keeping ``path``;
+    whether it is empty now (codex-2).  Never through a symlink: ``path`` must be this user's
+    own directory, and each entry goes by ``remove``, which unlinks a symlink itself."""
+    if not _own_dir(path):
+        return False
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        names = os.listdir(fd)
+        for name in names:
+            remove(Path(path) / name)
+        return not os.listdir(fd)
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def make_slots() -> None:
+    """Make the pool's directories, if they aren't there yet.  Raises OSError if it can't."""
+    os.makedirs(slot_top(), mode=0o700, exist_ok=True)
+    if not _pool_ok():
+        return
+    for p in slot_paths():
+        try:
+            os.mkdir(p, 0o700)
+        except FileExistsError:
+            pass  # a symlink or a file there is never used (_own_dir)
+
+
+def _slot_lock(k: int) -> int:
+    locks = cfg.state_dir() / "read-slots"
+    locks.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return os.open(locks / f"{k}.lock", os.O_RDONLY | os.O_CREAT, 0o600)
+
+
+def take_slot(usable: Callable[[str], bool] | None = None) -> Slot | None:
+    """A free, empty read slot (one ``usable`` accepts), held until ``give_slot`` and while a
+    CLI recorded for it (``note_process``) runs; None when there is none.  A slot that isn't this
+    user's own directory, or can't be emptied, is passed over.  Raises OSError if the pool can't
+    be made."""
+    make_slots()
+    if not _pool_ok():
+        return None
+    for k, path in enumerate(slot_paths()):
+        if usable is not None and not usable(path):
+            continue
+        fd = _slot_lock(k)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            continue
+        if _busy(k) or not _empty(path):  # a dead worker's CLI still reads it, or leftovers
+            os.close(fd)
+            continue
+        _procs(k).unlink(missing_ok=True)
+        return Slot(path=path, fd=fd, k=k)
+    return None
+
+
+def give_slot(slot: Slot | None) -> None:
+    """Empty ``slot`` and let it go (a slot that can't be emptied is passed over until a sweep
+    or a later taker can)."""
+    if slot is None:
+        return
+    try:
+        _empty(slot.path)
+    finally:
+        release(slot.fd)
+
+
+def publish(slot: Slot, name: str, src: str) -> str:
+    """A read-only copy of directory ``src`` at ``<slot>/<name>``, complete or absent: written
+    under a temporary name in the slot, which no other turn can read, then renamed.  Raises
+    OSError if it can't be made."""
+    dest = os.path.join(slot.path, name)
+    tmp = os.path.join(slot.path, f".tmp-{uuid.uuid4().hex}")
+    try:
+        shutil.copytree(src, tmp, symlinks=True)
+        _read_only(Path(tmp))
+        os.rename(tmp, dest)
+    except (OSError, shutil.Error) as e:
+        remove(Path(tmp))
+        raise OSError(f"the copy could not be made: {e}") from e
+    return dest
+
+
+def sweep_slots() -> None:
+    """Empty every slot no job or CLI holds (a crashed worker's)."""
+    if not _pool_ok():
+        return
+    for k, path in enumerate(slot_paths()):
+        if not _own_dir(path):
+            continue
+        try:
+            fd = _slot_lock(k)
+        except OSError:
+            continue
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if not _busy(k):
+                _empty(path)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
 
 
 def stale(bus, thread_id: str) -> bool:
@@ -597,7 +807,8 @@ def release(fd: int | None) -> None:
 
 def sweep(bus, only: str | None = None) -> None:
     """Remove the snapshots and writable copies of every thread that no longer needs them (or of
-    ``only``), except one a worker holds."""
+    ``only``), except one a worker holds; and, sweeping every thread, empty the read slots no job
+    holds."""
     dirs = [p for top in (root(), work_root()) if top.is_dir() for p in top.iterdir()]
     for p in dirs:
         if p.name.startswith(".") or (only is not None and p.name != only):
@@ -619,6 +830,8 @@ def sweep(bus, only: str | None = None) -> None:
                     remove(p)
             finally:
                 os.close(fd)
+    if only is None:
+        sweep_slots()
 
 
 # The most files a resumed follow-up lists as added to or removed from the copy (#126).

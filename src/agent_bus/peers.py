@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import config as cfg
+from . import snapshot
 from .config import Config
 from .db import new_uuid
 from .prompts import AGY_HEADLESS, AGY_HEADLESS_NO_WEB, COPILOT_HEADLESS, HEADLESS
@@ -446,6 +447,18 @@ class Adapter:
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True, env=env)
         except OSError as e:
             return TurnResult(ok=False, error=f"could not start {inv.argv[0]}: {e}", launched=False)
+        spawned = (self.commands or {}).get("on_spawn")
+        if spawned is not None:  # a command turn's read slot stays taken while it runs (#17, codex-1)
+            try:
+                spawned(proc.pid)
+            except Exception as e:  # noqa: BLE001
+                # Unrecorded, the slot would be free to another job if this worker died while
+                # the CLI runs: end it at once (milliseconds in, it can't have run a command:
+                # that takes a model response first), and fail the turn.
+                _killpg(proc)
+                return TurnResult(ok=False, error=f"PEER_SETUP: could not record the CLI as reading its read slot "
+                                                  f"({e!r}); the turn was ended", refused=True,
+                                  external_id=st.external_id)
 
         # Supervision starts before any I/O, so a peer that never reads stdin or never
         # writes stdout still hits the timeout and cancellation.
@@ -1951,7 +1964,7 @@ class CodexAdapter(Adapter):
         env = {**os.environ, **self.child_env()}  # the turn's CODEX_HOME, HOME and the rest
         fs: dict[str, str | int] = {":root": "read"}
         depth = 0
-        for path in credential_paths(env, also=self.other_envs()):
+        for path in credential_paths(env, extra=self.slot_masks(c.get("slot")), also=self.other_envs()):
             if not _GLOB_CHARS.search(path):
                 fs[path] = "none"
                 continue
@@ -1989,6 +2002,19 @@ class CodexAdapter(Adapter):
         return args + ["-c", "allow_login_shell=false", "-c", "features.shell_snapshot=false",
                        "-c", 'shell_environment_policy.inherit="core"',
                        "-c", f"shell_environment_policy.set={_toml_table(guard)}"]
+
+    @staticmethod
+    def slot_masks(own: str | None) -> tuple[str, ...]:
+        """The read slots a command turn may not read (#17, t-a588ce): every one but its job's
+        own, each by exact path, so a copy another job puts there during the turn stays hidden
+        too (the slots are made first, and never removed); without one of its own, all of them."""
+        try:
+            snapshot.make_slots()
+        except OSError:
+            pass  # masked by path all the same
+        if own is None:
+            return (snapshot.slot_top(),)
+        return tuple(p for p in snapshot.slot_paths() if p != own)
 
     def other_envs(self) -> tuple[dict[str, str], ...]:
         """Every configured participant's environment as its turns get it (its ``env`` and

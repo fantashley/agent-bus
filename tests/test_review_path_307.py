@@ -75,9 +75,9 @@ def test_a_command_turn_gets_the_prefix_and_the_cli_its_own_path(env, no_spawn, 
     tid, by = run_review(env, monkeypatch)
     codex, claude = by["codex"], by["claude"]
     prefix = path_prefix([os.path.realpath(d)])
-    rule = prompts.ACCESS_COMMANDS.format(network=prompts.PEER_COMMANDS_NET,
+    block = prompts.COMMANDS_BLOCK.format(path=codex["cwd"], network=prompts.PEER_COMMANDS_NET,
                                           tools=prompts.COMMANDS_TOOLS.format(prefix=prefix))
-    assert "- " + rule in codex["prompt"] and prompts.COMMANDS_TOOLS_NONE not in codex["prompt"]
+    assert block in codex["prompt"] and prompts.COMMANDS_TOOLS_NONE not in codex["prompt"]
     assert "never the project's whole test suite" in flat(codex["prompt"])  # still targeted checks only
     # Not in the CLI's environment, nor in the commands' environment policy: only the prompt.
     assert d not in " ".join(codex["argv"]) and d not in json.dumps(codex["env"])
@@ -136,7 +136,8 @@ def test_the_prefix_quotes_each_directory():
 
 def test_the_prompts_still_forbid_the_whole_suite():
     for text in (prompts.ACCESS_COMMANDS, prompts.PEER_COMMANDS_BRIEF):
-        assert "{tools}" in text and "whole test suite" in flat(text)
+        assert "whole test suite" in flat(text)
+    assert "{tools}" in prompts.COMMANDS_BLOCK and "{tools}" in prompts.PEER_COMMANDS_BRIEF
     assert "{prefix}" in prompts.COMMANDS_TOOLS and "{prefix}" in prompts.COMMANDS_TOOLS_BRIEF
 
 

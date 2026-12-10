@@ -11,6 +11,7 @@ that stalled and lost its lease can't post over the worker that replaced it.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import os
@@ -152,6 +153,11 @@ def _utf8(text: str) -> bool:
     return True
 
 
+def _inside(path: str, top: str) -> bool:
+    """Whether ``path`` is ``top`` or under it (both real, absolute paths)."""
+    return path == top or path.startswith(top.rstrip(os.sep) + os.sep)
+
+
 def _escaped(text: str) -> str:
     """``text`` with any surrogate-escaped bytes shown as ``\\xNN``, safe to record."""
     return text.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
@@ -279,6 +285,8 @@ class Worker:
         self._snap_hold: int | None = None  # this job's hold on its thread's snapshot (#164)
         self._head_holds: dict[str, int] = {}  # and on each head's copy its turns read (#166)
         self._read_lock = threading.Lock()  # round 1's parallel turns make the read copies once (#118)
+        self._slot: snapshot.Slot | None = None  # the read slot its command turns read the copies in (#17)
+        self._slot_why: str | None = None  # why its reviewers can't run commands with the read copies (#17)
         self._review_dirs: dict[str, list[str]] = {}  # each repo's usable review_path (#307), once a job
 
     # ------------------------------------------------------------------ plumbing
@@ -297,6 +305,7 @@ class Worker:
             for fd in self._head_holds.values():
                 snapshot.release(fd)
             self._head_holds.clear()
+            self.drop_slot()
             snapshot.release(self._snap_hold)
             self._snap_hold = None
             snapshot.release(self._build_hold)
@@ -556,13 +565,96 @@ class Worker:
         commit: made or reused once per job, and held with the thread (``snapshot.hold``) until
         the job ends, so no sweep removes them while a turn reads them.  Best effort: a copy
         that can't be made says why, and the prompt passes that on."""
-        entries = (t.get("refs") or {}).get("read_repos") or []
-        if not entries:
-            return []
+        return self.read_inputs(t)[0]
+
+    def read_inputs(self, t: dict) -> tuple[list[snapshot.ReadCopy], snapshot.ReadCopy | None]:
+        """The read repos' copies (``read_copies``) and the upstream files' (``upstream_copy``),
+        made once per job; on a review whose reviewers may run commands, in this job's read slot
+        (``in_slot``), where those commands can read them."""
+        refs = t.get("refs") or {}
+        entries, sources = refs.get("read_repos") or [], refs.get("upstream_sources") or []
+        if not (entries or sources):
+            return [], None
         with self._read_lock:
-            if "_read_copies" not in self.__dict__:
-                self._read_copies = self._make_read_copies(t, entries)
-            return self._read_copies
+            if "_inputs" not in self.__dict__:
+                reads = self._make_read_copies(t, entries) if entries else []
+                up = self._make_upstream_copy(t, sources) if sources else None
+                self._inputs = self.in_slot(t, reads, up)
+            return self._inputs
+
+    def in_slot(self, t: dict, reads: list[snapshot.ReadCopy], up: snapshot.ReadCopy | None
+                ) -> tuple[list[snapshot.ReadCopy], snapshot.ReadCopy | None]:
+        """The copies as this job's peers read them (#17, t-a588ce).  A review turn that runs
+        commands can't read agent-bus's state, where they are made, so on a review whose repo
+        opts in and whose reviewers include one that runs commands, they are copied again into a
+        read slot this job holds (``snapshot.take_slot``): every reviewer reads them there, and
+        each command turn's profile masks every other slot.  When that can't be done safely,
+        ``_slot_why`` says why, and the reviewers stay read-only (``commands_on``)."""
+        refs = t.get("refs") or {}
+        if t["kind"] != "review" or self.debriefing or not self.config.peer_commands(t["repo"]):
+            return reads, up
+        if not any(self._runs_commands(r) for r in (refs.get("reviewers") or [refs.get("reviewer")])):
+            return reads, up
+        if not any(c.path for c in [*reads, up] if c is not None):
+            return reads, up  # nothing to read
+        why = self.slot_unsafe(t)
+        slot = None
+        if why is None:
+            # A slot in, or holding, a path commands can't read would be masked from its own turn
+            # too (codex-5): another one, then.
+            masked = credential_paths(also=participant_envs(self.config))
+            try:
+                slot = snapshot.take_slot(lambda p: not any(_inside(p, m) or _inside(m, p) for m in masked))
+                if slot is None:
+                    why = (f"none of the {snapshot.READ_SLOTS} read slots is free (in use by other jobs, "
+                           "or passed over: not emptied, or in or holding a path commands can't read)")
+            except OSError as e:
+                why = f"the read slots could not be made ({_escaped(str(e))})"
+        out, out_up = reads, up
+        if slot is not None:
+            try:
+                out = [dataclasses.replace(c, path=snapshot.publish(slot, f"r{i}", c.path)) if c.path else c
+                       for i, c in enumerate(reads)]
+                if up is not None and up.path:
+                    out_up = dataclasses.replace(up, path=snapshot.publish(slot, "u", up.path))
+            except OSError as e:
+                snapshot.give_slot(slot)
+                slot, out, out_up = None, reads, up
+                why = f"the read slot could not be filled ({_escaped(str(e))})"
+        if why is not None:
+            self._slot_why = why
+            self.event("snapshot", f"the reviewers can't run commands in this job: {why}")
+            return reads, up
+        self._slot = slot
+        self.event("snapshot", f"read slot for the reviewers' commands: {slot.path}")
+        return out, out_up
+
+    def _runs_commands(self, agent: str | None) -> bool:
+        try:
+            return bool(agent) and ADAPTERS[self.config.harness_of(agent)].runs_commands
+        except (KeyError, ValueError):
+            return False
+
+    def slot_unsafe(self, t: dict) -> str | None:
+        """Why the thread's read copies can't go where command turns read them, or None: the slots
+        would be under a path those turns can't read, or a read repo lies in or holds one (a
+        tracked file there would become readable through its copy)."""
+        masked = credential_paths(also=participant_envs(self.config))
+        top = snapshot.slot_top()
+        if any(_inside(top, m) for m in masked):
+            return f"the read slots ({_escaped(top)}) are under a path commands can't read"
+        for r in self.read_repo_paths(t):
+            real = os.path.realpath(r)
+            if any(_inside(real, m) or _inside(m, real) for m in masked):
+                return f"read repo {_escaped(r)} is in, or holds, a path commands can't read"
+        return None
+
+    def drop_slot(self) -> None:
+        """Give back this job's read slot, and forget the copies in it."""
+        if self._slot is not None:
+            snapshot.give_slot(self._slot)
+            self._slot = None
+            self.__dict__.pop("_inputs", None)
 
     def _make_read_copies(self, t: dict, entries: list[dict]) -> list[snapshot.ReadCopy]:
         held = True
@@ -594,13 +686,7 @@ class Worker:
         """The read-only copy of the thread's ``upstream_sources`` (#300), fetched or reused once
         per job and held with the thread like the read repos' copies; None when it names none.
         Best effort: a copy that can't be made says why, and the prompt passes that on."""
-        sources = (t.get("refs") or {}).get("upstream_sources") or []
-        if not sources:
-            return None
-        with self._read_lock:
-            if "_upstream_copy" not in self.__dict__:
-                self._upstream_copy = self._make_upstream_copy(t, sources)
-            return self._upstream_copy
+        return self.read_inputs(t)[1]
 
     def _make_upstream_copy(self, t: dict, sources: list[dict]) -> snapshot.ReadCopy:
         off = [r for r in (t["repo"], *self.read_repo_paths(t)) if r and not self.config.repo_web_search(r)]
@@ -689,11 +775,13 @@ class Worker:
         """Whether ``reviewer``'s review turns run commands in a disposable writable copy of the
         head (#17): the thread's repo opts in (``peer_commands``), its harness can confine them
         (``Adapter.runs_commands``), and the turn would run in a full copy (``in_snapshot``).
-        Never a debrief, nor a discussion, nor a review with read repos: their copies are in
-        agent-bus's state, which such a turn's commands can't read."""
+        Never a debrief, nor a discussion.  A review with read repos or upstream files only when
+        their copies are in this job's read slot (``in_slot``)."""
         t = self.thread()
-        if t["kind"] != "review" or self.debriefing or self.read_repo_paths(t) \
-                or (t.get("refs") or {}).get("upstream_sources"):
+        if t["kind"] != "review" or self.debriefing:
+            return False
+        self.read_inputs(t)
+        if self._slot_why is not None:
             return False
         try:
             ad = ADAPTERS[self.config.harness_of(reviewer)]
@@ -713,7 +801,10 @@ class Worker:
             copy = snapshot.work_copy(snap, self.thread_id)
         except OSError as e:
             return TurnResult(ok=False, error=str(e), refused=True, launched=False)
-        ad.commands = {"copy": copy, "network": ad.web_search, "tag": kw.get("peer_tag")}
+        ad.commands = {"copy": copy, "network": ad.web_search, "tag": kw.get("peer_tag"),
+                       "slot": self._slot.path if self._slot is not None else None,
+                       "on_spawn": ((lambda pid, s=self._slot: snapshot.note_process(s, pid))
+                                    if self._slot is not None else None)}
         try:
             return ad.run(prompt.replace(snap.path, copy), copy, timeout, emit, **kw)
         finally:
@@ -1660,6 +1751,8 @@ class Worker:
             needs = (("read_repos",) if refs.get("read_repos") else ()) + (
                 ("upstream_sources",) if refs.get("upstream_sources") else ()) + (
                 ("peer_commands",) if self.config.uses_peer_commands() else ()) + (
+                # A command turn of a head from before the read slots wouldn't mask them (codex-4).
+                ("read_slots",) if self.config.uses_peer_commands() else ()) + (
                 ("review_path",) if self.config.uses_review_path() else ()) + (
                 ("evidence_amends",) if any("round" in it for it in ev.of(t)) else ()) + (
                 ("root_base",) if refs.get("base_commit_id") == snapshot.ROOT_COMMIT else ())
@@ -1688,6 +1781,7 @@ class Worker:
         for fd in self._head_holds.values():
             snapshot.release(fd)
         self._head_holds.clear()
+        self.drop_slot()  # and its own read slot
         snapshot.release(self._snap_hold)
         self._snap_hold = None
         evs = self.bus.events(self.thread_id)
@@ -2383,7 +2477,8 @@ class Worker:
                   f"{snapshot.ROOT_COMMIT} (the root: the empty tree, so every file at the head is added)"),
             # The copy's path right by the head's id (#265, codex on #271); in the value, so the
             # head's own REVIEW template (headprompts) takes the same fields.
-            prev=(f"\nCopy of the head: {snap.path}" if snap is not None and snap.path else "")
+            prev=(self.commands_block(refs["reviewer"], snap) if self.commands_on(refs["reviewer"], snap, refs["repo"])
+                  else f"\nCopy of the head: {snap.path}" if snap is not None and snap.path else "")
             + (f"\nPrevious head (already reviewed): {refs['prev_head_commit_id']}"
                if refs.get("prev_head_commit_id") else ""),
             team=(f"\nRequired reviewers: {', '.join(refs['reviewers'])}. They review one at a time, and the "
@@ -2405,7 +2500,12 @@ class Worker:
         run commands in a disposable copy (#17), which commands, stated once."""
         if not self.commands_on(reviewer, snap, repo):
             return prompts.ACCESS_READ_ONLY
-        return prompts.ACCESS_COMMANDS.format(network=self.commands_network(reviewer), tools=self.commands_tools())
+        return prompts.ACCESS_COMMANDS
+
+    def commands_block(self, reviewer: str, snap: snapshot.Snapshot) -> str:
+        """A command turn's copy, PATH and network, in one block under the head commit (#17)."""
+        return prompts.COMMANDS_BLOCK.format(path=snap.path, tools=self.commands_tools(),
+                                             network=self.commands_network(reviewer))
 
     def review_dirs(self, repo: str) -> list[str]:
         """The repo's ``review_path`` directories a command turn's prompt may put first on PATH
@@ -2420,12 +2520,13 @@ class Worker:
         if configured:
             # The same masks a command turn gets (CodexAdapter.command_args): every participant's
             # env and codex_home (codex-1).
-            masked = credential_paths(also=participant_envs(self.config))
+            # And the read slots (#17): another job's are masked.
+            masked = credential_paths(extra=(str(snapshot.slot_root()),), also=participant_envs(self.config))
             skipped = []
             for d in configured:
                 real = os.path.realpath(d)
                 why = ("is not a directory" if not os.path.isdir(real)
-                       else "is unreadable to commands (a credential store or agent-bus's state)"
+                       else "is unreadable to commands (a credential store, agent-bus's state or read slots)"
                        if any(real == m or real.startswith(m.rstrip(os.sep) + os.sep) for m in masked)
                        else "has the PATH separator or a control character in its real location"
                        if os.pathsep in real or any(ord(c) < 32 or ord(c) == 127 for c in real)

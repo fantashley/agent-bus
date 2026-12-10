@@ -386,10 +386,9 @@ ignored files. Read files there rather than from the working copy."""
 # SNAPSHOT on a turn that may run commands (#304), followed by PEER_COMMANDS: one description of
 # the copy.  Installed only, like PEER_COMMANDS.
 SNAPSHOT_WRITABLE = """
-Reading the pinned head: agent-bus made a writable copy of head {head} for this pass, at
-{path}
-with the same relative paths as in the repository and no untracked or ignored files. Read files
-there, not from the repository's working copy, which may have moved on since."""
+Reading the pinned head: your working directory (Commands, above) is a copy of head {head}, with
+the same relative paths as in the repository and no untracked or ignored files. Read files there,
+not from the repository's working copy, which may have moved on since."""
 
 # For a peer with a shell: a copyable command that numbers the lines (#117).
 SNAPSHOT_SHELL = """ With line numbers, for citing them:
@@ -426,39 +425,55 @@ never in the live checkout, even where your workspace lists it."""
 # already run.
 ACCESS_READ_ONLY = """You are read-only. Do not edit files or run builds. The diff is below; read files in the
   repository if you need more context."""
-ACCESS_COMMANDS = """You may run commands to check what you review, in your working directory only: a writable
-  copy of the head made for this pass and deleted when it ends. Nothing outside it is writable,
+ACCESS_COMMANDS = """You may run commands to check what you review, in your working directory only (Commands,
+  under the head commit, says where and what they can reach). Nothing outside it is writable,
   and your verdict is on the head as committed, not on files you change. Run only targeted checks
   that confirm or rule out a specific finding (a single test file or test, a small repro script,
   rg/grep, a quick build of one target), never the project's whole test suite or `nix flake check`:
-  the author and CI already run them.{network}{tools} The diff is below."""
+  the author and CI already run them. The diff is below."""
 
-# ACCESS_COMMANDS's {tools}: what the commands' PATH holds.  COMMANDS_TOOLS_NONE without a
+# A review turn that may run commands (#17): where, its PATH and its network, in one block under
+# the head commit (in REVIEW's {prev}, so the head's own template takes it too), in place of the
+# "Copy of the head:" line.  {tools}: COMMANDS_TOOLS(_NONE); {network}: PEER_COMMANDS_(NO_)NET.
+COMMANDS_BLOCK = """
+Commands: your working directory is a writable copy of the head, made for this pass and deleted
+when it ends:
+{path}{tools}{network}"""
+
+# COMMANDS_BLOCK's {tools}: what the commands' PATH holds.  COMMANDS_TOOLS_NONE without a
 # review_path for the repo (#306's wording); COMMANDS_TOOLS with one (#307): directories the
 # owner set up (a venv's bin, a toolchain, a Nix package's bin), put on PATH by a prefix the
 # confined shell evaluates, never by the CLI's own environment (codex looks up its sandbox
 # launcher on that PATH before confinement: codex in t-d5a832).  {prefix}: PATH=<dirs>:"$PATH".
-COMMANDS_TOOLS_NONE = """ Commands get agent-bus's PATH, not the project's
-  dev shell: its test runner may be missing (that Python has no pytest), and nix develop or nix
-  build can't reach the Nix daemon here. Then check with a short script or by reading the test,
-  and say what you couldn't run."""
-COMMANDS_TOOLS = """ The project's test tools aren't on your PATH by default: the
-  owner set them up for reviewers in directories you put first on PATH by starting a command
-  with this prefix:
-  {prefix}
-  for example `{prefix} <test runner> <one test file>`. nix develop and nix build still can't
-  reach the Nix daemon here. If a tool is still missing, check with a short script or by reading
-  the test, and say what you couldn't run."""
+COMMANDS_TOOLS_NONE = """
+- PATH: agent-bus's, not the project's dev shell, so its test runner may be missing (that Python
+  has no pytest), and nix develop or nix build can't reach the Nix daemon here. Then check with a
+  short script or by reading the test, and say what you couldn't run."""
+COMMANDS_TOOLS = """
+- PATH: the project's test tools are in directories the owner set up; put them first by starting
+  a command with {prefix}
+  e.g. `{prefix} <test runner> <one test file>`. nix develop and nix build can't reach the Nix
+  daemon here. If a tool is still missing, check with a short script or by reading the test, and
+  say what you couldn't run."""
 
-PEER_COMMANDS_NET = """ Commands may reach public hosts (documentation, or a git clone of a
-  public repo into the copy); local and private addresses are blocked, and no credentials are
-  available."""
+# COMMANDS_BLOCK's {network} (#17).  Loopback as codex 0.175.0's sandbox does it (live probe,
+# 2026-12-10): with network on, commands run in their own network namespace behind codex's proxy
+# (HTTP_PROXY and the rest set, NO_PROXY empty), so a server a test starts on 127.0.0.1 is
+# reachable directly but 403 through the proxy, and the host's own local services are not; with
+# it off, no TCP socket can be made at all.  Unix sockets are refused either way.
+PEER_COMMANDS_NET = """
+- Network: public hosts only (documentation, a git clone of a public repo into the copy); the
+  host's local and private addresses are blocked, and no credentials are available. A test may
+  start its own server on 127.0.0.1 if its client skips the proxy (NO_PROXY=127.0.0.1,localhost);
+  Unix sockets are blocked."""
 
-PEER_COMMANDS_NO_NET = """ Commands have no network access."""
+PEER_COMMANDS_NO_NET = """
+- Network: none. No socket can be opened, so a test that starts its own server can't run here."""
 
 # The same on a resumed pass (#304), which had them in full on its first.
-PEER_COMMANDS_NET_BRIEF = """ They may reach public hosts, not local or private ones."""
-PEER_COMMANDS_NO_NET_BRIEF = """ They have no network access."""
+PEER_COMMANDS_NET_BRIEF = """ They may reach public hosts, not local or private ones (a test's own
+server on 127.0.0.1 works with NO_PROXY=127.0.0.1,localhost)."""
+PEER_COMMANDS_NO_NET_BRIEF = """ They have no network access: no socket can be opened."""
 
 # Instead of SNAPSHOT_CWD, on a review turn that may run commands (#17): installed only, like
 # SNAPSHOT_CWD.  What it may run is in the Rules (ACCESS_COMMANDS, #297).  The `rm -f` refusal is
@@ -467,9 +482,8 @@ PEER_COMMANDS_NO_NET_BRIEF = """ They have no network access."""
 # is, rather than loosen codex's policy (the turn loads no execpolicy rules: --ignore-rules, #98):
 # nothing needs removing in a copy deleted after the pass.
 PEER_COMMANDS = """
-It is your working directory, deleted when the pass ends; the live checkout is not in your
-workspace. Your harness may refuse `rm -f` style commands even here (Codex's own command policy
-does); there is no need to clean up."""
+The live checkout is not in your workspace. Your harness may refuse `rm -f` style commands even
+here (Codex's own command policy does); there is no need to clean up."""
 
 # PEER_COMMANDS on a resumed pass, whose prompt has no Rules list (#297): the permission in short,
 # with this pass's network setting (codex-1: web search may have been turned off since).  After the
