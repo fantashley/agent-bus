@@ -2164,13 +2164,18 @@ class Worker:
                                    earlier_note=earlier_note, prior=prior, mention=mention, labels=labels)
         replies = render_replies(notes([m for m in everything if m["id"] > since]), labels)
         if resume and pushback:
+            # A turn that may run commands gets its Commands block under the head's paragraph,
+            # as a follow-up does (#311), in {earlier}'s value so the head's own template takes it.
+            runs = bool(snap and snap.path) and self.commands_on(reviewer, snap, refs["repo"])
             prompt = prompts.REVIEW_PUSHBACK.format(head=refs["head_commit_id"], replies=replies,
                                                     reading=self.reading_note(refs, snap, listing=False,
                                                                               mention=mention, brief=True,
+                                                                              path_note=not runs,
                                                                               outlines=outlines),
                                                     severity=severity_brief(), budget=budget_note(t),
                                                     time_limit=self.time_limit_note(brief=True),
-                                                    earlier=earlier_note,
+                                                    earlier=(self.snapshot_brief(reviewer, snap, refs["repo"])
+                                                             if runs else "") + earlier_note,
                                                     testing=("\n" + self.testing_note(t, refs) + "\n"
                                                              if self.testing_note(t, refs) else "")
                                                     + ev.unchanged(t, mine.get("round") or 0),
@@ -2219,9 +2224,10 @@ class Worker:
                                     prior, said, labels, kept, splits, maps, placed,
                                     {fid for fid in prior if fid not in before}, refs["head_commit_id"])
                 replies = render_replies(notes([m for m in everything if m["id"] > since]), labels, splits)
-            # The copy's path goes up by the findings, where a reviewer starts reading (#186); since
-            # #304 only that, so the findings and the interdiff lead: what may run there, and that a
-            # pass of another head ran in another directory (#253), come after the diff.
+            # The copy's path goes up by the findings, where a reviewer starts reading (#186), with,
+            # on a turn that may run commands, its short Commands block (#311); what a read-only
+            # copy may be used for, and that a pass of another head ran in another directory
+            # (#253), come after the diff (#304).
             where = self.snapshot_brief(reviewer, snap, refs["repo"]) if snap.path else ""
             prompt = prompts.REVIEW_FOLLOWUP.format(
                 head=refs["head_commit_id"], prev=refs["prev_head_commit_id"], replies=replies, lead=lead,
@@ -2887,13 +2893,9 @@ class Worker:
         if not self.in_snapshot(reviewer, snap, repo):
             return ""
         if self.commands_on(reviewer, snap, repo):
-            # A resumed prompt has no Rules list, so it says what may run there, in short (#297);
-            # SNAPSHOT_BRIEF_WRITABLE says the copy is its working directory, and this that the
-            # earlier pass's paths are gone (#304).
-            if moved or resumed:
-                return prompts.PEER_COMMANDS_BRIEF.format(network=self.commands_network(reviewer, brief=True),
-                                                          tools=self.commands_tools(brief=True))
-            return prompts.PEER_COMMANDS
+            # A resumed prompt has its Commands block under the new head instead (snapshot_brief,
+            # #311): what may run there, in short (#297), and that the earlier pass's paths are gone.
+            return "" if moved or resumed else prompts.PEER_COMMANDS
         ad = ADAPTERS[self.config.harness_of(reviewer)]
         if not ad.lists_files:
             return prompts.SNAPSHOT_CWD_PATHS.format(path=snap.path)
@@ -2901,9 +2903,14 @@ class Worker:
 
     def snapshot_brief(self, reviewer: str, snap: snapshot.Snapshot, repo: str) -> str:
         """Where a resumed pass's copy of the head is (#159), named as what it is on this turn
-        (#304): a writable one on a turn that may run commands."""
-        text = prompts.SNAPSHOT_BRIEF_WRITABLE if self.commands_on(reviewer, snap, repo) else prompts.SNAPSHOT_BRIEF
-        return text.format(path=snap.path, head=snap.head)
+        (#304).  On a turn that may run commands, the short Commands block (#311): the writable
+        copy's path, what may run there, its PATH and its network, together under the head, as
+        a first pass's COMMANDS_BLOCK is."""
+        if self.commands_on(reviewer, snap, repo):
+            return prompts.COMMANDS_BLOCK_BRIEF.format(path=snap.path, head=snap.head,
+                                                       tools=self.commands_tools(brief=True),
+                                                       network=self.commands_network(reviewer, brief=True))
+        return prompts.SNAPSHOT_BRIEF.format(path=snap.path, head=snap.head)
 
     def cwd_moved(self, reviewer: str, snap: snapshot.Snapshot | None, repo: str) -> str:
         """prompts.SNAPSHOT_CWD_MOVED for a resumed turn of ``reviewer`` that may run commands,
@@ -4148,13 +4155,17 @@ def verdict_format(prior: dict[str, dict], review_only: bool = False, brief: boo
               "findings": [{"file": "src/app.py", "line": 30, "severity": "low", "comment": "A non-blocking note."}]}
     # The list to fill in, prefilled with every open id (#265): reviewers rebuilt it by hand.
     template = json.dumps([{"id": i, "status": "fixed | withdrawn | still_blocking", "note": "..."} for i in ids])
+    # One whose severity changed, listed again in "findings" by its id (#311).
+    regraded = json.dumps({"id": first, "file": "src/app.py", "line": 12, "severity": "low",
+                           "comment": "Now a non-blocking note."})
     if brief and settled:
-        return base + prompts.VERDICT_FOLLOWUP_BRIEF.format(ids=", ".join(ids), template=template) + tail
+        return base + prompts.VERDICT_FOLLOWUP_BRIEF.format(ids=", ".join(ids), template=template,
+                                                            regraded=regraded) + tail
     # Just the entry of one whose text and line change (codex in #272, #276, #282: when "note" alone is enough).
     kept = json.dumps({"id": first, "status": "still_blocking", "note": "Half fixed: why it still blocks.",
                        "comment": "What is still wrong.", "line": 48})
     return base + prompts.VERDICT_FOLLOWUP.format(ids=", ".join(ids), closed=json.dumps(closed),
-                                                  template=template, kept=kept) + tail
+                                                  template=template, kept=kept, regraded=regraded) + tail
 
 
 def settle_earlier(v: dict | None, prior: dict[str, dict], reusable: set[str] = frozenset()) -> dict | None:

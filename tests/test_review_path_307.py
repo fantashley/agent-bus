@@ -123,8 +123,8 @@ def test_a_resumed_pass_gets_the_prefix_in_short(env, no_spawn, monkeypatch):
     Worker(bus, bus.jobs(tid)[-1]["id"]).run()
     c = calls(env)[-1]
     assert "resume" in c["argv"]
-    brief = prompts.PEER_COMMANDS_BRIEF.format(
-        network=prompts.PEER_COMMANDS_NET_BRIEF,
+    brief = prompts.COMMANDS_BLOCK_BRIEF.format(
+        path=c["cwd"], head=h2, network=prompts.PEER_COMMANDS_NET_BRIEF,
         tools=prompts.COMMANDS_TOOLS_BRIEF.format(prefix=path_prefix([os.path.realpath(d)])))
     assert brief in c["prompt"] and prompts.COMMANDS_TOOLS_NONE_BRIEF not in c["prompt"]
 
@@ -135,9 +135,9 @@ def test_the_prefix_quotes_each_directory():
 
 
 def test_the_prompts_still_forbid_the_whole_suite():
-    for text in (prompts.ACCESS_COMMANDS, prompts.PEER_COMMANDS_BRIEF):
+    for text in (prompts.ACCESS_COMMANDS, prompts.COMMANDS_BLOCK_BRIEF):
         assert "whole test suite" in flat(text)
-    assert "{tools}" in prompts.COMMANDS_BLOCK and "{tools}" in prompts.PEER_COMMANDS_BRIEF
+    assert "{tools}" in prompts.COMMANDS_BLOCK and "{tools}" in prompts.COMMANDS_BLOCK_BRIEF
     assert "{prefix}" in prompts.COMMANDS_TOOLS and "{prefix}" in prompts.COMMANDS_TOOLS_BRIEF
 
 

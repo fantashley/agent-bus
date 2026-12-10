@@ -32,7 +32,8 @@ def test_a_command_turn_is_told_what_it_cannot_run():
     assert "PATH: agent-bus's, not the project's dev shell" in rule
     assert "(that Python has no pytest)" in rule and "nix develop or nix build can't reach the Nix daemon" in rule
     assert "never the project's whole test suite" in rule  # still no whole-suite runs
-    brief = flat(prompts.PEER_COMMANDS_BRIEF.format(network="", tools=prompts.COMMANDS_TOOLS_NONE_BRIEF))
+    brief = flat(prompts.COMMANDS_BLOCK_BRIEF.format(path="/c", head="h", network="",
+                                                     tools=prompts.COMMANDS_TOOLS_NONE_BRIEF))
     assert "pytest may be missing; nix develop can't run here" in brief and "never the whole test suite" in brief
 
 
@@ -98,10 +99,11 @@ def test_a_follow_up_leads_with_the_findings_and_the_interdiff(env, no_spawn, mo
     first, second, third = _three_passes(env, monkeypatch)
     for p in (second, third):
         top, rest = p.split("```diff")
-        # The copy's one line, then the findings; the commands rules and version come later.
+        # The short Commands block (#311), then the findings; the version comes later.
         assert "your working directory has moved to a writable copy" in top and "Awaiting your decision" in top
-        assert "Commands:" not in top and "Verdict format: v" not in top and "read-only copy" not in p
-        assert "Commands: only targeted checks" in rest and "paths are gone" in flat(rest)
+        assert top.index("Commands:") < top.index("Awaiting your decision")
+        assert "Verdict format: v" not in top and "read-only copy" not in p
+        assert "Commands:" not in rest and "paths are gone" in flat(top)
         assert prompts.TIME_LIMIT_BRIEF.split("{")[0] in p and "shows the latest one to the requester" not in p
     # The second pass's session hadn't settled findings before: the follow-up rules in full.
     assert '"fixed": it ships with a correction' in second and "as your last\nverdict did" not in second

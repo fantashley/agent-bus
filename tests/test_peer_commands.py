@@ -378,7 +378,7 @@ def test_the_prompt_forbids_the_whole_suite():
     assert ("Run only targeted checks that confirm or rule out a specific finding (a single test file or "
             "test, a small repro script, rg/grep, a quick build of one target), never the project's whole test "
             "suite or `nix flake check`: the author and CI already run them.") in flat
-    assert "never the whole test suite or `nix flake check`" in re.sub(r"\s+", " ", prompts.PEER_COMMANDS_BRIEF)
+    assert "never the whole test suite or `nix flake check`" in re.sub(r"\s+", " ", prompts.COMMANDS_BLOCK_BRIEF)
 
 
 def test_a_head_build_must_name_peer_commands_when_config_uses_it(tmp_path, monkeypatch):

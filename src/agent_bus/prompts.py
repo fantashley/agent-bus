@@ -311,7 +311,8 @@ You have no open blocking findings to settle, so the verdict has no "earlier" li
 # "findings" by its "id" (the older form) is still accepted.  The examples are built with json.dumps
 # (worker.verdict_format), so they are valid JSON with the reviewer's own ids.  Since v8 (#294) it
 # also says where an open finding goes when its wording, location or severity changed, and the
-# meaning of each status, which the lead and EARLIER_FINDINGS no longer repeat.
+# meaning of each status, which the lead and EARLIER_FINDINGS no longer repeat.  {regraded}: a
+# finding of theirs listed again with a new severity (#311: codex reread where it goes).
 VERDICT_FOLLOWUP = """
 The same object settles your open blocking findings ({ids}) in an "earlier" list, one entry each:
 {template}
@@ -322,7 +323,7 @@ The same object settles your open blocking findings ({ids}) in an "earlier" list
   If its wording or location changed on this head, put the new "comment", "file", "line" ("line"
   alone keeps the file) or "also" (null drops it) on the entry: {kept}
 - If its severity changed (a blocker downgraded to low, say), list it in "findings" with its "id"
-  and the new "severity" instead of an "earlier" entry.
+  and the new "severity" instead of an "earlier" entry: "findings": [{regraded}]
 - A new finding has no "id". A low finding of yours that is now fixed needs no entry.
 For example, closing {ids} with a non-blocking note left:
 {closed}
@@ -336,8 +337,8 @@ VERDICT_FOLLOWUP_BRIEF = """
 The same object settles your open blocking findings ({ids}) in an "earlier" list, as your last
 verdict did: {template}
 "still_blocking" takes any new "comment", "file", "line" or "also" on the entry; a changed
-severity goes in "findings" with the "id" instead. Approve only when every entry is "fixed" or
-"withdrawn" and nothing in "findings" blocks."""
+severity goes in "findings" with the "id" instead: "findings": [{regraded}]
+Approve only when every entry is "fixed" or "withdrawn" and nothing in "findings" blocks."""
 
 # Added to the verdict format on a review-only review (#151): its findings may be relayed as
 # GitHub comments to an author who never sees the bus thread.
@@ -470,10 +471,12 @@ PEER_COMMANDS_NET = """
 PEER_COMMANDS_NO_NET = """
 - Network: none. No socket can be opened, so a test that starts its own server can't run here."""
 
-# The same on a resumed pass (#304), which had them in full on its first.
-PEER_COMMANDS_NET_BRIEF = """ They may reach public hosts, not local or private ones (a test's own
-server on 127.0.0.1 works with NO_PROXY=127.0.0.1,localhost)."""
-PEER_COMMANDS_NO_NET_BRIEF = """ They have no network access: no socket can be opened."""
+# The same on a resumed pass (#304), which had them in full on its first: COMMANDS_BLOCK_BRIEF's.
+PEER_COMMANDS_NET_BRIEF = """
+- Network: public hosts only, not local or private ones (a test's own server on 127.0.0.1 works
+  with NO_PROXY=127.0.0.1,localhost)."""
+PEER_COMMANDS_NO_NET_BRIEF = """
+- Network: none (no socket can be opened)."""
 
 # Instead of SNAPSHOT_CWD, on a review turn that may run commands (#17): installed only, like
 # SNAPSHOT_CWD.  What it may run is in the Rules (ACCESS_COMMANDS, #297).  The `rm -f` refusal is
@@ -485,21 +488,26 @@ PEER_COMMANDS = """
 The live checkout is not in your workspace. Your harness may refuse `rm -f` style commands even
 here (Codex's own command policy does); there is no need to clean up."""
 
-# PEER_COMMANDS on a resumed pass, whose prompt has no Rules list (#297): the permission in short,
-# with this pass's network setting (codex-1: web search may have been turned off since).  After the
-# diff since #304, with SNAPSHOT_BRIEF_WRITABLE's path at the top: the copy is new, so the paths of
-# an earlier pass are gone (SNAPSHOT_GONE and SNAPSHOT_CWD_MOVED said so at the top before).
-PEER_COMMANDS_BRIEF = """
-Commands: only targeted checks, in your working directory (never the whole test suite or `nix
-flake check`); nothing written there is kept, and your earlier pass's paths are gone.{network}{tools}"""
+# COMMANDS_BLOCK on a resumed pass, whose prompt has no Rules list (#297): the copy's path, the
+# permission in short, its PATH and this pass's network setting (codex-1: web search may have been
+# turned off since).  Under the new head, where COMMANDS_BLOCK is on a first pass (#311: codex
+# looked for the path and the PATH prefix again after each handoff), in place of SNAPSHOT_BRIEF.
+# The copy is new each turn (#273), so the earlier pass's paths are gone.  Installed only.
+COMMANDS_BLOCK_BRIEF = """
+Commands: your working directory has moved to a writable copy of head {head} (the same relative
+paths), made for this pass; your earlier pass's paths are gone:
+{path}
+- Only targeted checks there, never the whole test suite or `nix flake check`; nothing written
+  there is kept.{tools}{network}
+"""
 
-# PEER_COMMANDS_BRIEF's {tools}, as ACCESS_COMMANDS's (#307).
-COMMANDS_TOOLS_NONE_BRIEF = """ They run
-with agent-bus's PATH, not the project's dev shell (pytest may be missing; nix develop can't run
-here)."""
-COMMANDS_TOOLS_BRIEF = """ The project's
-test tools are on PATH when a command starts with this prefix (nix develop still can't run here):
-{prefix}"""
+# COMMANDS_BLOCK_BRIEF's {tools}, as COMMANDS_BLOCK's (#307).
+COMMANDS_TOOLS_NONE_BRIEF = """
+- PATH: agent-bus's, not the project's dev shell (pytest may be missing; nix develop can't run
+  here)."""
+COMMANDS_TOOLS_BRIEF = """
+- PATH: the project's test tools come first when a command starts with this prefix (nix develop
+  still can't run here): {prefix}"""
 
 # On a resumed pass in a copy its session didn't run in before (#253): codex's shell kept the
 # earlier directory as its default, and its first command failed with "No such file or directory".
@@ -516,13 +524,6 @@ SNAPSHOT_BRIEF = """
 Reading the pinned head: its read-only copy (exactly head {head}, the same relative paths) is at
 {path}
 Read files there, not from the working copy."""
-
-# SNAPSHOT_BRIEF on a turn that may run commands (#304: the copy isn't read-only there, and the
-# prompt called it both).  Installed only, like PEER_COMMANDS.
-SNAPSHOT_BRIEF_WRITABLE = """
-Reading the pinned head: your working directory has moved to a writable copy of it, made for
-this pass (exactly head {head}, the same relative paths), where your commands start:
-{path}"""
 
 # On a resumed follow-up to a new head (#196), with or without a copy of it: a reviewer that read
 # the earlier pass's copy got "No such file or directory".
