@@ -7,12 +7,17 @@
     let
       systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" "x86_64-darwin" ];
       forAll = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+      # What the tests need: the dev shell's packages, and review-tools for reviewers' commands.
+      testTools = pkgs: [ (pkgs.python3.withPackages (ps: [ ps.mcp ps.pytest ps.pytest-xdist ps.pyyaml ])) pkgs.jujutsu ];
     in
     {
       packages = forAll (pkgs: rec {
         agent-bus = pkgs.callPackage ./nix/package.nix { };
         # For plain git users: no jj on the wrapped PATH or in the tests.
         agent-bus-git = pkgs.callPackage ./nix/package.nix { withJujutsu = false; };
+        # This repo's test tools in one bin directory, for a `repos` entry's review_path (#307):
+        # reviewers' commands put it first on PATH to run one targeted test.
+        review-tools = pkgs.buildEnv { name = "agent-bus-review-tools"; paths = testTools pkgs; };
         default = agent-bus;
       });
 
@@ -83,7 +88,7 @@
 
       devShells = forAll (pkgs: {
         default = pkgs.mkShell {
-          packages = [ (pkgs.python3.withPackages (ps: [ ps.mcp ps.pytest ps.pytest-xdist ps.pyyaml ])) pkgs.jujutsu ];
+          packages = testTools pkgs;
           shellHook = ''export PYTHONPATH="$PWD/src''${PYTHONPATH:+:$PYTHONPATH}"'';
         };
       });

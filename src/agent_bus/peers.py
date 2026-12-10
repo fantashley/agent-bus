@@ -1167,6 +1167,23 @@ def scrubbed(env, keep: tuple[str, ...] = ()) -> dict[str, str]:
     return {k: v for k, v in env.items() if k in keep or not secret(k)}
 
 
+def participant_envs(config: Config) -> tuple[dict[str, str], ...]:
+    """Every configured participant's environment as its turns get it (its ``env`` and
+    ``codex_home``): the masks of a turn that runs commands cover each one's credential
+    stores (``CodexAdapter.other_envs``), and a review_path inside one is left out (#307)."""
+    out = []
+    for name in config.participant_map():
+        try:
+            e = {**os.environ, **config.peer_env(name)}
+            home = config.codex_home(name)
+        except (KeyError, ValueError):
+            continue
+        if home:
+            e["CODEX_HOME"] = home
+        out.append(e)
+    return tuple(out)
+
+
 def credential_paths(env: dict[str, str] | None = None, extra: tuple[str, ...] = (),
                      also: tuple[dict[str, str], ...] = ()) -> list[str]:
     """Paths a turn's commands may not read (#17): the user's credential stores (at their default
@@ -1976,17 +1993,7 @@ class CodexAdapter(Adapter):
     def other_envs(self) -> tuple[dict[str, str], ...]:
         """Every configured participant's environment as its turns get it (its ``env`` and
         ``codex_home``): its credential stores are masked from this turn's commands too."""
-        out = []
-        for name in self.config.participant_map():
-            try:
-                e = {**os.environ, **self.config.peer_env(name)}
-                home = self.config.codex_home(name)
-            except (KeyError, ValueError):
-                continue
-            if home:
-                e["CODEX_HOME"] = home
-            out.append(e)
-        return tuple(out)
+        return participant_envs(self.config)
 
     def model_auth_keep(self) -> tuple[str, ...]:
         """codex's own key variables, and any a provider in ``peers.codex.args`` names with

@@ -562,9 +562,11 @@ class Config:
         return self.effective_env(agent, "AWS_PROFILE") or None
 
     def _repo_entries(self) -> list[dict]:
-        """``repos`` as {"path", "web_search"?, "peer_commands"?} entries: a bare string is a path."""
+        """``repos`` as {"path", "web_search"?, "peer_commands"?, "review_path"?} entries: a bare
+        string is a path."""
         if not isinstance(self.repos, list):
-            raise ValueError("config `repos` must be a list of paths or {path, web_search, peer_commands} objects")
+            raise ValueError("config `repos` must be a list of paths or "
+                             "{path, web_search, peer_commands, review_path} objects")
         out = []
         for i, entry in enumerate(self.repos):
             if isinstance(entry, str):
@@ -572,15 +574,17 @@ class Config:
             where = f"repos[{i}]"
             if not isinstance(entry, dict):
                 raise ValueError(f"{where} must be a path or an object with `path` (and `web_search`)")
-            extra = set(entry) - {"path", "web_search", "peer_commands"}
+            extra = set(entry) - {"path", "web_search", "peer_commands", "review_path"}
             if extra:
                 raise ValueError(f"unknown key(s) in {where}: {', '.join(sorted(extra))} "
-                                 "(expected path, web_search, peer_commands)")
+                                 "(expected path, web_search, peer_commands, review_path)")
             if not isinstance(entry.get("path"), str) or not entry["path"]:
                 raise ValueError(f"{where}.path must be a non-empty string")
             for key in ("web_search", "peer_commands"):
                 if not isinstance(entry.get(key, True), bool):
                     raise ValueError(f"{where}.{key} must be true or false")
+            if "review_path" in entry:
+                _check_review_path(entry["review_path"], f"{where}.review_path")
             out.append(entry)
         return out
 
@@ -608,6 +612,25 @@ class Config:
         such a config (it refuses unknown keys), so a head build must know the key."""
         return any("peer_commands" in e for e in self._repo_entries())
 
+    def review_path(self, repo: str | os.PathLike) -> list[str]:
+        """The directories a review turn that runs commands in ``repo`` may put first on its
+        commands' PATH (#307), as the human set them up (a venv's ``bin``, a toolchain, a Nix
+        package's ``bin``), with ``~`` expanded: from the most specific entry covering ``repo``
+        that sets ``review_path`` (an empty list clears a parent's).  agent-bus builds and
+        installs nothing; ``[]`` when unset or when ``peer_commands`` is off for ``repo``."""
+        if not self.peer_commands(repo):
+            return []
+        setting = [e for e in self._covering(repo) if "review_path" in e]
+        if not setting:
+            return []
+        best = max(setting, key=lambda e: len(os.path.realpath(os.path.expanduser(e["path"]))))
+        return [os.path.expanduser(d) for d in best["review_path"]]
+
+    def uses_review_path(self) -> bool:
+        """Whether any ``repos`` entry sets ``review_path``: a worker from before #307 can't load
+        such a config (it refuses unknown keys), so a head build must know the key."""
+        return any("review_path" in e for e in self._repo_entries())
+
     def self_hosted(self, repo: str | os.PathLike) -> bool:
         """Whether a review in ``repo`` takes its prompt text from the head (#138), at least:
         ``repo`` is, or is inside, a ``self_hosted_reviews`` or ``self_hosted_prompts`` path."""
@@ -625,6 +648,30 @@ class Config:
     def web_search_off_repos(self) -> list[str]:
         """The allow-listed paths whose peers may not search the web, as configured."""
         return [e["path"] for e in self._repo_entries() if e.get("web_search") is False]
+
+
+# A repo entry's ``review_path`` (#307): at most this many directories, this many characters in all.
+REVIEW_PATH_MAX_DIRS = 32
+REVIEW_PATH_MAX_CHARS = 4096
+
+
+def _check_review_path(value, where: str) -> None:
+    """Raises ValueError unless ``value`` is a list of absolute directories (after ``~``), each
+    without the PATH separator or control characters, within the caps: each goes into a shell
+    prefix in the prompt (``PATH=<dir>:...:"$PATH"``) and the commands' PATH."""
+    if not isinstance(value, list):
+        raise ValueError(f"{where} must be a list of absolute directories")
+    if len(value) > REVIEW_PATH_MAX_DIRS:
+        raise ValueError(f"{where} has more than {REVIEW_PATH_MAX_DIRS} directories")
+    if sum(len(d) for d in value if isinstance(d, str)) > REVIEW_PATH_MAX_CHARS:
+        raise ValueError(f"{where} is longer than {REVIEW_PATH_MAX_CHARS} characters in all")
+    for i, d in enumerate(value):
+        if not isinstance(d, str) or not d:
+            raise ValueError(f"{where}[{i}] must be a non-empty string")
+        if os.pathsep in d or any(ord(c) < 32 or ord(c) == 127 for c in d):
+            raise ValueError(f"{where}[{i}] may not contain {os.pathsep!r} or control characters")
+        if not os.path.isabs(os.path.expanduser(d)):
+            raise ValueError(f"{where}[{i}] must be an absolute path (or start with ~)")
 
 
 def _within(path: str | os.PathLike, root: str) -> bool:
