@@ -19,10 +19,10 @@ a read repo, turns web search off gets no copy, and such a request is refused.""
 from __future__ import annotations
 
 import hashlib
-import http.client
 import json
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -58,7 +58,8 @@ def parse(entries: list | None) -> list[dict] | None:
         raise ValueError(f"{len(entries)} upstream_sources; at most {MAX_SOURCES} files are allowed")
     out: list[dict] = []
     for entry in entries:
-        entry = entry.strip()
+        # Never stripped: a path may end in a space, and another file may have the name without
+        # it (codex-3).
         m = re.fullmatch(r"([^/@:]+)/([^/@:]+)@([^:]*):(.+)", entry, re.S)
         if not m:
             raise ValueError(f"upstream_sources entry {entry!r} is not {FORM} (a GitHub repository)")
@@ -103,31 +104,51 @@ _OPENER.addheaders = [("User-Agent", "agent-bus")]
 
 
 def fetch(src: dict, limit: int, deadline: float) -> bytes:
-    """``src``'s bytes, at most ``limit`` (MAX_FILE_BYTES); raises OSError saying why not."""
+    """``src``'s bytes, at most ``limit`` (MAX_FILE_BYTES); raises OSError saying why not.
+    The deadline holds whatever the server does: a socket timeout bounds each operation, not
+    the whole fetch (codex-2), so the GET runs in a thread that is left behind (its socket
+    times out on its own) once the deadline passes."""
     left = deadline - time.monotonic()
     if left <= 0:
         raise OSError(f"the {FETCH_DEADLINE_S:.0f} s fetch deadline passed")
+    out: list = []
+    worker = threading.Thread(target=lambda: out.append(_get(src, limit, left)), daemon=True)
+    worker.start()
+    worker.join(left)
+    if not out:
+        raise OSError(f"the {FETCH_DEADLINE_S:.0f} s fetch deadline passed")
+    if isinstance(out[0], OSError):
+        raise out[0]
+    return out[0]
+
+
+def _get(src: dict, limit: int, timeout: float) -> bytes | OSError:
+    """One GET of ``src``: its bytes, or the OSError saying why not."""
     try:
-        with _OPENER.open(urllib.request.Request(url(src), method="GET"), timeout=left) as res:
+        with _OPENER.open(urllib.request.Request(url(src), method="GET"), timeout=timeout) as res:
             if res.status != 200:
-                raise OSError(f"HTTP {res.status}")
+                return OSError(f"HTTP {res.status}")
             body = b""
             while len(body) <= limit:
-                if time.monotonic() > deadline:
-                    raise OSError(f"the {FETCH_DEADLINE_S:.0f} s fetch deadline passed")
                 chunk = res.read(64 * 1024)
                 if not chunk:
+                    # http.client returns a short body when the connection closes early (codex-1).
+                    length = res.headers.get("Content-Length")
+                    if length is not None and (not length.strip().isdigit() or int(length) != len(body)):
+                        return OSError(f"its response was cut short ({len(body)} of {length} bytes)")
                     return body
                 body += chunk
-            raise OSError(f"over {limit // 1024} KiB" if limit >= 1024 else f"over {limit} bytes")
+            return OSError(f"over {limit // 1024} KiB" if limit >= 1024 else f"over {limit} bytes")
     except urllib.error.HTTPError as e:
-        raise OSError("not found at that commit (HTTP 404)" if e.code == 404 else f"HTTP {e.code}") from None
+        return OSError("not found at that commit (HTTP 404)" if e.code == 404 else f"HTTP {e.code}")
     except urllib.error.URLError as e:
-        raise OSError(f"could not be fetched ({e.reason})") from None
+        return OSError(f"could not be fetched ({e.reason})")
     except TimeoutError:
-        raise OSError(f"the {FETCH_DEADLINE_S:.0f} s fetch deadline passed") from None
-    except http.client.HTTPException as e:  # a cut-off or malformed response
-        raise OSError(f"could not be fetched ({e!r})") from None
+        return OSError(f"the {FETCH_DEADLINE_S:.0f} s fetch deadline passed")
+    except OSError as e:
+        return OSError(f"could not be fetched ({e})")
+    except Exception as e:  # noqa: BLE001 (http.client's HTTPException: a cut-off or malformed response)
+        return OSError(f"could not be fetched ({e!r})")
 
 
 def ensure(thread_id: str, sources: list[dict], max_bytes: int, cancelled: Callable[[], bool] | None = None,

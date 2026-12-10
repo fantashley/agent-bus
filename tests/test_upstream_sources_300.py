@@ -5,6 +5,7 @@ import json
 import os
 import stat
 import threading
+import time
 import urllib.request
 
 import pytest
@@ -57,6 +58,11 @@ def test_parse_takes_github_files_at_a_full_commit_and_refuses_the_rest():
                      ([HM, HM], "twice"), ([f"o/r@{C1}:f{i}" for i in range(17)], "at most 16")):
         with pytest.raises(ValueError, match=msg):
             upstream.parse(bad)
+    # A path is taken exactly as given: a trailing space is part of the name, a tab is refused (codex-3).
+    assert upstream.parse([f"o/r@{C1}:file "])[0]["path"] == "file "
+    for bad in (f"o/r@{C1}:file\t", f" o/r@{C1}:file", f"o/r@{C1}:file\n"):
+        with pytest.raises(ValueError):
+            upstream.parse([bad])
     assert upstream.url({"repo": "o/r", "commit_id": C1, "path": "a b/c#d?.py"}) == \
         f"https://raw.githubusercontent.com/o/r/{C1}/a%20b/c%23d%3F.py"
 
@@ -79,22 +85,31 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(code)
         for k, v in headers.items():
             self.send_header(k, v)
-        self.send_header("Content-Length", str(len(body)))
+        if "Content-Length" not in headers:
+            self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        for part in body if isinstance(body, list) else [body]:
+            if isinstance(part, float):
+                time.sleep(part)  # a slow server
+            else:
+                self.wfile.write(part)
+                self.wfile.flush()
 
     def log_message(self, *a):
         pass
 
 
-def test_fetch_reads_exact_bytes_caps_them_and_refuses_redirects(monkeypatch):
-    server = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+def test_fetch_reads_exact_bytes_caps_them_and_refuses_redirects(env, monkeypatch):
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{server.server_port}"
     src = {"repo": "o/r", "commit_id": C1, "path": "a.py"}
     monkeypatch.setattr(upstream, "url", lambda s: f"{base}/{s['path']}")
     _Handler.routes = {"/a.py": (200, {}, b"\x00exact\xffbytes\n"), "/big": (200, {}, b"x" * 2000),
-                       "/moved": (302, {"Location": f"{base}/a.py"}, b"")}
+                       "/moved": (302, {"Location": f"{base}/a.py"}, b""),
+                       "/short": (200, {"Content-Length": "10"}, b"abc"),
+                       "/slow": (200, {"Content-Length": "4"}, [b"ab", 0.3, b"c", 2.0, b"d"])}
     try:
         far = upstream.time.monotonic() + 10
         assert upstream.fetch(src, 1000, far) == b"\x00exact\xffbytes\n"
@@ -106,6 +121,19 @@ def test_fetch_reads_exact_bytes_caps_them_and_refuses_redirects(monkeypatch):
             upstream.fetch({**src, "path": "gone"}, 1000, far)
         with pytest.raises(OSError, match="deadline"):
             upstream.fetch(src, 1000, upstream.time.monotonic() - 1)
+        # Cut short: a declared length that never arrives is an error, not a short file (codex-1).
+        with pytest.raises(OSError, match="cut short \\(3 of 10 bytes\\)"):
+            upstream.fetch({**src, "path": "short"}, 1000, far)
+        # Begun in time but finished late: the deadline holds across the reads (codex-2).
+        start = time.monotonic()
+        with pytest.raises(OSError, match="deadline"):
+            upstream.fetch({**src, "path": "slow"}, 1000, start + 0.5)
+        assert time.monotonic() - start < 1.5
+        # One cut-short file: no copy at all.
+        srcs = [src, {**src, "path": "short"}]
+        copy = upstream.ensure("t-9", srcs, 1 << 30)
+        assert copy.path is None and "cut short" in copy.reason
+        assert list((snapshot.root() / "t-9" / ".read").iterdir()) == []
     finally:
         server.shutdown()
 
