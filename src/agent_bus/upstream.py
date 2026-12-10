@@ -105,17 +105,19 @@ _OPENER.addheaders = [("User-Agent", "agent-bus")]
 
 def fetch(src: dict, limit: int, deadline: float) -> bytes:
     """``src``'s bytes, at most ``limit`` (MAX_FILE_BYTES); raises OSError saying why not.
-    The deadline holds whatever the server does: a socket timeout bounds each operation, not
-    the whole fetch (codex-2), so the GET runs in a thread that is left behind (its socket
-    times out on its own) once the deadline passes."""
+    The caller's wait ends at the deadline whatever the server does: a socket timeout bounds
+    each operation, not the whole fetch (codex-2), so the GET runs in a daemon thread that is
+    abandoned once the deadline passes.  That thread may go on reading for as long as the
+    server keeps sending within each socket timeout (at most ``limit`` bytes, into memory
+    nothing reads); its result is dropped."""
     left = deadline - time.monotonic()
     if left <= 0:
         raise OSError(f"the {FETCH_DEADLINE_S:.0f} s fetch deadline passed")
     out: list = []
     worker = threading.Thread(target=lambda: out.append(_get(src, limit, left)), daemon=True)
     worker.start()
-    worker.join(left)
-    if not out:
+    worker.join(max(0.0, deadline - time.monotonic()))
+    if not out or time.monotonic() > deadline:  # a result that came in late is late (codex-4)
         raise OSError(f"the {FETCH_DEADLINE_S:.0f} s fetch deadline passed")
     if isinstance(out[0], OSError):
         raise out[0]
