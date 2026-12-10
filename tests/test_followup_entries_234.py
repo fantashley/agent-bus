@@ -221,11 +221,12 @@ def test_a_carried_or_older_location_isnt_mapped():
 
 def test_the_settlement_instructions_say_when_a_finding_is_withdrawn():
     # Or, since #265, one the reviewer now judges pre-existing or wrong.
-    rule = ('Use "withdrawn" when\nthe feature that introduced the finding was removed from the change, or you now '
-            'judge it\npre-existing or wrong, and "fixed" when it ships with a correction.')
-    assert rule in prompts.CONFIRM_LEAD
-    assert ('"withdrawn" when the feature that introduced\nthe finding was removed from the change, or you now judge '
-            'it pre-existing or wrong, "fixed" when it\nships with a correction.') in prompts.EARLIER_FINDINGS
+    # Since #298 once, in the verdict format at the end; the lead and the fresh prompt's list point there.
+    rule = ('"fixed": it ships with a correction. "withdrawn": the feature that introduced it was removed, or\n'
+            '  you now judge it pre-existing or wrong')
+    assert rule in prompts.VERDICT_FOLLOWUP
+    assert "withdrawn" not in prompts.CONFIRM_LEAD and "withdrawn" not in prompts.EARLIER_FINDINGS
+    assert "the format is at the end" in prompts.CONFIRM_LEAD and "format at the end" in prompts.EARLIER_FINDINGS
 
 
 def _first_pass(env, monkeypatch, findings):

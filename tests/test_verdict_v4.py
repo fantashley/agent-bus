@@ -65,12 +65,12 @@ def test_a_still_blocking_entry_updates_its_carried_finding():
 
 
 def test_the_follow_up_format_asks_for_updates_on_the_entry():
-    assert prompts.VERDICT_FORMAT_VERSION == 7  # v7: #265's approving example
+    assert prompts.VERDICT_FORMAT_VERSION == 8  # v8: #298's compact format, #294's changed findings
     assert '"also": {"file": "src/other.py", "line": 40}' in prompts.VERDICT_FORMAT
     assert 'with no "findings" entry' in prompts.VERDICT_FOLLOWUP
-    assert 'in "findings" with its "id" and the new "severity", instead of an "earlier" entry.' in prompts.VERDICT_FOLLOWUP
+    assert 'in "findings" with its "id"\n  and the new "severity" instead of an "earlier" entry.' in prompts.VERDICT_FOLLOWUP
     # Head-loadable text (self_hosted_prompts) names no v4 fields: a v3 worker may parse the verdict.
-    text = prompts.EARLIER_FINDINGS.format(head="h", example="codex-1", findings="-")
+    text = prompts.EARLIER_FINDINGS.format(head="h", findings="-")
     assert "the verdict format at the end says how" in text and '"line"' not in text and '"findings"' not in text
 
 

@@ -1,0 +1,107 @@
+"""#297, #298 and #294's prompt items: what a reviewer may run is stated once, in the Rules; a
+progress note at the start and at check-ins, with no time estimate; the verdict format once, at
+the end, with where a changed open finding goes and when "earlier" is left out."""
+import json
+import re
+
+from agent_bus import prompts
+from agent_bus.db import HUMAN
+from agent_bus.service import Service
+from agent_bus.worker import Worker, verdict_format
+
+from test_peer_commands import opt_in, run_review
+from test_read_repos import calls
+from test_review_rounds import git_repo, run_job
+
+
+def flat(text: str) -> str:
+    return re.sub(r"\s+", " ", text)
+
+
+def rules(prompt: str) -> str:
+    return prompt[prompt.index("Rules:"):prompt.index("Repository:")]
+
+
+def test_a_turn_that_may_run_commands_states_it_once_in_the_rules(env, no_spawn, monkeypatch):
+    opt_in(env)
+    _, by = run_review(env, monkeypatch)
+    codex, claude = by["codex"]["prompt"], by["claude"]["prompt"]
+    # codex may run commands: the permission is the Rules line, and the blanket read-only rule is gone.
+    assert prompts.ACCESS_COMMANDS.split("{")[0] in rules(codex)
+    assert "You are read-only" not in codex and "is relaxed" not in codex
+    assert flat(codex).count("never the project's whole test suite") == 1
+    assert f"- Read files: {prompts.SHORT_COMMANDS}." in codex  # the short block matches
+    # claude can't: the plain rule, and nothing about running commands.
+    assert prompts.ACCESS_READ_ONLY in rules(claude) and "targeted checks" not in claude
+    assert "where you may run" not in claude
+
+
+def test_a_resumed_pass_that_may_run_commands_gets_the_short_permission(env, no_spawn, monkeypatch):
+    opt_in(env)
+    bus, repo = env["bus"], env["repo"]
+    base, commit = git_repo(repo)
+    h1 = commit("one\n")
+    tid = Service(bus, HUMAN).request_review("codex", str(repo), base, h1)["thread"]["id"]
+    Worker(bus, bus.jobs(tid)[-1]["id"]).run()
+    h2 = commit("two\n")
+    Service(bus, HUMAN).request_review("codex", str(repo), base, h2, prev_head_commit_id=h1)
+    Worker(bus, bus.jobs(tid)[-1]["id"]).run()
+    c = calls(env)[-1]
+    assert "resume" in c["argv"]
+    # No Rules list in a resumed prompt, so the permission comes with the copy, once.
+    brief = prompts.PEER_COMMANDS_BRIEF.format(network=prompts.PEER_COMMANDS_NET)  # with its network (codex-1)
+    assert brief + prompts.SNAPSHOT_CWD_MOVED.format(path=c["cwd"]) in c["prompt"]
+    assert prompts.PEER_COMMANDS not in c["prompt"] and "Rules:" not in c["prompt"]
+
+
+def test_progress_notes_carry_no_time_estimate():
+    for text in (prompts.TIME_LIMIT, prompts.REVIEW_SHORT, prompts.CHECKIN):
+        assert "Progress: <what is done>; <what is left>" in flat(text)
+        assert "minutes left\"" not in text and "each batch" not in text
+
+
+def test_the_verdict_format_is_stated_once_at_the_end(env, no_spawn, monkeypatch):
+    bus, repo = env["bus"], env["repo"]
+    base, commit = git_repo(repo)
+    h1 = commit("one\n")
+    monkeypatch.setenv("FAKE_REPLY_CODEX", json.dumps({"verdict": "request_changes", "summary": "s", "findings": [
+        {"file": "a.txt", "line": 1, "severity": "high", "comment": "Broken."}]}))
+    claude = Service(bus, "claude", bus.register_session("claude"))
+    tid = claude.request_review("codex", str(repo), base, h1)["thread"]["id"]
+    run_job(bus, tid)
+    first = calls(env)[-1]["prompt"]
+    assert first.count('"findings"') == 2 and first.index('"findings"') > first.index("```diff")
+    h2 = commit("two\n")
+    claude.request_review("codex", str(repo), base, h2, prev_head_commit_id=h1)
+    run_job(bus, tid)
+    p = calls(env)[-1]["prompt"]
+    # The statuses are explained once, at the end; the lead points there.
+    assert p.index("withdrawn") > p.index("```diff") and p.count('"withdrawn": the feature') == 1
+    assert p.count('"earlier" list') == 1
+
+
+def test_a_changed_open_finding_and_an_omitted_earlier_are_spelled_out():
+    text = flat(verdict_format({"codex-1": {"id": "codex-1"}}, brief=True))
+    assert ("If its wording or location changed on this head, put the new \"comment\", \"file\", \"line\"" in text)
+    assert ("If its severity changed (a blocker downgraded to low, say), list it in \"findings\" with its \"id\" "
+            "and the new \"severity\" instead of an \"earlier\" entry.") in text
+    assert prompts.VERDICT_NONE_OPEN not in verdict_format({"codex-1": {"id": "codex-1"}})
+    # Nothing open: "earlier" is left out, said on a follow-up, not on a first pass.
+    assert prompts.VERDICT_NONE_OPEN in verdict_format({}, brief=True)
+    assert prompts.VERDICT_NONE_OPEN in verdict_format({}, followup=True)
+    assert prompts.VERDICT_NONE_OPEN not in verdict_format({})
+
+
+def test_an_approved_reviewers_follow_up_says_earlier_is_left_out(env, no_spawn, monkeypatch):
+    bus, repo = env["bus"], env["repo"]
+    base, commit = git_repo(repo)
+    h1 = commit("one\n")
+    monkeypatch.setenv("FAKE_APPROVE", "codex")
+    claude = Service(bus, "claude", bus.register_session("claude"))
+    tid = claude.request_review("codex", str(repo), base, h1)["thread"]["id"]
+    run_job(bus, tid)
+    assert prompts.VERDICT_NONE_OPEN not in calls(env)[-1]["prompt"]
+    h2 = commit("two\n")
+    claude.request_review("codex", str(repo), base, h2, prev_head_commit_id=h1)
+    run_job(bus, tid)
+    assert prompts.VERDICT_NONE_OPEN in calls(env)[-1]["prompt"]

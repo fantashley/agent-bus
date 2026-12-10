@@ -340,12 +340,13 @@ def test_an_opted_in_review_runs_codex_in_a_writable_copy(env, no_spawn, monkeyp
     assert f'default_permissions="{CODEX_PROFILE}"' in flag_values(codex_call["argv"], "-c")
     # Web search is on, so the shell reaches public hosts.
     assert f"permissions.{CODEX_PROFILE}.network.enabled=true" in flag_values(codex_call["argv"], "-c")
-    note = prompts.PEER_COMMANDS.format(network=prompts.PEER_COMMANDS_NET)
-    assert note in codex_call["prompt"] and prompts.SNAPSHOT_CWD not in codex_call["prompt"]
+    rule = "- " + prompts.ACCESS_COMMANDS.format(network=prompts.PEER_COMMANDS_NET)
+    assert rule in codex_call["prompt"] and prompts.PEER_COMMANDS in codex_call["prompt"]
+    assert prompts.SNAPSHOT_CWD not in codex_call["prompt"]
     # The read-only snapshot is out of the commands' reach: the prompt names the copy instead.
     assert str(snapshot.root()) not in codex_call["prompt"] and codex_call["cwd"] in codex_call["prompt"]
     # Claude can't confine commands yet: its turn is the read-only one, and its env as before.
-    assert not claude["cwd"].startswith(work) and "That copy is also your working directory" not in claude["prompt"]
+    assert not claude["cwd"].startswith(work) and "that copy is a writable one" not in claude["prompt"]
     assert claude["env"]["GH_TOKEN"] == "secret"
 
 
@@ -355,7 +356,7 @@ def test_web_search_off_means_no_network(env, no_spawn, monkeypatch):
     configs = flag_values(by["codex"]["argv"], "-c")
     assert f"permissions.{CODEX_PROFILE}.network.enabled=false" in configs
     assert "features.network_proxy.enabled=true" not in configs
-    assert prompts.PEER_COMMANDS.format(network=prompts.PEER_COMMANDS_NO_NET) in by["codex"]["prompt"]
+    assert prompts.ACCESS_COMMANDS.format(network=prompts.PEER_COMMANDS_NO_NET) in by["codex"]["prompt"]
 
 
 def test_without_the_opt_in_codex_stays_read_only(env, no_spawn, monkeypatch):
@@ -376,10 +377,11 @@ def test_a_review_with_read_repos_stays_read_only(env, no_spawn, monkeypatch):
 
 def test_the_prompt_forbids_the_whole_suite():
     # The owner's rule (2026-12-03): the author and CI run the suite; reviewers check findings.
-    flat = re.sub(r"\s+", " ", prompts.PEER_COMMANDS)
-    assert ("Run only targeted checks needed to confirm or rule out a specific finding (a single test file or "
-            "test, a small repro script, rg/grep, a quick build of one target). Never run the project's whole test "
+    flat = re.sub(r"\s+", " ", prompts.ACCESS_COMMANDS)
+    assert ("Run only targeted checks that confirm or rule out a specific finding (a single test file or "
+            "test, a small repro script, rg/grep, a quick build of one target), never the project's whole test "
             "suite or `nix flake check`: the author and CI already run them.") in flat
+    assert "never the whole test suite or `nix flake check`" in re.sub(r"\s+", " ", prompts.PEER_COMMANDS_BRIEF)
 
 
 def test_a_head_build_must_name_peer_commands_when_config_uses_it(tmp_path, monkeypatch):

@@ -161,7 +161,8 @@ def test_the_check_in_text():
     early = checkin_message(0.5, 600, False)
     assert early.startswith("agent-bus check-in: 50% of this pass's time limit has passed; about 10 minutes left "
                             "(until about ")
-    assert '"Progress: <what is done>; <what is left>; about N minutes left"' in early
+    # No estimate of the time left (#298): the check-in itself says it.
+    assert '"Progress: <what is done>; <what is left>", then' in early and "about N minutes" not in early
     assert "stop searching" in early and "paused" not in early and "wrapping up" not in early
     late = checkin_message(0.8, 240, True)
     assert "about 4 minutes left" in late and prompts.CHECKIN_PAUSED.strip() in late

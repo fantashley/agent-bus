@@ -338,7 +338,7 @@ def test_review_summary_in_a_body_block(env, no_spawn, monkeypatch):
     run_job(bus, tid)
     assert bus.last_verdict(tid, "codex")["body"] == f"Verdict: approve\n\n{summary}"
     p = calls(env)[0]["prompt"]
-    assert "~~~~body" in p and 'leave "summary" out of the JSON' in p
+    assert "~~~~body" in p and '"summary" can go just before the object instead (left out of the JSON)' in p
 
 
 def test_every_prompt_that_asks_for_json_explains_the_body_block():

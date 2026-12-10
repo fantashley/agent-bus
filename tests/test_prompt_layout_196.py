@@ -60,7 +60,7 @@ def test_a_confirmation_pass_says_the_earlier_copy_is_gone_and_how_to_read_the_o
     assert prompts.SNAPSHOT_CWD + prompts.SNAPSHOT_CWD_MOVED.format(path=snapshot.root() / tid / h2) in p
     assert "for the head you last reviewed, use its id (at the top of\nthis prompt) in place of the head's" in p
     # How to update a carried-over finding: on its "earlier" entry since v4 (#151); one example (#196 again).
-    assert 'keeps the finding open as it was, with no "findings" entry' in p
+    assert '"still_blocking": it stays open (the verdict is then "request_changes"), with no "findings" entry' in p
     assert "The updated text." not in p and p.count('{"verdict": ') == 1
     # The resumed session had the severity rules and the verdict format in full on its first pass.
     assert prompts.SEVERITY_BRIEF in p and prompts.SEVERITY not in p
@@ -71,7 +71,7 @@ def test_the_carried_over_example_uses_the_reviewers_own_id():
     text = verdict_format({"antigravity-2": {"id": "antigravity-2"}})
     assert '{"id": "antigravity-2", "status": "still_blocking", "note": "Half fixed' in text
     assert '"earlier": [{"id": "antigravity-2", "status": "fixed"' in text  # the complete example (#265)
-    assert '"line": 34' not in text and "{update}" not in text and "Verdict format v7" in text
+    assert '"line": 34' not in text and "{update}" not in text and "Verdict format v8" in text
     assert text.startswith(prompts.VERDICT_FORMAT)
     assert verdict_format({"antigravity-2": {"id": "antigravity-2"}}, brief=True).startswith(prompts.VERDICT_BRIEF)
     assert '"id": "antigravity-2"' not in verdict_format({})
