@@ -85,6 +85,20 @@ as a field, and a private module constant (``_TICKED = re.compile(...)``) as a d
 Noise: a path or URL (``../pyproject.toml``, ``../skills``) holds no attribute reads and adds no
 names, nor does a prose file, and `earlier` and `building` are generic words (t-92b45b: `toml`
 and `lock`, and `skills` ranked as new, took the room of the `HOME` the author's checklist named).
+#299: the other names the removed lines have and no added line does are searched too, not only
+the calls (t-abacb6: a review that removed two flake inputs from a Nix config, whose reviewer
+read 18 files to find no stale reference): first those a removed line binds (a Nix ``name = {``
+or ``inherit``, an argument in ``{ pkgs, codex-cli, ... }:``, a Python import, a binding at a
+line's start in other files), then the rest of its words (in a parsed Python file, the names
+and attributes its ``ast`` loads on the line, but for calls and its function's own names; in
+one not parsed, attributes read and names that read as identifiers), at most MAX_GONE, generic
+words and keywords dropped.  Both sides are read as code: an added comment or string keeps
+nothing.  A name a
+removed line binds still counts as removed when an added line has it only after a dot
+(``pkgs.claude-code`` uses no input ``claude-code``), and a hyphenated name's hits are whole
+names (``stale-input`` isn't in ``stale-input-next``).  Bound ones get the room of a removed call,
+the others that of a constant-like read; a changed definition no added line names is called
+one the change removes; and any of them with no use left is one ``no uses left at head`` line.
 """
 
 from __future__ import annotations
@@ -127,6 +141,12 @@ MAX_MENTIONED = 8
 MAX_READ = 6
 # Names the removed lines call and the added ones don't (#196): where they are still used.
 MAX_REMOVED = 4
+# Other names on the removed lines that no added line has (#299: a deleted binding, import,
+# flake input or function argument), bound ones first: where they are still used, or that no
+# use is left.
+MAX_GONE = 6
+# The parts of a removed binding's dotted name (``inputs.codex-cli.url``) that count.
+MAX_PATH = 8
 # A name with more hits than this is too common to list: one line with its busiest files.
 GENERIC_HITS = 100
 # Where the functions the added lines call are defined (#191): at most MAX_CALLEES names with a
@@ -154,7 +174,14 @@ OTHER_OUTLINE_CHARS = 8_000
 MAX_OTHER_FILES = 12
 # What a term is, and how much room it gets: the changed definitions (and fields) are always
 # shown, at worst as one line; the rest go, highest hit count first, when space runs out.
-KINDS = {"defined": 0, "field": 0, "enclosing": 1, "override": 1, "removed": 1, "read": 2, "mentioned": 2}
+# A removed name (#299) is "gone" if a removed line binds it (priority 1, as a removed call), else
+# "gone_use" (a name the removed lines only used: priority 2, ranked before the generic reads and
+# mentions as a constant-like name is).
+KINDS = {"defined": 0, "field": 0, "enclosing": 1, "override": 1, "removed": 1, "gone": 1, "read": 2, "mentioned": 2,
+         "gone_use": 2}
+# The kinds whose term is a name the change removes (#299): none left at head is what a reviewer
+# hopes to see, said as such.
+GONE_KINDS = ("removed", "gone", "gone_use")
 
 # Python sources read for the scopes of their changed lines (#174): at most this many bytes each,
 # and in all per search (the old sides rebuilt from them count too).
@@ -272,6 +299,9 @@ class Term:
     owner: str = ""
     test: bool = False
     sharp: bool = False
+    # A changed definition that no added line names any more (#299): a definition the change
+    # removes, whose remaining uses are stale.
+    gone: bool = False
 
 
 def priority(t: Term) -> int:
@@ -364,6 +394,12 @@ class PyScopes:
     # For a usage hit's enclosing definition (#212): what each line sits in, as ``at`` (the
     # outermost function, or failing that the innermost class), as (name, first line, last line).
     inside: list[tuple[str, int, int] | None] = field(default_factory=list)
+    # For the names a removed line uses (#299): line -> the names it loads that aren't called
+    # and aren't bound in its outermost function (a parameter, an assigned or imported name),
+    # and the attributes it reads without calling them, not off a common standard-library module.
+    loads: dict[int, tuple[str, ...]] = field(default_factory=dict)
+    # line -> the names an import's items on that line bind (``    RETRY_LIMIT,`` of a multi-line one).
+    binds: dict[int, tuple[str, ...]] = field(default_factory=dict)
 
     def enclosing(self, ln: int) -> tuple[str, int, int] | None:
         """(name, first line, last line) of the function or class line ``ln`` sits in (see
@@ -474,6 +510,14 @@ def py_scopes(source: str) -> PyScopes | None:
                 # On the line of the attribute's name: where the call's ``name(`` is.
                 recv = n.func.value.id if isinstance(n.func.value, ast.Name) else "."
                 calls.setdefault(n.func.end_lineno or n.func.lineno, []).append((n.func.attr, recv))
+        loads = _loads(tree)
+        binds: dict[int, list[str]] = {}
+        for n in ast.walk(tree):
+            if isinstance(n, (ast.Import, ast.ImportFrom)):
+                for a in n.names:
+                    if a.name != "*":
+                        name = a.asname or (a.name.split(".")[0] if isinstance(n, ast.Import) else a.name)
+                        binds.setdefault(getattr(a, "lineno", n.lineno), []).append(name)
     except RecursionError:
         return None
     # A file that is mostly module-level constants (``prompts.py``, #266) has them outlined too,
@@ -483,7 +527,99 @@ def py_scopes(source: str) -> PyScopes | None:
     return PyScopes({k: tuple(v) for k, v in defs.items()}, at, {k: tuple(v) for k, v in fields.items()},
                     {k: tuple(v) for k, v in consts.items()}, {k: tuple(v) for k, v in calls.items()},
                     {k: tuple(v) for k, v in def_lines.items()},
-                    tuple((n, a, b, tuple(m)) for n, a, b, m in outline), len(source), spans, inside)
+                    tuple((n, a, b, tuple(m)) for n, a, b, m in outline), len(source), spans, inside,
+                    {k: tuple(dict.fromkeys(v)) for k, v in loads.items()},
+                    {k: tuple(dict.fromkeys(v)) for k, v in binds.items()})
+
+
+# The nodes that open a scope of their own in Python (comprehensions too, since Python 3).
+_FUNC_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+_SCOPES = (*_FUNC_SCOPES, ast.ClassDef, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+
+
+def _own_names(scope: ast.AST) -> set[str]:
+    """The names ``scope`` (a function, lambda, class body or comprehension) binds itself:
+    parameters or comprehension targets, then what its own code assigns, deletes, imports,
+    defines or catches as, not looking into the scopes nested in it; but for what it declares
+    ``global`` or ``nonlocal`` (codex-5)."""
+    bound: set[str] = set()
+    declared: set[str] = set()
+    todo: list[ast.AST] = []
+    if isinstance(scope, _FUNC_SCOPES):
+        args = scope.args
+        bound.update(a.arg for a in [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg] if a)
+        todo += scope.body if isinstance(scope.body, list) else [scope.body]
+    elif isinstance(scope, ast.ClassDef):
+        todo += scope.body
+    else:
+        for gen in scope.generators:
+            todo += [gen.target, *gen.ifs]
+        todo += [scope.key, scope.value] if isinstance(scope, ast.DictComp) else [scope.elt]
+    while todo:
+        n = todo.pop()
+        if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load):
+            bound.add(n.id)
+        elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound.add(n.name)
+            continue  # its body is its own scope
+        elif isinstance(n, (ast.Import, ast.ImportFrom)):
+            bound.update((a.asname or a.name).split(".")[0] for a in n.names)
+        elif isinstance(n, ast.ExceptHandler) and n.name:
+            bound.add(n.name)
+        elif isinstance(n, (ast.Global, ast.Nonlocal)):
+            declared.update(n.names)
+        if isinstance(n, _SCOPES):
+            continue
+        todo += list(ast.iter_child_nodes(n))
+    return bound - declared
+
+
+def _split(scope: ast.AST) -> tuple[list[ast.AST], list[ast.AST]]:
+    """(The parts of ``scope`` evaluated in its enclosing scope, those evaluated in its own): a
+    function's decorators, defaults and annotations, a class's decorators, bases and keywords,
+    and a comprehension's first iterable are the enclosing scope's (codex-5)."""
+    if isinstance(scope, _FUNC_SCOPES):
+        args = scope.args
+        outer = [*args.defaults, *(d for d in args.kw_defaults if d is not None)]
+        if not isinstance(scope, ast.Lambda):
+            every = [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]
+            outer += [*scope.decorator_list, *(a.annotation for a in every if a and a.annotation)]
+            outer += [scope.returns] if scope.returns else []
+        return outer, scope.body if isinstance(scope.body, list) else [scope.body]
+    if isinstance(scope, ast.ClassDef):
+        return [*scope.decorator_list, *scope.bases, *scope.keywords], list(scope.body)
+    first, *rest = scope.generators
+    inner = [first.target, *first.ifs, *(n for g in rest for n in (g.target, g.iter, *g.ifs))]
+    inner += [scope.key, scope.value] if isinstance(scope, ast.DictComp) else [scope.elt]
+    return [first.iter], inner
+
+
+def _loads(tree: ast.AST) -> dict[int, list[str]]:
+    """PyScopes.loads for ``tree``: a name is left out if a function, lambda or comprehension
+    it sits in binds it (a class body's names only for the class body's own code), each part
+    of a scope read in the scope Python evaluates it in (_split)."""
+    called = {id(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
+    out: dict[int, list[str]] = {}
+    # (node, the enclosing scopes' names, innermost last, with whether each is a class's)
+    todo: list[tuple[ast.AST, tuple[tuple[frozenset[str], bool], ...]]] = [(tree, ())]
+    while todo:
+        node, frames = todo.pop()
+        if id(node) not in called:
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and not any(
+                    node.id in names for names, _ in frames):
+                out.setdefault(node.lineno, []).append(node.id)
+            elif (isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load)
+                  and not (isinstance(node.value, ast.Name) and node.value.id in _STDLIB)):
+                out.setdefault(node.end_lineno or node.lineno, []).append(node.attr)
+        if isinstance(node, _SCOPES):
+            # A class's names aren't seen by the scopes nested in it.
+            inner = (*(f for f in frames if not f[1]),
+                     (frozenset(_own_names(node)), isinstance(node, ast.ClassDef)))
+            outer, own = _split(node)
+            todo += [(c, frames) for c in outer] + [(c, inner) for c in own]
+        else:
+            todo += [(c, frames) for c in ast.iter_child_nodes(node)]
+    return out
 
 
 def _header(line: str, old: str, new: str) -> tuple[str, str, bool]:
@@ -760,8 +896,11 @@ def _scan(diff: str, scopes: dict[tuple[str, str], PyScopes] | None = None
             # An attribute a Python line reads off a standard-library module is the module's (#161).
             py = path.endswith(_PY)
             code = _unpath(body)  # a path's ``.toml`` is no attribute (#266)
+            # In a Nix, YAML or TOML file a name runs on through hyphens (``pkgs.claude-code``, #299).
+            hw = path.endswith(_HYPHENATED)
             read = [k.group(1) for k in _KEY.finditer(body)], [
-                a.group(1) for a in _ATTR.finditer(code)
+                _HWORD.match(code, a.start(1)).group().rstrip("-'") if hw else a.group(1)
+                for a in _ATTR.finditer(code)
                 # Only what is just before the name: a long line is scanned once (as _calls does).
                 if not (py and (r := _RECEIVER.search(code[max(0, a.start() - 80):a.start()]))
                         and r.group(1) in _STDLIB)]
@@ -822,7 +961,7 @@ def symbols(diff: str, limit: int = MAX_SYMBOLS) -> list[str]:
     then the functions or classes the changed lines sit in (their callers see the change):
     the last definition above them in the hunk, or failing that the one git names in the
     hunk header; the names it touches only in test files last."""
-    return [t.pattern for t in terms(diff, limit=limit) if t.kind not in ("override", "read", "removed")]
+    return [t.pattern for t in terms(diff, limit=limit) if t.kind not in ("override", "read", *GONE_KINDS)]
 
 
 def mentioned(texts: list[str], exclude: set[str] | frozenset[str] = frozenset(),
@@ -893,6 +1032,14 @@ def terms(diff: str, mention: list[str] | None = None, limit: int = MAX_SYMBOLS,
     # The calls the change deletes (#196): their remaining uses, or that none are left.
     found += [Term(n, "removed", test=test) for n, test in removed_calls(diff, scopes)
               if n not in have and _ok(n)][:MAX_REMOVED]
+    have = {t.pattern for t in found} | set(out)
+    # The other names it deletes (#299): a binding, an import, a Nix argument or flake input, a
+    # name only the removed lines used; and a changed definition no added line names is one it removes.
+    _, gone = _removed_words(diff, scopes)
+    found = [Term(t.pattern, t.kind, t.owner, t.test, t.sharp, gone=True)
+             if t.kind == "defined" and t.pattern in gone else t for t in found]
+    found += [Term(n, "gone" if bound else "gone_use", test=test, sharp=not bound)
+              for n, bound, test in removed_names(diff, scopes) if n not in have][:MAX_GONE]
     have = {t.pattern for t in found} | set(out)
     # By where the change touches them, then constant-like and new names first (#186).
     added = _added(diff)
@@ -1004,6 +1151,258 @@ def removed_calls(diff: str, scopes: dict[tuple[str, str], PyScopes] | None = No
     return sorted(((n, t) for n, t in gone.items() if n not in still and n not in defined), key=lambda i: i[1])
 
 
+# Removed names (#299).  Files whose names may hold hyphens (a Nix flake input ``codex-cli``, a
+# YAML or TOML key), and those whose comments start with ``#``.
+_HYPHENATED = (".nix", ".yml", ".yaml", ".toml")
+_HASH_COMMENTS = (*_PY, *_HYPHENATED, ".sh", ".bash", ".zsh", ".rb", ".pl", ".r", ".cfg", ".ini", ".conf", ".mk")
+_NAME = r"[A-Za-z_][A-Za-z0-9_'-]*"
+_HWORD = re.compile(_NAME)
+# Other languages' keywords and common words (Python's are _KEYWORDS): a deleted `inherit` or
+# `const` names nothing a reviewer would look up.
+_LANG_WORDS = frozenset({
+    "inherit", "rec", "let", "then", "else", "assert", "with", "import", "builtins", "null", "true", "false",
+    "const", "var", "function", "export", "default", "async", "await", "public", "private", "protected", "static",
+    "final", "void", "struct", "enum", "interface", "trait", "impl", "func", "package", "return", "string",
+    "number", "boolean", "undefined", "typeof", "instanceof", "extends", "implements", "local", "readonly", "declare",
+    "echo", "done", "esac", "elif", "unset", "fi", "self", "super", "this", "where", "match", "case", "switch",
+    "break", "continue", "throw", "catch", "finally", "yield", "inputs", "outputs", "pkgs", "lib", "config",
+    "mkIf", "mkOption", "mkEnableOption", "mkDefault", "mkForce", "enable", "description", "url", "follows",
+    # Nix builtins and nixpkgs' lib functions a config calls everywhere.
+    "baseNameOf", "dirOf", "toString", "isNull", "removeAttrs", "listToAttrs", "mapAttrs", "filterAttrs",
+    "optional", "optionals", "optionalString", "optionalAttrs", "concatStringsSep", "callPackage", "mkDerivation",
+    "fetchurl", "fetchFromGitHub", "writeShellScript", "writeShellScriptBin", "writeText", "nixosSystem"})
+# A binding at the start of a line, after any declaration keywords: ``name = ...``,
+# ``name.path = {``, ``name: ...`` (YAML, an object literal); not ``==``, ``=>``, ``::``.
+_DECL = r"^\s*(?:(?:export|const|let|var|local|readonly|declare|pub|static|val|my|our)\s+)*"
+_BIND = re.compile(_DECL + r"([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\s*(?::(?![:=])|=(?![=>~]))")
+_BIND_H = re.compile(_DECL + rf"({_NAME}(?:\.{_NAME})*)\s*(?::(?![:=])|=(?![=>~]))")
+# Nix: ``inherit a b;`` and ``inherit (src) a b;``, and a function's argument set, on one line
+# (``{ pkgs, codex-cli ? null, ... }:``, ``{ self, ... }@inputs:``) or one argument a line.
+_INHERIT = re.compile(r"\binherit\b\s*(?:\([^)]*\)\s*)?([^;]*)")
+_FORMALS = re.compile(rf"\{{([^{{}}]*)\}}\s*(?:@\s*{_NAME}\s*)?:(?![:/])")
+_FORMALS_LINE = re.compile(rf"^\s*\{{?\s*((?:{_NAME}\s*(?:\?[^,{{}}]*)?,\s*)+)(?:\.\.\.)?\s*"
+                           rf"(?:\}}\s*(?:@\s*{_NAME}\s*)?:)?\s*$")
+# Python: the names an ``import`` line binds, and a module-level assignment's; the names a line
+# binds locally (an indented assignment's targets, a ``for`` or ``as`` target, a ``def``'s
+# parameters), which another function's same name has nothing to do with (codex-1).
+_PY_IMPORT = re.compile(r"^\s*(?:from\s+\S+\s+)?import\s+(.*)")
+_PY_ASSIGN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=]*)?=(?!=)")
+_PY_LOCAL = re.compile(r"^\s+([A-Za-z_][A-Za-z0-9_]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*)*)\s*(?::[^=]*)?=(?!=)")
+_PY_TARGET = re.compile(r"\b(?:for\s+([A-Za-z_][A-Za-z0-9_,\s]*?)\s+in\b|as\s+([A-Za-z_][A-Za-z0-9_]*))")
+_PY_PARAMS = re.compile(r"\bdef\s+[A-Za-z_][A-Za-z0-9_]*\s*\(([^)]*)|\blambda\b([^:]*)")
+# A Python name that reads as an identifier rather than a word: an underscore inside it, a
+# capital after its first letter, or a digit.
+_IDENTIFIER = re.compile(r"(?<=[A-Za-z0-9])_(?=[A-Za-z0-9])|(?<=.)[A-Z]|[0-9]")
+# A dotted name (``inputs.codex-cli.url``), for which attribute paths the added lines set (codex-2).
+_CHAIN = re.compile(rf"{_NAME}(?:\.{_NAME})+")
+
+
+def _removed_line_names(code: str, path: str, loads: tuple[str, ...] | None = None, binds: tuple[str, ...] = ()
+                        ) -> tuple[list[str], list[tuple[str, str]], list[str], list[str]]:
+    """(The names one removed line of ``path`` binds, the attribute names a binding there sets
+    with the dotted path up to each (``b`` of ``a.b.c = ...``: (b, a.b)), the other names it
+    uses, the names it binds locally), from its code (string literals emptied, comment cut, see
+    _removed_words).  In a Python file: what an ``import`` or a module-level assignment binds;
+    then the attributes it reads without calling them (not off a common standard-library
+    module) and its other names: ``loads``, the names the file parsed loads on that line other
+    than its function's own and calls (#196 searches those), with ``binds``, the names its
+    imports bind there (a multi-line import's item, antigravity-8), or if it wasn't parsed the names
+    that read as identifiers (_IDENTIFIER) but for calls, keyword arguments and what a ``def``
+    or ``class`` names; and the local names (see _PY_LOCAL).  Elsewhere a
+    binding at the line's start, and in a Nix file what ``inherit`` and an argument set bind;
+    then every other word but those after a dot."""
+    hyphens = path.endswith(_HYPHENATED)
+    words = _HWORD if hyphens else _WORD
+    bound: list[str] = []
+    attrs: list[tuple[str, str]] = []
+    local: list[str] = []
+    if path.endswith(_PY):
+        imp = _PY_IMPORT.match(code)
+        if imp:
+            for part in imp.group(1).replace("(", " ").replace(")", " ").split(","):
+                bits = part.split()
+                if len(bits) >= 3 and bits[-2] == "as":
+                    bound.append(bits[-1])
+                elif bits and bits[0] != "*":
+                    bound.append(bits[0].split(".")[0] if not code.lstrip().startswith("from") else bits[0])
+        a = _PY_ASSIGN.match(code)
+        if a:
+            bound.append(a.group(1))
+        if loads is not None:  # from the parsed file: no docstring's words, no locals (codex-1, codex-5)
+            # Only the ast's scoping: a regex's local names would hide its loads (antigravity-7).
+            return bound + list(binds), attrs, list(loads), []
+        loc = _PY_LOCAL.match(code)
+        if loc:
+            local += _WORD.findall(loc.group(1))
+        for m in _PY_TARGET.finditer(code):
+            local += _WORD.findall(m.group(1) or m.group(2))
+        for m in _PY_PARAMS.finditer(code):
+            local += [p.group(1) for e in (m.group(1) if m.group(1) is not None else m.group(2)).split(",")
+                      if (p := re.match(r"\s*\**([A-Za-z_]\w*)", e))]
+        used = [m.group(1) for m in _ATTR.finditer(code)
+                if not ((r := _RECEIVER.search(code[max(0, m.start() - 80):m.start()])) and r.group(1) in _STDLIB)]
+        for m in _WORD.finditer(code):
+            before, after = code[max(0, m.start() - 80):m.start()], code[m.end():]
+            if before.endswith(".") or re.match(r"\s*\(|\s*=(?!=)", after) or _DEF_BEFORE.search(before):
+                continue  # an attribute (above), a call, a keyword argument, a definition's name
+            # Only a name that reads as an identifier (``legacy_handler``, ``maxRetries``, ``v2``),
+            # not a plain word: a removed line inside a docstring or a multi-line string can't be
+            # told from code here, and its prose words would each take a search.
+            if not imp and _IDENTIFIER.search(m.group()):
+                used.append(m.group())
+        return bound, attrs, used, local
+    b = (_BIND_H if hyphens else _BIND).match(code)
+    if b:
+        # At most MAX_PATH parts: each one's path is kept, so a longer one would cost its square.
+        head, *rest = b.group(1).split(".", MAX_PATH)[:MAX_PATH]
+        bound.append(head)
+        attrs += [(p, ".".join([head, *rest[:i + 1]])) for i, p in enumerate(rest)]
+    if path.endswith(".nix"):
+        for m in _INHERIT.finditer(code):
+            bound += _HWORD.findall(m.group(1))
+        groups = [m.group(1) for m in _FORMALS.finditer(code)]
+        line = _FORMALS_LINE.match(code)
+        if line:
+            groups.append(line.group(1))
+        for g in groups:
+            bound += [w.group() for e in g.split(",") if (w := _HWORD.match(e.strip()))]
+    # Not a word after a dot: an attribute of what it follows (``codex-cli.packages.x86_64-linux``
+    # uses codex-cli), and a removed call is searched as one (#196).
+    used = [m.group() for m in words.finditer(code) if code[max(0, m.start() - 1):m.start()] != "."]
+    return bound, attrs, used, local
+
+
+def _code_of(text: str, path: str) -> str:
+    """One line of ``path`` as code, for the removed names (#299): paths and URLs blanked
+    (_unpath), string literals emptied (a Nix file's ``'`` is part of a name) and a trailing
+    comment cut; "" for a comment line."""
+    text = _unpath(text)
+    # A ``#`` comment is cut below; a Nix ``// { ... }`` merge is code (antigravity-4).
+    if not path.endswith(_HASH_COMMENTS) and _COMMENT.match(text):
+        return ""
+    code = (_STRING_RS if path.endswith((".rs", ".nix")) else _STRING).sub('""', text)
+    return code.split("#" if path.endswith(_HASH_COMMENTS) else "//", 1)[0]
+
+
+def _removed_words(diff: str, scopes: dict[tuple[str, str], PyScopes] | None = None
+                   ) -> tuple[dict[str, tuple[bool, bool]], set[str]]:
+    """The names ``diff``'s removed lines have (see _removed_line_names) that are gone from its
+    added lines, first seen first: name -> (whether a removed line binds or sets it, whether it
+    is only in test files); and every word of the removed lines that no added line has, for
+    which changed definitions are gone.  A bound name is gone unless an added line has it other
+    than after a dot (``pkgs.claude-code`` doesn't use a removed input claude-code); an
+    attribute a removed binding set, unless an added line has it so or along one of the same
+    dotted paths (``home.packages``); a used name, unless an added line has it, or (in a file
+    not parsed) a removed line of its file binds it locally.  Every line is read as code
+    (_code_of: an added comment or string keeps nothing, codex-3), and prose files are left
+    out.  ``scopes``: see _scan; a parsed Python file's removed lines use the names its
+    ``ast`` loads there (PyScopes.loads)."""
+    scopes = scopes or {}
+    plus: set[str] = set()
+    bare: set[str] = set()  # the added lines' words but for those after a dot
+    added: list[str] = []  # the added lines' code, for the dotted paths (codex-6)
+    local: dict[str, set[str]] = {}  # path -> the names its removed lines bind locally (codex-5)
+    minus: dict[str, tuple[int, bool]] = {}  # name -> (2 bound, 1 a binding's attribute, 0 used; test only)
+    where: dict[str, set[str]] = {}  # a used name -> the files whose removed lines use it
+    paths: dict[str, set[str]] = {}  # an attribute -> its dotted paths (antigravity-3)
+    every: set[str] = set()
+    old = new = ""
+    in_hunk = False
+    old_ln = rem_old = rem_new = 0
+    for line in diff.split("\n"):
+        if line.startswith("diff --git ") or (not in_hunk and line.startswith(("+++ ", "--- "))):
+            if line.startswith("diff --git "):
+                in_hunk = False
+            old, new, _ = _header(line, old, new)
+            continue
+        m = _HUNK.match(line)
+        if m:
+            in_hunk = True
+            old_ln, rem_old, rem_new = int(m.group(1)), int(m.group(2) or 1), int(m.group(4) or 1)
+            continue
+        if line == "" and in_hunk and rem_old > 0 and rem_new > 0:
+            line = " "  # a blank context line without its space (diff.suppressBlankEmpty)
+        if not in_hunk or not line.startswith(("+", "-", " ")):
+            continue
+        ln = old_ln
+        old_ln += line[0] != "+"
+        rem_old -= line[0] != "+"
+        rem_new -= line[0] != "-"
+        path = old if line[0] == "-" else new
+        if line[0] == " " or path.endswith(_PROSE):
+            continue
+        code = _code_of(line[1:], path)
+        # The file's own words: a Nix ``stale-next`` keeps no ``stale`` (antigravity-1).
+        words = _HWORD if path.endswith(_HYPHENATED) else _WORD
+        if line[0] == "+":
+            for w in words.finditer(code):
+                plus.add(w.group())
+                if code[max(0, w.start() - 1):w.start()] != ".":
+                    bare.add(w.group())
+            if "." in code:
+                added.append(code)
+            continue
+        every.update(words.findall(code))
+        test = is_test(path)
+        index = scopes.get(("-", path))
+        bound, attrs, used, loc = _removed_line_names(code, path, index.loads.get(ln, ()) if index else None,
+                                                      index.binds.get(ln, ()) if index else ())
+        local.setdefault(path, set()).update(loc)
+        for n, p in attrs:
+            paths.setdefault(n, set()).add(p)
+        for n in used:
+            where.setdefault(n, set()).add(path)
+        for how, names in zip((2, 1, 0), (bound, [n for n, _ in attrs], used)):
+            for n in names:
+                b, t = minus.get(n, (how, True))
+                minus[n] = (max(b, how), t and test)
+    # Only the removed bindings' dotted paths are looked for on the added lines: at most as
+    # long a run of each added dotted name as the longest of them (codex-6).
+    wanted = {p for n, ps in paths.items() if n not in bare for p in ps}
+    trie: dict = {}  # the wanted paths by part; a path's end holds the key None (codex-6)
+    for p in wanted:
+        node = trie
+        for part in p.split("."):
+            node = node.setdefault(part, {})
+        node[None] = p
+    chains: set[str] = set()
+    for code in added if wanted else ():
+        for c in _CHAIN.finditer(code):
+            parts = c.group().split(".")
+            for i in range(len(parts)):
+                node = trie  # followed only while it is a wanted path's start: a step per part
+                for j in range(i, len(parts)):  # by index: no copy of the rest (codex-7, antigravity-9)
+                    node = node.get(parts[j])
+                    if node is None:
+                        break
+                    if None in node:
+                        chains.add(node[None])
+
+    def gone(n: str, how: int) -> bool:
+        if how == 2:
+            return n not in bare
+        if how == 1:
+            return n not in bare and not paths.get(n, set()) <= chains
+        # Bound locally in every file that used it (codex-5: not in another file's).
+        return n not in plus and not all(n in local.get(p, ()) for p in where.get(n, ()))
+    return {n: (b > 0, t) for n, (b, t) in minus.items() if gone(n, b)}, every - plus
+
+
+def removed_names(diff: str, scopes: dict[tuple[str, str], PyScopes] | None = None
+                  ) -> list[tuple[str, bool, bool]]:
+    """The names ``diff``'s removed lines bind or use and none of its added lines has (#299: is
+    anything left pointing at what the change deletes?), as (name, bound, only in test files):
+    those outside test files first, then those a removed line binds (a Nix ``name = {`` or
+    argument, an ``inherit``, a Python import), first seen first.  Left out: keywords, Python's
+    builtins and common standard-library modules, generic words (#161), short names and dunders,
+    a trailing ``-`` or ``'``'s word.  ``scopes``: see _removed_words."""
+    found, _ = _removed_words(diff, scopes)
+    out = [(n, b, t) for n, (b, t) in found.items()
+           if _specific(n) and n not in _KEYWORDS and n not in _BUILTINS and n not in _STDLIB
+           and n not in _LANG_WORDS and not n.endswith(("-", "'"))]
+    return sorted(out, key=lambda i: (i[2], not i[1]))
+
+
 # Where a name is defined (#212): (path, first line, last line), the last None if only its line
 # is known (codex-5: a parsed one-line definition is still a range, ``path:12-12``).
 Span = tuple[str, int, int | None]
@@ -1077,10 +1476,16 @@ def _grep(repo: str, env: dict, head: str, names: list[str]) -> tuple[dict, bool
     if run is None:
         return None
     hits: dict[str, list] = {n: [] for n in names}
+    # A hyphenated name (a Nix one, #299), and any name in a file whose names run on through
+    # hyphens (_HYPHENATED), is whole only between characters that aren't a name's or a hyphen:
+    # ``stale-input`` isn't found in ``stale-input-next``, nor ``helix`` in a Nix
+    # ``pkgs.helix-themes`` (codex-4, antigravity-2).  A quote is no name's character here.
     words = {n: re.compile(rf"(?<![A-Za-z0-9_]){re.escape(n)}(?![A-Za-z0-9_])") for n in names}
+    hyphen = {n: re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(n)}(?![A-Za-z0-9_-])") for n in names}
     for path, ln, text in run[0]:
+        hyphenated = path.endswith(_HYPHENATED)
         for n, rx in words.items():
-            if rx.search(text):
+            if (hyphen[n] if hyphenated or "-" in n else rx).search(text):
                 hits[n].append((path, ln, text))
     return hits, run[1]
 
@@ -1353,6 +1758,10 @@ def _desc(t: Term) -> str:
         return "a key or attribute the changed lines read: where it is set"
     if t.kind == "removed":
         return "a call the change removes: where it is still used"
+    if t.kind in ("gone", "gone_use"):
+        return "a name the change removes: where it is still used"
+    if t.gone:
+        return "a definition the change removes: where it is still used"
     return ""
 
 
@@ -1413,6 +1822,11 @@ def render(u: Usages, limit: int = MAX_CHARS, per_symbol: int = PER_SYMBOL,
                                      "only in tests" if t.test else "") if d)
         hits = u.hits.get(n) or []
         if not hits:
+            if n not in lower and (t.kind in GONE_KINDS or t.gone):
+                # What a reviewer checking a removal hopes for (#299), in one line.
+                desc = desc.replace(": where it is still used", "")
+                full[n] = sample[n] = short[n] = plain[n] = compact[n] = f"{n} ({desc}): no uses left at head"
+                continue
             full[n] = sample[n] = short[n] = plain[n] = compact[n] = (
                 f"{n}{f' ({desc})' if desc else ''}: "
                 + ("none found before the search output was cut" if n in lower else "no uses at head"))

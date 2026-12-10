@@ -798,8 +798,8 @@ codex 0.171.0 and 0.172.0, and agy 1.5.13:
   searching through the shell would mean replacing the blanket command deny with an allowlist of git and rg flags. Instead,
   agent-bus searches the pinned head for it before a review turn: where the names the diff
   defines or edits are used (with changed class attributes and constants, the other definitions of changed
-  methods, the calls the diff removes, and names in backticks in the thread's findings and notes
-  since its last pass),
+  methods, the calls the diff removes and the other names it removes, and names in backticks in
+  the thread's findings and notes since its last pass),
   fewest hits first, with a very common name collapsed to one line, each name's hits outside
   test files first, and a name short of room cut to a sample of its hits, or failing that to
   one line of `path:line` numbers. A name with no room left at all still gets that line, in a
@@ -809,7 +809,10 @@ codex 0.171.0 and 0.172.0, and agy 1.5.13:
   written. Among the names the changed lines read and those the thread mentions, ones that look
   like constants or environment variables (`AGENT_BUS_BIN`) and ones the change adds are searched
   and given room first (a word in a path, like `../skills`, isn't one the change adds, nor is
-  the `.toml` of `../pyproject.toml` an attribute it reads). Only the thread's backticked names
+  the `.toml` of `../pyproject.toml` an attribute it reads). A name on the removed lines that
+  no added line has is searched too, those a removed line binds first (a Nix `name = {` or
+  `inherit`, an argument in `{ pkgs, codex-cli, ... }:`, a flake input, a Python import), at
+  most six: where it is still used, or one `no uses left at head` line. Only the thread's backticked names
   are searched, so backtick every code name you mention. A changed Python file too long for one `read_file` call (over 40,000
   characters) also gets an outline: its definitions outside functions, a class's methods in
   parentheses, each with its first and last line, and in a file that is mostly module-level

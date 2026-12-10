@@ -107,7 +107,7 @@ def test_a_deleted_call_is_searched_for_its_remaining_uses(tmp_path):
 
 
 def test_the_usages_prompt_names_the_removed_calls():
-    assert "the calls it removes" in prompts.USAGES
+    assert "the names and calls it removes" in prompts.USAGES  # #299
 
 
 def test_the_headless_preamble_means_the_installed_skills():
