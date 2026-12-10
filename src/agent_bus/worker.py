@@ -1999,12 +1999,14 @@ class Worker:
                                                                               mention=mention, brief=True,
                                                                               outlines=outlines),
                                                     severity=severity_brief(), budget=budget_note(t),
-                                                    time_limit=self.time_limit_note(), earlier=earlier_note,
+                                                    time_limit=self.time_limit_note(brief=True),
+                                                    earlier=earlier_note,
                                                     testing=("\n" + self.testing_note(t, refs) + "\n"
                                                              if self.testing_note(t, refs) else "")
                                                     + ev.unchanged(t, mine.get("round") or 0),
                                                     verdict_format=verdict_format(prior, bool(refs.get("review_only")),
-                                                                                  brief=True))
+                                                                                  brief=True,
+                                                                                  settled=settled_before(mine)))
         elif resume:
             # Open findings to settle lead the prompt, one line each, and the converge rules
             # point at them rather than repeating their text (#159).
@@ -2047,28 +2049,26 @@ class Worker:
                                     prior, said, labels, kept, splits, maps, placed,
                                     {fid for fid in prior if fid not in before}, refs["head_commit_id"])
                 replies = render_replies(notes([m for m in everything if m["id"] > since]), labels, splits)
-            # The copy's path goes up by the findings, where a reviewer starts reading (#186),
-            # with the verdict format's version (#212).
-            # A pass of another head ran in another directory: its copy's, or the checkout (#253).
-            where = (prompts.SNAPSHOT_BRIEF.format(path=snap.path, head=snap.head)
-                     + self.cwd_note(reviewer, snap, refs["repo"], moved=copy_gone(mine, refs), resumed=True)
-                     if snap.path else "")
-            if copy_gone(mine, refs):
-                where += prompts.SNAPSHOT_GONE
-            where += prompts.FORMAT_TOP.format(version=prompts.VERDICT_FORMAT_VERSION)
+            # The copy's path goes up by the findings, where a reviewer starts reading (#186); since
+            # #304 only that, so the findings and the interdiff lead: what may run there, and that a
+            # pass of another head ran in another directory (#253), come after the diff.
+            where = self.snapshot_brief(reviewer, snap, refs["repo"]) if snap.path else ""
             prompt = prompts.REVIEW_FOLLOWUP.format(
                 head=refs["head_commit_id"], prev=refs["prev_head_commit_id"], replies=replies, lead=lead,
                 where=where, rebase=rebase_note,
                 reading=self.reading_note(refs, snap, diff=inter, since=refs["prev_head_commit_id"],
-                                          mention=mention, brief=True, path_note=False, outlines=outlines),
+                                          mention=mention, brief=True, path_note=False, outlines=outlines,
+                                          moved=copy_gone(mine, refs)),
                 converge=prompts.CONFIRM if prior else framing,
-                # The resumed session had the severity rules and the verdict format in full (#196).
+                # The resumed session had the severity rules and the verdict format in full (#196),
+                # and the time limit's progress notes (#304).
                 severity=severity_brief(), budget=budget_note(t),
-                time_limit=self.time_limit_note(),
+                time_limit=self.time_limit_note(brief=True),
                 overview=self.review_overview(t, refs, inter, "interdiff", given=self.commits_baseline(reviewer),
                                               seen_round=mine.get("round") or 0),
                 diff_heading=inter_heading, diff=inter,
-                verdict_format=verdict_format(prior, bool(refs.get("review_only")), brief=True))
+                verdict_format=verdict_format(prior, bool(refs.get("review_only")), brief=True,
+                                              settled=settled_before(mine)))
         else:
             prompt = fresh
         asked = requested_note(t, refs)
@@ -2331,10 +2331,13 @@ class Worker:
             return prompts.ACCESS_READ_ONLY
         return prompts.ACCESS_COMMANDS.format(network=self.commands_network(reviewer))
 
-    def commands_network(self, reviewer: str) -> str:
-        """Whether a turn's commands may reach public hosts: only while its web search is on (#17)."""
+    def commands_network(self, reviewer: str, brief: bool = False) -> str:
+        """Whether a turn's commands may reach public hosts: only while its web search is on (#17).
+        ``brief``: for a resumed pass (#304)."""
         t = self.thread()
         ad = adapter(reviewer, self.config, repo=t["repo"], read_repos=self.read_repo_paths(t))
+        if brief:
+            return prompts.PEER_COMMANDS_NET_BRIEF if ad.web_search else prompts.PEER_COMMANDS_NO_NET_BRIEF
         return prompts.PEER_COMMANDS_NET if ad.web_search else prompts.PEER_COMMANDS_NO_NET
 
     def review_short(self, refs: dict, snap: snapshot.Snapshot | None) -> str:
@@ -2364,8 +2367,10 @@ class Worker:
             out += f" (from {hm(now)} to about {hm(now + timeout)} UTC)"
         return out
 
-    def time_limit_note(self) -> str:
-        return prompts.TIME_LIMIT.format(limit=self.time_limit(clock=True))
+    def time_limit_note(self, brief: bool = False) -> str:
+        """The turn's time limit and progress notes; ``brief``: for a resumed session, which had
+        them in full on its first pass (#304)."""
+        return (prompts.TIME_LIMIT_BRIEF if brief else prompts.TIME_LIMIT).format(limit=self.time_limit(clock=True))
 
     def pin_snapshot(self, t: dict, refs: dict) -> snapshot.Snapshot:
         """The read-only snapshot of the pinned head the reviewer reads files from (#111),
@@ -2402,7 +2407,8 @@ class Worker:
 
     def reading_note(self, refs: dict, snap: snapshot.Snapshot | None = None, listing: bool = True,
                      diff: str | None = None, since: str | None = None, mention: list[str] | None = None,
-                     brief: bool = False, path_note: bool = True, outlines: dict[str, str] | None = None) -> str:
+                     brief: bool = False, path_note: bool = True, outlines: dict[str, str] | None = None,
+                     moved: bool = False) -> str:
         """How the reviewer can read the pinned head: the snapshot's path (#111), with its
         file list for a reviewer that can't list directories or search, and where the names
         ``diff`` defines or edits are used at the head (#117); copyable read-only git
@@ -2414,8 +2420,9 @@ class Worker:
         a resumed session, which had the full note on its first pass: the copy's path first,
         and the commands named rather than listed (#159).  ``path_note``: False when the
         prompt gives the copy's path elsewhere (a follow-up's, at the top: #186).  ``outlines``:
-        for a resumed session, the outlines it was given (see outlined_baseline)."""
-        out = self._reading_note(refs, snap, listing, since, brief, path_note)
+        for a resumed session, the outlines it was given (see outlined_baseline).  ``moved``: a
+        resumed follow-up whose earlier pass's copy is gone (copy_gone)."""
+        out = self._reading_note(refs, snap, listing, since, brief, path_note, moved)
         try:
             ad = ADAPTERS[self.config.harness_of(refs["reviewer"])]
         except (KeyError, ValueError):
@@ -2578,7 +2585,8 @@ class Worker:
         return rows[-1]["text"] if rows and rows[-1]["text"] != "none" else None
 
     def _reading_note(self, refs: dict, snap: snapshot.Snapshot | None, listing: bool,
-                      since: str | None = None, brief: bool = False, path_note: bool = True) -> str:
+                      since: str | None = None, brief: bool = False, path_note: bool = True,
+                      moved: bool = False) -> str:
         try:
             ad = ADAPTERS[self.config.harness_of(refs["reviewer"])]
         except (KeyError, ValueError):
@@ -2594,15 +2602,27 @@ class Worker:
             reason = snap.reason.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace") \
                 if snap and snap.reason else ""
             out = prompts.SNAPSHOT_NONE.format(reason=reason) if reason else ""
+            if brief and not path_note and moved:  # its earlier paths are stale all the same (codex-3)
+                out += prompts.SNAPSHOT_GONE
             if not (shell and commands):
                 return out + prompts.READ_HEAD_FILES
             return out + prompts.READ_HEAD_SHELL.format(commands=commands.format(**ids))
-        if brief:
-            out = (prompts.SNAPSHOT_BRIEF.format(path=snap.path, head=snap.head)
-                   + self.cwd_note(refs["reviewer"], snap, refs["repo"], resumed=True) if path_note else "")
+        reviewer = refs["reviewer"]
+        if brief and path_note:
+            out = self.snapshot_brief(reviewer, snap, refs["repo"]) + self.cwd_note(reviewer, snap, refs["repo"],
+                                                                                   resumed=True)
+        elif brief:
+            # The path is at the top of the follow-up (#186); how the copy may be used, and that
+            # the earlier pass's is gone, after the diff (#304).  A turn that may run commands
+            # says the latter in its own note.
+            runs = self.commands_on(reviewer, snap, refs["repo"])
+            out = (self.cwd_note(reviewer, snap, refs["repo"], moved=moved, resumed=True)
+                   + (prompts.SNAPSHOT_GONE if moved and not runs else ""))
         else:
-            out = (prompts.SNAPSHOT.format(path=snap.path, head=snap.head)
-                   + self.cwd_note(refs["reviewer"], snap, refs["repo"]))
+            # One description of the copy (#304): a turn that may run commands has a writable one.
+            text = (prompts.SNAPSHOT_WRITABLE if self.commands_on(reviewer, snap, refs["repo"])
+                    else prompts.SNAPSHOT)
+            out = text.format(path=snap.path, head=snap.head) + self.cwd_note(reviewer, snap, refs["repo"])
         if shell and not brief:
             out += prompts.SNAPSHOT_SHELL.format(path=shlex.quote(snap.path))
         if snap.mode == "sparse":
@@ -2645,15 +2665,22 @@ class Worker:
         if not self.in_snapshot(reviewer, snap, repo):
             return ""
         if self.commands_on(reviewer, snap, repo):
-            # A resumed prompt has no Rules list, so it says what may run there, in short (#297).
+            # A resumed prompt has no Rules list, so it says what may run there, in short (#297);
+            # SNAPSHOT_BRIEF_WRITABLE says the copy is its working directory, and this that the
+            # earlier pass's paths are gone (#304).
             if moved or resumed:
-                return (prompts.PEER_COMMANDS_BRIEF.format(network=self.commands_network(reviewer))
-                        + self.cwd_moved(reviewer, snap, repo))
+                return prompts.PEER_COMMANDS_BRIEF.format(network=self.commands_network(reviewer, brief=True))
             return prompts.PEER_COMMANDS
         ad = ADAPTERS[self.config.harness_of(reviewer)]
         if not ad.lists_files:
             return prompts.SNAPSHOT_CWD_PATHS.format(path=snap.path)
         return prompts.SNAPSHOT_CWD + (prompts.SNAPSHOT_CWD_MOVED.format(path=snap.path) if moved and ad.shell else "")
+
+    def snapshot_brief(self, reviewer: str, snap: snapshot.Snapshot, repo: str) -> str:
+        """Where a resumed pass's copy of the head is (#159), named as what it is on this turn
+        (#304): a writable one on a turn that may run commands."""
+        text = prompts.SNAPSHOT_BRIEF_WRITABLE if self.commands_on(reviewer, snap, repo) else prompts.SNAPSHOT_BRIEF
+        return text.format(path=snap.path, head=snap.head)
 
     def cwd_moved(self, reviewer: str, snap: snapshot.Snapshot | None, repo: str) -> str:
         """prompts.SNAPSHOT_CWD_MOVED for a resumed turn of ``reviewer`` that may run commands,
@@ -3859,14 +3886,22 @@ def severity_brief() -> str:
     return prompts.SEVERITY if prompts.SEVERITY != headprompts.prompts.SEVERITY else prompts.SEVERITY_BRIEF
 
 
+def settled_before(mine: dict | None) -> bool:
+    """Whether the reviewer's last verdict settled earlier findings in an "earlier" list, so the
+    session that wrote it had VERDICT_FOLLOWUP in full (#304)."""
+    return bool(((mine or {}).get("data") or {}).get("earlier"))
+
+
 def verdict_format(prior: dict[str, dict], review_only: bool = False, brief: bool = False,
-                   followup: bool = False) -> str:
+                   followup: bool = False, settled: bool = False) -> str:
     """How the verdict ends (#93), with a complete follow-up example when it has earlier
     blocking findings to settle (#126): "earlier" entries and a finding reused by "id".  A
     review-only review adds how to write findings its author can read on GitHub (#151).
     ``brief``: for a resumed session, which had the full format on its first pass (#196).
     ``followup``: a pass after a verdict of this reviewer's, which says "earlier" is left out
-    when nothing of its own is open (#294); a resumed one always is."""
+    when nothing of its own is open (#294); a resumed one always is.  ``settled``: a resumed
+    session that settled earlier findings before (settled_before) gets the follow-up rules in
+    short (#304)."""
     label = (prompts.FORMAT_LABEL_HEAD.format(version=prompts.VERDICT_FORMAT_VERSION, head=HEAD_BUILD[:12],
                                               build=build_label()) if HEAD_BUILD else
              prompts.FORMAT_LABEL.format(version=prompts.VERDICT_FORMAT_VERSION, build=build_label()))
@@ -3883,6 +3918,8 @@ def verdict_format(prior: dict[str, dict], review_only: bool = False, brief: boo
               "findings": [{"file": "src/app.py", "line": 30, "severity": "low", "comment": "A non-blocking note."}]}
     # The list to fill in, prefilled with every open id (#265): reviewers rebuilt it by hand.
     template = json.dumps([{"id": i, "status": "fixed | withdrawn | still_blocking", "note": "..."} for i in ids])
+    if brief and settled:
+        return base + prompts.VERDICT_FOLLOWUP_BRIEF.format(ids=", ".join(ids), template=template) + tail
     # Just the entry of one whose text and line change (codex in #272, #276, #282: when "note" alone is enough).
     kept = json.dumps({"id": first, "status": "still_blocking", "note": "Half fixed: why it still blocks.",
                        "comment": "What is still wrong.", "line": 48})

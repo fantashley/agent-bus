@@ -92,6 +92,10 @@ Peers start cold: they know only what you give them and what they find in the re
   web searches about it can contradict each other. If the change relies on such a fact, run the
   command and paste it with its output (`lastcomm --help`, `systemd-analyze security <unit>`):
   one line of output can save a reviewer a whole pass of searching.
+- **Upstream source goes in `evidence` too.** When the change depends on how a third-party module
+  or library behaves, paste the relevant upstream file: for a flake input, the file from the
+  locked input's store path (`nix flake archive --json --dry-run` lists it). If that repo is
+  allow-listed, `read_repos` works instead. Web search gives peers summaries, not the lines.
 - **`evidence` vs `focus` vs refs.** `focus` says what to check (the acceptance criteria);
   `evidence` holds the facts. `context_refs` and `send(refs=...)` only point at things a peer may
   not be able to read. A follow-up request for a new head may amend a review's

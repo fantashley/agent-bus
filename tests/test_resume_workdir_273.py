@@ -34,7 +34,7 @@ def test_a_same_head_pushback_that_runs_commands_is_told_its_directory_moved(env
     run_job(bus, tid)
     c = resumed_in_a_new_copy(env, tid)
     assert c["cwd"] != first["cwd"] and "push back" in c["prompt"]
-    assert c["cwd"] in c["prompt"] and prompts.SNAPSHOT_CWD_MOVED.format(path=c["cwd"]) in c["prompt"]
+    assert prompts.SNAPSHOT_BRIEF_WRITABLE.format(path=c["cwd"], head=h1) in c["prompt"]
     assert prompts.SNAPSHOT_GONE not in c["prompt"]
 
 

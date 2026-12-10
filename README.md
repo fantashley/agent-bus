@@ -126,7 +126,11 @@ How it relates to the other fields: `focus` (reviews) says what to check, such a
 acceptance criteria; `evidence` holds the facts to check it against. Facts about the host that a
 peer can't check without a shell (what a built binary defaults to, a unit's effective hardening,
 kernel config) belong there too, as the command plus its output: peers otherwise search the web
-for them, and can spend a whole turn on it. `context_refs`
+for them, and can spend a whole turn on it. So does upstream source when the change depends on
+how a third-party module or library behaves (#300): paste the file itself (for a flake input,
+the file from the locked input's store path, which `nix flake archive --json --dry-run` lists),
+or name the repo in `read_repos` when it is allow-listed. A web search returns summaries, not the
+lines. `context_refs`
 (discussions) and `send(refs=...)` only point at things (a path, a branch, a PR URL) a peer may
 or may not be able to read; `evidence` carries the content itself.
 
@@ -457,9 +461,8 @@ finding (fixed, withdrawn or still blocking: `withdrawn` when the feature that i
 removed from the change, `fixed` when it ships with a correction), and a new blocking finding must come from behavior
 the latest changes introduced or exposed, unless it is a newly substantiated `high`, and say why
 it wasn't visible on the earlier head. A resumed pass with findings to settle is a lighter
-confirmation pass (#159): its prompt leads with the path of the head's read-only copy (saying the
-earlier pass's copy is gone), the verdict format's version, and the ids still awaiting the
-reviewer's decision, one entry each (#234): its `path:line` and first sentence (the session has the
+confirmation pass (#159): its prompt leads with the path of the head's copy, then the ids still
+awaiting the reviewer's decision, one entry each (#234): its `path:line` and first sentence (the session has the
 full text in its own verdict; one it kept blocking with new text is quoted whole), where the
 same-base interdiff moved that line on the new head (`now 214`; not after a rebase, nor for a
 finding carried over from an earlier head, which is labelled so), then the parts of your notes
@@ -467,10 +470,13 @@ since that name it (a list item or paragraph naming its id, moved there once, un
 it names; a note with a code fence stays whole) and of
 relayed PR replies to it, each with the head it was sent for, and a pointer to any note from the
 human user or other reviewer's verdict that names it. Then come the interdiff, the rest of your
-notes (what wasn't moved) and `testing`. It doesn't repeat
-what the session already has: the read commands from the reviewer's first pass are named rather
+notes (what wasn't moved) and `testing`; after them, how the copy may be used (saying the
+earlier pass's copy is gone). It doesn't repeat
+what the session already has (#304): the read commands from the reviewer's first pass are named rather
 than listed, with how to read the head it last reviewed, and the commit messages are only named
-when they read the same as the ones that session was given (a `commits` event records them). In every review prompt, each of your notes on the thread is labelled with the head of
+when they read the same as the ones that session was given (a `commits` event records them); the
+severity rules, the time limit's progress notes and the sandbox rules come in short, and the
+rules for settling findings too once that session has settled some in a verdict before. In every review prompt, each of your notes on the thread is labelled with the head of
 the review pass that followed it, and the `testing` note with its head.
 
 A review counts your follow-up requests (each new base or head, and each pushback; reviewer
@@ -912,7 +918,13 @@ pinned head (issue #17). It is off unless a `repos` entry covering the repo sets
   policy refuses `rm -f` style commands under `approval_policy="never"`, in the copy too
   (codex 0.174.0: "rm -f style commands are not permitted"). agent-bus leaves that refusal as it
   is rather than loosen codex's policy (the turn loads no execpolicy rules, `--ignore-rules`,
-  #98): nothing in the copy needs removing, since the copy goes after the pass.
+  #98): nothing in the copy needs removing, since the copy goes after the pass. Wherever the
+  prompt first names the copy, it calls it writable, never read-only (#304). And it says plainly
+  that commands get agent-bus's own `PATH`, not the project's development shell: the project's
+  test runner may be missing (the `python` there has no pytest), and `nix develop` or `nix
+  build` can't run, since the sandbox blocks the Unix socket to the Nix daemon and `~/.cache`
+  is read-only (codex 0.175.0, checked 2026-12-10 with `codex sandbox`). The reviewer then checks
+  with a short script or by reading the test, and says what it couldn't run.
 - **Codex's confinement** (codex 0.173.0, checked 2026-12-03 with `codex sandbox` and with
   `codex exec` against a local model stub, no paid turns): instead of the read-only sandbox, a
   permission profile of agent-bus's own (`default_permissions`, `permissions.agent_bus_review`)

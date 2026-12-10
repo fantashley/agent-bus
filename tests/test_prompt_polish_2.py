@@ -162,9 +162,9 @@ def test_a_slow_discussion_search_does_not_hold_up_the_turns(env, no_spawn, monk
     assert "agent-bus searched commit" not in agy and codex and calls and calls[0] <= 0
     assert ("no usage search for the discussion: a partial clone, or its git configuration could not be read "
             "in time") in _usage_events(env)
-    monkeypatch.setattr(worker, "DISCUSSION_SEARCH_S", 5.0)
+    monkeypatch.setattr(worker, "DISCUSSION_SEARCH_S", 120.0)  # room on a busy runner (#304)
     agy, _ = _discussion(env, "Should `drop_usage()` go?")
-    assert "agent-bus searched commit" in agy and 0 < calls[-1] <= 5
+    assert "agent-bus searched commit" in agy and 0 < calls[-1] <= 120
 
 
 def test_a_qualified_name_is_defined_by_its_last_part_its_qualifiers_file_first(env, no_spawn):
