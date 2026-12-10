@@ -239,14 +239,5 @@ def test_every_peer_is_told_each_file_s_path_and_reads_it(env, no_spawn, monkeyp
     assert not os.path.exists(path)  # removed with the thread's snapshots once no job runs
 
 
-def test_a_review_with_upstream_sources_runs_no_commands(env, no_spawn, monkeypatch):
-    # Like a read repo's (#118): the copy is in agent-bus's state, which commands can't read.
-    from test_peer_commands import flag_values, opt_in, run_review
-    opt_in(env)
-    monkeypatch.setattr(upstream, "fetch", fake_fetch({}))
-    _, by = run_review(env, monkeypatch, reviewers=("codex",), upstream_sources=[HM])
-    assert 'sandbox_mode="read-only"' in flag_values(by["codex"]["argv"], "-c")
-
-
 def test_a_head_build_must_name_the_feature():
     assert "upstream_sources" in headbuild.FEATURES

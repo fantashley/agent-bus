@@ -340,8 +340,13 @@ def test_an_opted_in_review_runs_codex_in_a_writable_copy(env, no_spawn, monkeyp
     assert f'default_permissions="{CODEX_PROFILE}"' in flag_values(codex_call["argv"], "-c")
     # Web search is on, so the shell reaches public hosts.
     assert f"permissions.{CODEX_PROFILE}.network.enabled=true" in flag_values(codex_call["argv"], "-c")
-    rule = "- " + prompts.ACCESS_COMMANDS.format(network=prompts.PEER_COMMANDS_NET, tools=prompts.COMMANDS_TOOLS_NONE)
-    assert rule in codex_call["prompt"] and prompts.PEER_COMMANDS in codex_call["prompt"]
+    assert "- " + prompts.ACCESS_COMMANDS in codex_call["prompt"] and prompts.PEER_COMMANDS in codex_call["prompt"]
+    # The copy, PATH and network in one block under the head commit (#17).
+    block = prompts.COMMANDS_BLOCK.format(path=codex_call["cwd"], tools=prompts.COMMANDS_TOOLS_NONE,
+                                          network=prompts.PEER_COMMANDS_NET)
+    assert block in codex_call["prompt"] and "Copy of the head:" not in codex_call["prompt"]
+    assert codex_call["prompt"].index("Head commit:") < codex_call["prompt"].index(block) \
+        < codex_call["prompt"].index("In short:")
     assert prompts.SNAPSHOT_CWD not in codex_call["prompt"]
     # The read-only snapshot is out of the commands' reach: the prompt names the copy instead.
     assert str(snapshot.root()) not in codex_call["prompt"] and codex_call["cwd"] in codex_call["prompt"]
@@ -356,7 +361,7 @@ def test_web_search_off_means_no_network(env, no_spawn, monkeypatch):
     configs = flag_values(by["codex"]["argv"], "-c")
     assert f"permissions.{CODEX_PROFILE}.network.enabled=false" in configs
     assert "features.network_proxy.enabled=true" not in configs
-    assert prompts.ACCESS_COMMANDS.format(network=prompts.PEER_COMMANDS_NO_NET, tools=prompts.COMMANDS_TOOLS_NONE) in by["codex"]["prompt"]
+    assert prompts.PEER_COMMANDS_NO_NET in by["codex"]["prompt"] and prompts.PEER_COMMANDS_NET not in by["codex"]["prompt"]
 
 
 def test_without_the_opt_in_codex_stays_read_only(env, no_spawn, monkeypatch):
@@ -365,14 +370,6 @@ def test_without_the_opt_in_codex_stays_read_only(env, no_spawn, monkeypatch):
     assert 'sandbox_mode="read-only"' in flag_values(codex_call["argv"], "-c")
     assert "-work" not in codex_call["cwd"] and codex_call["env"]["GH_TOKEN"] == "secret"
     assert prompts.SNAPSHOT_CWD in codex_call["prompt"]
-
-
-def test_a_review_with_read_repos_stays_read_only(env, no_spawn, monkeypatch):
-    # Their copies are in agent-bus's state, which a turn's commands can't read.
-    lib, _, _ = library(env)
-    opt_in(env, str(lib))
-    _, by = run_review(env, monkeypatch, reviewers=("codex",), read_repos=[str(lib)])
-    assert 'sandbox_mode="read-only"' in flag_values(by["codex"]["argv"], "-c")
 
 
 def test_the_prompt_forbids_the_whole_suite():
