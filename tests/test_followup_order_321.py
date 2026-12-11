@@ -28,8 +28,9 @@ def test_the_findings_and_the_interdiff_come_before_the_reused_setup(env, no_spa
                                       "Awaiting your decision", "```diff", "Reading, history and sandbox rules",
                                       "This is a follow-up pass", "End your reply with your verdict")]
         assert order == sorted(order)
-    # The first pass keeps its whole Commands block under the head.
-    assert "Commands for this pass" not in first and first.index("\nCommands:") < first.index("```diff")
+    # The first pass keeps its whole short block under the head (#343).
+    assert "Commands for this pass" not in first
+    assert first.index("\nThis pass, in short:\n") < first.index("- Working directory:") < first.index("```diff")
 
 
 def test_a_read_only_follow_up_has_its_copy_then_a_blank_line_then_the_findings(env, no_spawn, monkeypatch):

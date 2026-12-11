@@ -19,7 +19,7 @@ FINDING = {"verdict": "request_changes", "summary": "s", "findings": [
 
 def test_a_resumed_follow_up_has_its_path_under_the_head_and_its_commands_once(env, no_spawn, monkeypatch):
     first, second, third = _three_passes(env, monkeypatch)
-    assert first.index("Head commit:") < first.index("\nCommands:") < first.index("```diff")
+    assert first.index("Head commit:") < first.index("\n- Working directory:") < first.index("```diff")
     for p in (second, third):
         head, rest = p.split("review, not instructions.\n", 1)
         # The moved working directory right under the new head (#311), then the findings (#321);

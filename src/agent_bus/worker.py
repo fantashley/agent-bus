@@ -2701,10 +2701,8 @@ class Worker:
                   f"{snapshot.ROOT_COMMIT} (the root: the empty tree, so every file at the head is added)"),
             # The copy's path right by the head's id (#265, codex on #271); in the value, so the
             # head's own REVIEW template (headprompts) takes the same fields.
-            prev=(self.commands_block(refs["reviewer"], snap) if self.commands_on(refs["reviewer"], snap, refs["repo"])
-                  else f"\nCopy of the head: {snap.path}" if snap is not None and snap.path else "")
-            + (f"\nPrevious head (already reviewed): {refs['prev_head_commit_id']}"
-               if refs.get("prev_head_commit_id") else ""),
+            prev=(f"\nPrevious head (already reviewed): {refs['prev_head_commit_id']}"
+                  if refs.get("prev_head_commit_id") else ""),
             # "Earlier verdicts ... are below" only when another reviewer's is (#313: copilot-neon
             # was told so on a first pass with nothing below).
             team=(f"\nRequired reviewers: {', '.join(refs['reviewers'])}. They review one at a time, and the "
@@ -2713,11 +2711,11 @@ class Worker:
                       "those findings are fixed" + ("." if earlier else " and look for problems not already raised."))
                      if any(m["kind"] == "review_verdict" and m["sender"] != refs["reviewer"]
                             for m in [*replies, *(earlier or [])]) else "")
-                  if refs.get("reviewers") else "") + self.review_short(refs, snap, prior),
+                  if refs.get("reviewers") else "") + self.first_top(refs, snap, prior),
             focus=self.review_notes(t, refs, notes, focus),
             overview=self.review_overview(t, refs, diff, "change"),
             reading=self.reading_note(refs, snap, diff=diff, mention=mention),
-            time_limit="",  # in review_short
+            time_limit="",  # in first_top
             access=self.access_rule(refs["reviewer"], snap, refs["repo"]),
             severity=prompts.SEVERITY, converge=converge,
             diff_heading=heading, diff=diff, verdict_format=verdict_format(prior or {}, bool(refs.get("review_only")),
@@ -2728,12 +2726,9 @@ class Worker:
         run commands in a disposable copy (#17), which commands, stated once."""
         if not self.commands_on(reviewer, snap, repo):
             return prompts.ACCESS_READ_ONLY
-        return prompts.ACCESS_COMMANDS
-
-    def commands_block(self, reviewer: str, snap: snapshot.Snapshot) -> str:
-        """A command turn's copy, PATH and network, in one block under the head commit (#17)."""
-        return prompts.COMMANDS_BLOCK.format(path=snap.path, tools=self.commands_tools(reviewer),
-                                             network=self.commands_network(reviewer))
+        t = self.thread()
+        ad = adapter(reviewer, self.config, repo=t["repo"], read_repos=self.read_repo_paths(t))
+        return prompts.ACCESS_COMMANDS + (prompts.ACCESS_BROKER if ad.brokered else "")
 
     def review_dirs(self, repo: str) -> list[str]:
         """The repo's ``review_path`` directories a command turn's prompt may put first on PATH
@@ -2801,26 +2796,33 @@ class Worker:
             return prompts.PEER_COMMANDS_NET_BRIEF if ad.web_search else prompts.PEER_COMMANDS_NO_NET_BRIEF
         return prompts.PEER_COMMANDS_NET if ad.web_search else prompts.PEER_COMMANDS_NO_NET
 
-    def review_short(self, refs: dict, snap: snapshot.Snapshot | None, prior: dict[str, dict] | None = None) -> str:
-        """The short block under a full review prompt's commit lines (#265): where the reviewer
-        reads files, its time limit (in place of TIME_LIMIT), its command limits and output, and
-        a compact verdict example (#325), with an "earlier" list for ``prior``'s open ids."""
+    def first_top(self, refs: dict, snap: snapshot.Snapshot | None, prior: dict[str, dict] | None = None) -> str:
+        """A first pass's short block under the commit lines (#265, #343): what to review, this
+        pass's copy (on a turn that may run commands, its working directory, which checks, PATH
+        and network or the broker's how-line, #17), the time limit (in place of TIME_LIMIT) and a
+        compact verdict example (#325), with an "earlier" list for ``prior``'s open ids."""
+        reviewer = refs["reviewer"]
         try:
-            ad = ADAPTERS[self.config.harness_of(refs["reviewer"])]
+            ad = ADAPTERS[self.config.harness_of(reviewer)]
         except (KeyError, ValueError):
             ad = None
-        inside = self.in_snapshot(refs["reviewer"], snap, refs["repo"])
-        runs = inside and self.commands_on(refs["reviewer"], snap, refs["repo"])
-        where = (prompts.SHORT_HEAD if not inside else prompts.SHORT_COMMANDS if runs
-                 else prompts.SHORT_CWD if ad is None or ad.lists_files else prompts.SHORT_PATHS)
         shell = ad is not None and ad.shell
-        if runs:
-            output = prompts.SHORT_LIMITS_OUTPUT if shell else prompts.SHORT_LIMITS
+        inside = self.in_snapshot(reviewer, snap, refs["repo"])
+        if inside and self.commands_on(reviewer, snap, refs["repo"]):
+            copy = prompts.FIRST_COPY_COMMANDS.format(path=snap.path,
+                                                      output=prompts.FIRST_OUTPUT_CLAUSE if shell else "",
+                                                      tools=self.commands_tools(reviewer),
+                                                      network=self.commands_network(reviewer))
+        elif snap is not None and snap.path:
+            copy = prompts.FIRST_COPY_READ.format(
+                path=snap.path, partial=prompts.FIRST_PARTIAL if snap.mode == "sparse" else "",
+                where=prompts.FIRST_WHERE_CWD if inside and (ad is None or ad.lists_files)
+                else prompts.FIRST_WHERE_PATHS, output=prompts.FIRST_OUTPUT if shell else "")
         else:
-            output = prompts.SHORT_OUTPUT if shell else ""
-        return prompts.REVIEW_SHORT.format(where=where, limit=self.time_limit(clock=True), output=output,
-                                           example=verdict_skeleton(list(prior or {})),
-                                           earlier=prompts.SHORT_EARLIER if prior else "")
+            copy = prompts.FIRST_COPY_NONE.format(output=prompts.FIRST_OUTPUT if shell else "")
+        return prompts.FIRST_TOP.format(copy=copy, limit=self.time_limit(clock=True),
+                                        example=verdict_skeleton(list(prior or {})),
+                                        earlier=prompts.SHORT_EARLIER if prior else "")
 
     def time_limit(self, clock: bool = False, timeout: float | None = None) -> str:
         """The reviewer's time limit, as turn() will set it (#93): "N minutes".  ``clock``: with
@@ -3138,7 +3140,9 @@ class Worker:
         if self.commands_on(reviewer, snap, repo):
             # A resumed prompt has its Commands block under the new head instead (snapshot_brief,
             # #311): what may run there, in short (#297), and that the earlier pass's paths are gone.
-            return "" if moved or resumed else prompts.PEER_COMMANDS
+            # Codex's rm -f note only for a harness with a shell of its own (#343).
+            shell = ADAPTERS[self.config.harness_of(reviewer)].shell
+            return "" if moved or resumed or not shell else prompts.PEER_COMMANDS
         ad = ADAPTERS[self.config.harness_of(reviewer)]
         if not ad.lists_files:
             return prompts.SNAPSHOT_CWD_PATHS.format(path=snap.path) + (prompts.SNAPSHOT_CWD_EARLIER if resumed else "")

@@ -22,16 +22,16 @@ def test_a_command_turn_calls_its_copy_writable_and_a_read_only_turn_read_only(e
     opt_in(env)
     _, by = run_review(env, monkeypatch)
     codex, claude = by["codex"]["prompt"], by["claude"]["prompt"]
-    assert "your working directory is a writable copy of the head, made for this pass and deleted when it ends" \
+    assert "Working directory: a writable copy of the head, made for this pass and deleted when it ends" \
         in flat(codex) and "read-only copy" not in codex
     assert "made a read-only copy of the head commit" in claude and "writable" not in claude
 
 
 def test_a_command_turn_is_told_what_it_cannot_run():
-    rule = flat(prompts.ACCESS_COMMANDS + prompts.COMMANDS_TOOLS_NONE)
+    rule = flat(prompts.FIRST_COPY_COMMANDS + prompts.COMMANDS_TOOLS_NONE)
     assert "PATH: agent-bus's, not the project's dev shell" in rule
     assert "(that Python has no pytest)" in rule and "nix develop or nix build can't reach the Nix daemon" in rule
-    assert "never the project's whole test suite" in rule  # still no whole-suite runs
+    assert "never the whole test suite" in rule  # still no whole-suite runs
     brief = flat(prompts.COMMANDS_BLOCK_BRIEF.format(path="/c", head="h", network="",
                                                      tools=prompts.COMMANDS_TOOLS_NONE_BRIEF))
     assert "pytest may be missing; nix develop can't run here" in brief and "never the whole test suite" in brief

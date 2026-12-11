@@ -29,8 +29,9 @@ def test_a_turn_that_may_run_commands_states_it_once_in_the_rules(env, no_spawn,
     # codex may run commands: the permission is the Rules line, and the blanket read-only rule is gone.
     assert prompts.ACCESS_COMMANDS.split("{")[0] in rules(codex)
     assert "You are read-only" not in codex and "is relaxed" not in codex
-    assert flat(codex).count("never the project's whole test suite") == 1
-    assert f"- Read files: {prompts.SHORT_COMMANDS}." in codex  # the short block matches
+    # Which checks it may run: once, in the short block (#343).
+    assert flat(codex).count("never the whole test suite") == 1 and "whole test suite" not in rules(codex)
+    assert "\n- Working directory: a writable copy of the head" in codex
     # claude can't: the plain rule, and nothing about running commands.
     assert prompts.ACCESS_READ_ONLY in rules(claude) and "targeted checks" not in claude
     assert "where you may run" not in claude
@@ -59,7 +60,7 @@ def test_a_resumed_pass_that_may_run_commands_gets_the_short_permission(env, no_
 
 
 def test_progress_notes_carry_no_time_estimate():
-    for text in (prompts.TIME_LIMIT, prompts.REVIEW_SHORT, prompts.CHECKIN):
+    for text in (prompts.TIME_LIMIT, prompts.FIRST_TOP, prompts.CHECKIN):
         assert "Progress: <what is done>; <what is left>" in flat(text)
         assert "minutes left\"" not in text and "each batch" not in text
 
@@ -75,7 +76,7 @@ def test_the_verdict_format_is_stated_once_at_the_end(env, no_spawn, monkeypatch
     run_job(bus, tid)
     first = calls(env)[-1]["prompt"]
     # The full format once, at the end; since #325 a compact example in the short block points there.
-    short = first[first.index("In short:"):first.index("Severity, and what blocks")]
+    short = first[first.index("This pass, in short:"):first.index("Severity, and what blocks")]
     assert short.count('"findings"') == 1 and "The full format and its\n  rules are at the end." in short
     assert first.count('"findings"') == 3 and first.count("for a whole file") == 1
     assert first.index("for a whole file") > first.index("```diff")

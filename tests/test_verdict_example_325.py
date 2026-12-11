@@ -29,13 +29,14 @@ def test_a_first_pass_has_the_example_and_the_limits_in_its_short_block(env, no_
     tid, by = run_review(env, monkeypatch, reviewers=("codex", "antigravity"))
     for agent in ("codex", "antigravity"):
         p = by[agent]["prompt"]
-        short = p[p.index("In short:"):p.index("Severity, and what blocks")]
+        short = p[p.index("This pass, in short:"):p.index("Severity, and what blocks")]
         assert verdict_skeleton([]) in short and "The full format and its\n  rules are at the end." in short
         assert '"earlier"' not in short
         # The full format (and its example) once, after the diff.
         assert p.count("for a whole file") == 1 and p.index("for a whole file") > p.index("```diff")
-    # codex runs commands with a shell: the limits and the output rule in one line.
-    assert prompts.SHORT_LIMITS_OUTPUT in by["codex"]["prompt"] and prompts.SHORT_OUTPUT not in by["codex"]["prompt"]
+    # codex runs commands with a shell: the limits and the output rule in one line (#343).
+    codex = by["codex"]["prompt"]
+    assert prompts.FIRST_OUTPUT_CLAUSE + "." in codex and prompts.FIRST_OUTPUT not in codex
 
 
 def test_a_read_only_first_pass_has_no_command_limits(env, no_spawn, monkeypatch):
@@ -46,7 +47,7 @@ def test_a_read_only_first_pass_has_no_command_limits(env, no_spawn, monkeypatch
     tid = Service(bus, "claude", bus.register_session("claude")).request_review("codex", str(repo), base, h1)
     run_job(bus, tid["thread"]["id"])
     p = calls(env)[-1]["prompt"]
-    assert "- Commands: targeted checks" not in p and prompts.SHORT_OUTPUT in p
+    assert "- Commands: only targeted checks" not in p and prompts.FIRST_OUTPUT in p
     assert verdict_skeleton([]) in p
 
 

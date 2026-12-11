@@ -1013,19 +1013,25 @@ pinned head (issue #17). It is off unless a `repos` entry covering the repo sets
   a command left included. A crashed worker's copy goes with the thread's snapshots once no job
   runs on it. With a sparse snapshot, or none, the turn is read-only. The approved head is still
   the pinned commit: what a peer writes in its copy is never kept.
-- **What the prompt says:** in its Rules, in place of the plain read-only rule, stated once
-  (#297): the copy is disposable and only it is writable, the verdict is about
-  the pinned head as committed, and the peer runs only targeted checks needed to confirm or rule
-  out a specific finding (a single test file or test, a small repro script, `rg`/`grep`, a quick
-  build of one target), never the project's whole test suite or `nix flake check`, which the
-  author and CI already run. It also says there's no need to clean up: Codex's own command
+- **What the prompt says:** in its Rules, in place of the plain read-only rule (#297): it may
+  run commands only in the copy, only the copy is writable, and the verdict is about the pinned
+  head as committed (a brokered peer, below, is also told `run_in_copy` is the one agent-bus
+  tool it may call). Right under the head commit, a first pass's short block, "This pass, in
+  short" (#343, in the shape of a resumed follow-up's, #339), gives what to review, the copy's
+  path as the working directory, the permitted checks, stated once: only targeted checks needed
+  to confirm or rule out a specific finding (a single test file or test, a small repro script,
+  `rg`/`grep`, a quick build of one target), never the project's whole test suite or `nix flake
+  check`, which the author and CI already run; then the commands' `PATH` (with a test example),
+  their network (or, brokered, how to call `run_in_copy`), the time limit and progress notes, and
+  a compact example verdict. A read-only first pass gets the same block with its read-only copy
+  (marked partial when it is) or a pointer to the reading notes. Codex is also told there's no
+  need to clean up: Codex's own command
   policy refuses `rm -f` style commands under `approval_policy="never"`, in the copy too
   (codex 0.174.0: "rm -f style commands are not permitted"). agent-bus leaves that refusal as it
   is rather than loosen codex's policy (the turn loads no execpolicy rules, `--ignore-rules`,
   #98): nothing in the copy needs removing, since the copy goes after the pass. Wherever the
-  prompt first names the copy, it calls it writable, never read-only (#304). Under the head
-  commit, in place of the "Copy of the head:" line, one Commands block gives the copy's path,
-  the commands' `PATH` and their network. A resumed pushback gets the same block in short under
+  prompt first names the copy, it calls it writable, never read-only (#304). A resumed pushback
+  gets the copy's path, the limits, `PATH` and network in a short Commands block under
   its head, so it needn't look for them again (#311); a resumed follow-up gets one short block
   there instead (#339): the moved working directory, the command limits, `PATH` (with a test
   example) and network, the time limit and the verdict's shape, then its open findings (with an

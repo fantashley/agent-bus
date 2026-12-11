@@ -44,7 +44,7 @@ def test_the_first_pass_checklist_comes_before_the_history_and_the_diff(env, no_
     first = calls(env)[0]["prompt"]
     severity = first.index("Severity, and what blocks approval:")
     assert severity < first.index("This is your first pass") < first.index("Changed files") < first.index("```diff")
-    assert first.index("In short:") < severity
+    assert first.index("This pass, in short:") < severity
     assert "correctness bugs first, then risky design choices; skip style nits unless asked" in flat(first)
     assert first.count("Review for correctness bugs first") == 0  # folded into the short block
     assert first.rindex('"findings"') > first.index("```diff")  # the verdict format stays last
