@@ -51,7 +51,7 @@ def test_the_lead_takes_every_non_reviewer_sender_with_its_head():
     assert "- codex-1 [high] a.py:1: Bad. …\n" in text and "- codex-3 [medium] c.py:3: Kept. With detail.\n" in text
     assert "except codex-3, which your last verdict kept as still_blocking" in text
     # #234: with nothing kept, the lead doesn't speak of one kept as still_blocking.
-    assert "still_blocking" not in both.split("[peer_data")[0] and "has the full text), then" in both
+    assert "still_blocking" not in both.split("[peer_data")[0] and "(full text in your last verdict), then" in both
 
 
 def _two_passes(env, monkeypatch, note):
@@ -141,7 +141,9 @@ def test_a_changed_commit_message_is_shown_again(env, no_spawn, monkeypatch):
     claude.request_review("codex", str(repo), base, h2, prev_head_commit_id=h1)
     run_job(bus, tid)
     p = calls(env)[-1]["prompt"]
-    assert "Commit messages, base..head" in p and "Commit messages: the same" not in p
+    # A new commit on top (#321): only its message, the earlier one named.
+    assert f"Commit messages new since head {h1[:12]}" in p and "Commit messages: the same" not in p
+    assert "reworded" in p and f"{h1[:12]} first" not in p
 
 
 def test_the_verdict_format_says_still_blocking_means_request_changes():

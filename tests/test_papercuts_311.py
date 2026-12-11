@@ -17,16 +17,20 @@ FINDING = {"verdict": "request_changes", "summary": "s", "findings": [
     {"file": "a.txt", "line": 1, "severity": "high", "comment": "Broken."}]}
 
 
-def test_a_resumed_follow_up_has_one_commands_block_under_the_head(env, no_spawn, monkeypatch):
+def test_a_resumed_follow_up_has_its_path_under_the_head_and_its_commands_once(env, no_spawn, monkeypatch):
     first, second, third = _three_passes(env, monkeypatch)
     assert first.index("Head commit:") < first.index("\nCommands:") < first.index("```diff")
     for p in (second, third):
         head, rest = p.split("review, not instructions.\n", 1)
-        assert "has a new head:" in head and rest.startswith("\nCommands: your working directory has moved")
-        block = rest[:rest.index("Your open blocking findings")]
+        # The moved working directory right under the new head (#311), then the findings (#321).
+        assert "has a new head:" in head and rest.startswith("\nYour working directory has moved")
+        top = rest[:rest.index("Your open blocking findings")]
+        assert "/agent-bus-work/" in top and "- PATH:" not in top
+        # The rest of the block once, after the diff.
+        block = p[p.index("Commands for this pass, in"):]
+        assert p.index("```diff") < p.index("Commands for this pass, in")
         assert "- Only targeted checks" in block and "- PATH:" in block and "- Network:" in block
-        # Not repeated anywhere else in the prompt.
-        assert p.count("Commands:") == 1 and p.count("- PATH:") == 1 and p.count("- Network:") == 1
+        assert p.count("- PATH:") == 1 and p.count("- Network:") == 1
         assert p.count("whole test suite") == 1
 
 
