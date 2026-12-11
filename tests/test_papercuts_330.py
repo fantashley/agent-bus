@@ -60,3 +60,19 @@ def test_a_resumed_follow_up_has_the_whole_finding_and_the_reply_under_it(env, n
     entry = p[p.index("- codex-1 [high]"):p.index("```diff")]
     assert LONG in entry and "codex-1: both forms parsed now." in entry
     assert "full text in your last verdict" not in p
+
+
+def test_an_updated_finding_gets_its_space_before_ordinary_ones():
+    # codex-1 of #330: six long ordinary findings first must not eat into an updated one's
+    # space; it is last, and stays last.
+    prior = {f"codex-{i}": {"severity": "high", "file": "a.py", "line": i, "comment": "x" * 3000}
+             for i in range(1, 7)}
+    updated = "y" * 3990
+    prior["codex-7"] = {"severity": "medium", "file": "b.py", "line": 7, "comment": updated}
+    lead = confirm_lead("codex", "h" * 40, prior, kept={"codex-7"})
+    assert f"- codex-7 [medium] b.py:7: {updated}\n" in lead
+    assert sum(map(len, re.findall("[xy]{50,}", lead))) <= worker.EARLIER_TEXT_CAP
+    assert [int(n) for n in re.findall(r"- codex-(\d) \[", lead)] == list(range(1, 8))
+    # Without the priority the same rows would have cut it (the regression codex reproduced).
+    plain = worker.capped_texts({fid: worker.lead_text(f["comment"], None) for fid, f in prior.items()})
+    assert len(plain["codex-7"]) < len(updated)

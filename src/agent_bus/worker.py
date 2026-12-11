@@ -3837,10 +3837,12 @@ EARLIER_TEXT_CAP = 12_000
 EARLIER_MIN_TEXT = 300
 
 
-def capped_texts(texts: dict[str, str]) -> dict[str, str]:
+def capped_texts(texts: dict[str, str], first: frozenset[str] | set[str] = frozenset()) -> dict[str, str]:
     """``texts`` (finding comments, by id) each in full while EARLIER_TEXT_CAP lasts, keeping
     room for the first EARLIER_MIN_TEXT characters of each of the rest (#126); a cut one is
-    marked.  Within the cap in all, but for the marks."""
+    marked.  Within the cap in all, but for the marks.  The ids in ``first`` get their space
+    before the others (#330, codex-1: a finding the last verdict updated, which a resumed
+    session may not have seen whole); the result keeps ``texts``' order."""
     if not texts:
         return {}
     least = min(EARLIER_MIN_TEXT, EARLIER_TEXT_CAP // len(texts))
@@ -3848,7 +3850,7 @@ def capped_texts(texts: dict[str, str]) -> dict[str, str]:
     later = sum(min(least, len(c)) for c in texts.values())
     budget = EARLIER_TEXT_CAP
     out = {}
-    for fid, text in texts.items():
+    for fid, text in sorted(texts.items(), key=lambda kv: kv[0] not in first):
         later -= min(least, len(text))
         room = budget - later  # never below this one's share: budget >= what is still reserved
         if len(text) > room:
@@ -3857,7 +3859,7 @@ def capped_texts(texts: dict[str, str]) -> dict[str, str]:
         else:
             budget -= len(text)
         out[fid] = text
-    return out
+    return {fid: out[fid] for fid in texts}
 
 
 def finding_rows(prior: dict[str, dict]) -> str:
@@ -4196,10 +4198,10 @@ def confirm_lead(reviewer: str, prev: str, prior: dict[str, dict], notes: list[d
             elsewhere.append(prompts.LEAD_POINTER.format(what=sent(m), where=where, ids=", ".join(in_order(s.named))))
             mentioned |= set(s.named)
 
-    # Each one's latest text, within LEAD_TEXT_MAX but a kept one, and EARLIER_TEXT_CAP in all
-    # (#330; the kept ones since #265, codex-7 of #222).
+    # Each one's latest text, within LEAD_TEXT_MAX but a kept one, and EARLIER_TEXT_CAP in all,
+    # the kept ones served first (#330 and its codex-1; the kept ones since #265, codex-7 of #222).
     whole = capped_texts({fid: lead_text(f.get("comment"), None if fid in kept else LEAD_TEXT_MAX)
-                          for fid, f in prior.items()})
+                          for fid, f in prior.items()}, first=kept)
     text = prompts.LEAD_IDS.format(ids=", ".join(prior))
     if maps is not None:
         text += "\n" + prompts.LEAD_MAPPED
