@@ -116,6 +116,12 @@ CREATE TABLE IF NOT EXISTS cursors (
     last_id INTEGER NOT NULL,
     PRIMARY KEY (subscriber, thread_id)
 );
+CREATE TABLE IF NOT EXISTS thread_sessions (  -- a session that joined a thread by naming it (#322)
+    thread_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    joined_at REAL NOT NULL,
+    PRIMARY KEY (thread_id, session_id)
+);
 CREATE TABLE IF NOT EXISTS jobs (
     id TEXT PRIMARY KEY,
     thread_id TEXT NOT NULL,
@@ -716,18 +722,29 @@ class Bus:
                          tid, HUMAN, SYSTEM, json.dumps(UNCOUNTED))["n"]
 
     def threads(self, include_closed: bool = False, agent_type: str | None = None,
-                limit: int = 50) -> list[dict]:
-        rows = self._all("SELECT id FROM threads ORDER BY updated_at DESC LIMIT ?", max(limit * 4, 200))
-        out = []
-        for r in rows:
-            t = self.thread(r["id"])
-            if not include_closed and t["status"] in ("resolved", "cancelled"):
-                continue
-            if agent_type and not self._involves(t, agent_type):
-                continue
-            out.append(t)
-            if len(out) >= limit:
+                limit: int = 50, session: str | None = None) -> list[dict]:
+        """Recent threads, newest first; with ``agent_type``, those involving it, and with
+        ``session`` too, only those that session's mail comes from (see for_session)."""
+        out: list[dict] = []
+        family = self.family(session) if agent_type and session else None
+        where = "" if include_closed else " WHERE status NOT IN ('resolved','cancelled')"
+        page, offset = max(limit * 4, 200), 0
+        # Paged until ``limit`` match (codex-2): another session's newer threads, which a
+        # session filter skips, must not use up the scan before this session's are reached.
+        while len(out) < limit:
+            rows = self._all(f"SELECT id FROM threads{where} ORDER BY updated_at DESC, id LIMIT ? OFFSET ?",
+                             page, offset)
+            for r in rows:
+                t = self.thread(r["id"])
+                if agent_type and not (self.for_session(t, agent_type, family) if family
+                                       else self._involves(t, agent_type)):
+                    continue
+                out.append(t)
+                if len(out) >= limit:
+                    break
+            if len(rows) < page:
                 break
+            offset += page
         return out
 
     def _involves(self, t: dict, agent_type: str) -> bool:
@@ -736,6 +753,69 @@ class Bus:
         row = self._one("SELECT 1 FROM messages WHERE thread_id=? AND (recipient=? OR sender=?) LIMIT 1",
                         t["id"], agent_type, agent_type)
         return row is not None
+
+    # ------------------------------------------------- which session a thread is for (#322)
+    #
+    # Every session of one agent type speaks as the same participant, so delivery that
+    # names no thread (inbox without a thread, threads, the mail hooks and notices) is
+    # scoped per session: a thread belongs to the sessions of that agent that started or
+    # joined it, with their client's other sessions (a subagent's server).  A thread no
+    # session of the agent is on (a chat another agent sent it with `to`, one the human
+    # started, one from before sessions were recorded) is offered to all of them until
+    # one joins it.  Membership lasts: a member that disconnects or exits keeps it, so
+    # another task's mail never widens to unrelated sessions; any session can still read
+    # a thread by its id, which joins it.  Agreed on thread t-1dda34 (P3).
+
+    def join(self, tid: str, sid: str | None) -> None:
+        """Record that session ``sid`` acted on thread ``tid`` by naming it.  A no-op for no
+        session, an unregistered one (the human's CLI) or a thread that doesn't exist."""
+        if not sid or self._one("SELECT 1 FROM thread_sessions WHERE thread_id=? AND session_id=?", tid, sid):
+            return  # already a member (wait polls often): no write, so a read stays a read
+        if self._one("SELECT 1 FROM sessions WHERE id=?", sid) is None \
+                or self._one("SELECT 1 FROM threads WHERE id=?", tid) is None:
+            return
+        with self.tx():
+            self.conn.execute("INSERT OR IGNORE INTO thread_sessions VALUES (?,?,?)", (tid, sid, _now()))
+
+    def members(self, tid: str, agent_type: str) -> set[str]:
+        """The sessions of ``agent_type`` on thread ``tid``: the one that started it, those
+        that posted to it, and those that joined it by naming it.  Older threads count by
+        their recorded starter and posts, so they keep their owners without a backfill."""
+        rows = self._all(
+            "SELECT id FROM sessions WHERE agent_type=? AND id IN ("
+            " SELECT session_id FROM thread_sessions WHERE thread_id=?"
+            " UNION SELECT initiator_session FROM threads WHERE id=?"
+            " UNION SELECT session_id FROM messages WHERE thread_id=? AND sender=? AND session_id IS NOT NULL)",
+            agent_type, tid, tid, tid, agent_type)
+        return {r["id"] for r in rows}
+
+    def family(self, sid: str) -> frozenset[str]:
+        """``sid`` and the other sessions of its client, participant and harness (a client
+        running several MCP servers, as Claude Code does for a subagent), under the same
+        rule as _cursor: only for a verified client that isn't a daemon serving several
+        windows.  An unregistered subscriber (the CLI, a test's agent name) has none."""
+        me = self._one("SELECT * FROM sessions WHERE id=?", sid)
+        if me is None:
+            return frozenset()
+        if not me["client_pid"] or not me["client_start"] or me["rex_reason"] is not None:
+            return frozenset({sid})
+        rows = self._all(
+            "SELECT id FROM sessions WHERE client_pid=? AND client_start=? AND agent_type=?"
+            " AND COALESCE(harness, agent_type)=? AND rex_reason IS NULL",
+            me["client_pid"], me["client_start"], me["agent_type"], me["harness"] or me["agent_type"])
+        return frozenset({sid, *(r["id"] for r in rows)})
+
+    def for_session(self, t: dict, agent_type: str, family: frozenset[str]) -> bool:
+        """Whether thread ``t`` is one whose mail a session (``family``: Bus.family of it)
+        of ``agent_type`` gets without naming it: one its family is on, or one that
+        involves the agent and no session of the agent is on.  An empty family (no
+        registered session) sees what the agent does."""
+        if not family:
+            return self._involves(t, agent_type)
+        members = self.members(t["id"], agent_type)
+        if members:
+            return bool(members & family)
+        return self._involves(t, agent_type)
 
     def transition(self, tid: str, to: str, frm: tuple[str, ...] = ("open",)) -> bool:
         """Change status only if it is still one of ``frm``; returns whether it changed."""
@@ -1076,17 +1156,19 @@ class Bus:
         """Move the subscriber's cursor on the thread forward to ``last_id`` (never back)."""
         self._set_cursor(subscriber, thread_id, last_id)
 
-    def candidate_threads(self, agent_type: str) -> list[dict]:
+    def candidate_threads(self, agent_type: str, session: str | None = None) -> list[dict]:
         """Threads that can hold unread mail for ``agent_type``: open, or changed in the
-        last day, and involving it.  Not capped, so repeated reads always reach every
-        thread; callers cap messages instead."""
+        last day, and involving it (with ``session``, for that session: for_session).
+        Not capped, so repeated reads always reach every thread; callers cap messages
+        instead."""
         cutoff = _now() - 86400
         rows = self._all("SELECT id FROM threads WHERE status IN ('open','needs_human') OR updated_at >= ?"
                          " ORDER BY updated_at DESC", cutoff)
+        family = self.family(session) if session else frozenset()
         out = []
         for r in rows:
             t = self.thread(r["id"])
-            if self._involves(t, agent_type):
+            if self.for_session(t, agent_type, family):
                 out.append(t)
         return out
 
@@ -1136,15 +1218,24 @@ class Bus:
 
         Only messages addressed to the agent or to the whole thread count, and
         never the agent's own.  Without a thread, scans threads the agent is
-        involved in that are still open or changed in the last day.  A read that
+        involved in that are still open or changed in the last day, and that are
+        this subscriber's session's (Bus.for_session, #322).  A read that
         names a review the agent follows (#228) also gives the follower-only mail
         (see _mail), newer than a cursor of its own, so a read without a thread
         never moves past it.
         """
         if thread_id:
-            threads = [self.thread(thread_id)]
-        else:
-            threads = self.candidate_threads(agent_type)
+            return self._unread(subscriber, agent_type, [self.thread(thread_id)], True, limit, advance)
+        # Which threads are this session's, their messages and the cursors moved past them,
+        # all from one state of the database (codex-1): mail posted after another session
+        # joined a thread must not reach a read that listed it as nobody's.
+        with self.tx():  # a write one either way: a first read stores its inherited cursor (_cursor)
+            return self._unread(subscriber, agent_type, self.candidate_threads(agent_type, session=subscriber),
+                                False, limit, advance)
+
+    def _unread(self, subscriber: str, agent_type: str, threads: list[dict], named: bool, limit: int,
+                advance: bool) -> list[dict]:
+        thread_id = threads[0]["id"] if named else None
         out: list[dict] = []
         for t in threads:
             last = self._cursor(subscriber, t["id"], store=True)

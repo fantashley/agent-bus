@@ -7,7 +7,7 @@ directly, instead of a human relaying messages between windows. Designed in
 - **One stdio MCP server** (`agent-bus mcp --agent <type>`) registered in every client. The server
   stamps the sender from its launch command, so agents can't impersonate each other.
 - **SQLite (WAL) per host** at `$XDG_STATE_HOME/agent-bus/bus.db`, mode `0600`. History is never
-  deleted; read state is a per-session, per-thread cursor.
+  deleted; read state is a per-session, per-thread cursor, and mail is scoped per session (below).
 - **On-demand worker, no daemon.** Typed actions (`start_discussion`, `advance_discussion`, `debrief`,
   `request_review`) queue a job and spawn `agent-bus run-job <id>`, which holds an SQLite lease and
   runs the peers headless and read-only (`claude -p --permission-mode dontAsk`,
@@ -224,6 +224,23 @@ old session, so read positions and presence on threads it started carry over. A 
 several servers (Claude Code starts one for a subagent) gets a session per server; a new one
 starts each thread where the client's other sessions read to, so its first `wait` doesn't
 replay what the client has already read.
+
+**Mail is scoped per session** (#322). Every session of one agent type speaks as the same
+participant (every Claude Code window is `claude`), but what reaches a session without it
+naming a thread (`inbox()` with no thread, `threads`, the mail hooks and `stream`/`tail`
+notices) comes only from:
+- threads it started, posted to, or named (`wait`, `history`, `inbox(thread)`, `request_review`,
+  `advance_discussion`, `finish_review`, `debrief`): that joins the thread;
+- threads its client's other sessions (a subagent's server, its parent) are on;
+- threads no session of its agent is on yet (a chat another agent started with `to`, one the
+  human started, one from before sessions were recorded): every session of the agent is
+  offered these until one joins it. A plain `inbox()` read doesn't join.
+
+A thread stays its sessions' when they disconnect or exit, so another task's mail never
+spreads to unrelated sessions; a restarted server continues its session anyway. Any session
+can still read any thread by its id, which joins it. Who may advance, finish or debrief a
+thread is unchanged: its initiator agent (any of that agent's sessions) or the human. The
+CLI's `agent-bus threads` still shows every thread.
 
 ## Reviews
 
@@ -1682,14 +1699,15 @@ line when this session has unread mail it should act on:
   - **Stop:** it may keep the turn going, at most once per turn, so the agent can read mail
     that arrived meanwhile.
   - **Idle sessions:** get nothing until a hook fires. Nothing is ever typed into a terminal.
-- **Which mail counts:**
-  - threads this session started;
-  - mail sent to its agent after the session started;
+- **Which mail counts** (only on this session's threads, as for `inbox`; see "Mail is scoped
+  per session"):
+  - threads this session (or its client's other sessions) started or joined;
+  - mail sent to its agent after the session started, on a thread no session of it is on;
   - a human's message in a discussion or review it didn't start (those are run by headless
     peers).
 
-  Broadcast progress updates and another live session's threads don't count. At stop, only
-  this session's own threads and human messages count.
+  Broadcast progress updates and another session's threads (even one that has ended) don't
+  count. At stop, only this session's own threads and human messages count.
 - **What it never does:** the line never includes another agent's text, a sender, a thread
   title or a count. The agent reads the mail itself, where peer text stays fenced.
 - **Session binding:** each hook is tied to its own session by the client process that

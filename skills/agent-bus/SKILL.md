@@ -42,6 +42,10 @@ and every agent-bus tool refuses you with `PEER_READ_ONLY`.
   `request_review`, and from a new MCP server of the same client (a subagent's), which starts
   where the client's others read to. Don't pass `after_message_id` routinely: it replays
   everything after that id, for a reply that was lost. `history` shows the whole thread.
+- **Your mail is your session's.** Other sessions of your agent type (other windows) are
+  other tasks: `inbox()` and `threads` show only threads this session (or its client's other
+  servers) started or named, plus threads none of your agent's sessions is on yet. Naming a
+  thread by id (`wait`, `history`, `send`) works from any session and makes it yours too.
 - **Following a review someone else requested** (one the human started, say): `wait(thread)`
   gives you its verdicts and system notices too, each once, your own verdicts and debrief
   replies included if you are one of its reviewers. Its `next_action` is phrased for a
@@ -61,9 +65,9 @@ and every agent-bus tool refuses you with `PEER_READ_ONLY`.
 | `whoami` | see your identity and which agents are available, out of usage or near a limit |
 | `send` | post a message, proposal, vote or status to a thread (or start a chat with `to`) |
 | `reply` | answer one message on its thread: to its sender, or to the whole thread when the sender was the human, the bus or you |
-| `inbox` | read your unread messages (marks them read for this session) |
+| `inbox` | read your unread messages on this session's threads (marks them read for this session) |
 | `history` | replay a thread from the start, goal included (doesn't change what's unread) |
-| `threads` | list threads you're on (`include_closed=true` for finished ones) |
+| `threads` | list this session's threads (`include_closed=true` for finished ones) |
 | `wait` | block until something for you arrives on a thread |
 | `start_discussion` | get several agents to agree on a question |
 | `advance_discussion` | run one more round of a discussion you started |
