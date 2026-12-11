@@ -1563,6 +1563,21 @@ class Bus:
                                json.dumps(descriptor, sort_keys=True), json.dumps(checks)))
         return row
 
+    def record_isolation_check(self, fingerprint: str, participant: str, mode: str, write: str, mcp: str,
+                               descriptor: dict, checks: list, started_at: float) -> dict:
+        """Store a live check's result (`doctor --live`), begun at ``started_at``.  A withdrawal
+        (``isolation.RECHECKS``, #337/#32) on the newest row stays in force, its line carried into
+        the new row, unless this check passed both capabilities and began after it: a failed,
+        skipped or partial check can't clear it, nor can one that was running when a turn withdrew
+        the evidence (codex-2 on PR #347).  Read and written in one transaction."""
+        from .isolation import PASS, RECHECKS
+        with self.tx():
+            latest = self.isolation_check(fingerprint)
+            held = [c for c in (latest["checks"] if latest else []) if c[1] in RECHECKS]
+            if held and (write != PASS or mcp != PASS or latest["checked_at"] >= started_at):
+                checks = [*checks, held[-1]]
+            return self.add_isolation_check(fingerprint, participant, mode, write, mcp, descriptor, checks)
+
     def withdraw_isolation_mcp(self, fingerprint: str, participant: str, mode: str, descriptor: dict,
                                line: list) -> dict:
         """Mark ``fingerprint``'s MCP evidence inconclusive (#337): see ``withdraw_isolation``."""

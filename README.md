@@ -1649,7 +1649,9 @@ claude` shows it):
 
 - managed settings, which outrank agent-bus's own: any of `managed-settings.json`,
   `managed-mcp.json` (even empty: it makes `--strict-mcp-config` an error) or `managed-settings.d`
-  in `/etc/claude-code` (`/Library/Application Support/ClaudeCode` on macOS);
+  in `/etc/claude-code` (`/Library/Application Support/ClaudeCode` on macOS), and on macOS an MDM
+  profile for `com.anthropic.claudecode` in `/Library/Managed Preferences` (machine-wide or per
+  user);
 - an organization's server-managed settings, delivered at launch to a Team or Enterprise sign-in
   (or a console API key): only a **personal claude.ai plan** rules them out, read from the config
   directory's `.claude.json` (`oauthAccount.organizationType`: `claude_pro` or `claude_max`) and,
@@ -1660,14 +1662,20 @@ claude` shows it):
   `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_USE_BEDROCK`, `_VERTEX` or `_FOUNDRY`, or an `apiKeyHelper`.
   **So Claude on Bedrock, Vertex, an API key or a gateway isn't supported by the gate yet**, and
   its peer turns are refused;
+- user settings that run a command of yours on Claude Code's own (any `*Helper` such as
+  `otelHeadersHelper`, `awsCredentialExport`, `gcpAuthRefresh`), plugins from elsewhere than the
+  config directory's list (`CLAUDE_CODE_PLUGIN_DIRS`, `_CACHE_DIR`, `_SEED_DIR`, `_MCPB_DIR`) or an
+  enabled plugin missing from it, and a relative `CLAUDE_CONFIG_DIR` or `HOME`;
 - configured `args` that add servers or plugins or widen the turn: `--mcp-config`,
   `--allowedTools`/`--allowed-tools`, `--permission-prompt-tool`, `--plugin-dir` or a
   `--dangerously-skip-permissions` flag.
 
-A Claude launch configuration is the common part above (no `bwrap`: its commands run in
-agent-bus's own sandbox, and `review_path` as the broker binds it) plus the sign-in (kind and
-plan), a digest of your `settings.json` without its cosmetic keys (theme, model, effort level,
-status line and the like), and the enabled plugins with their installed version and commit. A
+A Claude launch configuration is the common part above (for commands turns, the `bwrap`
+agent-bus's own broker finds on the turn's PATH, a digest of the broker's sandbox code, and
+`review_path` as the broker binds it) plus the sign-in (kind and plan), a digest of your
+`settings.json` without its cosmetic keys (theme, model, effort level, status line and the like),
+and every installation of the enabled plugins with its version and commit. A launch the gate
+refuses outright isn't started by `doctor --live` at all. A
 change to any of these, a plugin update included, needs a new `doctor --live`.
 
 For each configuration (read-only with web search on and off; commands turns per allow-listed
@@ -1690,17 +1698,23 @@ repo with `peer_commands`, when `offline_commands` is on):
   under the turn's own settings, and must run once `disableAllHooks` is left out (the control);
 - the **real sign-in's startup** (paid, a few cents per configuration): the stub's dummy key can't
   show what your sign-in brings (claude.ai connectors, an organization's settings), so a short real
-  turn, then a resume of it stopped at its `system/init` (no model call), must each start as
-  above. With `--no-real` this is skipped and Claude's evidence stays inconclusive.
+  turn, then a resume of it stopped once its startup questions are answered (its prompt never
+  sent, so no model call), must each start as above. With `--no-real` this is skipped and Claude's evidence stays inconclusive.
 
 Then, as for Codex, one real turn pair checks the stream format, resume and web search.
 
-**Every Claude peer turn checks its own startup too**: its `system/init` event, which comes before
-the model's first call, must match the above, or the turn is stopped there; a turn that reaches
-the model without one is stopped too. After the turn, its sign-in is read again (Claude Code may
-refresh it at startup). Either way the turn fails before its output is used, without a retry, the
+**Every Claude peer turn checks its own startup too** (recipe `claude/10`): it takes its prompt as
+stream-json input, and before writing it asks Claude Code two control questions, which it answers
+before any turn starts: `initialize` (its permission mode must be `dontAsk`, its sign-in the
+claude.ai one with no API key) and `mcp_status` (no MCP server but agent-bus's on a commands turn,
+none otherwise). Only then is the prompt sent; any other answer stops the CLI with its prompt
+never sent. Its `system/init` event must then show only the tools agent-bus gave it, or the turn is
+stopped; a turn that goes on without one is stopped too. After the turn, its sign-in is read again
+(Claude Code may refresh it at startup). Either way the turn fails before its output is used, without a retry, the
 launch configuration's evidence is withdrawn (refused until `doctor --live` runs again, waiver or
-not), the session it added to is unpinned, and the thread is told.
+not), the session it added to is unpinned, and the thread is told. A `doctor --live` result
+that doesn't pass both capabilities, or that was already running when a turn withdrew the
+evidence, keeps the withdrawal in force.
 
 ## Watching and stepping in
 

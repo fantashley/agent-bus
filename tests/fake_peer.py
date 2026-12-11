@@ -99,7 +99,29 @@ if agent == "antigravity":
     prompt = argv[argv.index("--print") + 1]
 elif agent == "claude" and "--input-format" in argv and argv[argv.index("--input-format") + 1] == "stream-json":
     import threading
-    prompt = json.loads(sys.stdin.readline())["message"]["content"]
+
+    def answer(req):
+        """Claude Code's answers to agent-bus's startup questions (#32, codex-5 on PR #347), as the
+        argv sets the session up; FAKE_CLAUDE_HANDSHAKE (JSON: subtype -> fields) replaces them."""
+        sub = req["request"]["subtype"]
+        val = (lambda f: argv[argv.index(f) + 1] if f in argv[:-1] else None)
+        if sub == "initialize":
+            body = {"current_permission_mode": val("--permission-mode"),
+                    "account": {"subscriptionType": "Claude Max", "apiProvider": "firstParty"}}
+        else:
+            body = {"mcpServers": [{"name": n, "status": "connected"}
+                                   for n in json.loads(val("--mcp-config") or "{}").get("mcpServers", {})]}
+        body.update(json.loads(os.environ.get("FAKE_CLAUDE_HANDSHAKE") or "{}").get(sub, {}))
+        print(json.dumps({"type": "control_response", "response": {"subtype": "success",
+                                                                   "request_id": req["request_id"], "response": body}}),
+              flush=True)
+
+    while True:
+        first = json.loads(sys.stdin.readline())
+        if first.get("type") != "control_request":
+            break
+        answer(first)
+    prompt = first["message"]["content"]
 
     def read_rest():
         for line in sys.stdin:

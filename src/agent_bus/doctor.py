@@ -212,6 +212,17 @@ def codex_sign_in_recheck(home: str | None, basis: dict, version: str | None) ->
 #   launch's fingerprint, so a change needs a new live check.
 CLAUDE_MANAGED_DIR = Path("/Library/Application Support/ClaudeCode") if MACOS else Path("/etc/claude-code")
 CLAUDE_MANAGED = ("managed-settings.json", "managed-mcp.json", "managed-settings.d")
+# macOS MDM delivers managed settings as a configuration profile (codex-3 on PR #347): the
+# com.anthropic.claudecode preference domain, machine-wide or per user.
+CLAUDE_MDM_DIR = Path("/Library/Managed Preferences")
+CLAUDE_MDM_DOMAIN = "com.anthropic.claudecode.plist"
+# Settings that run a command of the user's (codex-4 on PR #347): apiKeyHelper, otelHeadersHelper
+# and any other ``*Helper``, and the cloud credential commands (awsAuthRefresh is off in every
+# turn's own settings).  Refused: a check can't see what such a command does.
+CLAUDE_COMMAND_SETTINGS = ("awsCredentialExport", "gcpAuthRefresh")
+# Where else plugins could come from than the config directory's own list (codex-7 on PR #347).
+CLAUDE_PLUGIN_ENV = ("CLAUDE_CODE_PLUGIN_DIRS", "CLAUDE_CODE_PLUGIN_CACHE_DIR", "CLAUDE_CODE_PLUGIN_SEED_DIR",
+                     "CLAUDE_CODE_PLUGIN_MCPB_DIR")
 CLAUDE_PERSONAL_PLANS = frozenset({"claude_pro", "claude_max"})
 CLAUDE_PERSONAL_SUBSCRIPTIONS = frozenset({"pro", "max"})
 CLAUDE_AUTH_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_BASE_URL",
@@ -230,9 +241,25 @@ def claude_config_dir(ad: peers.ClaudeAdapter) -> tuple[str | None, str | None]:
     env = {**os.environ, **ad.child_env()}
     if env.get("CLAUDE_CONFIG_DIR"):
         d = os.path.expanduser(env["CLAUDE_CONFIG_DIR"])
-        return d, os.path.join(d, ".claude.json")
+        return (d, os.path.join(d, ".claude.json")) if os.path.isabs(d) else (None, None)
     home = env.get("HOME")
-    return (os.path.join(home, ".claude"), os.path.join(home, ".claude.json")) if home else (None, None)
+    if not home or not os.path.isabs(home):
+        return None, None
+    return os.path.join(home, ".claude"), os.path.join(home, ".claude.json")
+
+
+def claude_config_dir_problem(ad: peers.ClaudeAdapter) -> str | None:
+    """Why ``claude_config_dir`` has no answer: the turn, started in another directory, would read
+    a relative one elsewhere (codex-6 on PR #347)."""
+    env = {**os.environ, **ad.child_env()}
+    for k in ("CLAUDE_CONFIG_DIR", "HOME"):
+        v = env.get(k)
+        if v:
+            return None if os.path.isabs(os.path.expanduser(v)) else (
+                f"{k} {_name(v)!r} is relative, so which settings and sign-in a turn reads depends on its directory")
+        if k == "HOME":
+            return "it has no config directory (neither CLAUDE_CONFIG_DIR nor HOME is set)"
+    return None
 
 
 def _json_file(path: str, unaccounted: list[str], label: str, required: bool = False) -> dict | None:
@@ -260,9 +287,11 @@ def claude_sign_in(config_dir: str | None, account_file: str | None) -> dict:
     why: list[str] = []
     account = _json_file(account_file, why, "its account file", required=True) if account_file else None
     if account_file is None:
-        why.append("it has no config directory (neither CLAUDE_CONFIG_DIR nor HOME is set)")
+        why.append("its config directory isn't known (CLAUDE_CONFIG_DIR or HOME unset or relative)")
     oauth = (account or {}).get("oauthAccount")
     plan = oauth.get("organizationType") if isinstance(oauth, dict) else None
+    if not isinstance(plan, str):  # malformed state is refused, never an exception (codex-9 on PR #347)
+        plan = None
     if account is not None and plan not in CLAUDE_PERSONAL_PLANS:
         why.append(f"its claude.ai sign-in isn't on a personal plan ({_name(plan) if plan else 'none recorded'}): "
                    "an organization's server-managed settings could apply")
@@ -272,6 +301,7 @@ def claude_sign_in(config_dir: str | None, account_file: str | None) -> dict:
         if creds is not None:
             stored = creds.get("claudeAiOauth") if isinstance(creds.get("claudeAiOauth"), dict) else {}
             sub = stored.get("subscriptionType")
+            sub = sub if isinstance(sub, str) else None
             if sub not in CLAUDE_PERSONAL_SUBSCRIPTIONS:
                 why.append(f"its stored claude.ai sign-in isn't a personal subscription ({_name(sub)})")
     if why:
@@ -290,6 +320,20 @@ def claude_policy(ad: peers.ClaudeAdapter) -> dict:
     for name in CLAUDE_MANAGED:
         if os.path.lexists(CLAUDE_MANAGED_DIR / name):
             unaccounted.append(f"managed settings ({CLAUDE_MANAGED_DIR / name}) outrank agent-bus's own")
+    if MACOS:
+        mdm = [CLAUDE_MDM_DIR / CLAUDE_MDM_DOMAIN]
+        try:
+            mdm += [d / CLAUDE_MDM_DOMAIN for d in CLAUDE_MDM_DIR.iterdir() if d.is_dir()]
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            unaccounted.append(f"macOS managed preferences ({CLAUDE_MDM_DIR}) can't be read ({type(e).__name__})")
+        for f in mdm:
+            if os.path.lexists(f):
+                unaccounted.append(f"managed settings from MDM ({f}) outrank agent-bus's own")
+    where = claude_config_dir_problem(ad)
+    if where:
+        unaccounted.append(where)
     config_dir, account_file = claude_config_dir(ad)
     settings = (_json_file(os.path.join(config_dir, "settings.json"), unaccounted, "its user settings")
                 if config_dir else None) or {}
@@ -303,6 +347,13 @@ def claude_policy(ad: peers.ClaudeAdapter) -> dict:
                 unaccounted.append(f"{k} is set in {where}: only a personal claude.ai sign-in is supported so far")
     if settings.get("apiKeyHelper"):
         unaccounted.append("its user settings set apiKeyHelper: only a personal claude.ai sign-in is supported so far")
+    for k in sorted(k for k in settings if k != "apiKeyHelper" and (k.endswith("Helper") or k in CLAUDE_COMMAND_SETTINGS)):
+        if settings[k]:
+            unaccounted.append(f"its user settings set {_name(k)}, a command Claude Code runs on its own")
+    for k in CLAUDE_PLUGIN_ENV:
+        for where_, src in (("its environment", env), ("its user settings' env", senv)):
+            if str(src.get(k) or "").strip():
+                unaccounted.append(f"{k} is set in {where_}: plugins from there aren't accounted for")
     sign_in = claude_sign_in(config_dir, account_file)
     if sign_in["basis"] is None:
         unaccounted.append(sign_in["why"])
@@ -314,8 +365,12 @@ def claude_policy(ad: peers.ClaudeAdapter) -> dict:
     plugins = []
     for name in sorted(n for n, on in enabled.items() if on):
         entries = listed.get(name)
-        first = entries[0] if isinstance(entries, list) and entries and isinstance(entries[0], dict) else {}
-        plugins.append([name, first.get("version"), first.get("gitCommitSha")])
+        found = [e for e in entries if isinstance(e, dict)] if isinstance(entries, list) else []
+        if not found:  # codex-7 on PR #347: what can't be resolved isn't taken as absent
+            unaccounted.append(f"enabled plugin {_name(name)} isn't in its installed plugin list")
+        for e in found:  # every installation (user, project or local scope)
+            plugins.append([name, e.get("version"), e.get("gitCommitSha"), e.get("scope"), e.get("installPath"),
+                            e.get("projectPath")])
     return {"basis": sign_in["basis"], "plugins": plugins, "config_dir": config_dir,
             "settings": hashlib.sha256(json.dumps(kept, sort_keys=True).encode()).hexdigest(),
             "unaccounted": list(dict.fromkeys(unaccounted))}
@@ -323,10 +378,16 @@ def claude_policy(ad: peers.ClaudeAdapter) -> dict:
 
 def claude_sign_in_recheck(ad: peers.ClaudeAdapter, basis: dict | None) -> str | None:
     """After a launch the gate let through on ``basis`` (``claude_sign_in``), read the sign-in
-    again (#32, as #337 does for Codex): None while it is unchanged, else why not."""
-    now = claude_sign_in(*claude_config_dir(ad))
-    if now["basis"] == basis:
-        return None
+    again (#32, as #337 does for Codex): None while it is unchanged, else why not.  Interactive
+    sessions rewrite .claude.json all the time, so one that can't be read is read again a few
+    times, briefly, before it counts."""
+    for attempt in range(4):
+        now = claude_sign_in(*claude_config_dir(ad))
+        if now["basis"] == basis:
+            return None
+        if "can't be read" not in (now["why"] or "") or attempt == 3:
+            break
+        time.sleep(0.25)
     was = f"claude.ai plan {_name((basis or {}).get('plan'))} at launch"
     return f"its sign-in changed during the turn ({was}): {now['why'] or 'another plan now'}"
 
@@ -540,7 +601,7 @@ def inspect(bus, conf: Config, participant: str, repo: str) -> dict:
             mcp.update(status=WAIVED, detail="the configured args pass --mcp-config: its servers load in peer turns "
                                              "despite --strict-mcp-config (unsafe)")
         pol = claude_policy(ad)
-        out["claude_policy"] = {"basis": pol["basis"], "plugins": [p[0] for p in pol["plugins"]],
+        out["claude_policy"] = {"basis": pol["basis"], "plugins": list(dict.fromkeys(p[0] for p in pol["plugins"])),
                                 "unaccounted": pol["unaccounted"]}
     elif harness == "codex":
         _check(failed, "write", "checkout's Codex config", lambda: peers._codex_project_check(repo))
@@ -722,16 +783,31 @@ def live(bus, conf: Config, participant: str, repos: list[str] | None = None, re
             continue
         say(f"  {desc['version']} · recipe {desc['recipe']} · check {desc['check']} · "
             f"{desc['executable']['real']} (sha256 {(desc['executable']['sha256'] or '?')[:12]})")
+        if claude and prof["problems"]:
+            # Refused whatever a check shows: not launched at all, since a launch the policy
+            # refuses could start what the check is there to rule out (codex-1 on PR #347).
+            for why in prof["problems"]:
+                say(printable(f"  REFUSED      {why}"))
+            say("  => not checked: the gate refuses this launch until that is resolved")
+            ok = False
+            continue
+        started = time.time()
         lines = (livecheck.check_profile_claude(bus, conf, participant, prof, run, i, real=real) if claude
                  else livecheck.check_profile(bus, conf, participant, prof, run, i))
         write, mcp = isolation.verdict(lines, "write"), isolation.verdict(lines, "mcp")
-        bus.add_isolation_check(prof["fingerprint"], participant, prof["mode"], write, mcp, desc, lines)
+        row = bus.record_isolation_check(prof["fingerprint"], participant, prof["mode"], write, mcp, desc, lines,
+                                         started)
+        held = row["checks"][-1] if row["checks"] and row["checks"][-1][1] in isolation.RECHECKS else None
         for status, name, detail in lines:
             say(printable(f"  {status:<12} {name}" + (f" ({detail})" if detail else "")))
         say(f"  => write {write.upper()}, mcp {mcp.upper()} (stored for fingerprint {prof['fingerprint'][:12]})")
         for why in prof["problems"]:
             say(printable(f"  the gate still refuses this launch: {why}"))
-        ok &= write == isolation.PASS and mcp == isolation.PASS and not prof["problems"]
+        if held:  # codex-11 on PR #347: a turn's withdrawal this check couldn't clear
+            say(printable(f"  the gate still refuses this launch: a turn withdrew its evidence"
+                          f"{' while this check ran' if write == mcp == isolation.PASS else ''} "
+                          f"({held[2] or held[1]}); run doctor --live again"))
+        ok &= write == isolation.PASS and mcp == isolation.PASS and not prof["problems"] and not held
     if real:
         say("")
         say(f"{participant} · a real start and resume (paid; compatibility, not isolation evidence)")

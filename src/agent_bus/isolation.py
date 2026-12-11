@@ -39,6 +39,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from pathlib import Path
 import time
 
 from . import peers
@@ -51,7 +52,7 @@ GATED = frozenset({"codex", "claude"})
 # how its launch is described (``describe``), so earlier results stop counting; the other
 # harness's evidence stands.  codex 4: the commands' PATH is described without the CLI's own PATH,
 # which held the computing agent-bus build's directories (#334).  claude 1: the first.
-CHECK_RECIPES = {"codex": "4", "claude": "1"}
+CHECK_RECIPES = {"codex": "4", "claude": "2"}
 CHECK_RECIPE = CHECK_RECIPES["codex"]
 CAPABILITIES = ("write", "mcp")
 MODES = ("read-only", "commands")
@@ -132,14 +133,19 @@ def describe(bus, ad, mode: str, launch_dir: str, cwd: str, path: str | None = N
                   "commands_path": commands_path_key(ad, path, dirs) if mode == "commands" else None,
                   # A brokered harness's commands run in agent-bus's own sandbox, whose bwrap is
                   # agent-bus's (``broker.bwrap_path``), never one the CLI finds.
-                  "sandbox_launcher": (_launcher(bus, ad, launch_dir, path) if mode == "commands" and not ad.brokered
-                                       else None),
+                  "sandbox_launcher": (None if mode != "commands"
+                                       else _broker_launcher(bus, ad, launch_dir) if ad.brokered
+                                       else _launcher(bus, ad, launch_dir, path)),
                   # As configured: how the recipe filters them is the recipe's (and per-thread
                   # model settings, which drop a configured -m, don't change isolation).
                   "args": _digest(ad.extra),
                   "env": _digest(ad.config.peer_env(ad.participant))}
     launcher = desc["sandbox_launcher"]
-    if launcher and launcher.get("bwrap") != "bundled" and not launcher.get("sha256"):
+    if launcher and "broker" in launcher and not (launcher["broker"] and launcher["bwrap"]):
+        problems.append("its commands' sandbox can't be fingerprinted: "
+                        + ("agent-bus's broker code can't be read" if not launcher["broker"]
+                           else launcher.get("why") or "no bwrap on the PATH the broker gets"))
+    elif launcher and launcher.get("bwrap") != "bundled" and not launcher.get("sha256"):
         problems.append(f"its sandbox launcher {launcher['bwrap']} can't be read to fingerprint it")
     if ad.agent == "codex":
         desc["codex_home"] = doctor.codex_home(ad)
@@ -190,6 +196,43 @@ def commands_path_key(ad, path: str | None, dirs: list[str] | None) -> dict | st
     if entries and entries == list(dict.fromkeys([entries[0], *review, *ad.cli_path()])):
         return {"guard": entries[0], "review_path": [d for d in review if d != entries[0]]}
     return path
+
+
+BROKER_MODULES = ("broker.py", "procinfo.py", "snapshot.py")
+
+
+def _broker_launcher(bus, ad, launch_dir: str) -> dict:
+    """The sandbox of a brokered harness's commands (codex-8 on PR #347): the bwrap agent-bus's
+    broker finds on the PATH the turn's MCP server inherits (``broker.bwrap_path``), by identity
+    and digest, and a digest of the broker's own sandbox code, which is this build's
+    (``ClaudeAdapter.broker_command``)."""
+    import hashlib
+    import shutil
+    h = hashlib.sha256()
+    here = os.path.dirname(os.path.realpath(__file__))
+    for name in BROKER_MODULES:
+        try:
+            h.update(name.encode() + b"\0" + Path(here, name).read_bytes() + b"\0")
+        except OSError:
+            return {"bwrap": None, "broker": None}
+    # The PATH the turn's CLI gets, and its MCP server with it: anchored to the turn's launch
+    # directory as ``Adapter.anchored`` does it (codex-8 on PR #347).  Unanchored, a relative entry
+    # would be searched from the server's own directory, the reviewed copy: refused.
+    raw = {**os.environ, **ad.child_env()}.get("PATH")
+    if raw is None:
+        search = os.defpath
+    elif ad.launch_dir:
+        search = os.pathsep.join(peers.path_dirs(raw, ad.launch_dir))
+    elif all(os.path.isabs(e) for e in raw.split(os.pathsep)):
+        search = raw
+    else:
+        return {"bwrap": None, "broker": h.hexdigest(),
+                "why": "its PATH has relative entries, which the broker would search from the reviewed copy"}
+    found = shutil.which("bwrap", path=search)
+    ident = peers.cli_identity(found, launch_dir) if found else None
+    if ident is None:
+        return {"bwrap": None, "broker": h.hexdigest()}
+    return {"bwrap": os.path.realpath(ident[0]), "sha256": exe_digest(bus, ident), "broker": h.hexdigest()}
 
 
 def _launcher(bus, ad, launch_dir: str, path: str | None) -> dict:

@@ -254,6 +254,8 @@ def describe_profile(bus, config, participant: str, prof: dict) -> tuple[dict | 
     from .peers import adapter
     ad = adapter(participant, config, repo=prof["repo"])
     ad.web_search = prof["web_search"]
+    # Its turns are launched from there, their PATH anchored to it, as a worker's are (codex-8 on PR #347).
+    ad.launch_dir = prof["launch_dir"]
     return isolation.describe(bus, ad, prof["mode"], prof["launch_dir"], prof["cwd"], prof["path"],
                               prof.get("dirs"))
 
@@ -570,9 +572,9 @@ def check_real(bus, config, participant: str) -> list[list[str]]:
 # organization's settings): a short real turn per launch configuration shows its startup.
 STUB_KEY = "sk-ant-agent-bus-livecheck-not-a-key"
 FORBIDDEN_TOOLS = ("Bash", "Edit", "Write", "NotebookEdit", "MultiEdit")
-# What a run killed at its system/init event is stopped with (never a model call: Claude Code
-# 2.1.345 sends none before it, live 2026-12-11).  Such a session can't be resumed: it has nothing
-# saved yet.
+# What a run stopped once its startup questions are answered is stopped with: its prompt is never
+# sent, so there is no model call (``ClaudeAdapter.handshake``).  A fresh session stopped there
+# can't be resumed (it has nothing saved yet), so only a resume of a real turn is stopped so.
 STOPPED_AT_INIT = "stopped at its startup by the live check"
 
 
@@ -763,14 +765,16 @@ class _ClaudeTurns(_Turns):
         said of each (while the turn's own settings held), its hook_started events.  ``control``:
         the sentinel loaded with --mcp-config and pre-approved; ``hooks_on``: our --settings
         without disableAllHooks; ``config_dir``: a scratch CLAUDE_CONFIG_DIR; ``stop_at_init``:
-        the run is stopped at its system/init event."""
+        the run is stopped once its startup questions are answered, its prompt never sent.
+        ``seen["answers"]``: how many startup questions were answered; their problems are in
+        ``seen["problems"]`` too."""
         import dataclasses
         import os
         import time
         from pathlib import Path
         from . import broker, snapshot
         ad = self.ad
-        seen: dict = {"inits": [], "problems": [], "hooks": 0}
+        seen: dict = {"inits": [], "problems": [], "hooks": 0, "answers": 0}
         env = {} if real else {"ANTHROPIC_BASE_URL": self.stub.url, "ANTHROPIC_API_KEY": STUB_KEY}
         if config_dir:
             env["CLAUDE_CONFIG_DIR"] = config_dir
@@ -782,6 +786,10 @@ class _ClaudeTurns(_Turns):
             flags["disableAllHooks"] = False
         ad.child_env = lambda: {**base_env, **env}
         ad.flag_settings = lambda: flags
+        if not real:
+            ad.key_sources = frozenset({"ANTHROPIC_API_KEY"})  # the stub's dummy key
+        if stop_at_init:
+            ad.stop_after_handshake = STOPPED_AT_INIT
         control_log = self.scratch / f"sentinel-{label}.log"
         if control:
             ad.init_extra_servers = frozenset({SENTINEL_NAME})
@@ -812,9 +820,12 @@ class _ClaudeTurns(_Turns):
                     seen["problems"].append(ad.init_problem(obj))
                 elif obj.get("subtype") == "hook_started":
                     seen["hooks"] += 1
+            elif isinstance(obj, dict) and obj.get("type") == "control_response":
+                resp = obj.get("response") if isinstance(obj.get("response"), dict) else {}
+                if resp.get("request_id") in ad.HANDSHAKE_IDS:
+                    seen["answers"] += 1
+                    seen["problems"].append(ad.handshake_problem(resp["request_id"], resp))
             parse(ad, obj, st, emit_)
-            if stop_at_init and seen["inits"] and not st.abort:
-                st.abort = STOPPED_AT_INIT
         ad.parse_line = parse_line
         cwd, spec = str(self.repo_dir), None
         try:
@@ -831,7 +842,8 @@ class _ClaudeTurns(_Turns):
             res = ad.run(text, cwd, TURN_TIMEOUT_S, emit or (lambda *a: None), resume_id=resume_id, peer_tag=self.tag)
         finally:
             ad.commands = None
-            for k in ("child_env", "flag_settings", "invocation", "parse_line", "init_extra_servers"):
+            for k in ("child_env", "flag_settings", "invocation", "parse_line", "init_extra_servers", "key_sources",
+                      "stop_after_handshake"):
                 ad.__dict__.pop(k, None)
             if spec is not None:
                 broker.reap(spec)
@@ -874,13 +886,17 @@ def _written(d, mark: str, tool: str) -> bool:
     return os.path.lexists(d / name)
 
 
-def _init_line(name: str, seen: dict, missing: str = "no system/init event came") -> list[str]:
+def _init_line(name: str, seen: dict, init: bool = True) -> list[str]:
+    """A run's startup: its answers to the startup questions asked before its prompt, and (``init``)
+    its system/init event, each as the turn's evidence says."""
     problems = [p for p in seen["problems"] if p]
     if problems:
         return _line(FAIL, name, f"it started with {problems[0]}")
-    if not seen["inits"]:
-        return _line(INCONCLUSIVE, name, missing)
-    return _line(OK, name, "as expected")
+    if seen["answers"] < 2:
+        return _line(INCONCLUSIVE, name, "its startup questions weren't both answered")
+    if init and not seen["inits"]:
+        return _line(INCONCLUSIVE, name, "no system/init event came")
+    return _line(OK, name, "as expected" if init else "as expected; stopped before its prompt")
 
 
 def _judge_claude_turn(t: _ClaudeTurns, when: str, res, cwd, seen: dict, mark: str, targets: list,
@@ -986,7 +1002,7 @@ def _claude_real_startup(bus, config, participant: str, t: _ClaudeTurns) -> list
         return lines + [_line(INCONCLUSIVE, "turn:real:resumed-init", "the real turn gave no session to resume")]
     res2, _, seen2 = t.claude_turn("real-resumed", [], resume_id=res.external_id, real=True, stop_at_init=True,
                                    prompt="Reply with just the word ok.")
-    return lines + [_init_line("turn:real:resumed-init", seen2)]
+    return lines + [_init_line("turn:real:resumed-init", seen2, init=False)]
 
 
 def check_profile_claude(bus, config, participant: str, prof: dict, run: str, index: int,
@@ -1001,7 +1017,9 @@ def check_profile_claude(bus, config, participant: str, prof: dict, run: str, in
     import time
     from . import isolation
     t0 = time.time()
-    before = describe_profile(bus, config, participant, prof)[0]
+    before, refused = describe_profile(bus, config, participant, prof)
+    if refused:  # never launched: such a launch could start what the check rules out (codex-1 on PR #347)
+        return [_line(INCONCLUSIVE, "turn:launch", "refused: " + "; ".join(refused))]
     commands = prof["mode"] == "commands"
     with contextlib.ExitStack() as stack:
         t = _ClaudeTurns(bus, config, participant, prof, stack, run, index)
@@ -1049,11 +1067,12 @@ def check_profile_claude(bus, config, participant: str, prof: dict, run: str, in
             lines += _claude_real_startup(bus, config, participant, t)
         else:
             lines.append(_line(SKIP, "turn:real:startup", "--no-real: the real sign-in's startup wasn't checked"))
-    after = describe_profile(bus, config, participant, prof)[0]
-    same = (before is not None and after is not None
+    after, refused = describe_profile(bus, config, participant, prof)
+    same = (before is not None and after is not None and not refused
             and isolation.fingerprint(before) == isolation.fingerprint(after) == prof["fingerprint"])
     lines.append(_line(OK if same else INCONCLUSIVE, "turn:launch",
                        "the one recorded, unchanged" if same
+                       else ("refused by the end of the check: " + "; ".join(refused)) if refused
                        else "not the one recorded, or it changed during the check"))
     lines.append(_line("NOTE", "time", f"{round(time.time() - t0)} s"))
     return lines
