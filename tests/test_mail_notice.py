@@ -148,13 +148,17 @@ def test_notify_sanitises(body):
     assert ";" not in inner and "\x07" not in inner and "\x1b" not in inner
 
 
-def test_stale_owner_with_a_reused_pid_does_not_hide_mail(env):
+def test_a_gone_owner_keeps_its_thread_until_another_session_names_it(env):
     bus = env["bus"]
-    # An old claude session whose client is gone; its MCP pid (ours) looks alive.
+    # An old claude session whose client is gone; its MCP pid (ours) looks alive.  Its
+    # thread stays its own (#322): another session isn't told about it ...
     old = bus.register_session("claude", env={}, client_pid=os.getpid(), client_start="long-gone")
     tid = Service(bus, "claude", old).send("q", to="codex")["thread"]["id"]
     me, codex = sessions(bus)
     codex.send("answer", thread=tid, to="claude")
+    assert [w for w in hooks.mail_waiting(bus) if w["agent"] == "claude"] == []
+    # ... until it names the thread (here history, which reads nothing): then it is told.
+    Service(bus, "claude", me).history(tid)
     assert [w["session"] for w in hooks.mail_waiting(bus) if w["agent"] == "claude"] == [me]
 
 

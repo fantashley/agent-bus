@@ -203,14 +203,19 @@ def test_ask_question_does_not_prompt_unrelated_sessions(env, no_spawn):
     assert run(bus, "prompt") == "" and run(bus, "stop") == ""
 
 
-def test_thread_of_an_ended_same_agent_session_counts(env):
+def test_thread_of_an_ended_same_agent_session_stays_its_own(env):
     bus = env["bus"]
     old = session(bus, client=600)
     tid = Service(bus, "claude", old).send("q", to="codex")["thread"]["id"]
     bus.conn.execute("UPDATE sessions SET pid=? WHERE id=?", (2 ** 22 + 4321, old))  # that session ended
-    session(bus)
+    me = session(bus)
     Service(bus, "codex", bus.register_session("codex", env={})).send("late answer", thread=tid, to="claude")
-    assert run(bus, "prompt")
+    # Another task's thread (#322): not this session's mail, even with its owner gone.
+    assert run(bus, "prompt") == ""
+    assert Service(bus, "claude", me).inbox()["messages"] == []
+    # Naming it joins it: from then on its mail is this session's too.
+    Service(bus, "claude", me).history(tid)
+    assert run(bus, "prompt", now=2e12)
 
 
 def test_locked_database_fails_open_quickly(env):

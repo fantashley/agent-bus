@@ -6,11 +6,13 @@ the human user (CLI, ``agent="human"``).  Results are plain dicts ready to seria
 
 from __future__ import annotations
 
+import functools
+import inspect
 import json
 import os
 import re
 import time
-from typing import Any
+from typing import Any, Callable
 
 from . import config as cfg
 from . import autoresume, evidence as ev, headbuild, provenance, quota, snapshot
@@ -213,6 +215,28 @@ def review_next_action(t: dict, st: dict, job: dict | None, last_failed: bool = 
     return "wait"
 
 
+def joins(fn: Callable) -> Callable:
+    """A Service method that names a thread: the calling session joins that thread, so its
+    mail reaches this session without naming it from then on (#322, Bus.join).  A named
+    ``thread`` is joined first, committed before the method changes anything or launches a
+    job (codex-3), so a server lost midway can't leave an action of this session's on a
+    thread it isn't on; a thread the method creates or finds (a review without ``thread``)
+    is joined in that transaction (a fresh thread records its starting session) or, failing
+    that, once the method returns."""
+    sig = inspect.signature(fn)
+
+    @functools.wraps(fn)
+    def wrapper(self: "Service", *args: Any, **kwargs: Any) -> Any:
+        named = sig.bind(self, *args, **kwargs).arguments.get("thread")
+        if named:
+            self._join(named)
+        res = fn(self, *args, **kwargs)
+        if not named and isinstance(res, dict) and isinstance(res.get("thread"), dict) and res["thread"].get("id"):
+            self._join(res["thread"]["id"])
+        return res
+    return wrapper
+
+
 class Service:
     def __init__(self, bus: Bus, agent: str, session_id: str | None = None, config: cfg.Config | None = None):
         self.bus = bus
@@ -224,8 +248,14 @@ class Service:
     def subscriber(self) -> str:
         return self.session_id or self.agent
 
+    def _join(self, thread: str) -> None:
+        """This agent session joins ``thread`` (#322); the human's CLI and the bus never do."""
+        if self.session_id and self.agent not in (HUMAN, SYSTEM):
+            self.bus.join(thread, self.session_id)
+
     # ------------------------------------------------------------------ messaging
 
+    @joins
     def send(self, body: str | None = None, thread: str | None = None, to: str | None = None,
              kind: str = "message", on: str | None = None, stance: str | None = None,
              reasons: str | None = None, refs: dict | None = None, caveats: str | None = None) -> dict:
@@ -341,6 +371,7 @@ class Service:
             out.append(p)
         return out
 
+    @joins
     def inbox(self, thread: str | None = None, limit: int = 50) -> dict:
         msgs = self.bus.unread(self.subscriber, self.agent, thread_id=thread, limit=max(1, min(limit, 200)))
         return self._batch(thread, msgs)
@@ -366,6 +397,7 @@ class Service:
 
     # ------------------------------------------------------------------ waiting (#72)
 
+    @joins
     def poll(self, thread: str, after_message_id: int | None = None, limit: int = 50,
              wake_quiet: bool = False) -> dict | None:
         """One look for ``wait``: the unread messages on ``thread``, marked read, when they
@@ -383,6 +415,7 @@ class Service:
         self.bus.mark_read_msgs(self.subscriber, self.bus.thread(thread), self.agent, msgs)
         return self._batch(thread, msgs)
 
+    @joins
     def wait_timeout(self, thread: str, deliver: bool = True) -> dict:
         """What ``wait`` returns when nothing woke it: any quiet notices still unread, the
         thread's state and the progress of its current job.  ``deliver=False`` leaves
@@ -526,6 +559,7 @@ class Service:
                     peers[reviewer] = {"state": "waiting_for_head_build"}
         return res
 
+    @joins
     def history(self, thread: str, limit: int = 200) -> dict:
         self.bus.expire_discussion(thread)
         h = self.bus.history(thread, viewer=None if self.agent == HUMAN else self.agent, limit=limit)
@@ -541,7 +575,10 @@ class Service:
     def threads(self, include_closed: bool = False) -> dict:
         who = None if self.agent == HUMAN else self.agent
         self.bus.expire_discussions()
-        return {"threads": [thread_summary(t) for t in self.bus.threads(include_closed, agent_type=who)]}
+        # An agent's session lists the threads whose mail it gets (#322); the human sees all.
+        session = self.session_id if who else None
+        return {"threads": [thread_summary(t) for t in self.bus.threads(include_closed, agent_type=who,
+                                                                         session=session)]}
 
     def thread_state(self, thread: str) -> dict:
         self.bus.expire_discussion(thread)
@@ -694,6 +731,7 @@ class Service:
             res["watch"] = rex.open_viewers(t["id"], peers, location=sess)
         return res
 
+    @joins
     def advance_discussion(self, thread: str) -> dict:
         t = self.bus.thread(thread)
         if t["kind"] != "discussion":
@@ -747,6 +785,7 @@ class Service:
                 worker.launch(self.bus, j["id"])
         return {"thread": thread_summary(t, goal=False), "job": job}
 
+    @joins
     def request_review(self, reviewer: str | None, repo: str, base_commit_id: str, head_commit_id: str,
                        change_id: str | None = None, prev_head_commit_id: str | None = None,
                        focus: str | None = None, model: str | None = None, effort: str | None = None,
@@ -845,6 +884,7 @@ class Service:
                         if prev_head_commit_id else None)
             if previous:
                 t = previous
+                self._join(t["id"])  # with the follow-up, in its transaction (#322)
                 old = t["refs"] or {}
                 # Merged into what it has when this request runs a new pass (#265).
                 amended = self._amended_evidence(t, evidence, head_commit_id, t["round"] + 1)
@@ -1096,6 +1136,7 @@ class Service:
             if latest and (latest["status"] in ("queued", "running", "done") or self._has_verdict_for_head(t)):
                 # Idempotent, including a pass `agent-bus resume` restarted, and a failed one that
                 # posted its verdict first (#143).
+                self._join(t["id"])  # in this transaction (#322)
                 return t, latest, False
         self._quota_check(reviewer, "reviewer", override)
         goal = f"Review {refs['change_id'] or head[:12]} in {os.path.basename(repo_path)}"
@@ -1410,6 +1451,7 @@ class Service:
                 t = self._previous_review_set(order, repo_path, prev_head_commit_id, base_commit_id, head_commit_id,
                                               change_id, thread, review_only)
                 if t:
+                    self._join(t["id"])  # with the follow-up, in its transaction (#322)
                     self._no_followup_read(t, read, upstream_files)
                     self._same_review_only(t, review_only)
                     job_row, created = self._followup_reviews(t, order, request, settings, focus, goal, change_id,
@@ -1453,6 +1495,7 @@ class Service:
                 continue  # moved on to another diff, another change's or kind of review, or ended: new work
             self._same_evidence(t, evidence)
             self._same_read(t, read, upstream_files)
+            self._join(t["id"])  # a repeat (or retry) joins it in this transaction (#322)
             latest = self._revision_job(t)
             if latest and latest["status"] in ("queued", "running", "done"):
                 return t, latest, False  # idempotent, including a pass `agent-bus resume` restarted
@@ -1818,6 +1861,7 @@ class Service:
         lineage = self._pick_mode([t for t in mine if prev_head in self._heads(t)], review_only, prev_head)
         return lineage[0] if lineage else None
 
+    @joins
     def finish_review(self, thread: str, reason: str) -> dict:
         """End a review without every required reviewer's approval (#145): the initiator (or the
         human user) has what it needs, say from a review-only review of someone else's change.
@@ -1892,6 +1936,7 @@ class Service:
                       "It is resolved now and can be debriefed; a new head needs a new review.", kind="status",
                       recipient=None if t["initiator"] in (HUMAN, self.agent) else t["initiator"])
 
+    @joins
     def debrief(self, thread: str, question: str | None = None, peers: list[str] | None = None) -> dict:
         """Ask a finished review's or discussion's headless peers for feedback, each in its own
         resumed session on the thread, with the same hardening and usage accounting as any turn

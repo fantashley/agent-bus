@@ -101,12 +101,14 @@ def unread_all(bus: Bus, session: dict, agent: str) -> list[dict]:
     Hooks never advance cursors and filter for eligibility afterwards, so any cap on
     threads or messages would let a backlog of ineligible mail hide eligible mail
     forever.  Threads last updated before the session started, and not started by it,
-    can't hold eligible mail and are skipped unread.
+    can't hold eligible mail and are skipped unread.  Only this session's threads
+    (Bus.for_session, #322): another session's never prompt it.
     """
     out: list[dict] = []
     # The same threads inbox() reads from, so anything hinted here can be read there.
-    for t in bus.candidate_threads(agent):
-        if t["updated_at"] < session["started_at"] and t["initiator_session"] != session["id"]:
+    family = bus.family(session["id"])
+    for t in bus.candidate_threads(agent, session=session["id"]):
+        if t["updated_at"] < session["started_at"] and not bus.members(t["id"], agent) & family:
             continue
         msgs = bus._all("SELECT * FROM messages WHERE thread_id=? AND id>? AND sender!=?"
                         " AND (recipient IS NULL OR recipient=?) ORDER BY id",
@@ -116,27 +118,31 @@ def unread_all(bus: Bus, session: dict, agent: str) -> list[dict]:
     return out
 
 
-def eligible(bus: Bus, session: dict, msgs: list[dict], stop: bool,
-             owner_live: Callable[[dict], bool] | None = None) -> list[dict]:
-    """Unread messages that should prompt *this* session.
+def eligible(bus: Bus, session: dict, msgs: list[dict], stop: bool) -> list[dict]:
+    """Unread messages (from unread_all: on this session's threads) that should prompt
+    *this* session.
 
     - Broadcast system status (progress chatter) never counts; system notices meant
       for an initiator are addressed to it.
-    - Threads this session started always count.
-    - Otherwise only mail that arrived after the session started, and not on a thread
-      another live session of the same agent started (that session's mail).
+    - Threads this session (or its client's other sessions) started or joined always
+      count.
+    - Otherwise (a thread no session of the agent is on) only mail that arrived after
+      the session started.
     - Discussions and reviews this session didn't start are run by headless peers;
       only a human's message addressed to this agent counts there.
     - At stop, only threads this session started and human messages may hold the
       turn open; other chat waits for the next prompt.
     """
     out = []
-    owner_alive: dict[str, bool] = {}
+    family = bus.family(session["id"])
+    mine_by_thread: dict[str, bool] = {}
     for m in msgs:
         if m["sender"] == SYSTEM and m["kind"] == "status" and not m["recipient"]:
             continue
         t = bus.thread(m["thread_id"])
-        mine = t["initiator_session"] == session["id"]
+        if t["id"] not in mine_by_thread:
+            mine_by_thread[t["id"]] = bool(bus.members(t["id"], session["agent_type"]) & family)
+        mine = mine_by_thread[t["id"]]
         # A human's message counts when it's addressed to this agent, or on a plain chat.
         # The opening question of `agent-bus ask` goes to the whole discussion, which
         # headless peers handle, so it doesn't prompt unrelated interactive sessions.
@@ -144,15 +150,6 @@ def eligible(bus: Bus, session: dict, msgs: list[dict], stop: bool,
         if not mine:
             if m["created_at"] < session["started_at"]:
                 continue
-            other = t["initiator_session"]
-            if other and t["initiator"] == session["agent_type"]:
-                if other not in owner_alive:
-                    row = bus.session(other)
-                    # The same test as for notices: a reused pid of a long-gone
-                    # session must not claim this mail.
-                    owner_alive[other] = bool(row and (owner_live or session_live)(row))
-                if owner_alive[other]:
-                    continue
             if t["kind"] in ("discussion", "review") and not human:
                 continue
         if stop and not (mine or human):
@@ -228,10 +225,9 @@ def run(client: str, event: str, payload: str, env: dict | None = None, pid: int
             session = bind_session(bus, client, pid or os.getpid(), **bind)
             if not session:
                 return ""
-            msgs = unread_all(bus, session, session["agent_type"])
-            start_of = bind.get("start_of", procinfo.start_time)
-            ok = eligible(bus, session, msgs, stop=event == "stop",
-                          owner_live=lambda r: session_live(r, start_of=start_of))
+            with bus.snapshot():  # which threads are this session's, and their mail, together
+                msgs = unread_all(bus, session, session["agent_type"])
+                ok = eligible(bus, session, msgs, stop=event == "stop")
             newest = max((m["id"] for m in ok), default=None)
             if not claim(bus, session["id"], event, newest, time.time() if now is None else now):
                 return ""
@@ -280,7 +276,7 @@ def mail_waiting(bus: Bus, threads: set[str] | str | None = None,
             msgs = unread_all(bus, s, s["agent_type"])
             if threads:
                 msgs = [m for m in msgs if m["thread_id"] in threads]
-            ok = eligible(bus, s, msgs, stop=False, owner_live=live)
+            ok = eligible(bus, s, msgs, stop=False)
             if not ok:
                 continue
             cursors = tuple((r["thread_id"], r["last_id"]) for r in
