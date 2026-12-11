@@ -266,6 +266,9 @@ def load_spec(env: dict[str, str] | os._Environ | None = None, now: float | None
                 os.path.dirname(real)))) != os.path.realpath(work)):
         raise SpecError("the command grant is not agent-bus's")
     work = os.path.realpath(work)
+    d = os.path.dirname(real)
+    if any(os.path.lexists(os.path.join(d, n)) for n in (REVOKED_NAME, SPEC_NAME + ".ended")):
+        raise SpecError("this turn's time for commands is up")
     try:
         st = os.lstat(real)
         dst = os.lstat(os.path.dirname(real))
@@ -671,9 +674,10 @@ _REVOKED: set[str] = set()
 
 
 def revoke(spec_dir: str) -> bool:
-    """Mark a grant revoked under its lock, taken exclusively: a start in progress (which holds it
-    shared until its gate opens) is recorded first, and none starts after.  Whether the mark is
-    there."""
+    """End a grant under its lock, taken exclusively: a start in progress (which holds it shared
+    until its gate opens) is recorded first, and none starts after.  The grant itself is renamed
+    away (one atomic step) as well as marked, so no later removal order, interrupted or not, makes
+    it usable again (codex-1, t-e353de).  Whether it is ended."""
     import fcntl
     try:
         lock = os.open(os.path.join(spec_dir, LOCK_NAME), os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
@@ -682,6 +686,10 @@ def revoke(spec_dir: str) -> bool:
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
         Path(spec_dir, REVOKED_NAME).touch()
+        try:
+            os.rename(os.path.join(spec_dir, SPEC_NAME), os.path.join(spec_dir, SPEC_NAME + ".ended"))
+        except FileNotFoundError:
+            pass
         return True
     except OSError:
         return False

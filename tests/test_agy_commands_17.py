@@ -800,3 +800,18 @@ def test_giving_a_slot_back_ends_its_allocation(env):
     snapshot.give_slot(slot)
     with pytest.raises(OSError, match="another job"):
         snapshot.register_process(procs, slot.owner, os.getpid(), "x")
+
+
+
+def test_an_ended_grant_cant_be_reopened_by_its_removal(env):
+    """codex-1, t-e353de: revoke renames the grant away under the lock, so a removal that unlinks
+    the mark first (or stops halfway) leaves nothing a start can use."""
+    copy, path = grant()
+    spec = broker.load_spec(spec_env(path))
+    assert broker.revoke(spec.dir)
+    os.unlink(os.path.join(spec.dir, broker.REVOKED_NAME))  # as a removal might, first
+    assert not os.path.exists(path)
+    with pytest.raises(broker.SpecError):
+        broker.load_spec(spec_env(path))
+    with pytest.raises(broker.SpecError):
+        broker._start(spec, fake_bwrap(), "true", {"PATH": os.environ["PATH"]})
