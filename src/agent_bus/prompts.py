@@ -414,11 +414,16 @@ numbers (-n) and a few lines of context (-C 3), rather than reading several whol
 
 # Batched reads of several whole files were cut off as too long (#117).  Its own paragraph,
 # led by "Keep command output small", so it isn't lost after the commands above it (#122).
+# Codex's only (the one shell adapter).  The cap, live probe of codex-cli 0.175.0 (#327,
+# 2026-12-11): a command's output over 10,000 tokens keeps its head and tail and drops the middle
+# ("Warning: truncated output (original token count: 12609)", "…2609 tokens truncated…"): 400
+# numbered lines of worker.py (22 KB) came back whole, 800 (48 KB) lost lines 342-523.
 READ_TIP_SHELL = """
 
-Keep command output small: a command whose output is very long is cut short, and you then have
-to read it again. Read a few files per command, or a line range of a long file
-(nl -ba <file> | sed -n '100,220p'), rather than several whole files at once."""
+Keep command output small: output over about 10,000 tokens (some 500 lines of code) loses its
+middle, and you then have to read it again. Find lines with rg -n first, then read a few files
+per command or a range of up to 300 lines (nl -ba <file> | sed -n '100,400p'), never a whole
+long file."""
 
 # After SNAPSHOT or SNAPSHOT_BRIEF, when the turn runs in the copy itself (#249): for a peer
 # that can search (Codex).  Installed only, like the two below (not in headprompts.NAMES): a
