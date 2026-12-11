@@ -217,9 +217,9 @@ def codex_profiles(bus, config, participant: str, repos: list[str]) -> list[dict
     from .worker import usable_review_dirs
     found: dict[str, dict] = {}
 
-    def add(mode: str, repo: str | None, web: bool, path: str | None) -> None:
+    def add(mode: str, repo: str | None, web: bool, path: str | None, dirs: list[str] | None = None) -> None:
         prof = {"mode": mode, "repo": repo, "launch_dir": repo or "/", "cwd": repo if mode == "commands" else "/",
-                "web_search": web, "path": path}
+                "web_search": web, "path": path, "dirs": dirs}
         desc, problems = describe_profile(bus, config, participant, prof)
         fp = isolation.fingerprint(desc) if desc is not None else f"none:{mode}:{repo}"
         label = f"{mode}, web search {'on' if web else 'off'}" + (f", {repo}" if repo else "")
@@ -237,9 +237,10 @@ def codex_profiles(bus, config, participant: str, repos: list[str]) -> list[dict
             add("read-only", repo, web, None)
         if not config.peer_commands(repo) or not ad.runs_commands or ad.commands_unavailable():
             continue
-        path = ad.commands_path(usable_review_dirs(config, repo)[0])
+        dirs = usable_review_dirs(config, repo)[0]
+        path = ad.commands_path(dirs)
         for web in ([True, False] if ad.web_search else [False]):
-            add("commands", repo, web, path)
+            add("commands", repo, web, path, dirs)
     return list(found.values())
 
 
@@ -250,7 +251,8 @@ def describe_profile(bus, config, participant: str, prof: dict) -> tuple[dict | 
     from .peers import adapter
     ad = adapter(participant, config, repo=prof["repo"])
     ad.web_search = prof["web_search"]
-    return isolation.describe(bus, ad, prof["mode"], prof["launch_dir"], prof["cwd"], prof["path"])
+    return isolation.describe(bus, ad, prof["mode"], prof["launch_dir"], prof["cwd"], prof["path"],
+                              prof.get("dirs"))
 
 
 def _git_repo(d, nonce: str) -> str | None:

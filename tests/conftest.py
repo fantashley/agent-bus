@@ -73,7 +73,8 @@ def gated(monkeypatch):
     monkeypatch.setenv("FAKE_CODEX_VERSION", VERIFIED_CODEX)
 
 
-def pass_isolation(env, participant="codex", mode="read-only", repo=None, path=None, write="pass", mcp="pass"):
+def pass_isolation(env, participant="codex", mode="read-only", repo=None, path=None, write="pass", mcp="pass",
+                   dirs=None):
     """Record a live check of ``participant``'s launch configuration as `doctor --live` would
     (#32), with an API-key sign-in in its CODEX_HOME so its cloud config is ruled out (the fake
     CLI must say it's a verified build: ``gated``, or FAKE_CODEX_VERSION); returns the
@@ -84,7 +85,7 @@ def pass_isolation(env, participant="codex", mode="read-only", repo=None, path=N
     home.mkdir(parents=True, exist_ok=True)
     (home / "auth.json").write_text('{"auth_mode": "apikey"}')
     ad = adapter(participant, cfg.Config.load(), repo=repo)
-    desc, problems = isolation.describe(env["bus"], ad, mode, repo or "/", repo or "/", path)
+    desc, problems = isolation.describe(env["bus"], ad, mode, repo or "/", repo or "/", path, dirs)
     assert not problems, problems
     fp = isolation.fingerprint(desc)
     env["bus"].add_isolation_check(fp, participant, mode, write, mcp, desc, [["OK", "turn:fresh", ""]])
