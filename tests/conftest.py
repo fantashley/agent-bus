@@ -73,17 +73,26 @@ def gated(monkeypatch):
     monkeypatch.setenv("FAKE_CODEX_VERSION", VERIFIED_CODEX)
 
 
+def codex_auth(plan: str | None = None, mode: str = "chatgpt") -> str:
+    """A CODEX_HOME/auth.json with a ChatGPT sign-in whose ID token claims ``plan``."""
+    import base64
+    claims = {"https://api.openai.com/auth": {"chatgpt_plan_type": plan}} if plan else {}
+    token = "h." + base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=") + ".s"
+    return json.dumps({"auth_mode": mode, "tokens": {"id_token": token}})
+
+
 def pass_isolation(env, participant="codex", mode="read-only", repo=None, path=None, write="pass", mcp="pass",
-                   dirs=None):
+                   dirs=None, plan=None):
     """Record a live check of ``participant``'s launch configuration as `doctor --live` would
-    (#32), with an API-key sign-in in its CODEX_HOME so its cloud config is ruled out (the fake
-    CLI must say it's a verified build: ``gated``, or FAKE_CODEX_VERSION); returns the
-    fingerprint.  Workers in other processes (a head build's) see it too."""
+    (#32), with an API-key sign-in in its CODEX_HOME so its cloud config is ruled out (``plan``:
+    a ChatGPT sign-in on that plan instead; the fake CLI must say it's a verified build:
+    ``gated``, or FAKE_CODEX_VERSION); returns the fingerprint.  Workers in other processes (a
+    head build's) see it too."""
     from agent_bus import isolation
     from agent_bus.peers import adapter
     home = Path(os.environ["CODEX_HOME"])
     home.mkdir(parents=True, exist_ok=True)
-    (home / "auth.json").write_text('{"auth_mode": "apikey"}')
+    (home / "auth.json").write_text(codex_auth(plan) if plan else '{"auth_mode": "apikey"}')
     ad = adapter(participant, cfg.Config.load(), repo=repo)
     desc, problems = isolation.describe(env["bus"], ad, mode, repo or "/", repo or "/", path, dirs)
     assert not problems, problems

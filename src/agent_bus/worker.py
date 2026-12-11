@@ -32,8 +32,8 @@ from typing import Iterator
 from . import __version__
 from . import config as cfg
 from . import evidence as ev
-from . import (autoresume, broker, headbuild, headprompts, isolation, procinfo, provenance, quota, snapshot, unvotable,
-               upstream, usages)
+from . import (autoresume, broker, doctor, headbuild, headprompts, isolation, procinfo, provenance, quota, snapshot,
+               unvotable, upstream, usages)
 from .headprompts import view as prompts  # the head's review prompt text, when opted in (#138)
 from .db import HUMAN, PR_ACTORS, PR_RELAY, SYSTEM, Bus, BusError, format_dissent, over_followup_limit, review_progress
 from .peers import (ADAPTERS, Adapter, CheckIns, TurnResult, adapter, cli_version, credential_paths, extract_reply,
@@ -874,10 +874,12 @@ class Worker:
         of the commands' reach, so the prompt names the copy wherever it named the snapshot.
 
         Every run first passes the isolation gate (#32, t-b8903b): a gated harness launches only
-        with a passing live check of this launch configuration (``isolation.gate``)."""
+        with a passing live check of this launch configuration (``isolation.gate``).  After the
+        run, before its output is used or it is retried, the sign-in the gate relied on is read
+        again (``recheck_sign_in``, #337)."""
         if not commands:
-            refused = self.isolation_gate(ad, False, cwd)
-            return refused or ad.run(prompt, cwd, timeout, emit, **kw)
+            refused, g = self.isolation_gate(ad, False, cwd)
+            return refused or self.recheck_sign_in(ad, g, ad.run(prompt, cwd, timeout, emit, **kw), **kw)
         try:
             copy = snapshot.work_copy(snap, self.thread_id)
         except OSError as e:
@@ -890,7 +892,7 @@ class Worker:
         spec = None
         try:
             # Gated in the copy Codex will run in, whose project config it reads (codex-2 on #331).
-            refused = self.isolation_gate(ad, True, copy)
+            refused, g = self.isolation_gate(ad, True, copy)
             if refused:
                 return refused
             if ad.brokered:
@@ -910,7 +912,8 @@ class Worker:
                                       launched=False)
                 ad.commands["spec"] = spec
                 ad.commands["work"] = broker.work_top()
-            return ad.run(prompt.replace(snap.path, copy), copy, timeout, emit, **kw)
+            return self.recheck_sign_in(ad, g, ad.run(prompt.replace(snap.path, copy), copy, timeout, emit, **kw),
+                                        **kw)
         finally:
             ad.commands = None
             # Every command sandbox the turn's MCP server started is gone before the copy goes
@@ -922,9 +925,10 @@ class Worker:
                 self.event("error", f"could not remove the writable copy {copy}; the next sweep tries again",
                            ad.participant)
 
-    def isolation_gate(self, ad, commands: bool, cwd: str) -> TurnResult | None:
-        """The isolation gate (#32, t-b8903b) for a run of ``ad`` in ``cwd``: a refusal, or None
-        to launch.  The CLI is found from the checkout (``launch_dir``), never the reviewed tree."""
+    def isolation_gate(self, ad, commands: bool, cwd: str) -> tuple[TurnResult | None, dict]:
+        """The isolation gate (#32, t-b8903b) for a run of ``ad`` in ``cwd``: (a refusal, or None
+        to launch; the gate's answer, ``isolation.gate``).  The CLI is found from the checkout
+        (``launch_dir``), never the reviewed tree."""
         plan = self.tools_plan(ad.participant) if commands else ([], False, None)
         g = isolation.gate(self.bus, self.config, ad, "commands" if commands else "read-only", ad.launch_dir or cwd,
                            cwd, plan[2], plan[0])
@@ -933,8 +937,53 @@ class Worker:
                        f"{' and '.join(g['waived'])} isolation, on the waiver in participants.{ad.participant}."
                        "isolation_waiver (unsafe)", ad.participant)
         if not g["ok"]:
-            return TurnResult(ok=False, error=g["error"], refused=True, launched=False)
-        return None
+            return TurnResult(ok=False, error=g["error"], refused=True, launched=False), g
+        return None, g
+
+    def recheck_sign_in(self, ad, g: dict, res: TurnResult, **kw) -> TurnResult:
+        """#337 (t-83439a, P2): a run the gate ``g`` let through because its CODEX_HOME/auth.json
+        showed a ChatGPT plan that loads no workspace-managed cloud config.  Codex refreshes a due
+        token at startup, which can bring another plan, so the same auth.json is read again once
+        the run ends (one local read).  A plan that is still one of those (a refresh that kept it
+        personal) changes nothing.  Otherwise the bundle, MCP servers included, may have loaded:
+        the turn fails before its output is used, without a retry (``refused``); the MCP evidence
+        of the launch's fingerprint is withdrawn (marked inconclusive, and unwaivable:
+        ``isolation.SIGN_IN_RECHECK``), so the next turn is refused until `doctor --live` runs
+        again; the session the turn added to is unpinned; and the thread is told.  ``kw``: the
+        run's (its ``resume_id``)."""
+        desc = g.get("descriptor") or {}
+        basis = desc.get("cloud_config")
+        if not res.launched or not g.get("fingerprint") or not basis or basis.get("auth") != "chatgpt":
+            return res
+        why = doctor.codex_sign_in_recheck(desc.get("codex_home"), basis, desc.get("version"))
+        if why is None:
+            return res
+        name = ad.participant
+        hint = isolation.HINT.format(name=name)
+        exposure = "so a managed config's MCP servers may have started during the turn"
+        # Not fenced: the withdrawal is about the launch configuration, not this thread, and must
+        # hold even when the job was cancelled or lost its lease meanwhile (codex-2 on PR #340).
+        # In the same transaction, so neither can land without the other (codex-4): the pin of
+        # the session the turn added to (the one it resumed, or one already set to the session it
+        # started) is dropped, so a later turn can't resume what it saw.
+        with self.bus.tx():
+            self.bus.withdraw_isolation_mcp(g["fingerprint"], name, desc["mode"], desc,
+                                            ["INCONCLUSIVE", isolation.SIGN_IN_RECHECK,
+                                             f"after a turn, {why}; {exposure}"])
+            if self.bus.peer_session(self.thread_id, name) in {kw.get("resume_id"), res.external_id} - {None}:
+                self.bus.set_peer_session(self.thread_id, name, None)
+        self.event("error", f"{name}'s turn failed after it ran: {why}; {exposure}. Its MCP isolation evidence is "
+                   f"withdrawn until `{hint}` runs again", name)
+        try:
+            self.system(f"{name}'s turn was failed before its output was used: {why}, {exposure} (possible MCP "
+                        f"exposure). Its {desc['mode']} turns are refused until `{hint}` runs again.")
+        except (Cancelled, LeaseLost):
+            pass  # the job's own check stops it next; the evidence is withdrawn either way
+        return dataclasses.replace(
+            res, ok=False, text="", refused=True, timed_out=False, quota=None, format_changed=False,
+            incomplete=False, config_error=False,
+            error=f"ISOLATION_UNVERIFIED: {name}'s turn ran, but {why}, {exposure}; its output wasn't used. "
+                  f"Run `{hint}`, then retry.")
 
     def ran_before(self, agent: str, label: str) -> bool:
         """Whether ``agent`` already started a pass or retry turn labelled ``label`` (``round 1``)
