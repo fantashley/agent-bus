@@ -76,3 +76,16 @@ def test_an_updated_finding_gets_its_space_before_ordinary_ones():
     # Without the priority the same rows would have cut it (the regression codex reproduced).
     plain = worker.capped_texts({fid: worker.lead_text(f["comment"], None) for fid, f in prior.items()})
     assert len(plain["codex-7"]) < len(updated)
+
+
+def test_ordinary_findings_reserve_nothing_from_updated_ones():
+    # codex-1 again: two updates that fit the cap together stay whole beside twenty ordinary
+    # findings, which share what is left; every row still shows, in order.
+    prior = {f"codex-{i}": {"severity": "high", "file": "a.py", "line": i, "comment": "x" * 3000}
+             for i in range(1, 21)}
+    for i in (21, 22):
+        prior[f"codex-{i}"] = {"severity": "medium", "file": "b.py", "line": i, "comment": "y" * 3990}
+    lead = confirm_lead("codex", "h" * 40, prior, kept={"codex-21", "codex-22"})
+    assert lead.count("y" * 3990) == 2
+    assert sum(map(len, re.findall("[xy]{50,}", lead))) <= worker.EARLIER_TEXT_CAP
+    assert [int(n) for n in re.findall(r"- codex-(\d+) \[", lead)] == list(range(1, 23))

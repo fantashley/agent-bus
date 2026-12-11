@@ -3840,26 +3840,40 @@ EARLIER_MIN_TEXT = 300
 def capped_texts(texts: dict[str, str], first: frozenset[str] | set[str] = frozenset()) -> dict[str, str]:
     """``texts`` (finding comments, by id) each in full while EARLIER_TEXT_CAP lasts, keeping
     room for the first EARLIER_MIN_TEXT characters of each of the rest (#126); a cut one is
-    marked.  Within the cap in all, but for the marks.  The ids in ``first`` get their space
-    before the others (#330, codex-1: a finding the last verdict updated, which a resumed
-    session may not have seen whole); the result keeps ``texts``' order."""
+    marked.  Within the cap in all, but for the marks.  The ids in ``first`` share the cap
+    among themselves before the others get what they leave (#330, codex-1: a finding the last
+    verdict updated, which a resumed session may not have seen whole); the result keeps
+    ``texts``' order."""
+    ahead = {fid: t for fid, t in texts.items() if fid in first}
+    out, left = share_texts(ahead, EARLIER_TEXT_CAP)
+    out |= share_texts({fid: t for fid, t in texts.items() if fid not in first}, left)[0]
+    return {fid: out[fid] for fid in texts}
+
+
+CUT_MARK = "… (cut short)"
+
+
+def share_texts(texts: dict[str, str], cap: int) -> tuple[dict[str, str], int]:
+    """``texts`` each in full while ``cap`` lasts, keeping room for the first EARLIER_MIN_TEXT
+    characters of each of the rest (#126); a cut one is marked (CUT_MARK).  With what is left
+    of ``cap``."""
     if not texts:
-        return {}
-    least = min(EARLIER_MIN_TEXT, EARLIER_TEXT_CAP // len(texts))
+        return {}, cap
+    least = min(EARLIER_MIN_TEXT, cap // len(texts))
     # What each text is sure of: its first ``least`` characters, or all of a shorter one.
     later = sum(min(least, len(c)) for c in texts.values())
-    budget = EARLIER_TEXT_CAP
+    budget = cap
     out = {}
-    for fid, text in sorted(texts.items(), key=lambda kv: kv[0] not in first):
+    for fid, text in texts.items():
         later -= min(least, len(text))
         room = budget - later  # never below this one's share: budget >= what is still reserved
         if len(text) > room:
-            text = text[:room] + "… (cut short)"
+            text = text[:room] + CUT_MARK
             budget -= room
         else:
             budget -= len(text)
         out[fid] = text
-    return {fid: out[fid] for fid in texts}
+    return out, budget
 
 
 def finding_rows(prior: dict[str, dict]) -> str:
