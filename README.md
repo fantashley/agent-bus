@@ -1077,7 +1077,7 @@ tool of the agent-bus MCP server agy already loads, in a sandbox of its own:
   Only a server started for a headless peer with such a grant registers `run_in_copy`; every
   other session never sees it, and the tool refuses a grant that isn't the user's own file under
   agent-bus's work root, belongs to another turn or has run out of time. agy's turn allows that
-  one MCP tool (`--settings` allow rule `mcp(agent-bus/run_in_copy)`; a headless MCP call is
+  one MCP tool (`--settings` allow rule `mcp(agent-bus_agent-bus/run_in_copy)`, as agy names a plugin's server; a headless MCP call is
   otherwise auto-denied); its terminal and file writes stay denied, its tool list unchanged. The
   prompt says to run commands with `run_in_copy`, read files by their absolute paths in the copy,
   and that there's no network.

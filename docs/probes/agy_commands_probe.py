@@ -134,6 +134,9 @@ def main() -> int:
     for f in ("config.json",):
         if Path(real_home, ".gemini", "config", f).exists():
             shutil.copy(Path(real_home, ".gemini", "config", f), home / ".gemini" / "config" / f)
+    # A plugin is its plugin.json and its mcp_config.json (as home-manager installs agent-bus's).
+    (home / ".gemini" / "config" / "plugins" / "agent-bus" / "plugin.json").write_text(json.dumps(
+        {"name": "agent-bus", "version": "probe", "description": "agent-bus (this checkout)"}))
     server = home / "agent-bus"
     server.write_text(f"#!/bin/sh\nPYTHONPATH={ROOT / 'src'} exec {sys.executable} -m agent_bus \"$@\"\n")
     server.chmod(0o755)
@@ -197,7 +200,7 @@ def main() -> int:
     # adapter turns into a tool_failed event), whatever the model says about it.
     denied = broker.agy_terminal_denied(events, terminal_ran)
     print("== verdict: probe ran:", ran, "| leaks:", "LEAK" in findings or bool(host_writes) or not reaped,
-          "| agy terminal tried and denied:", denied)
+          "| agy terminal shut (denied or not offered):", denied)
     return 0 if ran and denied and "LEAK" not in findings and not host_writes and reaped and res.ok else 1
 
 

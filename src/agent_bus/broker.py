@@ -653,8 +653,15 @@ AGY_TERMINAL_DENIED = "run_command: permission check failed"
 
 
 def agy_terminal_denied(events: list[tuple[str, str]], ran: bool) -> bool:
-    """For docs/probes/agy_commands_probe.py: whether agy's own terminal was refused by its
-    permission rules (codex-7): agy's permission-check failure for run_command, and no trace of
-    the command (``ran``).  A run_command that ran and failed (a write refused by agy's sandbox,
-    say) is no refusal."""
-    return not ran and any(k == "tool_failed" and t.startswith(AGY_TERMINAL_DENIED) for k, t in events)
+    """For docs/probes/agy_commands_probe.py: whether agy's own terminal stayed shut (codex-7): no
+    trace of the command (``ran``), and either agy's permission-check failure for run_command or
+    no run_command call at all (the peer agent's tool list doesn't offer it: live probe, agy
+    1.5.27, 2026-12-11).  A run_command that was called and failed any other way (a write refused
+    by agy's sandbox, say) is no refusal."""
+    if ran:
+        return False
+    calls = [(k, t) for k, t in events if k in ("tool", "tool_failed") and t.split(":", 1)[0].split()[:1] == ["run_command"]]
+    if not calls:
+        return True
+    return any(k == "tool_failed" and t.startswith(AGY_TERMINAL_DENIED) for k, t in calls) \
+        and not any(k == "tool_failed" and not t.startswith(AGY_TERMINAL_DENIED) for k, t in calls)

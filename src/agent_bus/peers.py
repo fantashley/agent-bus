@@ -2386,8 +2386,11 @@ class AntigravityAdapter(Adapter):
     # human opts in (offline_commands), through the run_in_copy tool of its MCP server.
     runs_commands = True
     brokered = True
-    # The broker's tool, as agy's permission rules name an MCP tool (server/tool).
-    broker_rule = "mcp(agent-bus/run_in_copy)"
+    # The broker's tool, as agy's permission rules name an MCP tool: mcp(<server>/<tool>), where a
+    # plugin's server is named <plugin>_<server> (live probe, agy 1.5.27, 2026-12-11: the rule
+    # mcp(agent-bus/run_in_copy) left a call to agent-bus's plugin server auto-denied, and
+    # mcp(agent-bus_agent-bus/run_in_copy) let it run).  ``broker_rules`` names the server agy loads.
+    broker_tool = "run_in_copy"
     web_tool_names = ("search_web",)
     # Session-only permission rules (Deny wins over any Allow or Ask, in agy's own settings
     # too).  Without them a command is auto-denied as needing approval and the turn ends with
@@ -2490,6 +2493,13 @@ class AntigravityAdapter(Adapter):
     def agent_bus_server(self) -> str | None:
         """The command of the agent-bus MCP server agy loads (its config under the turn's HOME,
         a plugin's ``mcp_config.json`` included, as ``check_isolation`` reads it), or None."""
+        found = self._agent_bus_server()
+        return found[0] if found else None
+
+    def _agent_bus_server(self) -> tuple[str, list[str]] | None:
+        """(command, the names agy gives that server) of the agent-bus MCP server agy loads: in the
+        global config, "agent-bus"; in a plugin's, "<plugin>_agent-bus" (by its plugin.json name,
+        and by its directory's if that differs)."""
         home = self.config.effective_env(self.participant, "HOME")
         home = str(Path.home()) if home is None else home
         if not os.path.isabs(home):
@@ -2504,8 +2514,23 @@ class AntigravityAdapter(Adapter):
             spec = servers.get("agent-bus") if isinstance(servers, dict) else None
             if (isinstance(spec, dict) and not spec.get("disabled") and isinstance(spec.get("command"), str)
                     and os.path.isabs(spec["command"])):
-                return spec["command"]
+                if f.parent == base:
+                    return spec["command"], ["agent-bus"]
+                plugins = [f.parent.name]
+                try:
+                    name = json.loads((f.parent / "plugin.json").read_text()).get("name")
+                    if isinstance(name, str) and name and name not in plugins:
+                        plugins.insert(0, name)
+                except (OSError, UnicodeError, ValueError, AttributeError):
+                    pass
+                return spec["command"], [f"{p}_agent-bus" for p in plugins]
         return None
+
+    def broker_rules(self) -> list[str]:
+        """The allow rules for agent-bus's run_in_copy on the server agy loads."""
+        found = self._agent_bus_server()
+        names = found[1] if found else ["agent-bus_agent-bus"]
+        return [f"mcp({n}/{self.broker_tool})" for n in names]
 
     def workspace_dirs(self, cwd: str, add_dirs: list[str] = ()) -> list[str]:
         """The turn's workspace directories: its own, the added ones, and any in the configured
@@ -2525,13 +2550,13 @@ class AntigravityAdapter(Adapter):
     def deny_settings(self) -> str:
         perms: dict[str, list[str]] = {"deny": list(self.deny_rules)}
         if self.commands:  # agent-bus's run_in_copy: a headless MCP call is otherwise auto-denied
-            perms["allow"] = [self.broker_rule]
+            perms["allow"] = self.broker_rules()
         return json.dumps({"permissions": perms})
 
     def isolation_request(self):
         # No MCP switch: agy has none per session, so check_isolation refuses the turn instead.
         return {"write": ["--sandbox", f"--settings {self.deny_settings()}", f"--agent {self.peer_agent_name()}"],
-                "mcp": [self.broker_rule] if self.commands else []}
+                "mcp": self.broker_rules() if self.commands else []}
 
     def peer_agent(self) -> tuple[str, str]:
         """(name, directory) of the custom agent a headless turn runs as: with only

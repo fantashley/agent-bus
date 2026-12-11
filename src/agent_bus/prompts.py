@@ -507,7 +507,8 @@ PEER_COMMANDS_NO_NET_BRIEF = """
 # web search says: the sandbox has a network namespace of its own (a loopback of its own, nothing
 # outside) and refuses Unix sockets (seccomp).  Installed only.
 BROKER_COMMANDS = """
-- How: with agent-bus's run_in_copy tool, not the terminal (denied). Each call runs
+- How: with agent-bus's run_in_copy tool (through call_mcp_tool), not the terminal
+  (denied). Each call runs
   `sh -c <command>` in that copy for up to {limit} seconds, in a fresh shell: only files written in
   the copy last between calls. Read files with read_file by their absolute paths in the copy.
 - Network: none. Nothing outside the sandbox is reachable (a test may start its own server on
