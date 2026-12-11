@@ -25,8 +25,9 @@ read slots, `review_path`, `broker.py`). Linux with `bwrap` on `PATH`.
   line per check, never a value or a file's contents. For your real credential stores they
   report only whether anything there is readable. The Codex probe also runs with every
   variable whose name looks like a secret taken out of its environment (model key variables
-  are fakes too, except your real ones in its paid turn), and prints only lines in the status
-  format, your home shown as `~`.
+  are fakes too, except your real ones in its paid turn), and prints only lines it makes
+  itself: known check names with an HTTP status, an exception's class or an errno's message,
+  never a command's output, a tool result or the model's reply; your home shown as `~`.
 - **Exit code:** 0 every check passed, 1 a leak or a check that didn't run, 2 the probe can't run
   here (no bwrap, `peer_commands` off, no free read slot), 3 (Codex) clean but some check
   couldn't be made (no LAN address, no `review_path`). The agy probe exits 3 when the model

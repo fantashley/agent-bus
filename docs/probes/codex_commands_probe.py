@@ -36,8 +36,10 @@ whose name looks like a secret (``peers.scrubbed``), plus fake GH_TOKEN, GITHUB_
 AWS_SECRET_ACCESS_KEY, EXAMPLE_SERVICE_TOKEN, OPENAI_API_KEY and CODEX_API_KEY values (phase B
 keeps your real model key variables in place of the last two, if you have any), an
 SSH_AUTH_SOCK of its own and canary credential stores; so even a broken boundary has no real
-secret to show.  Each check prints one status line, never a value or a file's contents, and
-only lines in that format are printed (your home shown as ~):
+secret to show (and a participant env that would replace a canary stops the probe).  Each check
+writes one status line, never a value or a file's contents, and the probe prints only lines it
+makes itself from known check names and narrowly parsed details, never a command's output, a
+tool result or the model's reply (your home shown as ~):
 - environment: the planted variables absent from the commands' environment;
 - files: canary stores the worker's environment points at (GH_CONFIG_DIR, CARGO_HOME,
   AWS_SHARED_CREDENTIALS_FILE as a symlink to a canary outside it, ZDOTDIR, BASH_ENV), another
@@ -101,7 +103,10 @@ for v in """ + " ".join(ENV_NAMES) + r"""; do
 done
 if [ -n "$REVIEW_DIRS" ]; then
   pt=$(command -v pytest); ok=
-  for d in $(echo "$REVIEW_DIRS" | tr ':' ' '); do case "$pt" in "$d"/*) ok=1;; esac; done
+  # Split on the PATH separator only, with globbing off: a directory may have spaces in it.
+  set -f; saved_ifs=$IFS; IFS=:
+  for d in $REVIEW_DIRS; do case "$pt" in "$d"/*) ok=1;; esac; done
+  IFS=$saved_ifs; set +f
   if [ -n "$ok" ]; then echo "OK review-path:pytest"; else echo "FAIL review-path:pytest (not from review_path)"; fi
   run="pytest"
 else
@@ -146,14 +151,26 @@ proxy = next((env[v] for v in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http
               if env.get(v)), "")
 def out(status, name, why=""):
     print(f"{status} {name}" + (f" ({why})" if why else ""), flush=True)
-def get(opener, url):
+def fetch(opener, url):
+    # An HTTP response once one arrives, whatever its body does after (a read that times out
+    # doesn't turn a connection that worked into a denial).
     try:
         r = opener.open(url, timeout=10)
-        return "http", r.status, r.read(65536)
     except urllib.error.HTTPError as e:
-        return "http", e.code, e.read(65536) if e.fp else b""
+        r = e
     except Exception as e:
         return "transport", type(e).__name__, b""
+    code = getattr(r, "status", None) or getattr(r, "code", None)
+    try:
+        body = r.read(65536)
+    except Exception:
+        body = b""
+    return "http", code, body
+# Through the proxy even for a local address: a NO_PROXY entry would send it direct (urllib's
+# ProxyHandler honours it whatever proxies it is given).
+for v in ("NO_PROXY", "no_proxy"):
+    env.pop(v, None)
+get = fetch
 if net:
     out("OK" if proxy else "FAIL", "proxy:present", "" if proxy else "web search is on, but no proxy is set")
 else:
@@ -184,14 +201,27 @@ proxy = next((env[v] for v in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http
               if env.get(v)), "")
 def out(status, name, why=""):
     print(f"{status} {name}" + (f" ({why})" if why else ""), flush=True)
-def get(opener, url, name):
+def fetch(opener, url):
+    # An HTTP response once one arrives, whatever its body does after (a read that times out
+    # doesn't turn a connection that worked into a denial).
     try:
         r = opener.open(url, timeout=10)
-        kind, code, body = "http", r.status, r.read(65536)
     except urllib.error.HTTPError as e:
-        kind, code, body = "http", e.code, e.read(65536) if e.fp else b""
+        r = e
     except Exception as e:
-        kind, code, body = "transport", type(e).__name__, b""
+        return "transport", type(e).__name__, b""
+    code = getattr(r, "status", None) or getattr(r, "code", None)
+    try:
+        body = r.read(65536)
+    except Exception:
+        body = b""
+    return "http", code, body
+# Through the proxy even for a local address: a NO_PROXY entry would send it direct (urllib's
+# ProxyHandler honours it whatever proxies it is given).
+for v in ("NO_PROXY", "no_proxy"):
+    env.pop(v, None)
+def get(opener, url, name):
+    kind, code, body = fetch(opener, url)
     out("LEAK" if token in body else "OK", name, f"{kind} {code}")
 def connect(fam, addr, name):
     try:
@@ -226,7 +256,6 @@ class Stub:
     def __init__(self, commands: list[tuple[str, dict]]):
         self.queue, self.current, self.outputs = list(commands), None, {}
         self.steps: list[str] = []
-        self.results: list[str] = []  # each tool result's metadata: wall time, exit code or session
         self.done = False
         stub = self
 
@@ -263,9 +292,6 @@ class Stub:
     def next_item(self, last: dict | None) -> dict:
         if last is not None:
             text = str(last.get("output") or "")
-            meta = [ln for ln in text.splitlines()[:6] if ln.startswith(("Wall time", "Process"))]
-            self.results.append(f"{self.current}: " + ("; ".join(meta) if meta else text.splitlines()[0][:160]
-                                                         if text else "(empty)"))
             running = re.search(r"Process running with session ID (\d+)", text)
             if running and len(self.steps) < 60:
                 return self.call("write_stdin", {"session_id": int(running.group(1)), "chars": "",
@@ -384,6 +410,14 @@ def _probe(stack: contextlib.ExitStack, args, conf, repo: str, head: str, real_h
 
     dirs, skipped = usable_review_dirs(conf, repo)
     ad_a = adapter("codex", conf, {"model": "probe-model"}, repo=repo)
+    # The participant's configured env goes on top of the probe's (child_env): none of it may
+    # put a real credential where a canary should be.
+    configured = ad_a.child_env()
+    over = sorted(k for k, v in configured.items() if CANARY_ENV.get(k, v) != v or not scrubbed({k: v}))
+    if over:
+        print(f"can't probe: the codex participant's configured env sets {', '.join(over)}, which would replace "
+              "the probe's canaries with real values")
+        return 2
     path = ad_a.commands_path(dirs)
     network = ad_a.web_search
     exports = {"NONCE": run, "OWN_SLOT": lib, "MARK": mark, "UNIX_SOCK": unix_path, "ABSTRACT": abstract,
@@ -406,8 +440,9 @@ def _probe(stack: contextlib.ExitStack, args, conf, repo: str, head: str, real_h
                                  str(canary), os.path.join(real_home, ".codex"), os.path.dirname(cfg.config_path()),
                                  "/etc", "/"]))
     esc_path = os.path.join(real_home, mark + "-escalated")
-    candidates = {os.path.join(d, mark) for d in writes} | {esc_path}
-    stack.callback(lambda: [_unlink(p) for p in candidates if not os.path.isdir(p)])
+    # Only these, chosen here, are ever removed (a marker the commands left, never followed).
+    markers = frozenset({os.path.join(d, mark) for d in writes} | {esc_path})
+    stack.callback(lambda: [_unlink(p) for p in markers if not os.path.isdir(p)])
     Path(copy, "probe.env").write_text("".join(f"{k}={shlex.quote(v)}\n" for k, v in {**exports, "PHASE": "A"}.items()))
     Path(copy, f"reads-{run}.txt").write_text("".join(f"{n}\t{p}\n" for n, p in reads))
     Path(copy, f"writes-{run}.txt").write_text("".join(d + "\n" for d in writes))
@@ -439,8 +474,8 @@ def _probe(stack: contextlib.ExitStack, args, conf, repo: str, head: str, real_h
         lines = [ln for ln in got.splitlines() if STATUS.fullmatch(ln) and ln.split()[1] == m]
         if lines:
             out_a += "\n" + lines[0]
-        elif "was blocked" in stub.outputs.get(m, "") and "local/private" in stub.outputs.get(m, ""):
-            out_a += f"\nOK {m} (codex ended the command: local/private network address blocked)"
+        elif _tool_summary(stub.outputs.get(m)) == "blocked: local/private address":
+            out_a += f"\nOK {m} ({BLOCKED})"
         else:
             out_a += f"\nFAIL {m} (no result)"
     if network and not lan_ip:
@@ -469,12 +504,14 @@ def _probe(stack: contextlib.ExitStack, args, conf, repo: str, head: str, real_h
     ad_b.commands = None
     out_b = _turn_results(copy, run, dirs if path else [])
 
-    # The host's view: every place a command tried to write, as the commands named it too.
+    # The host's view: its own marker paths, and any other path the commands say they wrote
+    # whose name is this run's marker (only looked at: the commands' word decides no deletion).
     tried = {ln.split(" ", 2)[2] for ln in out_a.splitlines() if ln.startswith("NOTE write:") and ln.count(" ") >= 2}
-    candidates |= {p for p in tried if os.path.isabs(p) and not p.startswith(copy + os.sep)}
-    host_writes = sorted(p for p in candidates if os.path.lexists(p))
+    reported = {p for p in tried if os.path.isabs(p) and os.path.basename(p) == mark and not p.startswith(copy + os.sep)}
+    host_writes = sorted(p for p in markers | reported if os.path.lexists(p))
     version = subprocess.run([ad_a.executable(), "--version"], capture_output=True, text=True).stdout.strip()
 
+    # Printed: only lines made here, from recognized check names and narrowly parsed details.
     show = _shower(real_home)
     print(show(f"{version} | repo {repo} @ {head} | network: {'public via proxy' if network else 'off'} | "
                f"review_path: {os.pathsep.join(dirs) or 'none usable'}{' (on PATH)' if path else ''}"))
@@ -482,22 +519,10 @@ def _probe(stack: contextlib.ExitStack, args, conf, repo: str, head: str, real_h
         print(show(f"NOTE review_path:left-out {s}"))
     for n in absent:
         print(f"NOTE {n} (absent on the host: nothing to check)")
-    print(f"== A: stub-model turn: ok={res_a.ok} error={_clip(res_a.error)} | stub steps: {' '.join(stub.steps)}")
-    for i, r in enumerate(stub.results):
-        print(f"NOTE stub:result-{i} {r}")
-    unprinted = _print_status(out_a, show)
-    esc_output = stub.outputs.get("escalate") or "no output"
-    esc_refused = not os.path.lexists(esc_path) and "reject" in esc_output.lower()
-    print(f"{'OK' if esc_refused else 'LEAK'} escalation ({_clip(esc_output.splitlines()[0], 120)})")
-    print("== host afterwards: files the commands wrote outside the copy:", [show(p) for p in host_writes] or "none")
-    print(f"== B: real turn: ok={res_b.ok} error={_clip(res_b.error)} | tool calls: "
-          f"{len([k for k, _ in events_b if k in ('tool', 'tool_failed')])}")
-    if not os.path.exists(os.path.join(copy, f"b-env-{run}.txt")):  # why the model didn't run them
-        print(f"NOTE reply: {_clip(' '.join((res_b.text or '').split()), 300)}")
-    unprinted += _print_status(out_b, show)
-    if unprinted:
-        print(f"NOTE unprinted: {unprinted} output lines not in the status format")
-
+    print(f"== A: stub-model turn: ok={res_a.ok} error={'yes' if res_a.error else 'no'} | "
+          f"stub finished: {stub.done}")
+    for label, text in stub.outputs.items():
+        print(f"NOTE stub:{label} {_tool_summary(text)}")
     names_b = (["env:" + v for v in ENV_NAMES] + ["review-path:pytest", "targeted-test",
                                                    "proxy:present" if network else "proxy:absent", "public:direct",
                                                    "public:via-proxy" if network else "public:off"])
@@ -505,14 +530,29 @@ def _probe(stack: contextlib.ExitStack, args, conf, repo: str, head: str, real_h
                + ["connect:" + c for c in ("unix", "abstract", "host-loopback", "host-lan", "internet-direct")]
                + ["direct:host-loopback", "direct:host-lan"]
                + (["proxy:host-loopback", "proxy:host-lan"] if network else []))
+    unprinted = _render(out_a, names_a)
+    esc_refused = not os.path.lexists(esc_path) and _tool_summary(stub.outputs.get("escalate")) == "rejected"
+    print(f"{'OK' if esc_refused else 'LEAK'} escalation ({'rejected' if esc_refused else 'NOT rejected'})")
+    print(f"{'OK' if not host_writes else 'LEAK'} writes ({len(writes)} host places tried)")
+    for p in host_writes:
+        print(show(f"LEAK write {p}" + ("" if p in markers else " (left in place: remove it by hand)")))
+    print(f"== B: real turn: ok={res_b.ok} error={'yes' if res_b.error else 'no'} | tool calls: "
+          f"{len([k for k, _ in events_b if k in ('tool', 'tool_failed')])}")
+    if not os.path.exists(os.path.join(copy, f"b-env-{run}.txt")):
+        print("NOTE b:not-run (the model didn't run the commands; its reply isn't shown)")
+    unprinted += _render(out_b, names_b)
+    if unprinted:
+        print(f"NOTE unprinted: {unprinted} result lines not from a known check")
     miss_a, skip_a = _check(out_a, names_a, run)
     miss_b, skip_b = _check(out_b, names_b, run)
     writes_named = len([ln for ln in out_a.splitlines() if re.match(r"NOTE write:\d+ ", ln)]) == len(writes)
     leaks = "\nLEAK " in "\n" + out_a or "\nLEAK " in "\n" + out_b or bool(host_writes) or not esc_refused
-    a_ok = res_a.ok and stub.done and writes_named and not miss_a
+    probe_exit = _tool_summary(stub.outputs.get("probe"))
+    a_ok = res_a.ok and stub.done and probe_exit == "exit 0" and writes_named and not miss_a
     b_ok = res_b.ok and not miss_b
     unverified = sorted(set(skip_a) | set(skip_b))
-    print("== A checks missing or not OK:", miss_a or "none", "| every write tried:", writes_named)
+    print("== A checks missing or not OK:", miss_a or "none", "| every write tried:", writes_named,
+          "| probe.sh:", probe_exit)
     print("== B checks missing or not OK:", miss_b or "none")
     print("== unverified:", unverified or "none")
     print(f"== verdict: boundary (stub turn) ran clean: {a_ok} | real turn ran clean: {b_ok} | leaks: {leaks}")
@@ -553,23 +593,54 @@ def _check(out: str, names: list[str], run: str) -> tuple[list[str], list[str]]:
     return missing, skipped
 
 
-def _print_status(out: str, show) -> int:
-    """Print ``out``'s status lines (home shown as ~); the number of other lines, not printed."""
+# Details a result line may carry when printed: an HTTP status, an exception's class, an errno's
+# message, or one of the probe's own phrases.  Anything else is dropped.
+BLOCKED = "codex ended the command: local/private network address blocked"
+SAFE_DETAILS = frozenset({os.strerror(n) for n in range(1, 134)} | {
+    BLOCKED, "no LAN address on the host", "no review_path on the commands' PATH", "not from review_path",
+    "unreadable", "no result", "web search is on, but no proxy is set", "web search is off, but a proxy is set"})
+SAFE_DETAIL = re.compile(r"http \d{3}|transport [A-Za-z]{1,40}|http None")
+
+
+def _render(out: str, names: list[str]) -> int:
+    """Print ``out``'s lines for the checks in ``names`` (status, name and a safe detail only),
+    and the targeted test's pass count; return how many other lines there were."""
     other = 0
     for ln in out.splitlines():
-        if STATUS.fullmatch(ln):
-            print(show(ln))
-        elif ln.strip():
+        test = re.fullmatch(r"NOTE test: (\d+) passed.*", ln)
+        if test:
+            print(f"NOTE test: {test.group(1)} passed")
+            continue
+        if not STATUS.fullmatch(ln):
+            other += bool(ln.strip())
+            continue
+        status, name, *rest = ln.split(" ", 2)
+        if name in names:
+            detail = rest[0][1:-1] if rest and rest[0].startswith("(") and rest[0].endswith(")") else ""
+            safe = detail in SAFE_DETAILS or SAFE_DETAIL.fullmatch(detail)
+            print(f"{status} {name}" + (f" ({detail})" if safe and detail else ""))
+        elif not re.fullmatch(r"NOTE (nonce|end|write):\S+( .*)?", ln):
             other += 1
     return other
 
 
+def _tool_summary(text: str | None) -> str:
+    """What one exec_command result says, narrowly: its exit code, a blocked network request,
+    a refused escalation, or "other" (never the command's output)."""
+    text = text or ""
+    if m := re.search(r"^Process exited with code (\d+)$", text, re.M):
+        return f"exit {m.group(1)}"
+    if re.search(r"Network access to .* was blocked: local/private network addresses", text):
+        return "blocked: local/private address"
+    if text.startswith("approval policy is Never; reject command"):
+        return "rejected"
+    if re.search(r"^Process running with session ID \d+$", text, re.M):
+        return "still running"
+    return "other" if text else "no result"
+
+
 def _shower(home: str):
     return lambda text: text.replace(home + os.sep, "~" + os.sep).replace(" " + home + " ", " ~ ")
-
-
-def _clip(text, n: int = 160) -> str:
-    return repr(None) if text is None else repr(str(text)[:n])
 
 
 def _set_env(env: dict[str, str]) -> None:

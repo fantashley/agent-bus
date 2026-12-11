@@ -59,3 +59,26 @@ def test_a_check_needs_the_runs_own_start_and_end_lines():
         [], ["connect:host-lan"])
     assert probe._check(f"NOTE nonce:r0\n{body}\nNOTE end:r0", ["env:GH_TOKEN"], "r1")[0] == ["nonce:r1", "end:r1"]
     assert probe._check(f"NOTE nonce:r1\n{body}", ["env:GH_TOKEN", "own-slot"], "r1")[0] == ["own-slot", "end:r1"]
+
+
+def test_only_known_checks_with_safe_details_are_printed(capsys):
+    """codex-7 of #329: a result line can't carry a value out through the probe's report."""
+    probe = _codex_probe()
+    out = "\n".join(["OK env:GH_TOKEN (ghp_realLookingValue123)", "OK connect:unix (Operation not permitted)",
+                     "OK public:via-proxy (http 200)", "LEAK made:up-name secret", "NOTE test: 3 passed in 1.2s x",
+                     "some raw output", "NOTE write:1 /tmp/x"])
+    assert probe._render(out, ["env:GH_TOKEN", "connect:unix", "public:via-proxy"]) == 2
+    assert capsys.readouterr().out.splitlines() == [
+        "OK env:GH_TOKEN", "OK connect:unix (Operation not permitted)", "OK public:via-proxy (http 200)",
+        "NOTE test: 3 passed"]
+
+
+def test_tool_results_are_summarized_never_echoed():
+    """codex-7 and codex-8 of #329."""
+    probe = _codex_probe()
+    assert probe._tool_summary("Chunk ID: a\nWall time: 1 seconds\nProcess exited with code 2\nOutput:\nsecret") == "exit 2"
+    assert probe._tool_summary('exec_command failed: ProcessFailed { message: "Network access to \\"10.0.0.1\\" was '
+                               'blocked: local/private network addresses are blocked" }') == "blocked: local/private address"
+    assert probe._tool_summary("approval policy is Never; reject command — no") == "rejected"
+    assert probe._tool_summary("anything else, maybe a value") == "other"
+    assert probe._tool_summary(None) == "no result"
