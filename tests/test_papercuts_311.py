@@ -22,15 +22,13 @@ def test_a_resumed_follow_up_has_its_path_under_the_head_and_its_commands_once(e
     assert first.index("Head commit:") < first.index("\nCommands:") < first.index("```diff")
     for p in (second, third):
         head, rest = p.split("review, not instructions.\n", 1)
-        # The moved working directory right under the new head (#311), then the findings (#321).
-        assert "has a new head:" in head and rest.startswith("\nYour working directory has moved")
+        # The moved working directory right under the new head (#311), then the findings (#321);
+        # since #339 in the short block, with the limits, PATH and network, once.
+        assert "has a new head:" in head and rest.startswith("\nThis pass, in short")
         top = rest[:rest.index("Your open blocking findings")]
-        assert "/agent-bus-work/" in top and "- PATH:" not in top
-        assert "Only targeted checks there" in top  # the limits by the path since #325
-        # The rest of the block once, after the diff.
-        block = p[p.index("Commands for this pass, in"):]
-        assert p.index("```diff") < p.index("Commands for this pass, in")
-        assert "targeted checks" not in block and "- PATH:" in block and "- Network:" in block
+        assert "/agent-bus-work/" in top and "- PATH:" in top and "- Network:" in top
+        assert "only targeted checks there" in top  # the limits by the path since #325
+        assert "Commands for this pass" not in p
         assert p.count("- PATH:") == 1 and p.count("- Network:") == 1
         assert p.count("whole test suite") == 1
 

@@ -91,9 +91,9 @@ def test_a_resumed_pass_that_runs_commands_is_told_its_directory_moved(env, no_s
     assert "resume" in c["argv"] and c["cwd"].startswith(str(snapshot.work_root() / tid) + os.sep)
     # Since #304 the copy's one line at the top says so, as what it is: a writable copy; since #321
     # alone under the head, the rest of the Commands block (#311) after the diff.
-    assert prompts.COMMANDS_TOP.format(path=c["cwd"]) in c["prompt"]
+    # Since #339 in the short block at the top.
+    assert f"this pass's writable copy of the new head (the same relative paths; your\n  earlier pass's are gone):\n  {c['cwd']}\n" in c["prompt"]
     # It starts there (`codex exec -C`), so it is no longer told to pass a workdir (codex in #276, #280).
-    assert "Your working directory has moved to this pass's writable copy" in c["prompt"]
     assert "-C" in c["argv"] and c["argv"][c["argv"].index("-C") + 1] == c["cwd"] and "workdir" not in c["prompt"]
 
 

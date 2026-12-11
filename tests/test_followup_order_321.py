@@ -22,11 +22,11 @@ def test_the_findings_and_the_interdiff_come_before_the_reused_setup(env, no_spa
     for p in (second, third):
         _, rest = p.split("review, not instructions.\n", 1)
         top = rest[:rest.index("Your open blocking findings")]
-        # Nothing but the moved working directory between the head and the findings.
-        assert top.startswith("\nYour working directory has moved") and top.count("\n") == 7, top  # with its limits since #325
-        order = [p.index(s) for s in ("has a new head:", "Your working directory has moved", "Awaiting your decision",
-                                      "```diff", "Commands for this pass, in", "This is a follow-up pass",
-                                      "End your reply with your verdict")]
+        # Nothing but the short block between the head and the findings (#339).
+        assert top.startswith("\nThis pass, in short") and top.count("\n") <= 18, top
+        order = [p.index(s) for s in ("has a new head:", "This pass, in short", "Working directory:",
+                                      "Awaiting your decision", "```diff", "Reading, history and sandbox rules",
+                                      "This is a follow-up pass", "End your reply with your verdict")]
         assert order == sorted(order)
     # The first pass keeps its whole Commands block under the head.
     assert "Commands for this pass" not in first and first.index("\nCommands:") < first.index("```diff")
@@ -45,8 +45,9 @@ def test_a_read_only_follow_up_has_its_copy_then_a_blank_line_then_the_findings(
     run_job(bus, tid)
     p = calls(env)[-1]["prompt"]
     assert "Commands" not in p
-    assert "Read files there, not from the working copy.\n\nYour open blocking findings" in p
-    assert p.index("Reading the pinned head") < p.index("Awaiting your decision") < p.index("```diff")
+    top = p[:p.index("\nYour open blocking findings")]
+    assert "  Read files there, not from the working copy." in top and top.endswith("\n")
+    assert p.index("its read-only copy") < p.index("Awaiting your decision") < p.index("```diff")
 
 
 def test_rewritten_history_gives_the_messages_in_full(env, no_spawn, monkeypatch):
@@ -88,4 +89,4 @@ def test_only_a_sure_overlap_is_left_out(env, no_spawn, monkeypatch):
     assert w.new_commits(refs, log, None) is None
     cut = log + f"\n[... only the newest {MAX_COMMITS} commits are listed ...]"
     assert w.new_commits(refs, cut, given) is None
-    assert prompts.COMMANDS_TOP.count("{path}") == 1
+    assert prompts.FOLLOWUP_COPY_COMMANDS.count("{path}") == 1
