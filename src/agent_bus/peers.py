@@ -22,10 +22,11 @@ from pathlib import Path
 from typing import Callable
 
 from . import config as cfg
-from . import snapshot
+from . import broker, snapshot
 from .config import Config
 from .db import new_uuid
-from .prompts import AGY_HEADLESS, AGY_HEADLESS_NO_WEB, COPILOT_HEADLESS, HEADLESS
+from .prompts import (AGY_HEADLESS, AGY_HEADLESS_COMMANDS, AGY_HEADLESS_COMMANDS_NO_WEB, AGY_HEADLESS_NO_WEB,
+                      COPILOT_HEADLESS, HEADLESS)
 
 # argv entries above this size go through stdin or a file instead.
 MAX_ARG = 100_000
@@ -231,6 +232,15 @@ class Adapter:
     # The harness can run a review's commands confined to a disposable writable copy of its head,
     # with network to public hosts only (#17): a repo's ``peer_commands`` applies to it.
     runs_commands: bool = False
+    # The harness can't confine commands itself, so agent-bus runs them (broker.py, #17, t-ea190e):
+    # through a tool of the agent-bus MCP server the CLI loads, named by the turn's spec file.
+    brokered: bool = False
+
+    def commands_unavailable(self) -> str | None:
+        """Why this participant's review turns can't run commands on this host and config, or
+        None (only ``runs_commands`` harnesses are asked)."""
+        return None
+
     # Set by the worker on a review turn that may run commands (#17): {"copy": the writable copy,
     # the turn's working directory; "network": shell access to public hosts; "tag": the turn's
     # AGENT_BUS_PEER}.  None: today's read-only turn.
@@ -413,8 +423,11 @@ class Adapter:
             merged = scrubbed(merged, self.model_auth_keep())
         env = self.anchored({k: v for k, v in merged.items() if k not in self.drop_env})
         env["AGENT_BUS_PEER"] = peer_tag
+        env.pop(broker.SPEC_ENV, None)  # only a turn the worker grants commands names one
         if self.commands:
             env["GIT_TERMINAL_PROMPT"] = "0"
+            if self.commands.get("spec"):  # for the agent-bus MCP server the CLI starts (broker.py)
+                env[broker.SPEC_ENV] = self.commands["spec"]
         plan = _CheckInPlan(mode, checkins, start, end, self.stdin_message) if mode else None
         first = True
         while True:
@@ -2264,6 +2277,28 @@ def _agy_spill(guide: str, body: str, directory: str) -> str:
     return intro + first + outro
 
 
+_FEATURES: dict[tuple[str, float], tuple[str, ...]] = {}
+
+
+def _server_features(command: str) -> tuple[str, ...]:
+    """The features ``command self-host-info`` names (headbuild.FEATURES): which agent-bus build
+    an MCP server config runs.  Cached per executable and mtime; () when it can't be asked."""
+    try:
+        key = (os.path.realpath(command), os.stat(command).st_mtime)
+    except OSError:
+        return ()
+    if key not in _FEATURES:
+        try:
+            out = subprocess.run([command, "self-host-info"], capture_output=True, text=True, timeout=30,
+                                 stdin=subprocess.DEVNULL)
+            data = json.loads(out.stdout) if out.returncode == 0 else {}
+            feats = data.get("features") if isinstance(data, dict) else None
+            _FEATURES[key] = tuple(f for f in feats if isinstance(f, str)) if isinstance(feats, list) else ()
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            return ()
+    return _FEATURES[key]
+
+
 class AntigravityAdapter(Adapter):
     agent = "antigravity"
     # 2: headless tool guidance in every prompt; denied actions reported as an incomplete turn.
@@ -2299,7 +2334,10 @@ class AntigravityAdapter(Adapter):
     # 18: the MCP check reads agy's config under the turn's HOME only, and refuses a turn with
     # AGY_CONFIG_DIR set elsewhere (#286).
     # 19: a review's debrief resumes in the thread's scratch directory, not the checkout (#294).
-    recipe = "19"
+    # 20: a review turn in a repo with peer_commands, for a participant with offline_commands, may
+    # run commands through agent-bus's run_in_copy MCP tool (#17, t-ea190e): an allow rule for it,
+    # a scrubbed environment and the spec file's name; the terminal stays denied.
+    recipe = "20"
     snapshot_cwd = True
     # agy 1.5.27 (live probes, 2026-12-11, #294): a resumed conversation's "Active Workspaces"
     # is the sorted union of every turn's working and added directories.  A review pass in the
@@ -2339,6 +2377,15 @@ class AntigravityAdapter(Adapter):
     # review prompt shows where the names the change touches are used (usages.py).
     agent_tools = ("read_file",)
     lists_files = False
+    # agy's own --sandbox passes its whole environment (tokens included) to the commands it runs,
+    # leaves the host /tmp and every workspace directory writable, and is the only thing between
+    # them and agy's own token, state and local server (live probes, agy 1.5.27, 2026-12-11,
+    # t-ea190e).  So its commands never run there: agent-bus runs them (broker.py), when the
+    # human opts in (offline_commands), through the run_in_copy tool of its MCP server.
+    runs_commands = True
+    brokered = True
+    # The broker's tool, as agy's permission rules name an MCP tool (server/tool).
+    broker_rule = "mcp(agent-bus/run_in_copy)"
     web_tool_names = ("search_web",)
     # Session-only permission rules (Deny wins over any Allow or Ask, in agy's own settings
     # too).  Without them a command is auto-denied as needing approval and the turn ends with
@@ -2420,6 +2467,44 @@ class AntigravityAdapter(Adapter):
                 f"Antigravity has MCP servers configured ({', '.join(sorted(live))}) that a headless peer "
                 "can't be isolated from. Remove them, or set peers.antigravity.allow_mcp = true to accept that.")
 
+    def commands_unavailable(self) -> str | None:
+        """Why this participant's review turns can't run commands through agent-bus (#17,
+        t-ea190e): the human hasn't opted in (``offline_commands``), the host can't run the
+        sandbox (``broker.unavailable``), or the agent-bus MCP server agy loads is missing or a
+        build without the run_in_copy tool."""
+        if not self.config.offline_commands(self.participant):
+            return f"peers.{self.agent}.offline_commands is not set for {self.participant}"
+        why = broker.unavailable()
+        if why:
+            return why
+        server = self.agent_bus_server()
+        if server is None:
+            return "Antigravity's MCP config has no agent-bus server to run the commands"
+        if "agy_commands" not in _server_features(server):
+            return ("the agent-bus MCP server Antigravity loads is a build without run_in_copy "
+                    "(update the installed agent-bus)")
+        return None
+
+    def agent_bus_server(self) -> str | None:
+        """The command of the agent-bus MCP server agy loads (its config under the turn's HOME,
+        a plugin's ``mcp_config.json`` included, as ``check_isolation`` reads it), or None."""
+        home = self.config.effective_env(self.participant, "HOME")
+        home = str(Path.home()) if home is None else home
+        if not os.path.isabs(home):
+            return None
+        base = Path(home) / ".gemini" / "config"
+        for f in [base / "mcp_config.json", *sorted(base.glob("plugins/*/mcp_config.json"))]:
+            try:
+                text = f.read_text().strip()
+                servers = (json.loads(text).get("mcpServers") or {}) if text else {}
+            except (OSError, UnicodeError, ValueError, AttributeError):
+                continue
+            spec = servers.get("agent-bus") if isinstance(servers, dict) else None
+            if (isinstance(spec, dict) and not spec.get("disabled") and isinstance(spec.get("command"), str)
+                    and os.path.isabs(spec["command"])):
+                return spec["command"]
+        return None
+
     def workspace_dirs(self, cwd: str, add_dirs: list[str] = ()) -> list[str]:
         """The turn's workspace directories: its own, the added ones, and any in the configured
         args (``configured_args``)."""
@@ -2436,12 +2521,15 @@ class AntigravityAdapter(Adapter):
         return f"agent-bus-peer-{'web' if self.web_search else 'noweb'}"
 
     def deny_settings(self) -> str:
-        return json.dumps({"permissions": {"deny": list(self.deny_rules)}})
+        perms: dict[str, list[str]] = {"deny": list(self.deny_rules)}
+        if self.commands:  # agent-bus's run_in_copy: a headless MCP call is otherwise auto-denied
+            perms["allow"] = [self.broker_rule]
+        return json.dumps({"permissions": perms})
 
     def isolation_request(self):
         # No MCP switch: agy has none per session, so check_isolation refuses the turn instead.
         return {"write": ["--sandbox", f"--settings {self.deny_settings()}", f"--agent {self.peer_agent_name()}"],
-                "mcp": []}
+                "mcp": [self.broker_rule] if self.commands else []}
 
     def peer_agent(self) -> tuple[str, str]:
         """(name, directory) of the custom agent a headless turn runs as: with only
@@ -2488,7 +2576,10 @@ class AntigravityAdapter(Adapter):
         # as well as two (`-agent x`, `-settings=...`).
         argv += _strip_flags(self.configured_args(cwd), {"--settings", "-settings", "--agent", "-agent"})
         # Every turn, resumed or not, says which tools work unattended (recipe 2).
-        guide = AGY_HEADLESS if self.web_search else AGY_HEADLESS_NO_WEB
+        if self.commands:
+            guide = AGY_HEADLESS_COMMANDS if self.web_search else AGY_HEADLESS_COMMANDS_NO_WEB
+        else:
+            guide = AGY_HEADLESS if self.web_search else AGY_HEADLESS_NO_WEB
         prompt = guide + prompt
         # agy takes the prompt as the value of --print; there is no stdin mode
         # for plain text, so a very long prompt goes in as far as fits and continues in

@@ -33,6 +33,9 @@ Behaviour is driven by env vars so tests can script outcomes:
   FAKE_REPLAY     a captured stream (tests/data/bedrock) that FAKE_REPLAY_AGENTS print instead,
                   exiting with FAKE_REPLAY_EXIT (default 1); FAKE_LOG also records the env vars
                   named in FAKE_LOG_ENV
+  FAKE_BROKER_CMD  on a turn whose environment names a command grant (AGENT_BUS_COMMANDS), run
+                  this command through the real broker, as agy's agent-bus MCP server would (#17):
+                  waited for, its result written to FAKE_BROKER_OUT; else left running
 Round-1 prompts get a proposal; later prompts agree with the lowest proposal id
 mentioned (or object, for `stubborn`).
 """
@@ -40,6 +43,7 @@ import json
 import os
 import re
 import sys
+import time
 import uuid
 
 agent = os.environ["FAKE_AGENT"]
@@ -115,6 +119,25 @@ if log:
                             "codex_home": os.environ.get("CODEX_HOME"),
                             "env": {k: os.environ.get(k) for k in os.environ.get("FAKE_LOG_ENV", "").split(",") if k}})
                 + "\n")
+
+if os.environ.get("FAKE_BROKER_CMD") and os.environ.get("AGENT_BUS_COMMANDS"):
+    # What agy's agent-bus MCP server does on a run_in_copy call (#17): the real broker, in a
+    # process of its own (the server is agy's child, not agy).  FAKE_BROKER_OUT: wait, and write
+    # its result there; else leave it running, as a server whose command outlives agy's turn.
+    import subprocess
+    src = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
+    code = ("import json, os, sys; from agent_bus import broker\n"
+            "try:\n    r = broker.run(broker.load_spec(), os.environ['FAKE_BROKER_CMD'], 30)\n"
+            "    out = {'exit_code': r.exit_code, 'timed_out': r.timed_out, 'output': r.output}\n"
+            "except broker.SpecError as e:\n    out = {'refused': str(e)}\n"
+            "p = os.environ.get('FAKE_BROKER_OUT')\n"
+            "if p: open(p, 'w').write(json.dumps(out))\n")
+    child = subprocess.Popen([sys.executable, "-c", code], env={**os.environ, "PYTHONPATH": src},
+                             start_new_session=True, stdin=subprocess.DEVNULL)
+    if os.environ.get("FAKE_BROKER_OUT"):
+        child.wait()
+    else:
+        time.sleep(float(os.environ.get("FAKE_BROKER_START_S", "1.5")))  # its command has started
 
 if os.environ.get("FAKE_REPLAY") and agent in os.environ.get("FAKE_REPLAY_AGENTS", "").split(","):
     sys.stdout.write(open(os.environ["FAKE_REPLAY"]).read())

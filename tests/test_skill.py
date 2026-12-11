@@ -14,7 +14,9 @@ ROOT = Path(__file__).resolve().parent.parent
 SKILL = ROOT / "skills" / "agent-bus" / "SKILL.md"
 SRC = ROOT / "src" / "agent_bus"
 # Raised only inside the worker, never returned to an agent's tool call.
-INTERNAL = {"LEASE_LOST", "NO_SUCH_JOB"}
+# Never returned to an agent the skill is for: the worker's own, and those of run_in_copy, a tool
+# only a headless reviewer's MCP server registers (#17), which doesn't read the skill.
+INTERNAL = {"LEASE_LOST", "NO_SUCH_JOB", "COMMANDS_UNAVAILABLE", "COMMANDS_FAILED"}
 
 
 def skill_text() -> str:

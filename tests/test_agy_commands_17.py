@@ -1,0 +1,417 @@
+"""#17, Antigravity stage (t-ea190e): agy's own sandbox can't confine commands, so agent-bus runs
+them itself (broker.py), through the run_in_copy tool of the agent-bus MCP server agy loads, in
+an allowlisted bubblewrap sandbox with no network, no Unix sockets and no credentials."""
+import asyncio
+import json
+import os
+import shutil
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from agent_bus import broker, mcp_server, peers, prompts, snapshot
+from agent_bus import config as cfg
+from agent_bus.peers import adapter
+
+from test_peer_commands import conf_data, opt_in, write_conf
+from test_read_repos import calls
+from test_review_rounds import git_repo
+from agent_bus.db import HUMAN
+from agent_bus.service import Service
+from agent_bus.worker import Worker
+
+LOG_ENV = "GH_TOKEN,SSH_AUTH_SOCK,AWS_SECRET_ACCESS_KEY,GIT_TERMINAL_PROMPT," + broker.SPEC_ENV
+
+
+def run_review(env, monkeypatch, reviewers=("antigravity",)):
+    """test_peer_commands.run_review, logging the spec's variable too."""
+    bus, repo = env["bus"], env["repo"]
+    base, commit = git_repo(repo)
+    head = commit("one\n")
+    monkeypatch.setenv("FAKE_APPROVE", ",".join(reviewers))
+    monkeypatch.setenv("FAKE_LOG_ENV", LOG_ENV)
+    monkeypatch.setenv("GH_TOKEN", "secret")
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/agent.sock")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "secret")
+    tid = Service(bus, HUMAN).request_review(None, str(repo), base, head, reviewers=list(reviewers))["thread"]["id"]
+    Worker(bus, bus.jobs(tid)[-1]["id"]).run()
+    assert bus.review_standings(tid)["complete"]
+    return tid, {c["agent"]: c for c in calls(env)}
+
+
+def offline(env, on=True):
+    data = conf_data(env)
+    data["peers"]["antigravity"]["offline_commands"] = on
+    write_conf(env, data)
+
+
+def grant(tmp_ok=True, **kw):
+    """A copy under the work root and its spec, as the worker writes them."""
+    work = snapshot.work_root() / "t-abc123"
+    work.mkdir(parents=True, exist_ok=True, mode=0o700)
+    copy = os.path.realpath(work / os.urandom(4).hex())
+    os.mkdir(copy, 0o700)
+    Path(copy, "f.txt").write_text("hello\n")
+    return copy, broker.write_spec(copy, kw.pop("tag", "tag-1"), kw.pop("deadline", time.time() + 300), **kw)
+
+
+def spec_env(path, tag="tag-1"):
+    return {broker.SPEC_ENV: path, "AGENT_BUS_PEER": tag}
+
+
+# ------------------------------------------------------------------ config and adapter
+
+
+def test_offline_commands_is_an_antigravity_opt_in(env):
+    assert not cfg.Config.load().offline_commands("antigravity")
+    offline(env)
+    conf = cfg.Config.load()
+    assert conf.offline_commands("antigravity") and conf.uses_offline_commands()
+    data = conf_data(env)
+    data["peers"]["antigravity"]["offline_commands"] = "yes"
+    write_conf(env, data)
+    with pytest.raises(ValueError, match="offline_commands must be true or false"):
+        cfg.Config.load()
+    data["peers"]["antigravity"]["offline_commands"] = True
+    data["peers"]["codex"]["offline_commands"] = True
+    write_conf(env, data)
+    with pytest.raises(ValueError, match="applies only to the antigravity harness"):
+        cfg.Config.load()
+
+
+def test_commands_need_the_opt_in_the_host_and_an_mcp_server_with_the_tool(env, monkeypatch):
+    ad = adapter("antigravity", cfg.Config.load())
+    assert ad.runs_commands and ad.brokered
+    assert "offline_commands is not set" in ad.commands_unavailable()
+    offline(env)
+    ad = adapter("antigravity", cfg.Config.load())
+    monkeypatch.setattr(broker, "unavailable", lambda: "no bwrap")
+    assert ad.commands_unavailable() == "no bwrap"
+    monkeypatch.setattr(broker, "unavailable", lambda: None)
+    assert "no agent-bus server" in ad.commands_unavailable()
+    # agy's config names the agent-bus server: its build must have run_in_copy.
+    server = env["tmp"] / "agent-bus-server"
+    server.write_text('#!/bin/sh\necho \'{"protocol": 2, "features": ["read_slots"]}\'\n')
+    server.chmod(0o755)
+    plugin = env["tmp"] / "home" / ".gemini" / "config" / "plugins" / "agent-bus"
+    plugin.mkdir(parents=True)
+    (plugin / "mcp_config.json").write_text(json.dumps(
+        {"mcpServers": {"agent-bus": {"command": str(server), "args": ["mcp", "--agent", "antigravity"]}}}))
+    assert "a build without run_in_copy" in ad.commands_unavailable()
+    server.write_text('#!/bin/sh\necho \'{"protocol": 2, "features": ["read_slots", "agy_commands"]}\'\n')
+    os.utime(server, (time.time() + 5, time.time() + 5))  # a new mtime: asked again
+    assert ad.commands_unavailable() is None
+    assert "agy_commands" in __import__("agent_bus.headbuild", fromlist=["x"]).FEATURES
+
+
+def test_a_command_turn_allows_only_run_in_copy_and_says_so(env):
+    ad = adapter("antigravity", cfg.Config.load())
+    plain = ad.invocation("P", None, str(env["repo"]), []).argv
+    settings = json.loads(plain[plain.index("--settings") + 1])
+    assert settings == {"permissions": {"deny": ["command(*)", "write_file(*)", "execute_url(*)"]}}
+    assert plain[-1].startswith(prompts.AGY_HEADLESS)
+    ad.commands = {"copy": str(env["repo"]), "spec": "/x/spec.json"}
+    argv = ad.invocation("P", None, str(env["repo"]), []).argv
+    settings = json.loads(argv[argv.index("--settings") + 1])
+    # The terminal and writes stay denied; only agent-bus's tool is allowed (a headless MCP call
+    # is otherwise auto-denied).
+    assert settings == {"permissions": {"deny": ["command(*)", "write_file(*)", "execute_url(*)"],
+                                        "allow": ["mcp(agent-bus/run_in_copy)"]}}
+    assert argv[-1].startswith(prompts.AGY_HEADLESS_COMMANDS) and "--sandbox" in argv
+    assert "agent-bus's run_in_copy" in prompts.AGY_HEADLESS_COMMANDS
+    assert "other than run_in_copy" in prompts.AGY_HEADLESS_COMMANDS_NO_WEB
+    # The read-only guidance is unchanged.
+    assert "{" not in prompts.AGY_HEADLESS and "run_in_copy" not in prompts.AGY_HEADLESS
+
+
+def test_an_opted_in_agy_review_runs_through_the_broker(env, no_spawn, monkeypatch):
+    opt_in(env)
+    offline(env)
+    monkeypatch.setattr(peers.AntigravityAdapter, "commands_unavailable", lambda self: None)
+    tid, by = run_review(env, monkeypatch, reviewers=("antigravity",))
+    call = by["antigravity"]
+    work = str(snapshot.work_root() / tid) + os.sep
+    assert call["cwd"].startswith(work) and not os.path.exists(call["cwd"])
+    spec = call["env"].pop(broker.SPEC_ENV)
+    assert spec == call["cwd"] + ".cmd/spec.json" and not os.path.exists(os.path.dirname(spec))
+    assert call["env"] == {"GH_TOKEN": None, "SSH_AUTH_SOCK": None, "AWS_SECRET_ACCESS_KEY": None,
+                           "GIT_TERMINAL_PROMPT": "0"}
+    p = call["argv"][-1]
+    assert p.startswith(prompts.AGY_HEADLESS_COMMANDS)
+    assert prompts.BROKER_COMMANDS.format(limit=broker.MAX_TIMEOUT_S) in p
+    assert prompts.PEER_COMMANDS_NET not in p  # no network, whatever web search says
+    assert "- " + prompts.ACCESS_COMMANDS in p
+
+
+def test_without_the_opt_in_agy_stays_read_only(env, no_spawn, monkeypatch):
+    opt_in(env)
+    tid, by = run_review(env, monkeypatch, reviewers=("antigravity",))
+    call = by["antigravity"]
+    assert call["env"]["GH_TOKEN"] == "secret" and call["env"][broker.SPEC_ENV] is None
+    assert call["argv"][-1].startswith(prompts.AGY_HEADLESS) and "run_in_copy" not in call["argv"][-1]
+
+
+def test_a_non_command_turn_never_passes_a_spec_on(env, monkeypatch):
+    monkeypatch.setenv(broker.SPEC_ENV, "/somewhere/spec.json")
+    monkeypatch.setenv("FAKE_LOG_ENV", broker.SPEC_ENV)
+    monkeypatch.setenv("FAKE_APPROVE", "antigravity")
+    ad = adapter("antigravity", cfg.Config.load())
+    ad.run("hi", str(env["repo"]), 30, lambda *a: None)
+    assert calls(env)[-1]["env"] == {broker.SPEC_ENV: None}
+
+
+# ------------------------------------------------------------------ the MCP tool
+
+
+def tool_names(env):
+    return {t.name for t in asyncio.run(mcp_server.build("antigravity", bus=env["bus"]).list_tools())}
+
+
+def test_run_in_copy_exists_only_for_a_peer_with_a_grant(env, monkeypatch):
+    assert "run_in_copy" not in tool_names(env)
+    monkeypatch.setenv("AGENT_BUS_PEER", "tag-1")
+    assert "run_in_copy" not in tool_names(env)
+    monkeypatch.setenv(broker.SPEC_ENV, "/x/spec.json")
+    assert "run_in_copy" in tool_names(env)
+
+
+def test_run_in_copy_refuses_a_bad_grant(env, monkeypatch):
+    monkeypatch.setenv("AGENT_BUS_PEER", "tag-1")
+    monkeypatch.setenv(broker.SPEC_ENV, "/nonexistent/spec.json")
+    server = mcp_server.build("antigravity", bus=env["bus"])
+    out = asyncio.run(server.call_tool("run_in_copy", {"command": "true"}))
+    text = json.dumps(out, default=str)
+    assert "COMMANDS_UNAVAILABLE" in text and "not agent-bus's" in text
+
+
+# ------------------------------------------------------------------ the grant
+
+
+def test_the_spec_sits_beside_the_copy_and_is_checked(env):
+    copy, path = grant()
+    assert path == copy + ".cmd/spec.json"
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+    assert stat.S_IMODE(os.stat(os.path.dirname(path)).st_mode) == 0o700
+    spec = broker.load_spec(spec_env(path))
+    assert spec.copy == copy and spec.tag == "tag-1"
+    with pytest.raises(broker.SpecError, match="may not run commands"):
+        broker.load_spec({"AGENT_BUS_PEER": "tag-1"})
+    with pytest.raises(broker.SpecError, match="only for a headless"):
+        broker.load_spec({broker.SPEC_ENV: path})
+    with pytest.raises(broker.SpecError, match="another turn"):
+        broker.load_spec(spec_env(path, tag="tag-2"))
+    with pytest.raises(broker.SpecError, match="time for commands is up"):
+        broker.load_spec(spec_env(path), now=time.time() + 400)
+    os.chmod(path, 0o644)
+    with pytest.raises(broker.SpecError, match="not agent-bus's"):
+        broker.load_spec(spec_env(path))
+    os.chmod(path, 0o600)
+    # Outside the work root, or through a symlink: not a grant.
+    other = env["tmp"] / "elsewhere"
+    other.mkdir(mode=0o700)
+    shutil.copy(path, other / "spec.json")
+    os.chmod(other / "spec.json", 0o600)
+    with pytest.raises(broker.SpecError, match="not agent-bus's"):
+        broker.load_spec(spec_env(str(other / "spec.json")))
+    link = Path(copy + ".link")
+    link.symlink_to(path)
+    with pytest.raises(broker.SpecError, match="not agent-bus's"):
+        broker.load_spec(spec_env(str(link)))
+    # A copy that is gone ends the grant.
+    shutil.rmtree(copy)
+    with pytest.raises(broker.SpecError, match="copy is gone"):
+        broker.load_spec(spec_env(path))
+
+
+# ------------------------------------------------------------------ the sandbox's shape
+
+
+def test_the_seccomp_filter_refuses_unix_sockets_and_io_uring():
+    for arch in ("x86_64", "aarch64"):
+        prog = broker.seccomp_filter(arch)
+        assert len(prog) % 8 == 0
+        ins = [struct.unpack("=HBBI", prog[i:i + 8]) for i in range(0, len(prog), 8)]
+        ks = {k for _, _, _, k in ins}
+        assert broker._SOCKET_NR[arch] in ks and broker._AUDIT_ARCH[arch] in ks and 425 in ks
+        assert ins[-1] == (broker._RET_K, 0, 0, broker._RET_ALLOW)
+        assert (broker._RET_K, 0, 0, broker._RET_ERRNO | broker._EACCES) in ins
+        # Every jump lands inside the program.
+        for n, (code, jt, jf, _) in enumerate(ins):
+            if code in (broker._JEQ_K, broker._JGE_K):
+                assert n + 1 + max(jt, jf) < len(ins)
+
+
+def test_the_view_is_an_allowlist(env, tmp_path):
+    copy, path = grant()
+    spec = broker.load_spec(spec_env(path))
+    home = os.path.expanduser("~")
+    secret = tmp_path / "creds"
+    (secret / "bin").mkdir(parents=True)
+    tools = tmp_path / "tools" / "bin"
+    tools.mkdir(parents=True)
+    argv = broker.bwrap_argv(spec, f"{tools}:{secret / 'bin'}:relative", home, [str(secret)], 7)
+    pairs = list(zip(argv, argv[1:], argv[2:]))
+    assert ("--ro-bind", "/", "/") not in pairs and "--unshare-all" in argv and argv[argv.index("--seccomp") + 1] == "7"
+    assert ("--ro-bind", str(tools), str(tools)) in pairs  # a PATH directory
+    assert not any(str(secret) in a for a in argv)  # one in a masked path is left out
+    assert ("--bind", copy, copy) in pairs
+    # tmpfs over $HOME and /tmp before anything is bound under them; the root read-only last.
+    assert argv.index(home) < argv.index(copy) and argv.index("/tmp") < argv.index(copy)
+    assert argv[argv.index("--remount-ro") + 1] == "/" and argv.index("--remount-ro") > argv.index(copy)
+    etc = {a for a in argv if a.startswith("/etc/")}
+    assert etc and all(os.path.basename(e) in broker.ETC_ENTRIES or e.startswith("/etc/static/") for e in etc
+                       if os.path.dirname(e) == "/etc")
+    for gone in ("/run", "/var", "/nix/var", "/etc/shadow", "/etc/ssh"):
+        assert gone not in argv
+
+
+def test_masked_paths_cover_state_slots_and_credentials(env):
+    masked = broker.masked_paths(cfg.Config.load())
+    assert str(cfg.state_dir()) in masked and snapshot.slot_top() in masked
+    assert os.path.join(os.path.expanduser("~"), ".gemini") in masked
+    assert os.path.realpath(snapshot.work_root().parent) in masked
+
+
+# ------------------------------------------------------------------ live bwrap
+
+
+def _bwrap_works() -> bool:
+    if broker.unavailable():
+        return False
+    try:
+        return subprocess.run(["bwrap", "--unshare-all", "--ro-bind", "/", "/", "true"], capture_output=True,
+                              timeout=20).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+live = pytest.mark.skipif(not _bwrap_works(), reason="needs bwrap with user namespaces (Linux)")
+
+
+@live
+def test_live_commands_see_no_credentials_and_write_only_the_copy(env, tmp_path, monkeypatch):
+    monkeypatch.setenv("GH_TOKEN", "ghp_planted")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "planted")
+    ro = tmp_path / "slot"
+    ro.mkdir()
+    (ro / "lib.txt").write_text("readable\n")
+    copy, path = grant(read_dirs=[str(ro)])
+    spec = broker.load_spec(spec_env(path))
+    db = cfg.db_path()
+    db.parent.mkdir(parents=True, exist_ok=True)
+    db.write_text("db")
+    r = broker.run(spec, f"""
+        env; echo ---
+        cat f.txt; cat {ro}/lib.txt
+        cat {db} 2>&1 | head -1
+        echo x > {ro}/w 2>&1 || echo ro-refused
+        echo x > /w 2>&1 || echo root-refused
+        echo kept > ./out.txt
+        ls -A ~ | head -3; ls /run 2>&1 | head -1
+    """, 20)
+    assert r.exit_code == 0, r.output
+    env_part, rest = r.output.split("---", 1)
+    assert "planted" not in env_part and "GH_TOKEN" not in env_part and "AGENT_BUS_PEER=tag-1" in env_part
+    assert "hello" in rest and "readable" in rest and "ro-refused" in rest and "root-refused" in rest
+    assert "No such file" in rest  # neither the database nor /run is there
+    assert Path(copy, "out.txt").read_text() == "kept\n" and not (ro / "w").exists()
+
+
+@live
+def test_live_no_unix_socket_and_no_host_network(env, tmp_path):
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    path_sock = tools / "daemon.sock"  # a socket inside a directory the commands can read
+    listeners = []
+    s1 = socket.socket(socket.AF_UNIX)
+    s1.bind(str(path_sock))
+    s1.listen()
+    s2 = socket.socket(socket.AF_UNIX)
+    s2.bind("\0agent-bus-test-" + os.urandom(4).hex())
+    s2.listen()
+    s3 = socket.socket()
+    s3.bind(("127.0.0.1", 0))
+    s3.listen()
+    listeners += [s1, s2, s3]
+    try:
+        copy, path = grant(path_dirs=[str(tools)])
+        spec = broker.load_spec(spec_env(path))
+        probe = (
+            "import socket, sys\n"
+            "for fam, addr in ((socket.AF_UNIX, sys.argv[1]), (socket.AF_UNIX, sys.argv[2]),\n"
+            "                  (socket.AF_INET, ('127.0.0.1', int(sys.argv[3])))):\n"
+            "    try:\n"
+            "        s = socket.socket(fam); s.settimeout(3); s.connect(addr); print('CONNECTED', addr)\n"
+            "    except OSError as e:\n"
+            "        print('refused', e.errno)\n"
+            "a, b = socket.socketpair(); print('socketpair ok')\n")
+        Path(copy, "probe.py").write_text(probe)
+        r = broker.run(spec, f"{sys.executable} probe.py {path_sock} '\\0{s2.getsockname()[1:].decode()}' "
+                             f"{s3.getsockname()[1]}", 20)
+        assert "CONNECTED" not in r.output and r.output.count("refused") == 3, r.output
+        assert "refused 13" in r.output  # the seccomp filter's EACCES on socket(AF_UNIX)
+        assert "socketpair ok" in r.output
+    finally:
+        for s in listeners:
+            s.close()
+
+
+@live
+def test_live_timeout_output_cap_and_reap(env):
+    copy, path = grant()
+    spec = broker.load_spec(spec_env(path))
+    start = time.time()
+    r = broker.run(spec, "sleep 30", 1)
+    assert r.timed_out and r.exit_code is None and time.time() - start < 15
+    r = broker.run(spec, "head -c 100000 /dev/zero | tr '\\0' a", 20)
+    assert r.omitted > 0 and len(r.output) < broker.OUTPUT_CAP + 200 and "left out" in r.output
+    # A command whose server died with it still running: the worker's reap ends it.
+    done = threading.Event()
+
+    def long_call():
+        try:
+            broker.run(spec, "sleep 60", 60)
+        finally:
+            done.set()
+
+    threading.Thread(target=long_call, daemon=True).start()
+    deadline = time.time() + 10
+    pids = Path(os.path.dirname(path), broker.PIDS_NAME)
+    while time.time() < deadline and len(pids.read_text().splitlines()) < 3:
+        time.sleep(0.05)
+    assert broker.reap(path)
+    assert done.wait(10) and not os.path.exists(os.path.dirname(path))
+
+
+@live
+def test_live_an_agy_turn_ends_its_commands_before_the_copy_goes(env, no_spawn, monkeypatch):
+    opt_in(env)
+    offline(env)
+    monkeypatch.setattr(peers.AntigravityAdapter, "commands_unavailable", lambda self: None)
+    # The fake agy's "MCP server" runs a command that outlives the turn; the worker's reap ends it.
+    nap = f"sleep 1{os.getpid() % 1000}.{os.urandom(2).hex().translate(str.maketrans('abcdef', '123456'))}"
+    monkeypatch.setenv("FAKE_BROKER_CMD", nap)
+    _, by = run_review(env, monkeypatch, reviewers=("antigravity",))
+    copy = by["antigravity"]["cwd"]
+    assert not os.path.exists(copy) and not os.path.exists(copy + ".cmd")
+    assert subprocess.run(["pgrep", "-f", nap], capture_output=True).returncode == 1  # none left
+
+
+@live
+def test_live_the_fake_server_runs_a_command_in_the_turns_copy(env, no_spawn, monkeypatch, tmp_path):
+    opt_in(env)
+    offline(env)
+    monkeypatch.setattr(peers.AntigravityAdapter, "commands_unavailable", lambda self: None)
+    out = tmp_path / "broker.json"
+    monkeypatch.setenv("FAKE_BROKER_CMD", "pwd; cat one 2>/dev/null || ls")
+    monkeypatch.setenv("FAKE_BROKER_OUT", str(out))
+    _, by = run_review(env, monkeypatch, reviewers=("antigravity",))
+    result = json.loads(out.read_text())
+    assert result["exit_code"] == 0 and by["antigravity"]["cwd"] in result["output"], result

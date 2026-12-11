@@ -32,7 +32,7 @@ from typing import Iterator
 from . import __version__
 from . import config as cfg
 from . import evidence as ev
-from . import autoresume, headbuild, headprompts, procinfo, provenance, quota, snapshot, unvotable, upstream, usages
+from . import autoresume, broker, headbuild, headprompts, procinfo, provenance, quota, snapshot, unvotable, upstream, usages
 from .headprompts import view as prompts  # the head's review prompt text, when opted in (#138)
 from .db import HUMAN, PR_ACTORS, PR_RELAY, SYSTEM, Bus, BusError, format_dissent, over_followup_limit, review_progress
 from .peers import (ADAPTERS, Adapter, CheckIns, TurnResult, adapter, cli_version, credential_paths, extract_reply,
@@ -288,6 +288,7 @@ class Worker:
         self._slot: snapshot.Slot | None = None  # the read slot its command turns read the copies in (#17)
         self._slot_why: str | None = None  # why its reviewers can't run commands with the read copies (#17)
         self._review_dirs: dict[str, list[str]] = {}  # each repo's usable review_path (#307), once a job
+        self._broker_why: dict[str, str | None] = {}  # why a brokered reviewer can't run commands (#17), once a job
 
     # ------------------------------------------------------------------ plumbing
 
@@ -631,9 +632,23 @@ class Worker:
 
     def _runs_commands(self, agent: str | None) -> bool:
         try:
-            return bool(agent) and ADAPTERS[self.config.harness_of(agent)].runs_commands
+            ad = ADAPTERS[self.config.harness_of(agent)] if agent else None
         except (KeyError, ValueError):
             return False
+        return bool(ad and ad.runs_commands and (not ad.brokered or self.broker_why(agent) is None))
+
+    def broker_why(self, agent: str) -> str | None:
+        """Why ``agent``, whose commands agent-bus runs itself (Antigravity's, #17, t-ea190e), can't
+        run any in this job, or None; an event says why, once a job."""
+        if agent not in self._broker_why:
+            try:
+                why = adapter(agent, self.config).commands_unavailable()
+            except (KeyError, ValueError, OSError) as e:
+                why = f"its setup could not be checked ({_escaped(str(e))})"
+            self._broker_why[agent] = why
+            if why and self.config.offline_commands(agent):
+                self.event("commands", f"{agent} stays read-only in this job: {why}", agent)
+        return self._broker_why[agent]
 
     def slot_unsafe(self, t: dict) -> str | None:
         """Why the thread's read copies can't go where command turns read them, or None: the slots
@@ -787,7 +802,8 @@ class Worker:
             ad = ADAPTERS[self.config.harness_of(reviewer)]
         except (KeyError, ValueError):
             return False
-        return bool(ad.runs_commands and self.config.peer_commands(t["repo"]) and self.in_snapshot(reviewer, snap, repo))
+        return bool(ad.runs_commands and self.config.peer_commands(t["repo"]) and self.in_snapshot(reviewer, snap, repo)
+                    and (not ad.brokered or self.broker_why(reviewer) is None))
 
     def run_cli(self, ad, commands: bool, snap: snapshot.Snapshot | None, prompt: str, cwd: str, timeout: float,
                 emit, **kw) -> TurnResult:
@@ -805,11 +821,29 @@ class Worker:
                        "slot": self._slot.path if self._slot is not None else None,
                        "on_spawn": ((lambda pid, s=self._slot: snapshot.note_process(s, pid))
                                     if self._slot is not None else None)}
+        spec = None
         try:
+            if ad.brokered:
+                # agent-bus runs this CLI's commands itself (#17, t-ea190e): the grant its MCP
+                # server checks, beside the copy, until the turn's own time limit.
+                slot = self._slot.path if self._slot is not None else None
+                try:
+                    spec = broker.write_spec(copy, str(kw.get("peer_tag") or "1"), time.time() + timeout,
+                                             read_dirs=[slot] if slot else [],
+                                             path_dirs=self.review_dirs(self.thread()["repo"]), slot=slot)
+                except OSError as e:
+                    return TurnResult(ok=False, error=f"the commands' grant could not be written: {e}", refused=True,
+                                      launched=False)
+                ad.commands["spec"] = spec
             return ad.run(prompt.replace(snap.path, copy), copy, timeout, emit, **kw)
         finally:
             ad.commands = None
-            if not snapshot.remove(Path(copy)):
+            # Every command sandbox the turn's MCP server started is gone before the copy goes
+            # and the slot is let go (codex on t-ea190e).
+            if spec is not None and not broker.reap(spec):
+                self.event("error", f"a command of {ad.participant}'s turn could not be stopped; its copy stays "
+                           "until the next sweep", ad.participant)
+            elif not snapshot.remove(Path(copy)):
                 self.event("error", f"could not remove the writable copy {copy}; the next sweep tries again",
                            ad.participant)
 
@@ -1760,6 +1794,7 @@ class Worker:
                 # A command turn of a head from before the read slots wouldn't mask them (codex-4).
                 ("read_slots",) if self.config.uses_peer_commands() else ()) + (
                 ("review_path",) if self.config.uses_review_path() else ()) + (
+                ("agy_commands",) if self.config.uses_offline_commands() else ()) + (
                 ("evidence_amends",) if any("round" in it for it in ev.of(t)) else ()) + (
                 ("root_base",) if refs.get("base_commit_id") == snapshot.ROOT_COMMIT else ())
             if needs:
@@ -2574,6 +2609,9 @@ class Worker:
         ``brief``: for a resumed pass (#304)."""
         t = self.thread()
         ad = adapter(reviewer, self.config, repo=t["repo"], read_repos=self.read_repo_paths(t))
+        if ad.brokered:  # how agent-bus runs them, and with no network whatever web search says (#17)
+            return (prompts.BROKER_COMMANDS_BRIEF if brief else prompts.BROKER_COMMANDS).format(
+                limit=broker.MAX_TIMEOUT_S)
         if brief:
             return prompts.PEER_COMMANDS_NET_BRIEF if ad.web_search else prompts.PEER_COMMANDS_NO_NET_BRIEF
         return prompts.PEER_COMMANDS_NET if ad.web_search else prompts.PEER_COMMANDS_NO_NET

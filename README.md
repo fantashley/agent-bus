@@ -827,7 +827,9 @@ codex 0.171.0 and 0.172.0, and agy 1.5.13:
   any allow rule in your own settings, so a `--settings` in `peers.antigravity.args` is dropped.
   Without these rules, agy writes files without asking under the system temp directory,
   and a terminal command is auto-denied and ends the turn with no reply. With them, either one
-  is a tool error the model answers past. Sub-agents inherit the rules. Each turn also runs as
+  is a tool error the model answers past. Sub-agents inherit the rules. A review turn that may
+  run commands (see [Antigravity's commands](#antigravitys-commands)) adds one allow rule, for
+  agent-bus's own `run_in_copy` tool; the deny rules stay. Each turn also runs as
   a custom agent (`--agent`, defined under `~/.local/state/agent-bus/antigravity-agent`, which
   goes in with `--add-dir`) whose tools are `read_file` and, when search is on, `search_web`.
   That removes `invoke_subagent`, `swarm`, `schedule`, `run_workflow`, `send_message` and the
@@ -934,8 +936,9 @@ pinned head (issue #17). It is off unless a `repos` entry covering the repo sets
 `config.json`, or the same attrset in `local.agentBus.repos`. A request can't turn it on.
 
 - **Who:** only review turns (a pass, its retry or repair) of a reviewer whose CLI can confine
-  them, which for now is Codex. Claude, Antigravity and Copilot reviewers in such a repo, and
-  every discussion and debrief, stay read-only as described under [Web search](#web-search).
+  them (Codex), or whose commands agent-bus runs itself (Antigravity, once you opt in: see
+  [Antigravity's commands](#antigravitys-commands)). Claude and Copilot reviewers in such a repo,
+  and every discussion and debrief, stay read-only as described under [Web search](#web-search).
 - **Read repos and upstream files** (design `t-a588ce`): their copies are made in agent-bus's
   state, which commands can't read (and codex 0.175.0 doesn't re-expose a directory inside one
   it masks). So a job of a review whose repo opts in, and whose reviewers include one that runs
@@ -1048,6 +1051,62 @@ pinned head (issue #17). It is off unless a `repos` entry covering the repo sets
   worker from before it, so such a review runs on the head's build only if that build's
   `self-host-info` names the `peer_commands` feature.
 
+### Antigravity's commands
+
+agy's own `--sandbox` can't confine a reviewer's commands (live probes, agy 1.5.27, 2026-12-11,
+design `t-ea190e`): it passes agy's whole environment to them (a `GH_TOKEN` or AWS key
+included), leaves the host `/tmp`, `~/.cache` and every workspace directory writable (agy's
+agent-definition directory too), and is all that stands between them and agy's own token,
+state and local server. So agent-bus runs an Antigravity reviewer's commands itself, through a
+tool of the agent-bus MCP server agy already loads, in a sandbox of its own:
+
+- **Opt-in:** off unless the participant sets `offline_commands: true`
+  (`"peers": {"antigravity": {"offline_commands": true}}`, or in a `participants` entry run by
+  Antigravity), on top of the repo's `peer_commands`. Setting it accepts that these commands
+  have **no network**, even where web search is on, until agent-bus has a public-only egress of
+  its own (Codex's comes from codex's proxy).
+- **Requirements:** Linux on x86_64 or aarch64, `bwrap` (bubblewrap) on agent-bus's `PATH`,
+  unprivileged user namespaces, and an `agent-bus` server in agy's MCP config (the Antigravity
+  plugin) whose build has the tool (`self-host-info` names `agy_commands`; agy launches the
+  installed build, so update it after upgrading). Without one of them the reviewer stays
+  read-only, with a `commands` event (`agent-bus tail`) saying why. Nothing depends on Nix.
+- **How a turn gets it:** the worker writes a grant beside the turn's copy
+  (`<copy>.cmd/spec.json`, mode 0600: the copy, the job's read slot, the `review_path`
+  directories, the turn's `AGENT_BUS_PEER` tag and its end time) and names it in agy's
+  environment (`AGENT_BUS_COMMANDS`), which agy passes to the agent-bus MCP server it starts.
+  Only a server started for a headless peer with such a grant registers `run_in_copy`; every
+  other session never sees it, and the tool refuses a grant that isn't the user's own file under
+  agent-bus's work root, belongs to another turn or has run out of time. agy's turn allows that
+  one MCP tool (`--settings` allow rule `mcp(agent-bus/run_in_copy)`; a headless MCP call is
+  otherwise auto-denied); its terminal and file writes stay denied, its tool list unchanged. The
+  prompt says to run commands with `run_in_copy`, read files by their absolute paths in the copy,
+  and that there's no network.
+- **The sandbox** (`broker.py`), per call: `bwrap --unshare-all --die-with-parent --new-session`
+  with an allowlisted view rather than the host's root: `/usr`, `/bin`, `/sbin`, `/lib*` and
+  `/nix/store` read-only, named `/etc` entries only (`passwd`, `group`, `nsswitch.conf`, `hosts`,
+  the loader's cache, certificates, `profiles`, `static`, terminfo and the like: no `shadow`,
+  `ssh` or anything else), `/run/current-system` as a symlink, the real directories on `PATH`
+  and in `review_path` read-only (one in, or holding, a path commands can't read is left out),
+  the job's read slot read-only and the copy read-write; an empty tmpfs for `/tmp` and `$HOME`;
+  the root itself read-only. No `/run`, `/var` or `/nix/var`: no D-Bus, ssh-agent, gpg-agent,
+  tmux or Docker socket, no Nix daemon, no agent CLI home, no agent-bus state or other slot is
+  there at all. A seccomp filter refuses `socket(AF_UNIX)` (EACCES), so no Unix socket can be
+  opened even if one lies in a bound directory, and io_uring and other syscall ABIs (EPERM). The
+  network namespace is the sandbox's own: nothing outside it is reachable, the host's 127.0.0.1
+  included, though a test may start its own server on the sandbox's loopback. The environment is
+  a fixed list (`PATH`, `HOME`, `TMPDIR`, `LANG`, `USER`, `AGENT_BUS_PEER`,
+  `GIT_TERMINAL_PROMPT=0`, a `ZDOTDIR` that doesn't exist, empty `BASH_ENV`/`ENV`): no
+  credential, and none of agy's tokens. agy itself also starts with the scrubbed environment
+  Codex turns get (see above).
+- **Limits:** each call runs `sh -c <command>` in the copy for up to 120 seconds (60 by default,
+  never past the turn's own time limit), and returns its exit code with the head and tail of its
+  output (30,000 bytes). At the time limit its whole sandbox is killed. Each command's sandbox
+  is recorded (pid and start time) beside the grant and on the job's read slot: when the turn's
+  CLI has exited, the worker kills any still running and waits for them to go before it removes
+  the copy and gives the slot back, and a worker that died leaves the slot taken while one runs.
+- **Self-hosted reviews:** a config that sets `offline_commands` runs a review on the head's
+  build only if its `self-host-info` names `agy_commands`.
+
 ### Test tools for reviewers
 
 A reviewer's commands get agent-bus's `PATH`, where the project's test runner is usually
@@ -1080,8 +1139,9 @@ beforehand in whatever way suits the project (issue #307, agreed on thread t-d5a
   (a credential store, agent-bus's state or copies), is left out, with a `review_path` event
   (`agent-bus tail`); with none left, the prompt says the test runner may be missing, as without
   the key. Each job checks them once.
-- **Who:** the reviewers that run commands (Codex, for now). Claude, Antigravity and Copilot
-  reviewers stay read-only, and their prompts don't mention it.
+- **Who:** the reviewers that run commands (Codex, and Antigravity with `offline_commands`,
+  whose sandbox binds the directories read-only). Claude and Copilot reviewers stay read-only,
+  and their prompts don't mention it.
 - **Self-hosted reviews:** a config that sets `review_path` anywhere runs a review on the head's
   build only if its `self-host-info` names the `review_path` feature.
 
