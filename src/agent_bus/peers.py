@@ -7,11 +7,13 @@ response text and the external session id used to resume next round.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 import threading
@@ -241,9 +243,16 @@ class Adapter:
         None (only ``runs_commands`` harnesses are asked)."""
         return None
 
+    def commands_path(self, dirs: list[str]) -> str | None:
+        """The PATH a command turn's commands get with ``dirs`` (the repo's usable ``review_path``)
+        first (#319), when the harness's own sandbox can take it safely; None: the prompt gives a
+        prefix instead (#307).  A brokered harness's commands get them from the broker."""
+        return None
+
     # Set by the worker on a review turn that may run commands (#17): {"copy": the writable copy,
     # the turn's working directory; "network": shell access to public hosts; "tag": the turn's
-    # AGENT_BUS_PEER}.  None: today's read-only turn.
+    # AGENT_BUS_PEER; "path": the commands' PATH, the repo's review_path directories first, from
+    # ``commands_path``, #319}.  None: today's read-only turn.
     commands: dict | None = None
     # Set by the worker on a turn that runs somewhere other than the checkout it would otherwise
     # run in (a review's snapshot, #249): the command, a relative or empty PATH entry and a
@@ -1202,6 +1211,86 @@ def scrubbed(env, keep: tuple[str, ...] = ()) -> dict[str, str]:
     return {k: v for k, v in env.items() if k in keep or not secret(k)}
 
 
+def bwrap_guard(path: str) -> str | None:
+    """A directory holding only ``bwrap``, a copy of the bwrap ``path`` finds (#319): put first on
+    a codex command turn's PATH, it pins the sandbox launcher codex looks up there before
+    confinement.  A copy, not a link (codex-5 of #320): it stays whatever happens to the original
+    during a turn (a Nix garbage collection, a package update), so codex's lookup never goes on
+    down the PATH to the review directories.  In agent-bus's work root, which the turn's commands
+    can't read or write (``credential_paths``), named for the copy's content, published whole by a
+    rename and never changed or removed after (codex-2 of #320: a turn may be using it; the sweep
+    leaves names starting with "." alone); if one was tampered with, a new one beside it.
+    None: no bwrap on ``path``; one that isn't an ELF executable (codex-1 of #320: a script's
+    interpreter, or a helper it runs by name, would be looked up on the review directories,
+    unconfined); one whose setuid, setgid or file capabilities a copy would lose; or no
+    directory could be made, the copy can't be run there (a noexec mount), or its location has
+    the PATH separator or a control character."""
+    found = shutil.which("bwrap", path=path)
+    if not found:
+        return None
+    try:
+        with open(os.path.realpath(found), "rb") as f:
+            st = os.fstat(f.fileno())
+            data = f.read()
+        if st.st_mode & (stat.S_ISUID | stat.S_ISGID) or _has_caps(f.name):
+            return None
+    except OSError:
+        return None
+    if not data.startswith(b"\x7fELF"):
+        return None
+    digest = hashlib.sha256(data).hexdigest()
+    top = snapshot.work_root() / ".launchers"
+    d = top / digest[:32]
+
+    def pinned(g: Path) -> bool:
+        try:
+            b = g / "bwrap"
+            if g.is_symlink() or not g.is_dir() or os.listdir(g) != ["bwrap"] or b.is_symlink():
+                return False
+            st = b.stat()
+            # Executable where it is (codex-7 of #320): codex's lookup skips one it can't run (a
+            # noexec mount) and goes on down the PATH.
+            return (stat.S_ISREG(st.st_mode) and st.st_mode & 0o7777 == 0o500
+                    and os.access(b, os.X_OK) and not os.statvfs(b).f_flag & os.ST_NOEXEC
+                    and hashlib.sha256(b.read_bytes()).hexdigest() == digest)
+        except OSError:
+            return False
+
+    def usable(g: Path) -> str | None:
+        name = str(g)
+        if os.pathsep in name or any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+            return None
+        return name
+
+    if pinned(d):
+        return usable(d)
+    try:
+        top.mkdir(parents=True, exist_ok=True, mode=0o700)
+        tmp = Path(tempfile.mkdtemp(dir=top, prefix=f"{d.name}-"))
+        fd = os.open(tmp / "bwrap", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o500)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.chmod(tmp, 0o500)  # nothing added or removed in it after
+    except OSError:
+        return None
+    try:
+        os.rename(tmp, d)  # only where nothing is, or an empty directory: never a published one
+    except OSError:
+        if pinned(d):  # another worker's, published meanwhile
+            snapshot.remove(tmp)
+            return usable(d)
+        return usable(tmp) if pinned(tmp) else None  # d was tampered with: this one, left as it is
+    return usable(d) if pinned(d) else None
+
+
+def _has_caps(path: str) -> bool:
+    """Whether ``path`` has file capabilities (``security.capability``), which a copy loses."""
+    try:
+        return bool(os.getxattr(path, "security.capability"))
+    except (OSError, AttributeError):
+        return False
+
+
 def participant_envs(config: Config) -> tuple[dict[str, str], ...]:
     """Every configured participant's environment as its turns get it (its ``env`` and
     ``codex_home``): the masks of a turn that runs commands cover each one's credential
@@ -2019,11 +2108,38 @@ class CodexAdapter(Adapter):
         # 2026-12-03), is off; zsh reads $ZDOTDIR/.zshenv (here a path inside the masked work
         # root, which never exists), bash -c reads $BASH_ENV and sh $ENV (empty: none); and the
         # files themselves are masked (credential_paths).
+        # And SHLVL=1 (#319): bash -c with a socket on stdin (codex's commands, live run
+        # 2026-12-11) and SHLVL unset takes itself for an rshd/sshd command and reads the system
+        # and user bashrc, whose /etc/profile resets PATH (NixOS); counted as a nested shell, it
+        # reads neither.
         guard = {"AGENT_BUS_PEER": str(c.get("tag") or "1"), "GIT_TERMINAL_PROMPT": "0",
-                 "ZDOTDIR": c["copy"] + ".no-startup-files", "BASH_ENV": "", "ENV": ""}
+                 "ZDOTDIR": c["copy"] + ".no-startup-files", "BASH_ENV": "", "ENV": "", "SHLVL": "1"}
+        if c.get("path"):
+            guard["PATH"] = c["path"]
         return args + ["-c", "allow_login_shell=false", "-c", "features.shell_snapshot=false",
                        "-c", 'shell_environment_policy.inherit="core"',
                        "-c", f"shell_environment_policy.set={_toml_table(guard)}"]
+
+    def commands_path(self, dirs: list[str]) -> str | None:
+        """The commands' PATH with the repo's ``review_path`` directories first (#319): ``<guard>:
+        <dirs>:<the CLI's PATH>``, set in ``shell_environment_policy``.  Codex's sandbox launcher
+        looks up ``bwrap`` on that PATH before confinement (codex-linux-sandbox, codex 0.175.0:
+        a decoy bwrap there ran unconfined; strace showed no other lookup on it before
+        confinement), so ``<guard>`` comes first: a directory of agent-bus's holding only a copy
+        of the bwrap the CLI's own PATH finds (``bwrap_guard``), and the launcher runs that one
+        whatever the directories hold.  None (the prompt's prefix instead, #307): no directories,
+        no bwrap on the CLI's PATH (codex would use its bundled one), or none a guard can hold.
+        Relative and empty PATH entries are left out, here and so in the commands' PATH: they
+        would resolve in the reviewed copy.  The worker works this out once for a reviewer and
+        passes it in ``commands["path"]`` (codex-4 of #320: the prompt and the turn agree)."""
+        if not dirs:
+            return None
+        env = {**os.environ, **self.child_env()}
+        base = [e for e in (env.get("PATH") or os.defpath).split(os.pathsep) if os.path.isabs(e)]
+        guard = bwrap_guard(os.pathsep.join(base))
+        if guard is None:
+            return None
+        return os.pathsep.join(dict.fromkeys([guard, *dirs, *base]))
 
     @staticmethod
     def slot_masks(own: str | None) -> tuple[str, ...]:

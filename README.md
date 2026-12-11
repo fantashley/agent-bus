@@ -987,7 +987,7 @@ pinned head (issue #17). It is off unless a `repos` entry covering the repo sets
   build` can't run, since the sandbox blocks the Unix socket to the Nix daemon and `~/.cache`
   is read-only (codex 0.175.0, checked 2026-12-10 with `codex sandbox`). The reviewer then checks
   with a short script or by reading the test, and says what it couldn't run. A repo whose entry
-  sets `review_path` gets a prefix that puts its test tools on `PATH` instead (below).
+  sets `review_path` gets its test tools first on `PATH` instead (below).
 - **Codex's confinement** (codex 0.173.0, checked 2026-12-03 with `codex sandbox` and with
   `codex exec` against a local model stub, no paid turns): instead of the read-only sandbox, a
   permission profile of agent-bus's own (`default_permissions`, `permissions.agent_bus_review`)
@@ -1126,13 +1126,24 @@ beforehand in whatever way suits the project (issue #307, agreed on thread t-d5a
   Manager, `review_path = [ "${pkgs.python3.withPackages (ps: [ ps.pytest ])}/bin" ];`; this repo's
   flake has `packages.<system>.review-tools` for its own tests). agent-bus builds, installs and
   runs nothing for it: it only looks at the directories.
-- **How the turn uses them:** the reviewer's prompt gives a prefix to start a command with,
-  `PATH=/home/me/.venvs/app/bin:"$PATH"`, each directory by its real location and shell-quoted,
-  for one targeted test (`PATH=…:"$PATH" pytest -q tests/test_x.py`); the rule against running
-  the whole suite stays. The prefix is evaluated by the confined shell, so the directories are
-  never in the CLI's own environment: Codex looks up its sandbox launcher (`bwrap`) on that
-  `PATH` before confinement. They are readable to commands like the rest of the filesystem,
-  never writable, and nothing about credentials, network or the copy changes.
+- **How the turn uses them:** the directories, each by its real location, come first on the
+  commands' `PATH`, so the reviewer runs one targeted test as it is (`pytest -q tests/test_x.py`;
+  the prompt shows that example when a directory holds a `pytest`, issue #319, agreed on thread
+  t-154bd2); the rule against running the whole suite stays. Codex looks up its sandbox launcher
+  (`bwrap`) on the commands' `PATH` before confinement (a decoy `bwrap` there ran unconfined,
+  codex 0.175.0), so that `PATH` starts with a directory of agent-bus's in its work root, out of
+  the commands' reach, holding only a copy of the `bwrap` the CLI's own `PATH` finds, kept
+  unchanged for as long as any turn may use it: the launcher is the one it would be without
+  `review_path`, whatever the directories hold or the original's package does meanwhile. The
+  prompt instead gives a prefix the confined shell evaluates, `PATH=/home/me/.venvs/app/bin:"$PATH"`
+  (#307), when that `bwrap` is missing (Codex would use its bundled one), isn't an ELF executable
+  (a script's interpreter would be looked up on the directories), or is setuid, setgid or has
+  file capabilities (a copy would lose them), or when the copy can't run where it is (a
+  `noexec` mount). Commands also get `SHLVL=1`: `bash -c` started with
+  a socket on stdin otherwise reads the system and user `bashrc` (as for an sshd command), and
+  NixOS's resets `PATH`. Antigravity's broker puts the directories first in
+  its own sandbox's `PATH`. They are readable to commands like the rest of the filesystem, never
+  writable, and nothing about credentials, network or the copy changes.
 - **Which entry:** only where `peer_commands` is on; the most specific entry covering the repo
   that sets `review_path` wins, and an empty list clears a parent's. At most 32 absolute
   directories (`~` expands), 4,096 characters in all, without `:` or control characters,

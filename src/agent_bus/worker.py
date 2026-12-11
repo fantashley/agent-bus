@@ -288,6 +288,8 @@ class Worker:
         self._slot: snapshot.Slot | None = None  # the read slot its command turns read the copies in (#17)
         self._slot_why: str | None = None  # why its reviewers can't run commands with the read copies (#17)
         self._review_dirs: dict[str, list[str]] = {}  # each repo's usable review_path (#307), once a job
+        # Each reviewer's review_path plan (#319, tools_plan), once a job.
+        self._tools_plans: dict[str, tuple[list[str], bool, str | None]] = {}
         self._broker_why: dict[str, str | None] = {}  # why a brokered reviewer can't run commands (#17), once a job
 
     # ------------------------------------------------------------------ plumbing
@@ -818,6 +820,7 @@ class Worker:
         except OSError as e:
             return TurnResult(ok=False, error=str(e), refused=True, launched=False)
         ad.commands = {"copy": copy, "network": ad.web_search, "tag": kw.get("peer_tag"),
+                       "path": self.tools_plan(ad.participant)[2],
                        "slot": self._slot.path if self._slot is not None else None,
                        "on_spawn": ((lambda pid, s=self._slot: snapshot.note_process(s, pid))
                                     if self._slot is not None else None)}
@@ -830,7 +833,7 @@ class Worker:
                 try:
                     spec = broker.write_spec(copy, str(kw.get("peer_tag") or "1"), time.time() + timeout,
                                              read_dirs=[slot] if slot else [],
-                                             path_dirs=self.review_dirs(self.thread()["repo"]), slot=slot,
+                                             path_dirs=self.tools_plan(ad.participant)[0], slot=slot,
                                              masked=broker.masked_paths(self.config),
                                              slot_procs=(snapshot.procs_path(self._slot)
                                                          if self._slot is not None else None),
@@ -2560,7 +2563,7 @@ class Worker:
 
     def commands_block(self, reviewer: str, snap: snapshot.Snapshot) -> str:
         """A command turn's copy, PATH and network, in one block under the head commit (#17)."""
-        return prompts.COMMANDS_BLOCK.format(path=snap.path, tools=self.commands_tools(),
+        return prompts.COMMANDS_BLOCK.format(path=snap.path, tools=self.commands_tools(reviewer),
                                              network=self.commands_network(reviewer))
 
     def review_dirs(self, repo: str) -> list[str]:
@@ -2599,15 +2602,41 @@ class Worker:
         self._review_dirs[repo] = usable
         return usable
 
-    def commands_tools(self, brief: bool = False) -> str:
-        """What a command turn's PATH holds (#307): the prefix that puts the repo's usable
-        ``review_path`` first, or that the project's tools may be missing.  ``brief``: for a
-        resumed pass."""
-        dirs = self.review_dirs(self.thread()["repo"])
+    def tools_plan(self, reviewer: str) -> tuple[list[str], bool, str | None]:
+        """How a command turn of ``reviewer`` gets the repo's usable ``review_path`` directories,
+        worked out once a job, so its prompt and its commands agree (codex-3 and codex-4 of #320):
+        (the directories it gets, whether they are already first on its commands' PATH, the
+        commands' PATH codex is given).  A brokered harness's: the ones the broker binds, first
+        on its sandbox's PATH.  Codex's: all of them, on PATH behind a pinned bwrap
+        (``CodexAdapter.commands_path``), or else through the prompt's prefix (#307)."""
+        if reviewer in self._tools_plans:
+            return self._tools_plans[reviewer]
+        t = self.thread()
+        dirs = self.review_dirs(t["repo"])
+        plan: tuple[list[str], bool, str | None] = (dirs, False, None)
+        if dirs:
+            ad = adapter(reviewer, self.config, repo=t["repo"], read_repos=self.read_repo_paths(t))
+            if ad.brokered:
+                kept = broker.sandbox_path("", dirs, broker.masked_paths(self.config))[0].split(os.pathsep)
+                plan = ([d for d in dirs if d in kept], True, None)
+            else:
+                path = ad.commands_path(dirs)
+                plan = (dirs, path is not None, path)
+        self._tools_plans[reviewer] = plan
+        return plan
+
+    def commands_tools(self, reviewer: str, brief: bool = False) -> str:
+        """What a command turn's PATH holds (``tools_plan``): the repo's usable ``review_path``
+        already first (#319), with a ready-to-run example; or the prefix that puts them first
+        (#307); or that the project's tools may be missing.  ``brief``: for a resumed pass."""
+        dirs, on_path, _ = self.tools_plan(reviewer)
         if not dirs:
             return prompts.COMMANDS_TOOLS_NONE_BRIEF if brief else prompts.COMMANDS_TOOLS_NONE
-        prefix = path_prefix(dirs)
-        return (prompts.COMMANDS_TOOLS_BRIEF if brief else prompts.COMMANDS_TOOLS).format(prefix=prefix)
+        if on_path:
+            return (prompts.COMMANDS_TOOLS_BRIEF if brief else prompts.COMMANDS_TOOLS).format(
+                example=example_command(dirs))
+        return (prompts.COMMANDS_TOOLS_PREFIX_BRIEF if brief else prompts.COMMANDS_TOOLS_PREFIX).format(
+            prefix=path_prefix(dirs))
 
     def commands_network(self, reviewer: str, brief: bool = False) -> str:
         """Whether a turn's commands may reach public hosts: only while its web search is on (#17).
@@ -2963,7 +2992,7 @@ class Worker:
         a first pass's COMMANDS_BLOCK is."""
         if self.commands_on(reviewer, snap, repo):
             return prompts.COMMANDS_BLOCK_BRIEF.format(path=snap.path, head=snap.head,
-                                                       tools=self.commands_tools(brief=True),
+                                                       tools=self.commands_tools(reviewer, brief=True),
                                                        network=self.commands_network(reviewer, brief=True))
         return prompts.SNAPSHOT_BRIEF.format(path=snap.path, head=snap.head)
 
@@ -4210,6 +4239,14 @@ def settled_before(mine: dict | None) -> bool:
     """Whether the reviewer's last verdict settled earlier findings in an "earlier" list, so the
     session that wrote it had VERDICT_FOLLOWUP in full (#304)."""
     return bool(((mine or {}).get("data") or {}).get("earlier"))
+
+
+def example_command(dirs: list[str]) -> str:
+    """A command turn's example of a targeted test (#319): pytest's when the review_path
+    directories hold one, else a placeholder."""
+    if any(os.access(os.path.join(d, "pytest"), os.X_OK) for d in dirs):
+        return "pytest -q tests/test_x.py"
+    return "<test runner> <one test file>"
 
 
 def path_prefix(dirs: list[str]) -> str:
