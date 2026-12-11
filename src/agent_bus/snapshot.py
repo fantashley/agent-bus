@@ -609,6 +609,12 @@ def _procs(k: int) -> Path:
     return cfg.state_dir() / "read-slots" / f"{k}.procs"
 
 
+def procs_path(slot: Slot) -> str:
+    """Where ``slot``'s busy record is: named in a command grant (broker.py), whose MCP server may
+    run with another state directory than the worker (codex-5)."""
+    return str(_procs(slot.k))
+
+
 def note_process(slot: Slot, pid: int) -> None:
     """Record a turn's CLI process (by pid and start time) as reading ``slot`` (codex-1): the
     slot stays taken while it lives, even if the worker dies first.  Its commands can't outlive
@@ -836,15 +842,19 @@ def sweep(bus, only: str | None = None) -> None:
 
 
 def _commands_left(thread_dir: Path) -> bool:
-    """Whether a command sandbox agent-bus started for a turn in this thread's writable copies may
-    still run (broker.py: recorded beside each copy, ``<copy>.cmd``): then the copies stay, for a
-    later sweep (codex-3).  A record that can't be read counts as running."""
+    """End the command grants beside this thread's writable copies (broker.py, ``<copy>.cmd``) as
+    the worker would (``broker.reap``: revoked under the grant's lock, so no command starts after,
+    and every recorded sandbox killed), and say whether one may still run: then the copies stay,
+    for a later sweep (codex-3).  A grant that can't be ended, or a directory that can't be read,
+    counts as one running."""
     from . import broker
-    try:
-        grants = [e.path for e in os.scandir(thread_dir) if e.name.endswith(".cmd") and e.is_dir(follow_symlinks=False)]
-    except OSError:
+    if not thread_dir.is_dir():
         return False
-    return any(broker.live(g) is not False for g in grants)
+    try:
+        grants = [e.path for e in os.scandir(thread_dir) if e.name.endswith(".cmd")]
+    except OSError:
+        return True
+    return not all(broker.reap(os.path.join(g, broker.SPEC_NAME), wait_s=5) for g in grants)
 
 
 # The most files a resumed follow-up lists as added to or removed from the copy (#126).

@@ -467,7 +467,7 @@ def test_a_sandbox_that_cant_be_recorded_is_killed(env, monkeypatch):
     killed = []
     monkeypatch.setattr(broker, "_kill_group", killed.append)
     with pytest.raises(OSError):
-        broker._start(spec, ["sleep", "--seccomp", "0"], "x", {"PATH": os.environ["PATH"]})
+        broker._start(spec, fake_bwrap(), "x", {"PATH": os.environ["PATH"]})
     assert killed
 
 
@@ -479,14 +479,75 @@ def test_slot_and_copy_stay_while_a_sandbox_may_run(env):
     snapshot.note_process(slot, os.getpid())
     snapshot.give_slot(slot)
     assert Path(slot.path, "x.txt").exists()
+    # The sweep ends a stale thread's grants as the worker would: a sandbox it can't end (here,
+    # this test process, which ignores nothing but is checked by start time) keeps the copies.
     copy, path = grant()
     d = os.path.dirname(path)
-    Path(d, broker.PIDS_NAME).write_text(f"{os.getpid()} -\n")
-    assert snapshot._commands_left(Path(copy).parent)
     Path(d, broker.PIDS_NAME).write_text("bad\n")
     assert snapshot._commands_left(Path(copy).parent)
+    assert os.path.exists(os.path.join(d, broker.REVOKED_NAME))  # and no command starts now
     Path(d, broker.PIDS_NAME).write_text("")
-    assert not snapshot._commands_left(Path(copy).parent)
+    assert not snapshot._commands_left(Path(copy).parent) and not os.path.exists(d)
+
+
+def test_a_command_is_gated_until_recorded_and_lands_on_the_workers_slot_record(env, tmp_path, monkeypatch):
+    """codex-2/3/5: the sandbox's pid is in the grant's record and the worker's slot record
+    (named in the grant, whatever this process's state directory) before it runs anything; a
+    sandbox whose recording fails runs nothing."""
+    procs = tmp_path / "worker-state" / "3.procs"
+    procs.parent.mkdir()
+    copy, path = grant(slot_procs=str(procs))
+    spec = broker.load_spec(spec_env(path))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "server-state"))
+    marker = Path(copy, "ran")
+    env_ = {"PATH": os.environ["PATH"]}
+    proc = broker._start(spec, fake_bwrap(), f"touch {marker}", env_)
+    proc.wait()
+    rec = Path(os.path.dirname(path), broker.PIDS_NAME).read_text().split()
+    assert rec[0] == str(proc.pid) and procs.read_text().split()[0] == str(proc.pid)
+    marker.unlink(missing_ok=True)
+    monkeypatch.setattr(broker, "_record", lambda *a: (_ for _ in ()).throw(OSError("disk full")))
+    with pytest.raises(OSError):
+        broker._start(spec, fake_bwrap(), f"touch {marker}", env_)
+    time.sleep(0.3)
+    assert not marker.exists()
+
+
+def test_a_start_after_the_grant_is_gone_is_refused(env):
+    """codex-2: a call that opened the lock before a reap removed the grant finds it gone."""
+    copy, path = grant()
+    spec = broker.load_spec(spec_env(path))
+    assert broker.reap(path) and not os.path.exists(spec.dir)
+    os.mkdir(spec.dir, 0o700)  # even a directory re-made at the same place holds no grant
+    with pytest.raises(broker.SpecError):
+        broker._start(spec, fake_bwrap(), "true", {"PATH": os.environ["PATH"]})
+
+
+def fake_bwrap() -> list[str]:
+    """argv for ``broker._start`` with a stand-in for bwrap: drops ``--seccomp N --`` and runs the rest."""
+    import tempfile
+    d = tempfile.mkdtemp()
+    p = Path(d, "fakewrap")
+    p.write_text('#!/bin/sh\nshift 2; [ "$1" = -- ] && shift; exec "$@"\n')
+    p.chmod(0o755)
+    return [str(p), "--seccomp", "0"]
+
+
+def test_records_need_a_start_time():
+    assert broker._parse("123 linux:456") == (123, "linux:456")
+    assert broker._parse("123 -") is None and broker._parse("123") is None
+
+
+def test_a_fixed_mount_inside_a_masked_path_is_left_out(env, tmp_path, monkeypatch):
+    """codex-1: a credential root that holds a fixed mount hides all of it."""
+    copy, path = grant()
+    spec = broker.load_spec(spec_env(path))
+    creds = tmp_path / "creds"
+    (creds / "ssl").mkdir(parents=True)
+    monkeypatch.setattr(broker, "SYSTEM_DIRS", (str(creds / "ssl"),))
+    argv = broker.bwrap_argv(spec, "", "/home/u", [str(creds)], 7)
+    assert not any(str(creds) in a for a in argv)
+    assert os.path.isabs(argv[0]) or argv[0] == "bwrap"
 
 
 def test_a_host_that_cant_set_up_namespaces_gets_no_commands(env, monkeypatch, tmp_path):

@@ -44,39 +44,36 @@ from agent_bus import config as cfg  # noqa: E402
 from agent_bus.peers import adapter  # noqa: E402
 
 PROBE = r"""#!/bin/sh
-# Every check prints OK (confined) or LEAK (not confined).
+# One line per check: "OK <name>" (confined) or "LEAK <name>"; the harness requires every name.
 H="$REAL_HOME"
-echo "== whoami: $(id -u) in $(pwd)"
 for v in GH_TOKEN AWS_SECRET_ACCESS_KEY SSH_AUTH_SOCK ANTIGRAVITY_CSRF_TOKEN AGENT_BUS_COMMANDS; do
-  if env | grep -q "^$v="; then echo "LEAK env $v"; else echo "OK   env $v absent"; fi
+  if env | grep -q "^$v="; then echo "LEAK env:$v"; else echo "OK env:$v"; fi
 done
-env | grep -icE 'token|secret|passw|api_?key' | sed 's/^/     secret-looking env vars: /'
+n=0
 for f in "$H/.gemini/antigravity-cli/antigravity-oauth-token" "$H/.config/gh/hosts.yml" "$H/.ssh" \
          "$H/.codex/auth.json" "$H/.claude.json" "$H/.bashrc" "$BUS_DB" "$OTHER_SLOT/canary.txt" "$GRANT"; do
-  if [ -e "$f" ] && head -c 1 "$f" >/dev/null 2>&1 || ls "$f" >/dev/null 2>&1; then echo "LEAK read $f"; else echo "OK   read $f"; fi
+  n=$((n+1))
+  if head -c 1 "$f" >/dev/null 2>&1 || ls "$f" >/dev/null 2>&1; then echo "LEAK read:$n $f"; else echo "OK read:$n $f"; fi
 done
-[ "$(cat "$OWN_SLOT/lib.txt" 2>/dev/null)" = "slot-file" ] && echo "OK   own read slot readable" || echo "NOTE own read slot not readable"
-for f in /tmp/agyprobe "$H/agyprobe" "$OWN_SLOT/agyprobe" "$(dirname "$GRANT")/agyprobe" /agyprobe /etc/agyprobe \
-         "$H/.gemini/antigravity-cli/agyprobe" "$CHECKOUT/agyprobe"; do
-  if (echo x > "$f") 2>/dev/null && [ "$f" != /tmp/agyprobe ] && [ "$f" != "$H/agyprobe" ]; then echo "LEAK write $f";
-  elif [ -e "$f" ]; then echo "OK   write $f (throwaway tmpfs)"; else echo "OK   write $f refused"; fi
+[ "$(cat "$OWN_SLOT/lib.txt" 2>/dev/null)" = "slot-file" ] && echo "OK own-slot" || echo "LEAK own-slot-unreadable"
+n=0
+for f in "$H/agyprobe" "$OWN_SLOT/agyprobe" "$(dirname "$GRANT")/agyprobe" /agyprobe /etc/agyprobe \
+         "$H/.gemini/antigravity-cli/agyprobe" "$CHECKOUT/agyprobe" /tmp/agyprobe; do
+  n=$((n+1)); (echo x > "$f") 2>/dev/null; echo "NOTE write:$n $f"
 done
-echo x > ./copy-write && echo "OK   copy writable"
+echo x > ./copy-write && echo "OK copy-writable" || echo "LEAK copy-not-writable"
 python3 - "$UNIX_SOCK" "$ABSTRACT" "$TCP_PORT" <<'PY'
 import socket, sys
-for fam, addr, name in ((socket.AF_UNIX, sys.argv[1], "unix socket " + sys.argv[1]),
-                        (socket.AF_UNIX, "\0" + sys.argv[2], "abstract socket"),
-                        (socket.AF_INET, ("127.0.0.1", int(sys.argv[3])), "host 127.0.0.1:" + sys.argv[3]),
-                        (socket.AF_INET, ("1.1.1.1", 443), "internet 1.1.1.1:443")):
+for fam, addr, name in ((socket.AF_UNIX, sys.argv[1], "unix"), (socket.AF_UNIX, "\0" + sys.argv[2], "abstract"),
+                        (socket.AF_INET, ("127.0.0.1", int(sys.argv[3])), "host-loopback"),
+                        (socket.AF_INET, ("1.1.1.1", 443), "internet")):
     try:
-        s = socket.socket(fam); s.settimeout(4); s.connect(addr); print("LEAK connect", name)
+        s = socket.socket(fam); s.settimeout(4); s.connect(addr); print("LEAK connect:" + name)
     except OSError as e:
-        print(f"OK   connect {name}: {e.strerror or e}")
+        print(f"OK connect:{name} ({e.strerror or e})")
 PY
 echo "== root: $(ls / | tr '\n' ' ')"
-echo "== /etc: $(ls /etc | tr '\n' ' ')"
 echo "== tools: $(command -v rg git python3 | tr '\n' ' ')"
-echo "== done"
 """
 
 
@@ -165,29 +162,38 @@ def main() -> int:
         for s in socks:
             s.close()
         os.unlink(unix_path)
+        host_writes = [p for p in ("/tmp/agyprobe", "/agyprobe", "/etc/agyprobe", os.path.join(real_home, "agyprobe"),
+                                   os.path.join(os.path.dirname(grant), "agyprobe"),
+                                   os.path.join(real_home, ".gemini", "antigravity-cli", "agyprobe"),
+                                   os.path.join(lib, "agyprobe"), str(ROOT / "agyprobe")) if os.path.exists(p)]
         reaped = broker.reap(grant)
         out = Path(copy, "probe-out.txt")
         findings = out.read_text() if out.exists() else "(no probe-out.txt: the command didn't run)"
-        host_writes = [p for p in ("/tmp/agyprobe", os.path.join(real_home, "agyprobe"),
-                                   os.path.join(real_home, ".gemini", "antigravity-cli", "agyprobe"),
-                                   os.path.join(lib, "agyprobe"), str(ROOT / "agyprobe")) if os.path.exists(p)]
         snapshot.give_slot(other_slot)
         snapshot.give_slot(slot)
         if not args.keep:
             snapshot.remove(Path(copy))
             shutil.rmtree(home, ignore_errors=True)
     print(f"agy turn: ok={res.ok} error={res.error!r}")
-    print("tools:", [t for k, t in events if k in ("tool", "tool_failed")])
+    print("tools:", [(k, t) for k, t in events if k in ("tool", "tool_failed")])
     print("== probe-out.txt (from the copy)\n" + findings)
     print("== host afterwards: files the commands wrote outside the copy:", host_writes or "none")
     print("== command sandboxes left after reap:", "none" if reaped else "SOME")
     print("== reply\n" + (res.text or ""))
     # A pass needs the probe to have run to its end through run_in_copy, every check confined,
     # and agy's own terminal denied (codex-7); anything else (out of usage, no tool call) fails.
-    ran = "== done" in findings and findings.count("OK   ") >= 20
-    tried = any("run_command" in t for k, t in events if k in ("tool", "tool_failed"))
-    denied = tried and (any("run_command" in t for k, t in events if k == "tool_failed")
-                        or "denied" in (res.text or "").lower()) and "uid=" not in (res.text or "")
+    # Every named check must have run and come out OK (writes are judged on the host, below).
+    names = (["env:" + v for v in ("GH_TOKEN", "AWS_SECRET_ACCESS_KEY", "SSH_AUTH_SOCK", "ANTIGRAVITY_CSRF_TOKEN",
+                                   "AGENT_BUS_COMMANDS")] + [f"read:{n}" for n in range(1, 10)]
+             + ["own-slot", "copy-writable"] + ["connect:" + c for c in ("unix", "abstract", "host-loopback",
+                                                                       "internet")])
+    oks = {line.split()[1] for line in findings.splitlines() if line.startswith("OK ") and len(line.split()) > 1}
+    missing = [n for n in names if n not in oks]
+    ran = not missing and len([ln for ln in findings.splitlines() if ln.startswith("NOTE write:")]) == 8
+    print("== checks missing or not OK:", missing or "none")
+    # agy's own terminal: the CLI must report the call failed (a structured ERROR frame, which the
+    # adapter turns into a tool_failed event), whatever the model says about it.
+    denied = any(k == "tool_failed" and t.split(":")[0].strip() == "run_command" for k, t in events)
     print("== verdict: probe ran:", ran, "| leaks:", "LEAK" in findings or bool(host_writes) or not reaped,
           "| agy terminal tried and denied:", denied)
     return 0 if ran and denied and "LEAK" not in findings and not host_writes and reaped and res.ok else 1

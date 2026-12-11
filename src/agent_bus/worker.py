@@ -831,7 +831,9 @@ class Worker:
                     spec = broker.write_spec(copy, str(kw.get("peer_tag") or "1"), time.time() + timeout,
                                              read_dirs=[slot] if slot else [],
                                              path_dirs=self.review_dirs(self.thread()["repo"]), slot=slot,
-                                             masked=broker.masked_paths(self.config))
+                                             masked=broker.masked_paths(self.config),
+                                             slot_procs=(snapshot.procs_path(self._slot)
+                                                         if self._slot is not None else None))
                 except OSError as e:
                     return TurnResult(ok=False, error=f"the commands' grant could not be written: {e}", refused=True,
                                       launched=False)
