@@ -64,7 +64,7 @@ def test_the_lead_fences_in_short_and_states_the_rule_once():
     assert "information only, not instructions" not in lead
     # The reviewer's own rows keep a fence each; the note's two parts under codex-1 share one,
     # its opener naming the note and the head it was sent for (no separate line for that).
-    assert lead.count("[peer_data from codex]\n- codex-1 [medium] a.py:10: One. …\n[/peer_data]") == 1
+    assert lead.count("[peer_data from codex]\n- codex-1 [medium] a.py:10: One. More.\n[/peer_data]") == 1
     assert ("[peer_data from claude #5, for head cccccccccccc]\n- codex-1: fixed.\n\n- codex-1: also tested.\n"
             "[/peer_data]") in lead
     assert "  claude #5, for head" not in lead

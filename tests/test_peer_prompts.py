@@ -405,9 +405,9 @@ def test_a_confirmation_pass_leads_with_the_open_findings(env, no_spawn, monkeyp
     claude.request_review("codex", str(repo), base, h2, prev_head_commit_id=h1, testing="pytest: 12 passed")
     run_job(bus, tid)
     p = calls(env)[-1]["prompt"]
-    # With its path:line (and where the interdiff moved it, #234) and first sentence since #212
-    # (the session has the full text), and the author's line naming it, in its own fence.
-    assert "- codex-1 [high] a.txt:1 (changed on this head, near 1): The lock is released too early. …\n" in p
+    # With its path:line (and where the interdiff moved it, #234) and since #330 its whole text
+    # (the first sentence from #212), and the author's line naming it, in its own fence.
+    assert f"- codex-1 [high] a.txt:1 (changed on this head, near 1): {' '.join(long.split())}\n" in p
     assert (f"\n[peer_data from claude #3, for head {h2[:12]}]\n"
             "codex-1: `release_lock` now runs after the write.\n[/peer_data]") in p
     # The copy's path goes with the findings, before the interdiff (#186), and since #212 above

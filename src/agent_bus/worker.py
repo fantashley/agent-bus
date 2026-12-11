@@ -3837,27 +3837,43 @@ EARLIER_TEXT_CAP = 12_000
 EARLIER_MIN_TEXT = 300
 
 
-def capped_texts(texts: dict[str, str]) -> dict[str, str]:
+def capped_texts(texts: dict[str, str], first: frozenset[str] | set[str] = frozenset()) -> dict[str, str]:
     """``texts`` (finding comments, by id) each in full while EARLIER_TEXT_CAP lasts, keeping
     room for the first EARLIER_MIN_TEXT characters of each of the rest (#126); a cut one is
-    marked.  Within the cap in all, but for the marks."""
+    marked.  Within the cap in all, but for the marks.  The ids in ``first`` share the cap
+    among themselves before the others get what they leave (#330, codex-1: a finding the last
+    verdict updated, which a resumed session may not have seen whole); the result keeps
+    ``texts``' order."""
+    ahead = {fid: t for fid, t in texts.items() if fid in first}
+    out, left = share_texts(ahead, EARLIER_TEXT_CAP)
+    out |= share_texts({fid: t for fid, t in texts.items() if fid not in first}, left)[0]
+    return {fid: out[fid] for fid in texts}
+
+
+CUT_MARK = "… (cut short)"
+
+
+def share_texts(texts: dict[str, str], cap: int) -> tuple[dict[str, str], int]:
+    """``texts`` each in full while ``cap`` lasts, keeping room for the first EARLIER_MIN_TEXT
+    characters of each of the rest (#126); a cut one is marked (CUT_MARK).  With what is left
+    of ``cap``."""
     if not texts:
-        return {}
-    least = min(EARLIER_MIN_TEXT, EARLIER_TEXT_CAP // len(texts))
+        return {}, cap
+    least = min(EARLIER_MIN_TEXT, cap // len(texts))
     # What each text is sure of: its first ``least`` characters, or all of a shorter one.
     later = sum(min(least, len(c)) for c in texts.values())
-    budget = EARLIER_TEXT_CAP
+    budget = cap
     out = {}
     for fid, text in texts.items():
         later -= min(least, len(text))
         room = budget - later  # never below this one's share: budget >= what is still reserved
         if len(text) > room:
-            text = text[:room] + "… (cut short)"
+            text = text[:room] + CUT_MARK
             budget -= room
         else:
             budget -= len(text)
         out[fid] = text
-    return out
+    return out, budget
 
 
 def finding_rows(prior: dict[str, dict]) -> str:
@@ -3876,21 +3892,21 @@ def earlier_findings_note(reviewer: str, mine: dict | None, prior: dict[str, dic
                                            findings=prompts.wrap_peer(reviewer, finding_rows(prior)))
 
 
-# A resumed follow-up's lead (#212): how much of each open finding's text it quotes.
-LEAD_SUMMARY = 200
+# The longest open finding a resumed follow-up's lead quotes whole (#330): a longer one is cut
+# at a word, marked (prompts.LEAD_CUT), unless that verdict kept it with new text (confirm_lead).
+# Since #212 the lead gave only a first sentence, and codex looked the rest up in earlier replies.
+LEAD_TEXT_MAX = 1_500
 # The longest part of an author's note that moves under a finding's entry (#234): a longer one
 # stays in the note, which the entry points to.
 LEAD_BLOCK_MAX = 1_500
 
 
-def first_sentence(text: str, cap: int = LEAD_SUMMARY) -> str:
-    """``text``'s first sentence on one line, within ``cap`` characters, marked when cut."""
+def lead_text(text: str, cap: int | None = LEAD_TEXT_MAX) -> str:
+    """``text`` on one line, within ``cap`` characters (None: no cap) but for the mark when cut (#330)."""
     text = " ".join(str(text or "").split())
-    end = re.search(r"[.!?](?=\s)", text)
-    out = text[:end.end()] if end else text
-    if len(out) > cap:
-        return out[:cap].rsplit(" ", 1)[0] + " …"
-    return out + (" …" if len(out) < len(text) else "")
+    if cap is None or len(text) <= cap:
+        return text
+    return text[:cap].rsplit(" ", 1)[0] + prompts.LEAD_CUT
 
 
 def id_pattern(fid: str) -> re.Pattern:
@@ -4138,9 +4154,10 @@ def confirm_lead(reviewer: str, prev: str, prior: dict[str, dict], notes: list[d
     """The lead of a resumed follow-up that has blocking findings to settle (#159): one entry
     per open id (#234), with its ``path:line`` and where the same-base interdiff (``maps``)
     moved it (see head_location: ``placed`` and ``new_ids``, all of them when None), and its
-    first sentence, since the session has the full text in its own verdict
-    (``kept``: the ids that verdict kept as still blocking with new text, in full, since a
-    repair turn's fresh session may not have written it: codex-3); then the parts of the
+    latest text (#330: the first sentence before, so codex looked the rest up in earlier
+    replies), within LEAD_TEXT_MAX and EARLIER_TEXT_CAP in all (``kept``: the ids that verdict
+    kept as still blocking with new text, not cut to LEAD_TEXT_MAX, since a repair turn's fresh
+    session may not have written it: codex-3); then the parts of the
     notes since that name it (``notes``, split by split_note: the author's, relayed PR
     replies), each once, with the head it was sent for (``labels``, see note_heads); the rest
     of those notes after the entries; and a pointer to each note or other reviewer's verdict
@@ -4195,20 +4212,16 @@ def confirm_lead(reviewer: str, prev: str, prior: dict[str, dict], notes: list[d
             elsewhere.append(prompts.LEAD_POINTER.format(what=sent(m), where=where, ids=", ".join(in_order(s.named))))
             mentioned |= set(s.named)
 
-    # The kept ones in full, within EARLIER_TEXT_CAP in all (#265, codex-7 of #222).
-    whole = capped_texts({fid: " ".join(str(f.get("comment") or "").split()) for fid, f in prior.items()
-                          if fid in kept})
-
-    def text_of(fid, f):
-        return whole[fid] if fid in kept else first_sentence(f.get("comment"))
-    full = [fid for fid in prior if fid in kept]
-    text = prompts.LEAD_IDS.format(ids=", ".join(prior),
-                                   kept=prompts.LEAD_KEPT.format(ids=", ".join(full)) if full else "")
+    # Each one's latest text, within LEAD_TEXT_MAX but a kept one, and EARLIER_TEXT_CAP in all,
+    # the kept ones served first (#330 and its codex-1; the kept ones since #265, codex-7 of #222).
+    whole = capped_texts({fid: lead_text(f.get("comment"), None if fid in kept else LEAD_TEXT_MAX)
+                          for fid, f in prior.items()}, first=kept)
+    text = prompts.LEAD_IDS.format(ids=", ".join(prior))
     if maps is not None:
         text += "\n" + prompts.LEAD_MAPPED
     for fid, f in prior.items():
         loc = head_location(f, maps, placed is None or fid in placed, new_ids is None or fid in new_ids)
-        row = f"- {fid} [{f.get('severity')}] {loc}: {text_of(fid, f)}"
+        row = f"- {fid} [{f.get('severity')}] {loc}: {whole[fid]}"
         text += "\n" + "\n".join([prompts.fence_peer(reviewer, row), *parts[fid]])
     if rests:
         text += "\n" + "\n".join([prompts.LEAD_REST, *rests])
