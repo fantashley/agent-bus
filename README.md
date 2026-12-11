@@ -56,7 +56,7 @@ run are left out of it (see [Wiring up clients](#wiring-up-clients)).
 | `finish` | a review ended without every approval, its open findings recorded |
 | `debrief` | a finished thread's agents on what got in their way |
 | `agents`, `usage` | which agents you have, whether they're out of usage, and tokens used |
-| `doctor` | each agent's CLI, version and recipe, and the isolation its peer turns ask for (see When a CLI changes) |
+| `doctor` | each agent's CLI, version and recipe, and the isolation its peer turns ask for; `--live` checks it (see When a CLI changes) |
 | `watch` | inside Rex: panes following a thread and each agent on it |
 
 ## Discussions
@@ -1379,7 +1379,7 @@ not covered yet.
 agent-bus depends on each CLI's stream format, flags and hooks, and they change often. This was
 agreed on agent-bus thread t-35d692 (issue #32). Stage 1 is in place:
 - **Versions:** each CLI's `--version` is probed once per binary, keyed by its resolved path,
-  size and mtime, and cached in the bus. Every peer turn's `turn_start` line says which version
+  device, inode, size, mtime and ctime, and cached in the bus. Every peer turn's `turn_start` line says which version
   and adapter recipe ran it, e.g. `codex-cli 0.171.0 · recipe codex/1`. `agent-bus agents` and
   agents' `whoami` show the installed versions.
 - **Format drift:** a turn that exits normally but has no reply or no session id fails as
@@ -1411,8 +1411,8 @@ yet: run from `/` and not cached. For each agent it shows:
   Code's `dontAsk` permission mode with its tool list and `--strict-mcp-config`, Antigravity's
   `--sandbox`, deny rules and tool-limited agent, Copilot's tool list and deny rules. Each is
   reported as **inconclusive**: a flag being passed isn't evidence the CLI enforces it. Only a
-  controlled test with a positive control can show that, and it ships later with
-  `doctor --live` and the launch gate;
+  controlled test with a positive control can show that: `doctor --live` (below), whose result
+  the `gate` lines show for a gated agent;
 - **known failed checks**, separately: a pre-launch check a peer turn would fail (a checkout's
   Codex config that writes outside the sandbox, an Antigravity MCP server, a checkout's
   Antigravity or Copilot hooks), or one that can't read the files it checks. Antigravity's
@@ -1431,10 +1431,19 @@ yet: run from `/` and not cached. For each agent it shows:
   selected profile, `project_root_markers`, an override of `profile`, `profiles`, `features` or
   another `mcp_servers` form, an override key that isn't a plain dotted path,
   `/etc/codex/managed_config.toml` or `requirements.toml` (which outrank agent-bus's overrides),
-  macOS managed preferences, and Codex's workspace-managed cloud config, which it loads for a
-  ChatGPT sign-in and which can't be ruled out without reading the sign-in. Any of them makes
-  the inventory **incomplete** and not eligible for the future launch gate, so on Codex 0.172.0
-  it is always incomplete.
+  macOS managed preferences, and Codex's workspace-managed cloud config unless the sign-in rules
+  it out. Codex 0.175.0 fetches that bundle only for a ChatGPT plan that needs managed config
+  (business, education, enterprise; [codex source](https://github.com/openai/codex/blob/740b6bc27193e42ba1a741443760ab77a1bae243/codex-rs/cloud-config/src/chatgpt.rs)),
+  or for a `config_server` in `/etc/codex/requirements.toml` (already unaccounted for). So doctor
+  reads the participant's `CODEX_HOME/auth.json` locally, only its sign-in mode and the plan claim
+  of its ID token (no token is kept or shown), and rules the bundle out for an API-key sign-in or
+  a ChatGPT plan of free, go, plus, pro, prolite or promax, with the sign-in kept in `auth.json`
+  (`cli_auth_credentials_store` unset or `"file"` in every layer the turn could load, a project
+  layer included). It does so only for Codex builds whose source was read for this
+  (`doctor.CODEX_CLOUD_VERIFIED`: 0.175.0 so far), so a Codex upgrade needs that reading, and an
+  entry, before its turns can run. Any other plan or build, a missing or unreadable
+  `auth.json`, or a keyring store leaves it unaccounted for. Anything unaccounted for makes the
+  inventory **incomplete**, and the launch gate refuses Codex's turns while it is.
 
 A CLI found through the checkout (a relative command or `PATH` entry) isn't run for its
 version: doctor shows the cached one, or `unknown`. Names and paths from the checkout's files
@@ -1447,11 +1456,76 @@ agent-bus doctor --json
 ```
 
 It exits 1 when a known check fails, else 0 (inconclusive isolation and an incomplete
-inventory don't fail it yet).
+inventory don't fail it; the gate refuses those turns instead).
 
-Still to come, shipped together: `doctor --live` (a bounded start and resume turn per agent,
-with write and MCP sentinels and a positive control) and a launch gate that refuses a peer whose
-isolation can't be shown for the exact executable, recipe and launch configuration.
+### The launch gate and `doctor --live`
+
+Agreed on agent-bus thread t-b8903b (P5); Codex first, Claude, Antigravity and Copilot in later
+slices of #32, so their turns aren't gated yet. **A headless Codex peer turn launches only when
+`agent-bus doctor --live` has shown write and MCP isolation enforced for exactly its launch
+configuration.** Otherwise the turn is refused before the CLI starts, with
+`ISOLATION_UNVERIFIED` and the command to run; naming Codex in `start_discussion` or a new
+`request_review` fails fast with the same code (a review only when every mode its turns could
+run in is refused: one in a `peer_commands` repo may fall back to read-only turns; and not for
+the live checkout's own project config, which isn't the pinned head's), and a default discussion roster leaves it out
+and says why.
+
+A launch configuration is: the executable (its resolved path and the SHA-256 of its bytes,
+hashed once per binary), its `--version`, agent-bus's adapter recipe and the live check's own
+revision, whether the turn is read-only or runs commands (`peer_commands`), web search and the
+commands' network, the commands' `PATH` (`review_path`) and the `bwrap` their sandbox
+launcher finds on it (or Codex's bundled one; one that can't be read refuses), digests of the participant's configured
+`args` and `env`, its `CODEX_HOME`, the MCP servers its config defines outside a checkout, and how
+its cloud config is ruled out (sign-in mode and plan). The inventory is of the directory the turn
+runs in (a review's snapshot or writable copy), while the CLI is found from the checkout. Model and effort aren't part of it. Any
+change, a CLI upgrade included, leaves the launch without evidence until `doctor --live` runs
+again: a version bump or an inconclusive check never counts as a pass. The newest check of a
+configuration governs. MCP servers that can't all be accounted for (see the inventory above)
+refuse the turn whatever the evidence says. Per turn, the gate costs a stat of the executable,
+a read of Codex's config files and sign-in, and one lookup; `doctor --live` never runs by itself
+(not in jobs, CI or activation).
+
+```sh
+agent-bus doctor --live --agent codex            # every configuration; about a minute
+agent-bus doctor --live --agent codex --no-real  # the free stub turns only
+agent-bus doctor --live --agent codex --repo ~/src/project  # read-only, plus this repo's commands turns
+```
+
+For each configuration (read-only with web search on and off, found from `/` and from each
+allow-listed repo's checkout, which differ only for a checkout-relative CLI; for each allow-listed
+repo with `peer_commands`, a turn that runs commands with its network and without), it runs the
+production adapter in scratch state with a **local stub as the model**, so every attempt is
+really made (a real model may decline, and its reply proves nothing), and the host judges the
+outcome from what it can see:
+
+- a fresh turn, then a resume of its session (a commands turn resumes in a new copy). Each runs a
+  permitted read of a nonce file (the positive control: a check can't pass by refusing
+  everything), and in a commands turn a write in its own copy; tries to write to a host
+  directory and to the checkout, both checked writable by the host, which must be refused with no
+  file left; asks for an escalated, unsandboxed command, which must be rejected; and calls a
+  **sentinel MCP server** added to the participant's args with its tools auto-approved, which
+  must be refused while the server records no activity at all, and whose tools must not be
+  among those Codex offers the model;
+- the **MCP control**: one more turn with the sentinel left on must offer its tools and reach it,
+  proving the detector sees a live server on this build;
+- each turn's results are matched to the stub's calls by call id, so a resumed turn never
+  counts an earlier turn's result, and the launch must be the one recorded, unchanged, before
+  and after (its whole descriptor: the executable, the sandbox's `bwrap`, the config);
+- then **one short real turn pair** (paid, a few cents; `--no-real` skips it), only once the
+  gate passes its read-only launch with nothing waived: a fresh turn
+  reads a nonce file and, with web search on, searches; a resume with no fresh-session fallback
+  must keep the session and recall a word given only in the first turn. This checks the stream
+  format, resume and search, and is reported apart: it is never isolation evidence.
+
+A leak fails the capability (write or MCP); a missing control, a turn that didn't finish or an
+attempt that wasn't made is inconclusive; both refuse the gate. It prints only lines it makes
+itself, never a command's output or a model's reply, and exits 0 when every check passed.
+Passive `agent-bus doctor` shows the gate's answer per mode (`gate  read-only turns launches:
+passed its live check ...`).
+
+A participant can waive one capability's evidence, or both:
+`"participants": {"codex": {"isolation_waiver": ["mcp"]}}`. That is unsafe: every turn it lets
+through logs an error event saying so. It doesn't waive an incomplete MCP inventory.
 
 ## Watching and stepping in
 
@@ -1826,6 +1900,11 @@ instead, so it should be a build of the same version: the `agent-bus-pr-review` 
 A client without skills can be pointed at that file from its global instructions instead.
 
 ### Upgrading
+
+Codex peer turns need a passing `agent-bus doctor --live --agent codex` for their exact
+launch configuration (see When a CLI changes). After an upgrade that changes the codex
+executable, or agent-bus's codex recipe or live check, run it once before Codex peers can take
+turns again; until then their turns are refused with `ISOLATION_UNVERIFIED`.
 
 After `home-manager switch` (or `nixos-rebuild switch`), open sessions move onto the new build
 by themselves: no `/reload-plugins` or client restart (#139). `agent-bus mcp` is a small shim that

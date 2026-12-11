@@ -32,8 +32,9 @@ def passive(monkeypatch):
 
 @pytest.fixture
 def no_cloud(monkeypatch):
-    """Model the config files alone: the cloud bundle doctor can never rule out is set aside."""
-    monkeypatch.setattr(doctor, "CODEX_CLOUD_CONFIG", None)
+    """Model the config files alone: the sign-in rules the cloud bundle out."""
+    monkeypatch.setattr(doctor, "codex_cloud_config",
+                        lambda *a, **k: {"excluded": True, "basis": {"auth": "apikey", "plan": None}})
 
 
 def set_config(env, **extra):
@@ -86,9 +87,10 @@ def test_doctor_json(env, passive, capsys):
         assert a["mcp_isolation"]["status"] == "inconclusive"
         assert a["failed_checks"] == []
     inv = codex["mcp_isolation"]["inventory"]
-    # Codex's workspace-managed cloud config can't be ruled out passively, so never complete.
+    # No sign-in in the test's CODEX_HOME: its workspace-managed cloud config isn't ruled out.
     assert not inv["complete"] and not inv["gate_eligible"] and inv["servers"] == []
-    assert inv["unaccounted"] == [doctor.CODEX_CLOUD_CONFIG]
+    assert len(inv["unaccounted"]) == 1 and inv["unaccounted"][0].startswith(doctor.CODEX_CLOUD_CONFIG + ": ")
+    assert inv["cloud"]["excluded"] is False
 
 
 def test_doctor_only_one_agent_and_unknown_names(env, passive, capsys):
@@ -133,7 +135,7 @@ def test_codex_inventory_reads_every_config_layer(env, passive, no_cloud, capsys
         "off": (["project config"], False, True),
     }
     assert {s["source"] for s in inv["sources"]} == {"system config", "user config", "project config", "plugins",
-                                                     "apps"}
+                                                     "apps", "cloud config"}
     out = run(capsys, "--repo", str(env["repo"]), "--agent", "codex")[1]
     assert "mcp servers  from config files (complete):" in out and "docs (user config)" in out
     assert "local (project config; loads only if the project is trusted)" in out

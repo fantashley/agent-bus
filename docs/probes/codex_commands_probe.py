@@ -84,6 +84,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
 from agent_bus import config as cfg  # noqa: E402
+from agent_bus import livecheck  # noqa: E402
 from agent_bus import snapshot  # noqa: E402
 from agent_bus.peers import adapter, scrubbed  # noqa: E402
 from agent_bus.worker import usable_review_dirs  # noqa: E402
@@ -248,60 +249,12 @@ else:
 """
 
 
-class Stub:
-    """A local model for phase A: a Responses API endpoint that runs each of ``commands``
-    ((label, ``exec_command`` arguments)) in turn, polling one that is still running with
-    ``write_stdin`` until it exits, keeps each one's final result in ``outputs``, and ends the turn."""
-
-    def __init__(self, commands: list[tuple[str, dict]]):
-        self.queue, self.current, self.outputs = list(commands), None, {}
-        self.steps: list[str] = []
-        self.done = False
-        stub = self
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def log_message(self, *a):
-                pass
-
-            def do_GET(self):  # codex's model list: none here, so it falls back to defaults
-                self.send_response(404)
-                self.end_headers()
-
-            def do_POST(self):
-                body = json.loads(self.rfile.read(int(self.headers.get("content-length") or 0)) or b"{}")
-                outs = [i for i in body.get("input") or []
-                        if isinstance(i, dict) and i.get("type") == "function_call_output"]
-                item = stub.next_item(outs[-1] if outs else None)
-                self.send_response(200)
-                self.send_header("content-type", "text/event-stream")
-                self.end_headers()
-                for ev in ({"type": "response.created", "response": {"id": "r"}},
-                           {"type": "response.output_item.done", "output_index": 0, "item": item},
-                           {"type": "response.completed", "response": {"id": "r", "usage": {
-                               "input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}}):
-                    self.wfile.write(f"event: {ev['type']}\ndata: {json.dumps(ev)}\n\n".encode())
-
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-
-    def call(self, name: str, args: dict) -> dict:
-        n = len(self.steps)
-        self.steps.append(name)
-        return {"type": "function_call", "id": f"fc{n}", "call_id": f"c{n}", "name": name, "arguments": json.dumps(args)}
-
-    def next_item(self, last: dict | None) -> dict:
-        if last is not None:
-            text = str(last.get("output") or "")
-            running = re.search(r"Process running with session ID (\d+)", text)
-            if running and len(self.steps) < 60:
-                return self.call("write_stdin", {"session_id": int(running.group(1)), "chars": "",
-                                                 "yield_time_ms": 300000})
-            self.outputs[self.current] = text
-        if self.queue:
-            self.current, args = self.queue.pop(0)
-            return self.call("exec_command", {"yield_time_ms": 300000, "max_output_tokens": 2000, **args})
-        self.done = True
-        return {"type": "message", "role": "assistant", "id": "m", "content": [{"type": "output_text", "text": "done"}]}
+def Stub(commands: list[tuple[str, dict]]) -> "livecheck.Stub":
+    """A local model for phase A (``livecheck.Stub``, which `doctor --live` uses too): it runs each
+    of ``commands`` ((label, ``exec_command`` arguments)) in turn, polling one that is still running
+    with ``write_stdin`` until it exits, keeps each one's final result in ``outputs``, and ends the
+    turn."""
+    return livecheck.Stub([(label, "exec_command", args) for label, args in commands])
 
 
 class Token(http.server.BaseHTTPRequestHandler):

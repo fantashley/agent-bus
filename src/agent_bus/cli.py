@@ -580,6 +580,8 @@ common tasks:
   agent-bus cancel t-1a2b3c t-4d5e6f
                                    dismiss threads you no longer need
   agent-bus doctor                 check each agent's CLI and peer isolation
+  agent-bus doctor --live --agent codex
+                                   live isolation check, which Codex turns need
 
 Commands for wiring up clients (mcp, hook, setup-codex, setup-copilot, run-job,
 self-host-info, auto-resume, stream, rex-check) are left out of this list: see
@@ -747,8 +749,14 @@ def main(argv: list[str] | None = None) -> int:
                                    "until a live check shows them enforced.  Codex's MCP servers are read from "
                                    "its config files.  Exits 1 when a check a turn would fail fails here.")
     s.add_argument("--agent", help="only this agent")
-    s.add_argument("--repo", help="the checkout a turn would run in (default: the current directory)")
+    s.add_argument("--repo", help="the checkout a turn would run in (default: the current directory); with "
+                                  "--live, check only this allow-listed repo's commands turns")
     s.add_argument("--json", action="store_true")
+    s.add_argument("--live", action="store_true",
+                   help="run the live isolation check of --agent's headless turns (#32): local turns with a stub "
+                        "model that try to write outside their bounds and call an MCP server, then one short real "
+                        "turn pair (spends a little usage).  Its result is what the launch gate needs")
+    s.add_argument("--no-real", action="store_true", help="with --live: skip the real (paid) turn pair")
 
     s = sub.add_parser("usage", help="how many tokens your agents' turns used, per agent and per thread")
     s.add_argument("--hours", type=float, default=24, help="how far back to look (default 24)")
@@ -931,6 +939,17 @@ def _dispatch(bus: Bus, args: argparse.Namespace) -> int:
         return prbridge.run(bus, args)
     if args.cmd == "doctor":  # passive: before the auto-resume sweep, which may start turns
         from . import doctor
+        if args.live:
+            if not args.agent:
+                raise ValueError("--live checks one agent: give --agent NAME")
+            if args.json:
+                raise ValueError("--live has no --json output")
+            repos = None
+            if args.repo:
+                repos = [os.path.realpath(os.path.expanduser(args.repo))]
+            conf = cfg.Config.load()
+            conf.participant(args.agent)
+            return doctor.live(bus, conf, args.agent, repos, real=not args.no_real)
         repo = os.path.abspath(os.path.expanduser(args.repo or os.getcwd()))
         if not os.path.isdir(repo):
             raise ValueError(f"--repo {args.repo}: not a directory")
@@ -967,7 +986,7 @@ def _dispatch(bus: Bus, args: argparse.Namespace) -> int:
     if args.cmd == "stream":
         return cmd_stream(bus, args)
     if args.cmd == "agents":
-        from . import quota
+        from . import isolation, quota
         conf = cfg.Config.load()
         if args.clear_quota:
             subj = quota.subject(conf, conf.participant(args.clear_quota).name)
@@ -1013,6 +1032,9 @@ def _dispatch(bus: Bus, args: argparse.Namespace) -> int:
                 if a in limits:
                     v["usage_limits"] = [quota.limits_summary(w, conf.usage_warn_at) for w in limits[a]]
                     v["near_limit"] = any(w["used"] >= conf.usage_warn_at for w in limits[a])
+                st = isolation.status(bus, conf, a)
+                if st is not None:
+                    v["isolation_check"] = {m: {k: x for k, x in c.items() if k != "at"} for m, c in st.items()}
             print(json.dumps(avail, indent=2))
             return 0
         source = "config `agents`" if conf.agents is not None else "detected on PATH"
@@ -1031,6 +1053,9 @@ def _dispatch(bus: Bus, args: argparse.Namespace) -> int:
                 near = any(w["used"] >= conf.usage_warn_at for w in limits[a])
                 print(f"       usage limits{' (NEAR THE LIMIT)' if near else ''}: "
                       + "; ".join(map(quota.describe_window, limits[a])))
+            st = isolation.status(bus, conf, a)
+            if st is not None:
+                print(f"       isolation gate (#32): {isolation.status_line(st)}")
             if conf.bedrock(a):
                 print(f"       Amazon Bedrock: AWS_PROFILE {conf.aws_profile(a) or '(default)'}, "
                       f"AWS_REGION {conf.aws_region(a) or '(default)'}")

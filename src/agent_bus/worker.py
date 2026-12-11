@@ -32,7 +32,8 @@ from typing import Iterator
 from . import __version__
 from . import config as cfg
 from . import evidence as ev
-from . import autoresume, broker, headbuild, headprompts, procinfo, provenance, quota, snapshot, unvotable, upstream, usages
+from . import (autoresume, broker, headbuild, headprompts, isolation, procinfo, provenance, quota, snapshot, unvotable,
+               upstream, usages)
 from .headprompts import view as prompts  # the head's review prompt text, when opted in (#138)
 from .db import HUMAN, PR_ACTORS, PR_RELAY, SYSTEM, Bus, BusError, format_dissent, over_followup_limit, review_progress
 from .peers import (ADAPTERS, Adapter, CheckIns, TurnResult, adapter, cli_version, credential_paths, extract_reply,
@@ -812,9 +813,13 @@ class Worker:
         """One run of the peer's CLI.  One that may run commands (#17) gets a new writable copy of
         the head as its working directory, removed once the CLI and everything it started are
         gone (``Adapter.run`` ends the process group); the read-only snapshot stays as it is, out
-        of the commands' reach, so the prompt names the copy wherever it named the snapshot."""
+        of the commands' reach, so the prompt names the copy wherever it named the snapshot.
+
+        Every run first passes the isolation gate (#32, t-b8903b): a gated harness launches only
+        with a passing live check of this launch configuration (``isolation.gate``)."""
         if not commands:
-            return ad.run(prompt, cwd, timeout, emit, **kw)
+            refused = self.isolation_gate(ad, False, cwd)
+            return refused or ad.run(prompt, cwd, timeout, emit, **kw)
         try:
             copy = snapshot.work_copy(snap, self.thread_id)
         except OSError as e:
@@ -826,6 +831,10 @@ class Worker:
                                     if self._slot is not None else None)}
         spec = None
         try:
+            # Gated in the copy Codex will run in, whose project config it reads (codex-2 on #331).
+            refused = self.isolation_gate(ad, True, copy)
+            if refused:
+                return refused
             if ad.brokered:
                 # agent-bus runs this CLI's commands itself (#17, t-ea190e): the grant its MCP
                 # server checks, beside the copy, until the turn's own time limit.
@@ -854,6 +863,19 @@ class Worker:
             elif not snapshot.remove(Path(copy)):
                 self.event("error", f"could not remove the writable copy {copy}; the next sweep tries again",
                            ad.participant)
+
+    def isolation_gate(self, ad, commands: bool, cwd: str) -> TurnResult | None:
+        """The isolation gate (#32, t-b8903b) for a run of ``ad`` in ``cwd``: a refusal, or None
+        to launch.  The CLI is found from the checkout (``launch_dir``), never the reviewed tree."""
+        g = isolation.gate(self.bus, self.config, ad, "commands" if commands else "read-only", ad.launch_dir or cwd,
+                           cwd, self.tools_plan(ad.participant)[2] if commands else None)
+        if g["waived"]:
+            self.event("error", f"{ad.participant}'s turn runs without a passing live check of its "
+                       f"{' and '.join(g['waived'])} isolation, on the waiver in participants.{ad.participant}."
+                       "isolation_waiver (unsafe)", ad.participant)
+        if not g["ok"]:
+            return TurnResult(ok=False, error=g["error"], refused=True, launched=False)
+        return None
 
     def ran_before(self, agent: str, label: str) -> bool:
         """Whether ``agent`` already started a pass or retry turn labelled ``label`` (``round 1``)

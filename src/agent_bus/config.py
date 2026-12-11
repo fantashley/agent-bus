@@ -45,7 +45,7 @@ RESERVED_NAMES = frozenset({"human", "system"})
 # What a participant entry may set.  Launch settings (everything but ``harness``) default
 # to the harness's own ``peers.<harness>`` entry.
 PARTICIPANT_KEYS = frozenset({"harness", "model", "effort", "command", "args", "web_search", "allow_mcp", "account",
-                              "codex_home", "env", "offline_commands"})
+                              "codex_home", "env", "offline_commands", "isolation_waiver"})
 # The account a participant's usage counts against, when it isn't the harness's default
 # one (a wrapper command or args that sign in elsewhere).  Scopes usage blocks (#26, #43).
 _ACCOUNT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@+-]{0,63}")
@@ -130,6 +130,11 @@ def _check_launch(where: str, harness: str, entry: dict, who: str) -> None:
     # the human's opt-in, accepting that, even where web search is on.
     if "offline_commands" in entry and harness != "antigravity":
         raise ValueError(f"{where}.offline_commands applies only to the antigravity harness")
+    # The isolation gate's evidence for one capability or both, waived (#32, t-b8903b): unsafe,
+    # and logged on every turn it lets through.
+    waiver = entry.get("isolation_waiver", [])
+    if not (isinstance(waiver, list) and all(w in ("write", "mcp") for w in waiver) and len(set(waiver)) == len(waiver)):
+        raise ValueError(f'{where}.isolation_waiver must be a list of "write" and/or "mcp"')
     if "command" in entry and not (isinstance(entry["command"], str) and entry["command"]):
         raise ValueError(f"{where}.command must be a non-empty string")
     if "args" in entry and not (isinstance(entry["args"], list) and all(isinstance(a, str) for a in entry["args"])):

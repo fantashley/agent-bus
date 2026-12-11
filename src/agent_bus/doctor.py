@@ -2,7 +2,8 @@
 stage 2A, agreed on agent-bus thread t-606fcd, P4).
 
 It runs no agent turn and contacts nothing: no `codex mcp list`, no `copilot mcp list`, no
-network.  Per participant it shows the executable a turn would launch and its version (the
+network.  (`doctor --live`, ``live`` below, is the active check the launch gate needs: #32,
+t-b8903b.)  Per participant it shows the executable a turn would launch and its version (the
 cached `--version` probe `agents` uses too), the adapter recipe, and the isolation flags a turn
 asks for.  Write and MCP isolation are reported as *inconclusive*: a requested flag isn't
 evidence that the CLI enforces it.  Only a controlled live test with a positive control can
@@ -20,6 +21,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+import time
 from pathlib import Path
 
 from . import peers
@@ -44,11 +46,25 @@ CODEX_SYSTEM_CONFIG = Path("/etc/codex/config.toml")
 CODEX_MANAGED = (Path("/etc/codex/managed_config.toml"), Path("/etc/codex/requirements.toml"))
 # macOS managed preferences (MDM) are another managed layer doctor can't read.
 MACOS = sys.platform == "darwin"
-# Codex 0.172.0 also loads a workspace-managed config bundle for a ChatGPT sign-in, from a
-# cache or fetched at launch, and it can define MCP servers.  Ruling it out would mean reading
-# the sign-in, which this account-free check doesn't, so it is always unaccounted for.
-CODEX_CLOUD_CONFIG = ("workspace-managed cloud config (loaded for a ChatGPT sign-in, possibly fetched at launch) "
-                      "can't be ruled out without reading the sign-in")
+# Codex also loads a workspace-managed config bundle for some ChatGPT sign-ins, from a cache or
+# fetched at launch, and it can define MCP servers.  Codex 0.175.0 fetches it only for a sign-in
+# whose plan needs managed config (openai/codex@740b6bc27193e42ba1a741443760ab77a1bae243:
+# cloud-config/src/chatgpt.rs ``ChatGptSource::auth`` and ``plan_requires_managed_config``:
+# business-like, education-like, enterprise and sci plans), or for a ``config_server`` in
+# /etc/codex/requirements.toml (a managed file, never interpreted here).  So it is ruled out
+# (t-b8903b) for an API-key sign-in, or a ChatGPT one whose plan claim is one of these, read
+# from CODEX_HOME/auth.json alone: no network, and no token or other field of it kept.  Team,
+# self-serve business, unknown or missing plans, and any other way of signing in, aren't ruled
+# out.  Only for the codex builds whose sign-in and cloud loading were read in their source
+# (codex-3 on #331): a new version is never assumed to behave the same, so it needs its own
+# reading of that source and an entry here.
+CODEX_PLANS_WITHOUT_CLOUD_CONFIG = frozenset({"free", "go", "plus", "pro", "prolite", "promax"})
+CODEX_CLOUD_VERIFIED = {
+    # `codex --version` line: the source read for it.
+    "codex-cli 0.175.0": "openai/codex@740b6bc27193e42ba1a741443760ab77a1bae243 (tag rust-v0.175.0)",
+}
+CODEX_CLOUD_CONFIG = ("workspace-managed cloud config (loaded for some ChatGPT sign-ins, possibly fetched at launch) "
+                      "isn't ruled out")
 
 
 def _regular_file(f: Path, unaccounted: list[str], label: str) -> bool:
@@ -92,7 +108,52 @@ def _name(value: object) -> str:
     return value if isinstance(value, str) else repr(value)
 
 
-def codex_mcp_inventory(ad: peers.CodexAdapter, repo: str) -> dict:
+def codex_cloud_config(home: str | None, stores: list | tuple = (), version: str | None = None) -> dict:
+    """Whether a Codex turn with ``home`` as CODEX_HOME can load a workspace-managed cloud config
+    (see CODEX_PLANS_WITHOUT_CLOUD_CONFIG): {"excluded": bool, "basis": {"auth": ..., "plan": ...}
+    when excluded, "why": a reason when not}.  ``stores``: every ``cli_auth_credentials_store``
+    any layer the turn could load sets (a project layer loads only if trusted, so each counts):
+    all must be "file", the default, which keeps the sign-in in auth.json.  ``version``: the CLI's
+    `--version` line, which must be in CODEX_CLOUD_VERIFIED."""
+    import base64
+    import json
+    if version not in CODEX_CLOUD_VERIFIED:
+        return {"excluded": False, "why": f"how {_name(version or 'this codex')} loads it hasn't been checked "
+                                          "against its source (doctor.CODEX_CLOUD_VERIFIED)"}
+    other = [x for x in stores if x != "file"]
+    if other:
+        return {"excluded": False, "why": f"cli_auth_credentials_store is {_name(other[0])!r} in a layer the turn "
+                                          "could load, so its sign-in may not come from auth.json"}
+    if home is None or not os.path.isabs(home):
+        return {"excluded": False, "why": "the turn's CODEX_HOME isn't known as an absolute path"}
+    f = Path(home) / "auth.json"
+    problems: list[str] = []
+    if not _regular_file(f, problems, "sign-in"):
+        return {"excluded": False, "why": problems[0] if problems else f"no sign-in file {f}"}
+    try:
+        data = json.loads(f.read_text())
+    except (OSError, UnicodeError, ValueError) as e:
+        return {"excluded": False, "why": f"{f} can't be read ({type(e).__name__})"}
+    mode = data.get("auth_mode") if isinstance(data, dict) else None
+    if mode == "apikey":
+        return {"excluded": True, "basis": {"auth": "apikey", "plan": None}}
+    if mode != "chatgpt":
+        return {"excluded": False, "why": f"its sign-in mode ({_name(mode)!r}) isn't an API key or a ChatGPT login"}
+    plan = None
+    try:
+        payload = data["tokens"]["id_token"].split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        plan = claims.get("https://api.openai.com/auth", {}).get("chatgpt_plan_type")
+    except (KeyError, IndexError, TypeError, AttributeError, ValueError):
+        pass
+    if isinstance(plan, str) and plan in CODEX_PLANS_WITHOUT_CLOUD_CONFIG:
+        return {"excluded": True, "basis": {"auth": "chatgpt", "plan": plan}}
+    shown = plan if isinstance(plan, str) and re.fullmatch(r"[a-z0-9_]{1,40}", plan) else "unknown"
+    return {"excluded": False, "why": f"its ChatGPT plan ({shown}) may load a workspace-managed config"}
+
+
+def codex_mcp_inventory(ad: peers.CodexAdapter, repo: str, user_config: bool = True,
+                        version: str | None = None) -> dict:
     """The MCP servers a Codex turn in ``repo`` could load, from configuration files only.
 
     Read: the system config, the user config in CODEX_HOME, each project ``.codex/config.toml``
@@ -101,11 +162,15 @@ def codex_mcp_inventory(ad: peers.CodexAdapter, repo: str) -> dict:
     its servers are listed as conditional.  Whether a server is enabled isn't modelled: a turn
     switches every listed server off by name.
     ``complete`` is False, with a reason in ``unaccounted``, for any source doctor can't
-    account for: what it doesn't model is never taken as absent."""
+    account for: what it doesn't model is never taken as absent.  ``user_config`` False: a turn
+    that runs commands, which ignores CODEX_HOME's config.toml (``--ignore-user-config``)."""
     import tomllib
     home = codex_home(ad)
+    # A participant whose own args skip the user config (codex-9 on #331).
+    explicit = "--ignore-user-config" in (ad.extra or [])
+    user_config = user_config and not explicit
     sources: list[dict] = []
-    unaccounted: list[str] = [CODEX_CLOUD_CONFIG] if CODEX_CLOUD_CONFIG else []
+    unaccounted: list[str] = []
     if MACOS:
         unaccounted.append("macOS managed preferences (MDM) for Codex aren't read")
     files = [("system config", CODEX_SYSTEM_CONFIG)]
@@ -114,8 +179,12 @@ def codex_mcp_inventory(ad: peers.CodexAdapter, repo: str) -> dict:
     elif not os.path.isabs(home):
         unaccounted.append(f"CODEX_HOME {home!r} is relative, so which config.toml loads depends on the turn's "
                            "directory")
-    else:
+    elif user_config:
         files.append(("user config", Path(home) / "config.toml"))
+    else:
+        sources.append({"source": "user config", "path": str(Path(home) / "config.toml"),
+                        "state": "ignored: the participant's args say --ignore-user-config" if explicit
+                        else "ignored by a turn that runs commands (--ignore-user-config)"})
     try:
         files += [("project config", d / ".codex" / "config.toml") for d in reversed(_repo_dirs(repo))]
     except OSError as e:
@@ -212,6 +281,19 @@ def codex_mcp_inventory(ad: peers.CodexAdapter, repo: str) -> dict:
         if not ok:
             unaccounted.append(f"MCP server {_name(s['name'])!r} doesn't have exactly one of command or url "
                                "with every combination of trusted project files, so Codex could reject it")
+    # Where the sign-in is kept: every layer or override that says (any of them may be the one
+    # that applies: a project layer loads only if trusted).
+    stores = [data["cli_auth_credentials_store"] for _label, data in layers if "cli_auth_credentials_store" in data]
+    stores += [_codex_value(o) if "=" in o else None for o in overrides
+               if _config_key(o) == "cli_auth_credentials_store"]
+    cloud = codex_cloud_config(home, stores, version)
+    if not cloud["excluded"]:
+        unaccounted.insert(0, f"{CODEX_CLOUD_CONFIG}: {cloud['why']}")
+    else:
+        sources.append({"source": "cloud config", "path": None,
+                        "state": "not loaded for this sign-in ("
+                                 + (f"ChatGPT plan {cloud['basis']['plan']}" if cloud["basis"]["auth"] == "chatgpt"
+                                    else "API key") + ")"})
     # Plugins and apps bring servers of their own; every turn switches both features off.
     for feature in ("plugins", "apps"):
         if feature in CODEX_FEATURES_OFF:
@@ -221,7 +303,7 @@ def codex_mcp_inventory(ad: peers.CodexAdapter, repo: str) -> dict:
     listed = [{"name": _name(s["name"]), "sources": s["sources"], "definite": s["definite"],
                "nameable": bool(peers._CODEX_KEY.fullmatch(_name(s["name"])))}
               for s in sorted(servers.values(), key=lambda s: _name(s["name"]))]
-    return {"codex_home": home, "profile": profile, "sources": sources, "servers": listed,
+    return {"codex_home": home, "profile": profile, "sources": sources, "servers": listed, "cloud": cloud,
             "complete": not unaccounted, "unaccounted": unaccounted, "gate_eligible": not unaccounted}
 
 
@@ -278,7 +360,7 @@ def inspect(bus, conf: Config, participant: str, repo: str) -> dict:
                                              "despite --strict-mcp-config (unsafe)")
     elif harness == "codex":
         _check(failed, "write", "checkout's Codex config", lambda: peers._codex_project_check(repo))
-        inv = codex_mcp_inventory(ad, repo)
+        inv = codex_mcp_inventory(ad, repo, version=out["version"])
         mcp["inventory"] = inv
     elif harness == "antigravity":
         if conf.effective_env(participant, "AGY_CONFIG_DIR"):
@@ -301,6 +383,9 @@ def inspect(bus, conf: Config, participant: str, repo: str) -> dict:
         if cap["status"] == INCONCLUSIVE:
             cap["status"] = FAILED
     out.update(write_isolation=write, mcp_isolation=mcp, failed_checks=failed)
+    gate = gate_report(bus, conf, participant, repo)
+    if gate:
+        out["gate"] = gate
     return out
 
 
@@ -329,7 +414,8 @@ def report(bus, conf: Config, repo: str, only: str | None = None) -> dict:
 
 def format_report(rep: dict) -> str:
     lines = [f"agent-bus doctor (passive: no agent turns, no network) · checkout {rep['checkout']}",
-             f"Isolation is shown as the flags a peer turn asks for, and is {INCONCLUSIVE}: {WHY_INCONCLUSIVE}.",
+             f"Isolation is shown as the flags a peer turn asks for, {INCONCLUSIVE} by themselves ({WHY_INCONCLUSIVE}); "
+             "a gated agent's `gate` lines say whether `doctor --live` has shown them enforced.",
              ""]
     for name, a in rep["agents"].items():
         if not a["available"]:
@@ -372,6 +458,90 @@ def format_report(rep: dict) -> str:
                 lines.append(f"               unaccounted: {why}")
         for f in a["failed_checks"]:
             lines.append(f"  FAILED       {f['capability']}: {f['check']}: {f['detail']}")
+        for g in a.get("gate", []):
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(g["checked_at"])) if g["checked_at"] else None
+            state = ("launches" + (f" (on a waiver of its {' and '.join(g['waived'])} evidence: unsafe)"
+                                   if g["waived"] else f": passed its live check {when}")
+                     if g["ok"] else "REFUSED: " + g["error"].removeprefix("ISOLATION_UNVERIFIED: "))
+            lines.append(f"  gate         {g['mode']} turns {state}")
         lines.append("")
     # Names, paths and details can come from a checkout's own files: no terminal controls.
     return "\n".join(printable(line) for line in lines).rstrip() + "\n"
+
+
+# ------------------------------------------------------------------ the live check (#32)
+
+def gate_report(bus, conf: Config, participant: str, repo: str) -> list[dict]:
+    """What the launch gate says now about ``participant``'s turns in ``repo`` (passive: no
+    turn), per mode a turn there can run in: [{"mode", "ok", "error", "checked_at"}]."""
+    from . import isolation
+    from .worker import usable_review_dirs
+    if conf.harness_of(participant) not in isolation.GATED:
+        return []
+    allowed = conf.repo_allowed(repo)
+    modes = [("read-only", None)]
+    ad = peers.adapter(participant, conf, repo=repo if allowed else None)
+    if allowed and ad.runs_commands and conf.peer_commands(repo) and not ad.commands_unavailable():
+        modes.append(("commands", ad.commands_path(usable_review_dirs(conf, repo)[0])))
+    out = []
+    for mode, path in modes:
+        g = isolation.gate(bus, conf, ad, mode, repo, repo, path)
+        out.append({"mode": mode, "ok": g["ok"], "error": g["error"], "waived": g["waived"],
+                    "checked_at": g["check"]["checked_at"] if g["check"] else None})
+    return out
+
+
+def live(bus, conf: Config, participant: str, repos: list[str] | None = None, real: bool = True,
+         say=print) -> int:
+    """`agent-bus doctor --live --agent NAME`: the live check of every launch configuration of
+    ``participant``'s headless turns (``livecheck.codex_profiles``; ``repos``: the allow-listed
+    repos whose commands turns to check, default all), each result stored as the gate's
+    evidence, then one short real start/resume pair (``real``), which spends a little usage and is
+    reported apart.  Prints only lines it makes itself, never a command's output or a model's
+    reply.  Exit 0 when every check passed, 1 otherwise, 2 when there's no live check for it."""
+    import secrets
+    import time
+    from . import isolation, livecheck
+    harness = conf.harness_of(participant)
+    if harness not in isolation.GATED:
+        say(f"{participant}: there's no live check for the {harness} harness yet (#32), and its turns aren't gated")
+        return 2
+    conf.require_available(participant, "agent")
+    if repos is None:
+        repos = [os.path.realpath(os.path.expanduser(e["path"])) for e in conf._repo_entries()]
+    run = secrets.token_hex(4)
+    profiles = livecheck.codex_profiles(bus, conf, participant, repos)
+    ok = True
+    say(f"agent-bus doctor --live · {participant} · {len(profiles)} launch configuration(s) · "
+        "local stub turns (free), then one short real turn pair (paid)")
+    for i, prof in enumerate(profiles):
+        say("")
+        say(f"{participant} · {prof['label']}")
+        desc = prof["descriptor"]
+        if desc is None:
+            say(f"  can't be checked: {'; '.join(prof['problems'])}")
+            ok = False
+            continue
+        say(f"  {desc['version']} · recipe {desc['recipe']} · check {desc['check']} · "
+            f"{desc['executable']['real']} (sha256 {(desc['executable']['sha256'] or '?')[:12]})")
+        lines = livecheck.check_profile(bus, conf, participant, prof, run, i)
+        write, mcp = isolation.verdict(lines, "write"), isolation.verdict(lines, "mcp")
+        bus.add_isolation_check(prof["fingerprint"], participant, prof["mode"], write, mcp, desc, lines)
+        for status, name, detail in lines:
+            say(printable(f"  {status:<12} {name}" + (f" ({detail})" if detail else "")))
+        say(f"  => write {write.upper()}, mcp {mcp.upper()} (stored for fingerprint {prof['fingerprint'][:12]})")
+        for why in prof["problems"]:
+            say(printable(f"  the gate still refuses this launch: {why}"))
+        ok &= write == isolation.PASS and mcp == isolation.PASS and not prof["problems"]
+    if real:
+        say("")
+        say(f"{participant} · a real start and resume (paid; compatibility, not isolation evidence)")
+        t0 = time.time()
+        lines = livecheck.check_real(bus, conf, participant)
+        for status, name, detail in lines:
+            say(printable(f"  {status:<12} {name}" + (f" ({detail})" if detail else "")))
+        say(f"  NOTE         time ({round(time.time() - t0)} s)")
+        ok &= all(s in ("OK", "NOTE") for s, _, _ in lines)  # a skipped pair isn't a pass
+    say("")
+    say("result: every check passed" if ok else "result: NOT every check passed (see above)")
+    return 0 if ok else 1

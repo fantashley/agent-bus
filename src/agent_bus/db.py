@@ -145,6 +145,22 @@ CREATE TABLE IF NOT EXISTS cli_versions (  -- `<cli> --version`, once per binary
     version TEXT NOT NULL,              -- the CLI's own version line, or "unknown"
     probed_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS exe_digests (  -- SHA-256 of a CLI's executable, once per binary identity (#32)
+    identity TEXT PRIMARY KEY,          -- as in cli_versions
+    sha256 TEXT NOT NULL,
+    hashed_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS isolation_checks (  -- `agent-bus doctor --live` results (#32, t-b8903b)
+    fingerprint TEXT NOT NULL,          -- the launch configuration checked (isolation.describe)
+    checked_at REAL NOT NULL,
+    participant TEXT NOT NULL,
+    mode TEXT NOT NULL,                 -- read-only | commands
+    write_status TEXT NOT NULL,         -- pass | fail | inconclusive
+    mcp_status TEXT NOT NULL,
+    descriptor TEXT NOT NULL,           -- JSON: what the fingerprint covers (digests, never secrets)
+    checks TEXT NOT NULL,               -- JSON: [[status, name, detail], ...]
+    PRIMARY KEY (fingerprint, checked_at)
+);
 CREATE TABLE IF NOT EXISTS quota_blocks (  -- an agent out of usage (issue #26)
     agent TEXT NOT NULL,
     scope TEXT NOT NULL DEFAULT '',     -- '' for the whole account, else the model it applies to
@@ -1521,6 +1537,54 @@ class Bus:
         for r in self._all("SELECT * FROM cli_versions ORDER BY probed_at"):
             out[r["agent"]] = dict(r)
         return out
+
+    def exe_digest(self, identity: str) -> str | None:
+        row = self._one("SELECT sha256 FROM exe_digests WHERE identity=?", identity)
+        return row["sha256"] if row else None
+
+    def set_exe_digest(self, identity: str, sha256: str) -> None:
+        self.conn.execute("INSERT OR REPLACE INTO exe_digests (identity, sha256, hashed_at) VALUES (?,?,?)",
+                          (identity, sha256, _now()))
+
+    # ------------------------------------------------------- isolation checks
+
+    def add_isolation_check(self, fingerprint: str, participant: str, mode: str, write: str, mcp: str,
+                            descriptor: dict, checks: list) -> dict:
+        row = {"fingerprint": fingerprint, "checked_at": _now(), "participant": participant, "mode": mode,
+               "write_status": write, "mcp_status": mcp, "descriptor": descriptor, "checks": checks}
+        with self.tx():
+            # Two results in one clock tick: the later one still lands, a hair later.
+            while self._one("SELECT 1 AS x FROM isolation_checks WHERE fingerprint=? AND checked_at=?",
+                            fingerprint, row["checked_at"]):
+                row["checked_at"] += 1e-6
+            self.conn.execute("INSERT INTO isolation_checks (fingerprint, checked_at, participant, mode, write_status,"
+                              " mcp_status, descriptor, checks) VALUES (?,?,?,?,?,?,?,?)",
+                              (fingerprint, row["checked_at"], participant, mode, write, mcp,
+                               json.dumps(descriptor, sort_keys=True), json.dumps(checks)))
+        return row
+
+    @staticmethod
+    def _isolation_row(r) -> dict:
+        d = dict(r)
+        d["descriptor"] = json.loads(d["descriptor"])
+        d["checks"] = json.loads(d["checks"])
+        return d
+
+    def isolation_check(self, fingerprint: str) -> dict | None:
+        """The latest completed live check of ``fingerprint``: it alone governs (t-b8903b)."""
+        r = self._one("SELECT * FROM isolation_checks WHERE fingerprint=? ORDER BY checked_at DESC LIMIT 1",
+                      fingerprint)
+        return self._isolation_row(r) if r else None
+
+    def isolation_checks(self, participant: str | None = None, mode: str | None = None) -> list[dict]:
+        """Every live check (of ``participant``, in ``mode``), newest first."""
+        where, args = [], []
+        for col, v in (("participant", participant), ("mode", mode)):
+            if v is not None:
+                where.append(f"{col}=?")
+                args.append(v)
+        sql = "SELECT * FROM isolation_checks" + (" WHERE " + " AND ".join(where) if where else "")
+        return [self._isolation_row(r) for r in self._all(sql + " ORDER BY checked_at DESC", *args)]
 
     # ---------------------------------------------------------------- quota
 
