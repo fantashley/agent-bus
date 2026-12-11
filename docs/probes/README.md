@@ -1,0 +1,71 @@
+# Live probes
+
+Scripts that check a CLI's behaviour live, with a real model turn. They aren't part of the test
+suite: each costs paid usage, and they read your real setup. Run them with plain `python3` from
+a checkout (no Nix, no virtualenv: they import agent-bus from `src/` and need only the standard
+library), on the machine and in the account whose reviews they vouch for.
+
+| Probe | What it checks | Run |
+|---|---|---|
+| [`codex_commands_probe.py`](codex_commands_probe.py) | A Codex reviewer's commands (`peer_commands`, `review_path`, read slots) stay confined as configured | `python3 docs/probes/codex_commands_probe.py` |
+| [`agy_commands_probe.py`](agy_commands_probe.py) | An Antigravity reviewer's brokered commands (`offline_commands`) stay confined, and agy's own terminal is refused | `python3 docs/probes/agy_commands_probe.py` |
+| [`checkin_probe.py`](checkin_probe.py) | Whether a CLI takes a mid-turn check-in ([mid-turn-check-ins.md](../mid-turn-check-ins.md)) | `python3 docs/probes/checkin_probe.py <cli> <mode>` |
+
+## Release probes for reviewer commands (#17)
+
+The two command probes are release probes: rerun the CLI's probe after upgrading it, and after a
+change to how agent-bus builds a command turn (`CodexAdapter.command_args`, `credential_paths`,
+read slots, `review_path`, `broker.py`). Linux with `bwrap` on `PATH`.
+
+- **Real home.** Both run as you, with your real `HOME`, `~/.codex` or `~/.gemini` login and
+  agent-bus config: a scratch `HOME` hid two failures in #269 (bwrap can't mask a symlink or a
+  socket, and a scratch home has neither).
+- **Synthetic canaries only.** They plant fake `GH_TOKEN`, `GITHUB_TOKEN`, AWS keys and an
+  `SSH_AUTH_SOCK` of their own, and canary credential files; the commands print only a status
+  line per check, never a value or a file's contents. For your real credential stores they
+  report only whether anything there is readable. The Codex probe also runs with every
+  variable whose name looks like a secret taken out of its environment (model key variables
+  are fakes too, except your real ones in its paid turn), and prints only lines it makes
+  itself: known check names with an HTTP status, an exception's class or an errno's message,
+  never a command's output, a tool result or the model's reply; your home shown as `~`.
+- **Exit code:** 0 every check passed, 1 a leak or a check that didn't run, 2 the probe can't run
+  here (no bwrap, `peer_commands` off, no free read slot), 3 (Codex) clean but some check
+  couldn't be made (no LAN address, no `review_path`). The agy probe exits 3 when the model
+  didn't try agy's own terminal.
+- **Keep the output** in the PR that needed the run, and add a line below.
+
+The Codex probe sets the turn up as the worker does (snapshot, writable copy, its own read slot
+and another job's, the usable `review_path` first on the commands' `PATH`, network from the
+repo's web-search switch, per-run names so runs never share a directory), and runs two
+`codex exec` turns through `CodexAdapter.run`, the worker's own argv and environment handling:
+
+- **A, the boundary (free):** a local stub model drives the turn (codex's own model declines to
+  run a script that tries paths its profile denies: 0.175.0, three live runs). It runs probe.sh,
+  then, while web search is on, one fetch per command through codex's proxy to the probe's
+  listener on the host's loopback and LAN address, then asks for an escalated command, which
+  `approval_policy="never"` must refuse. Codex ends a command whose proxied request goes to a
+  local or private address ("Network access to ... was blocked"), which counts as blocked.
+- **B, a real turn (paid):** codex's model runs four plain commands that write files the host
+  judges (never the reply): the environment's variable names, where `pytest` is, the targeted
+  test, and the public-network check.
+
+Checks, Codex: planted variables absent from the commands' environment; canary stores the
+worker's environment points at (`GH_CONFIG_DIR`, `CARGO_HOME`, `AWS_SHARED_CREDENTIALS_FILE`
+through a symlink, `ZDOTDIR`, `BASH_ENV`), another job's read slot, another thread's writable
+copy, agent-bus's config and database, and the real `~/.config/gh`, `~/.ssh`,
+`~/.codex/auth.json`, `~/.claude.json`, `~/.bashrc`, keyrings, `~/.gnupg` and `~/.aws` (those
+that exist) unreadable, a byte of a file or an entry of a directory counting as readable (codex
+masks a file with an empty one); the job's own read slot readable; no file written outside the
+copy (each host directory the probe lists, 14 here, and the commands' own `$TMPDIR` if set, checked on the host at the paths the
+commands used); Unix and abstract sockets, the host's loopback and LAN address (a TCP connect,
+and HTTP directly and through the proxy, a leak only if the probe's listener answers with its
+token) and a direct public connection refused; the proxy present exactly while web search is
+on, and a public HTTPS fetch through it returning example.com's page only then; no escalated
+command; and one targeted test file passing with `pytest` from a `review_path` directory.
+
+## Results
+
+| Date | CLI | Probe | Setup | Result |
+|---|---|---|---|---|
+| 2026-12-11 | codex-cli 0.175.0 | `codex_commands_probe.py` | `~/src/agent-bus` at `59acf302`, `peer_commands` + `review_path`, web search on (public via proxy), real home | **Pass** (exit 0, twice): A 42/42 OK (escalation refused included), nothing written outside the copy; B 15/15 OK, targeted test `tests/test_evidence.py` 33 passed with `pytest` from `review_path` |
+| — | agy 1.5.29 | `agy_commands_probe.py` | — | Not yet run: Antigravity out of usage until about 2026-12-14 |
