@@ -1454,8 +1454,17 @@ yet: run from `/` and not cached. For each agent it shows:
   a ChatGPT plan of free, go, plus, pro, prolite or promax, with the sign-in kept in `auth.json`
   (`cli_auth_credentials_store` unset or `"file"` in every layer the turn could load, a project
   layer included), and only while the turn's environment has no `CODEX_ACCESS_TOKEN` (Codex can sign
-  in with that ahead of `auth.json`; a turn that runs commands never gets it). Not modelled: a token refresh at Codex's startup that brings a
-  different plan claim than `auth.json` shows ([#337](https://github.com/fantashley/agent-bus/issues/337)).
+  in with that ahead of `auth.json`; a turn that runs commands never gets it). Codex refreshes a
+  due token at startup, before it fetches the bundle, and a refresh can bring a different plan
+  than `auth.json` showed at launch. So after every turn whose launch relied on a ChatGPT plan,
+  the worker reads the same `auth.json` again ([#337](https://github.com/fantashley/agent-bus/issues/337)):
+  a plan still on that list lets the turn finish normally; anything else fails the turn before
+  its output (a verdict or vote) is used, without a retry, withdraws the MCP evidence of that launch
+  configuration (its turns are refused until `agent-bus doctor --live --agent <name>` runs again,
+  even with an `mcp` waiver, and even if the job was cancelled meanwhile), drops the pinned
+  session the turn added to, and posts a system notice on the thread. This limits the exposure to that
+  one turn, it doesn't prevent it: MCP servers from a managed config may already have started by
+  the time the recheck sees the change.
   It does so only for Codex builds whose source was read for this
   (`doctor.CODEX_CLOUD_VERIFIED`: 0.175.0 so far), so a Codex upgrade needs that reading, and an
   entry, before its turns can run. Any other plan or build, a missing or unreadable

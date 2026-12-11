@@ -59,8 +59,12 @@ MACOS = sys.platform == "darwin"
 # does: it is scrubbed): Codex can sign in with that (a personal access token or an agent
 # identity, each with a plan of its own) ahead of the stored sign-in, as its login policy allows
 # (login/src/auth/manager.rs, t-e2a73d codex-1); CODEX_API_KEY, which can come first, is an API
-# key, which loads none.  Not modelled: a token refresh at startup that brings a
-# new plan claim (#337).  Only for the codex builds whose sign-in and cloud loading were read in
+# key, which loads none.  Codex refreshes a due token at startup, before it fetches the bundle
+# (login/src/auth/manager.rs ``proactive_refresh_reason``), and a refresh can bring a new plan
+# claim: the worker reads auth.json again after every launch the gate let through on a ChatGPT
+# plan (``codex_sign_in_recheck``, #337, t-83439a) and fails a turn whose sign-in no longer rules
+# the bundle out before its output is used.  By then the bundle's MCP servers may already have
+# started: the recheck limits the exposure to that one turn, it doesn't prevent it.  Only for the codex builds whose sign-in and cloud loading were read in
 # their source (codex-3 on #331): a new version is never assumed to behave the same, so it needs
 # its own reading of that source and an entry here.
 CODEX_PLANS_WITHOUT_CLOUD_CONFIG = frozenset({"free", "go", "plus", "pro", "prolite", "promax"})
@@ -170,6 +174,22 @@ def codex_cloud_config(home: str | None, stores: list | tuple = (), version: str
         return {"excluded": True, "basis": {"auth": "chatgpt", "plan": plan}}
     shown = plan if isinstance(plan, str) and re.fullmatch(r"[a-z0-9_]{1,40}", plan) else "unknown"
     return {"excluded": False, "why": f"its ChatGPT plan ({shown}) may load a workspace-managed config"}
+
+
+def codex_sign_in_recheck(home: str | None, basis: dict, version: str | None) -> str | None:
+    """After a launch the gate let through because ``home``'s auth.json showed a ChatGPT plan that
+    loads no cloud config (``basis``, from ``codex_cloud_config``), read that auth.json again
+    (#337, t-83439a): None while it still rules the bundle out on such a plan (a refresh that
+    kept the plan personal), else why it no longer can.  One local read; the turn's other
+    inputs (its layers' credential stores, CODEX_ACCESS_TOKEN, the CLI version) were fixed at
+    launch."""
+    now = codex_cloud_config(home, version=version)
+    if now["excluded"] and now["basis"]["auth"] == "chatgpt":
+        return None
+    was = f"ChatGPT plan {_name(basis.get('plan'))} at launch"
+    if now["excluded"]:  # an API key now: not the sign-in the turn started with
+        return f"its sign-in changed during the turn ({was}, an API key after it)"
+    return f"its sign-in changed during the turn ({was}): {now['why']}"
 
 
 def codex_mcp_inventory(ad: peers.CodexAdapter, repo: str, user_config: bool = True,

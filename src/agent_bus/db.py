@@ -1563,6 +1563,17 @@ class Bus:
                                json.dumps(descriptor, sort_keys=True), json.dumps(checks)))
         return row
 
+    def withdraw_isolation_mcp(self, fingerprint: str, participant: str, mode: str, descriptor: dict,
+                               line: list) -> dict:
+        """Mark ``fingerprint``'s MCP evidence inconclusive (#337): a newer row with the newest
+        row's write result and check lines, read in the same transaction (codex-3 on PR #340), and
+        ``line`` added; inconclusive write evidence when there is none."""
+        with self.tx():
+            latest = self.isolation_check(fingerprint)
+            return self.add_isolation_check(fingerprint, participant, mode,
+                                            latest["write_status"] if latest else "inconclusive", "inconclusive",
+                                            descriptor, [*(latest["checks"] if latest else []), line])
+
     @staticmethod
     def _isolation_row(r) -> dict:
         d = dict(r)

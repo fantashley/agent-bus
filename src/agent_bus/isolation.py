@@ -23,8 +23,9 @@ new fingerprint, so never a pass), unless the participant waives that capability
 MCP servers can't all be accounted for is refused whatever the evidence or waiver says.
 
 Per launch this costs a stat of the executable (its digest is cached per binary identity), a
-read of the CLI's config files and its sign-in's plan claim, and one indexed lookup.  The live
-check itself runs only when the operator runs it.
+read of the CLI's config files and its sign-in's plan claim, and one indexed lookup; a launch let
+through on a ChatGPT plan reads that plan claim again once it ends (``Worker.recheck_sign_in``,
+#337).  The live check itself runs only when the operator runs it.
 """
 
 from __future__ import annotations
@@ -48,6 +49,10 @@ CAPABILITIES = ("write", "mcp")
 MODES = ("read-only", "commands")
 PASS, FAIL, INCONCLUSIVE = "pass", "fail", "inconclusive"
 HINT = "agent-bus doctor --live --agent {name}"
+# The check line a turn's sign-in recheck adds when it withdraws a fingerprint's MCP evidence
+# (#337, ``Worker.recheck_sign_in``): a waiver doesn't let that launch through, only a new
+# `doctor --live` result does (codex-1 on PR #340).
+SIGN_IN_RECHECK = "mcp:sign-in recheck"
 
 
 def _digest(value: object) -> str:
@@ -223,6 +228,12 @@ def gate(bus, config, ad, mode: str, launch_dir: str, cwd: str, path: str | None
     fp = fingerprint(desc)
     found = bus.isolation_check(fp)
     out.update(fingerprint=fp, descriptor=desc, check=found)
+    if found and any(c[1] == SIGN_IN_RECHECK for c in found["checks"]):
+        out.update(ok=False, error=f"ISOLATION_UNVERIFIED: {what} had their MCP isolation evidence withdrawn "
+                                   f"({_when(found['checked_at'])}): a turn's Codex sign-in changed while it ran, so "
+                                   f"a managed config's MCP servers may have started. This can't be waived; run "
+                                   f"`{hint}`, then retry.")
+        return out
     statuses = {c: (found[f"{c}_status"] if found else None) for c in CAPABILITIES}
     waived = [c for c in CAPABILITIES if statuses[c] != PASS and c in waivers(config, name)]
     short = [c for c in CAPABILITIES if statuses[c] != PASS and c not in waived]
