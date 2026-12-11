@@ -996,6 +996,13 @@ Rules:
 - Be concrete and brief. Quote short error messages or prompt phrases where they help.
 """
 
+# A debrief whose checkout was deleted after the thread finished (#344): its peers resume in the
+# thread's scratch directory, and shouldn't look for the repo's files.
+DEBRIEF_NO_CHECKOUT = """\
+The checkout this thread ran in ({repo}) is gone (deleted or replaced since), so its files can't be
+read now: this turn runs in the thread's scratch directory. Answer from your memory of the session.
+"""
+
 DEBRIEF_QUESTION = (
     "What friction did you hit as a headless agent-bus peer on this thread? Cover the prompts you were "
     "given, tool access (and any denials), the sandbox, the diffs you were shown, and the verdict or vote "

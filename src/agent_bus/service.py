@@ -17,6 +17,7 @@ from typing import Any, Callable
 from . import config as cfg
 from . import autoresume, evidence as ev, headbuild, provenance, quota, snapshot
 from . import rex, unvotable, upstream, worker
+from .peers import ADAPTERS
 from .db import (HUMAN, PR_ACTORS, PR_AGENT, PR_RELAY, SYSTEM, Bus, BusError, deadline_message, head_build_attempt, is_quiet,
                  over_followup_limit, overdue, past_deadline, review_progress, wrap_peer)
 
@@ -2016,7 +2017,9 @@ class Service:
                     raise ValueError(f"{p!r} is not a headless peer on {thread} ({', '.join(headless)})")
             if len(set(peers)) != len(peers):
                 raise ValueError("a peer is listed twice")
-        self._still_allowed(t)  # the peers run there, and read the read repos (#118)
+        # The peers run in its checkout, and read the read repos (#118); or in the thread's scratch
+        # directory once that checkout is gone (#344).
+        gone = self._still_allowed(t, debrief=True)
         self.bus.reap()
         with self.bus.tx():
             t = self.bus.thread(thread)  # decided again inside the transaction
@@ -2047,6 +2050,11 @@ class Service:
                         why = ("AGENT_UNAVAILABLE", str(e))
                     except BusError as e:
                         why = (e.code, e.message)
+                    if why is None and gone and not self._resumes_elsewhere(p):
+                        why = ("DEBRIEF_UNAVAILABLE",
+                               f"{p}'s harness isn't known to resume a session outside the directory it ran in, "
+                               f"and {t['repo']}, the checkout {thread} ran in, is gone. To debrief {p}, recreate "
+                               "that checkout at the same path (e.g. `jj workspace add` or `git worktree add`)")
                     if why is None:
                         block = self._quota_block(p, ((t["refs"] or {}).get("peer_settings") or {}).get(p))
                         if block:
@@ -2365,16 +2373,45 @@ class Service:
                              "to a commit when it started), and they can't be changed on a review. Repeat the "
                              "request with the same read_repos at the same commits, or start a new review")
 
-    def _still_allowed(self, t: dict) -> None:
+    def _still_allowed(self, t: dict, debrief: bool = False) -> bool:
         """REPO_NOT_ALLOWED unless the thread's repo and its read repos (#118) are all still
         allow-listed.  A read repo's checkout may be gone: its turns then say there is no copy
-        of it (codex-5), so only its path is checked."""
+        of it (codex-5), so only its path is checked.
+
+        ``debrief`` (#344): the thread's own checkout may be gone too (a jj workspace deleted
+        once its pull request merged), since a debrief only resumes sessions: then its stored
+        path, the repo root it had when the thread started, is checked against the allowlist,
+        and True says the peers resume in the thread's scratch directory.  A path that now holds
+        something else (a symlink, a file, another repo's directory) is refused, never
+        followed."""
+        gone = False
         if t["repo"]:
-            self._allowed_repo(t["repo"])
+            state = cfg.checkout_state(t["repo"]) if debrief else "present"
+            if state == "replaced":
+                raise ValueError(f"repo {t['repo']!r} no longer holds the checkout {t['id']} ran in (it is now a "
+                                 "symlink, a file, a moved path or a directory inside another repo), so its peers "
+                                 "can't be resumed there. Remove it or move it aside: the debrief then resumes them "
+                                 "in the thread's scratch directory")
+            gone = state == "gone"
+            if gone:
+                if not self.config.repo_allowed(t["repo"]):
+                    raise BusError("REPO_NOT_ALLOWED",
+                                   f"{t['repo']} is not in the agent-bus repo allowlist ({cfg.config_path()})")
+            else:
+                self._allowed_repo(t["repo"])
         for r in (t.get("refs") or {}).get("read_repos") or []:
             if not self.config.repo_allowed(r["repo"]):
                 raise BusError("REPO_NOT_ALLOWED",
                                f"{r['repo']} is not in the agent-bus repo allowlist ({cfg.config_path()})")
+        return gone
+
+    def _resumes_elsewhere(self, agent: str) -> bool:
+        """Whether ``agent``'s harness resumes a session by its id outside the directory it ran
+        in (``Adapter.resumes_elsewhere``, #344)."""
+        try:
+            return ADAPTERS[self.config.harness_of(agent)].resumes_elsewhere
+        except (KeyError, ValueError):
+            return False
 
     def _allowed_repo(self, repo: str) -> str:
         if not os.path.isdir(os.path.expanduser(repo)):

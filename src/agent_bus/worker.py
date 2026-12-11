@@ -547,12 +547,23 @@ class Worker:
         return True
 
     def workdir(self, t: dict) -> tuple[str, list[str]]:
-        """Peers run in the allow-listed repo, or a per-thread scratch dir."""
+        """Peers run in the allow-listed repo, or a per-thread scratch dir.  A debrief whose
+        checkout is gone (``checkout_gone``) runs in the scratch directory, still the first
+        added one (#344)."""
         scratch = cfg.state_dir() / "scratch" / t["id"]
         scratch.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if t["repo"] and self.checkout_gone(t):
+            return str(scratch), [str(scratch)]
         if t["repo"]:
             return t["repo"], [str(scratch)]
         return str(scratch), []
+
+    def checkout_gone(self, t: dict) -> bool:
+        """Whether this job is a debrief whose thread's checkout no longer holds what the thread
+        ran in (``cfg.checkout_state``, #344): deleted, or replaced by something its peers must
+        not be started in.  Decided afresh each time: a turn never starts in a checkout found
+        gone or replaced when it was set up."""
+        return bool(self.debriefing and t["repo"]) and cfg.checkout_state(t["repo"]) != "present"
 
     def lists_files(self, agent: str) -> bool:
         """Whether ``agent``'s harness can list directories (True if unknown)."""
@@ -1045,12 +1056,30 @@ class Worker:
             # The CLI, and what it runs by a relative path, are still found from the checkout.
             # The scratch directory stays the first added one, for agy's spilled prompt parts.
             ad.launch_dir, cwd = launch_dir, snap.path
-        elif (self.debriefing and t["kind"] == "review" and ad.keeps_workspaces and add_dirs
-              and os.pathsep not in launch_dir):
-            # A review's debrief needs no copy of the head, and in the checkout it would add the
-            # checkout to every directory agy lists for the conversation (#294): it resumes in
-            # the scratch directory, already one of the conversation's, with the same argv.
-            ad.launch_dir, cwd = launch_dir, add_dirs[0]
+        elif self.debriefing and t["repo"] and ad.resumes_elsewhere:
+            # A debrief needs no checkout: its peer answers from its session.  In the checkout it
+            # would add the checkout to every directory agy lists for the conversation (#294),
+            # and a checkout deleted since, or replaced by something else at its path, must not
+            # be where a peer starts, nor where its CLI is looked up or probed (#344).  So a
+            # harness that resumes a session by its id anywhere resumes in the scratch directory,
+            # already one of the conversation's, with the same argv.  Its CLI, and a relative
+            # PATH entry (``Adapter.anchored``), are found from the checkout while that is
+            # present, as every turn's are (a review's in its snapshot too, #249), but nothing
+            # runs there: its version probes run in scratch too (``probe_dir``).  Gone or
+            # replaced, they are found from scratch (no ``ad.launch_dir``).
+            cwd = ad.probe_dir = add_dirs[0]
+            if cfg.checkout_state(launch_dir) == "present":
+                ad.launch_dir = launch_dir
+            else:
+                launch_dir = cwd
+        elif self.debriefing and t["repo"] and cwd != t["repo"]:
+            # The checkout is gone (``workdir``), and this harness may not find its session from
+            # anywhere else (#344): Service.debrief refuses it up front, and so does this, when
+            # the checkout went after the request.
+            return TurnResult(ok=False, refused=True, launched=False,
+                              error=f"its harness isn't known to resume a session outside the directory it ran in, "
+                                    f"and {t['repo']}, the checkout the thread ran in, is gone or replaced; recreate "
+                                    "that checkout at the same path to debrief it")
         if snap is not None and snap.path and cwd != snap.path:
             add_dirs = add_dirs + [snap.path]
         if any(c.path for c in read):
@@ -1065,7 +1094,7 @@ class Worker:
             return TurnResult(ok=False, error=f"{agent} has no stored session on this thread to resume")
         shown = "".join(f" · {k} {v}" for k, v in settings.items())
         # Which CLI build and adapter recipe ran this turn, so drift can be tied to an upgrade (#32).
-        version = cli_version(self.bus, ad.agent, ad.command, cwd=launch_dir)
+        version = cli_version(self.bus, ad.agent, ad.command, cwd=launch_dir, run_in=ad.probe_dir)
         # Close to its usage limit, by the last reading its CLI gave: worth knowing before
         # the turn spends more (issue #26).
         near = quota.near_limit(self.bus, self.config, agent)
@@ -3517,7 +3546,9 @@ class Worker:
         text = (res.text or "").strip()
         if not res.ok or not text:
             why = clause(res.error or "no reply")
-            self.system(f"{agent} gave no debrief: {why}. No fresh session was started, since it would not "
+            where = (f" It was resumed in the thread's scratch directory, since {t['repo']}, the checkout the "
+                     "thread ran in, is gone." if res.launched and self.checkout_gone(t) else "")
+            self.system(f"{agent} gave no debrief: {why}.{where} No fresh session was started, since it would not "
                         "remember this thread. The thread is unchanged.", recipient=to)
             return
         if bare_refusal(text):
@@ -3548,7 +3579,9 @@ class Worker:
             role, step = "a peer", "round"
         return prompts.DEBRIEF.format(thread=t["id"], kind=t["kind"], role=role, status=t["status"], step=step,
                                       asker="The human user" if asker == HUMAN else asker,
-                                      question=question) + self.read_note(t, self.lists_files(agent))
+                                      question=question) + (
+            prompts.DEBRIEF_NO_CHECKOUT.format(repo=t["repo"]) if self.checkout_gone(t) else "") + self.read_note(
+            t, self.lists_files(agent))
 
 
 # The most a discussion's usage search may hold up its peers' turns, in seconds (#202).

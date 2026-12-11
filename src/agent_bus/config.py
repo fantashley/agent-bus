@@ -758,6 +758,26 @@ def repo_root(path: str | os.PathLike) -> str:
     return path
 
 
+def checkout_state(repo: str) -> str:
+    """Whether a thread's stored repo path (``repo_root``'s answer when the thread started, so a
+    real path) still holds that checkout (#344): "present" (a directory, not a symlink, whose
+    real path and repo root are still ``repo``), "gone" (nothing there, and its parents still
+    resolve to the same real path: a deleted jj workspace) or "replaced" (anything else: a
+    symlink, a file, a moved parent or one that is now a file, or a directory now inside
+    another repo).  A directory recreated at the same path counts as present: the allowlist
+    names paths, and only Copilot's debriefs still start in the checkout (Worker.turn)."""
+    if not os.path.lexists(repo):
+        # Missing, not shadowed: its nearest existing ancestor is still a real directory.
+        up = os.path.dirname(repo)
+        while up != os.path.dirname(up) and not os.path.lexists(up):
+            up = os.path.dirname(up)
+        ok = os.path.isdir(up) and not os.path.islink(up) and os.path.realpath(repo) == repo
+        return "gone" if ok else "replaced"
+    if os.path.islink(repo) or not os.path.isdir(repo) or os.path.realpath(repo) != repo:
+        return "replaced"
+    return "present" if repo_root(repo) == repo else "replaced"
+
+
 def _launched_from() -> str | None:
     """The resolved path of the installed `agent-bus` script this process started as, if any."""
     argv0 = sys.argv[0] if sys.argv else ""

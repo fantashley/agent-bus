@@ -300,7 +300,8 @@ diffs, the verdict or vote format); `question` replaces it. Replies never change
 status or verdicts. One debrief per peer per thread; a reply that is only a refusal comes back
 as a notice, not a debrief, and that peer may be asked again. A review that asked for changes stays
 `open` while it waits for your fix: debrief it once it is approved (or `needs_human`), or end
-it first with `finish_review`.
+it first with `finish_review`. Deleting the review's checkout (a merged PR's jj workspace) is
+fine: the peers then resume in the thread's scratch directory.
 
 ## Error codes
 

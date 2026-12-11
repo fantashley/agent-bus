@@ -112,7 +112,7 @@ def describe(bus, ad, mode: str, launch_dir: str, cwd: str, path: str | None = N
         problems.append(f"its executable {ident[0]} can't be read to fingerprint it")
     desc: dict = {"harness": ad.agent, "recipe": f"{ad.agent}/{ad.recipe}", "check": CHECK_RECIPE, "mode": mode,
                   "executable": {"path": ident[0], "real": os.path.realpath(ident[0]), "sha256": sha},
-                  "version": peers.cli_version(bus, ad.agent, ad.command, cwd=launch_dir),
+                  "version": peers.cli_version(bus, ad.agent, ad.command, cwd=launch_dir, run_in=ad.probe_dir),
                   "web_search": bool(ad.web_search),
                   "network": bool(ad.web_search) if mode == "commands" else None,
                   "commands_path": commands_path_key(ad, path, dirs) if mode == "commands" else None,
