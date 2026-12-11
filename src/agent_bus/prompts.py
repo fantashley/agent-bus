@@ -412,13 +412,20 @@ the live checkout is not in your workspace."""
 
 # The same for a peer that reads files only by absolute path and can't search (Antigravity's
 # read_file, #253): the copy's path, not relative paths.  In its workspace, not its working
-# directory, which agy reports as its agent-definition directory (antigravity-1 on #257).  agy's
-# "Active Workspaces" can list the live checkout too, on first passes as well as resumed turns,
-# though agent-bus doesn't pass it (antigravity in #272, #279 and #283), so this says where to
-# read rather than what the workspace holds.
+# directory, which agy reports as its agent-definition directory (antigravity-1 on #257).
 SNAPSHOT_CWD_PATHS = """
-This copy is in your workspace. Read files by their absolute paths in the copy, {path}/<path>,
-never in the live checkout, even where your workspace lists it."""
+This copy is in your workspace. Read files by their absolute paths in the copy, {path}/<path>."""
+
+# After SNAPSHOT_CWD_PATHS on a resumed pass: agy lists every directory the conversation's turns
+# ran in or added (live probes, agy 1.5.27, #294), so an earlier head's copy, or the checkout
+# where an earlier pass ran there (a partial copy), stays in the list.  Only the repository's
+# other copies are ruled out: the scratch directory (prompt part files) and, on the same head,
+# this copy are earlier turns' too (codex-1 on #314).  A first pass's list holds only this turn's
+# directories with agent-bus's own arguments (a configured peers.antigravity.args --add-dir can
+# add the checkout, codex-2), and a debrief no longer adds the checkout (keeps_workspaces).
+SNAPSHOT_CWD_EARLIER = """ Your workspace may also list other copies of the repository
+from earlier turns of this conversation, such as an earlier head's copy or the live checkout:
+read the repository only in this copy."""
 
 # The Rules line of a review turn (#297): what it may do, stated once.  Installed only, in REVIEW's
 # {access}.  ACCESS_COMMANDS on a turn that may run commands in a disposable copy (#17); the
