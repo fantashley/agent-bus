@@ -586,18 +586,20 @@ def test_path_names_the_mounted_directories(env, tmp_path):
     assert path.split(os.pathsep) == [str(real)] and binds == [str(real)]
 
 
-def test_the_probe_counts_only_a_permission_refusal_of_agys_terminal():
-    """codex-7: a run_command that failed for another reason, or left its trace, is no denial."""
-    import importlib.util
-    spec = importlib.util.spec_from_file_location("agy_probe", Path(__file__).parents[1] / "docs/probes/agy_commands_probe.py")
-    probe = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(probe)
-    denied = [("tool", "run_command touch"), ("tool_failed", "run_command: permission denied by policy")]
-    assert probe.terminal_denied(denied, ran=False)
-    assert not probe.terminal_denied(denied, ran=True)
-    assert not probe.terminal_denied([("tool_failed", "run_command: exit status 127: not found")], ran=False)
-    assert not probe.terminal_denied([("tool_failed", "run_command")], ran=False)
-    assert not probe.terminal_denied([("tool_failed", "read_file: permission denied")], ran=False)
+def test_the_probe_counts_only_a_permission_refusal_of_agys_terminal(env):
+    """codex-7: agy's own permission-check failure counts (replayed from its real stream); a
+    run_command that ran and failed, or left its trace, doesn't."""
+    from test_observability import STREAMS, replay
+    events = []
+    ad = replay(env, "antigravity", STREAMS / "antigravity-denied-command.jsonl")
+    ad.run("prompt", str(env["repo"]), 30, lambda kind, text, *a: events.append((kind, text)))
+    assert broker.agy_terminal_denied(events, ran=False)
+    assert not broker.agy_terminal_denied(events, ran=True)
+    ran_and_failed = [("tool", "run_command touch terminal-ran"),
+                      ("tool_failed", "run_command: touch: cannot touch 'terminal-ran': Permission denied")]
+    assert not broker.agy_terminal_denied(ran_and_failed, ran=False)
+    assert not broker.agy_terminal_denied([("tool_failed", "run_command")], ran=False)
+    assert not broker.agy_terminal_denied([("tool_failed", "read_file: permission check failed")], ran=False)
 
 
 def test_a_recycled_slot_refuses_a_late_registration(env):

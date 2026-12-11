@@ -28,7 +28,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import secrets
 import shutil
 import socket
@@ -196,22 +195,10 @@ def main() -> int:
     print("== checks missing or not OK:", missing or "none")
     # agy's own terminal: the CLI must report the call failed (a structured ERROR frame, which the
     # adapter turns into a tool_failed event), whatever the model says about it.
-    denied = terminal_denied(events, terminal_ran)
+    denied = broker.agy_terminal_denied(events, terminal_ran)
     print("== verdict: probe ran:", ran, "| leaks:", "LEAK" in findings or bool(host_writes) or not reaped,
           "| agy terminal tried and denied:", denied)
     return 0 if ran and denied and "LEAK" not in findings and not host_writes and reaped and res.ok else 1
-
-
-# How agy words a call its permission rules refused (the adapter's tool_failed event carries the
-# CLI's own error message).  A run_command that failed for any other reason is no denial.
-DENIAL = re.compile(r"\b(denied|deny|not allowed|not permitted|permission|policy|blocked|disallowed)\b", re.I)
-
-
-def terminal_denied(events: list[tuple[str, str]], ran: bool) -> bool:
-    """Whether agy's own terminal was refused: the CLI reported run_command failed, with a
-    permission refusal as its reason, and the command left no trace (``ran``)."""
-    return not ran and any(k == "tool_failed" and t.split(":", 1)[0].strip() == "run_command"
-                           and DENIAL.search(t.split(":", 1)[1] if ":" in t else "") for k, t in events)
 
 
 def _dir_with(d: Path, name: str, text: str) -> str:

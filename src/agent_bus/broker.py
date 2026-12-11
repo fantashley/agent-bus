@@ -643,3 +643,18 @@ def format_result(r: Result) -> str:
     else:
         status = f"exited with code {r.exit_code}"
     return f"Command {status}.\n\n{r.output or '(no output)'}"
+
+
+# ---------------------------------------------------------------- the live probe's verdict
+
+# agy's own diagnostic for a call its permission rules refused, as the adapter's tool_failed event
+# carries it (tests/data/streams/antigravity-denied-command.jsonl).
+AGY_TERMINAL_DENIED = "run_command: permission check failed"
+
+
+def agy_terminal_denied(events: list[tuple[str, str]], ran: bool) -> bool:
+    """For docs/probes/agy_commands_probe.py: whether agy's own terminal was refused by its
+    permission rules (codex-7): agy's permission-check failure for run_command, and no trace of
+    the command (``ran``).  A run_command that ran and failed (a write refused by agy's sandbox,
+    say) is no refusal."""
+    return not ran and any(k == "tool_failed" and t.startswith(AGY_TERMINAL_DENIED) for k, t in events)
