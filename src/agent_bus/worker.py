@@ -867,8 +867,9 @@ class Worker:
     def isolation_gate(self, ad, commands: bool, cwd: str) -> TurnResult | None:
         """The isolation gate (#32, t-b8903b) for a run of ``ad`` in ``cwd``: a refusal, or None
         to launch.  The CLI is found from the checkout (``launch_dir``), never the reviewed tree."""
+        plan = self.tools_plan(ad.participant) if commands else ([], False, None)
         g = isolation.gate(self.bus, self.config, ad, "commands" if commands else "read-only", ad.launch_dir or cwd,
-                           cwd, self.tools_plan(ad.participant)[2] if commands else None)
+                           cwd, plan[2], plan[0])
         if g["waived"]:
             self.event("error", f"{ad.participant}'s turn runs without a passing live check of its "
                        f"{' and '.join(g['waived'])} isolation, on the waiver in participants.{ad.participant}."

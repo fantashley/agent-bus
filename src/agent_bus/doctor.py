@@ -479,13 +479,14 @@ def gate_report(bus, conf: Config, participant: str, repo: str) -> list[dict]:
     if conf.harness_of(participant) not in isolation.GATED:
         return []
     allowed = conf.repo_allowed(repo)
-    modes = [("read-only", None)]
+    modes = [("read-only", None, None)]
     ad = peers.adapter(participant, conf, repo=repo if allowed else None)
     if allowed and ad.runs_commands and conf.peer_commands(repo) and not ad.commands_unavailable():
-        modes.append(("commands", ad.commands_path(usable_review_dirs(conf, repo)[0])))
+        dirs = usable_review_dirs(conf, repo)[0]
+        modes.append(("commands", ad.commands_path(dirs), dirs))
     out = []
-    for mode, path in modes:
-        g = isolation.gate(bus, conf, ad, mode, repo, repo, path)
+    for mode, path, dirs in modes:
+        g = isolation.gate(bus, conf, ad, mode, repo, repo, path, dirs)
         out.append({"mode": mode, "ok": g["ok"], "error": g["error"], "waived": g["waived"],
                     "checked_at": g["check"]["checked_at"] if g["check"] else None})
     return out

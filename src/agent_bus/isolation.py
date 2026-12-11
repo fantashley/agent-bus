@@ -87,12 +87,12 @@ def _identity(real: str) -> str | None:
     return f"{real}:{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}"
 
 
-def describe(bus, ad, mode: str, launch_dir: str, cwd: str, path: str | None = None
-             ) -> tuple[dict | None, list[str]]:
+def describe(bus, ad, mode: str, launch_dir: str, cwd: str, path: str | None = None,
+             dirs: list[str] | None = None) -> tuple[dict | None, list[str]]:
     """(descriptor, problems) of a launch of ``ad`` in ``mode`` ("read-only" or "commands"): the
     CLI found as from ``launch_dir`` (the checkout, never the reviewed tree), running in ``cwd``
     (where it looks for project config: a review's snapshot or writable copy, codex-2 on #331),
-    with ``path`` as its commands' PATH.  ``problems`` are reasons the launch is refused whatever
+    with ``path`` as its commands' PATH, made from ``dirs`` (``commands_path_key``).  ``problems`` are reasons the launch is refused whatever
     a check found (an executable that can't be found or read, MCP servers not all accounted
     for); the descriptor is None only when there is nothing to describe."""
     from . import doctor
@@ -110,7 +110,7 @@ def describe(bus, ad, mode: str, launch_dir: str, cwd: str, path: str | None = N
                   "version": peers.cli_version(bus, ad.agent, ad.command, cwd=launch_dir),
                   "web_search": bool(ad.web_search),
                   "network": bool(ad.web_search) if mode == "commands" else None,
-                  "commands_path": commands_path_key(ad, path) if mode == "commands" else None,
+                  "commands_path": commands_path_key(ad, path, dirs) if mode == "commands" else None,
                   "sandbox_launcher": _launcher(bus, ad, launch_dir, path) if mode == "commands" else None,
                   # As configured: how the recipe filters them is the recipe's (and per-thread
                   # model settings, which drop a configured -m, don't change isolation).
@@ -132,24 +132,24 @@ def describe(bus, ad, mode: str, launch_dir: str, cwd: str, path: str | None = N
     return desc, problems
 
 
-def commands_path_key(ad, path: str | None) -> list[str] | str | None:
-    """How the commands' PATH (``CodexAdapter.commands_path``: ``<guard>:<review_path>:<the CLI's
-    PATH>``, deduplicated) counts in a launch's fingerprint: the shortest run of its first entries
-    that, followed by the CLI's own PATH (``Adapter.cli_path``), gives the whole PATH; so the pinned
-    bwrap's directory and the review_path directories, and nothing that came from the process
-    computing it (#334).  The CLI's PATH is the worker's own: an agent-bus build's wrapper puts its
-    own store directories, its Python's and its dependencies' there, and the caller's PATH after
-    them, so evidence from one build or caller never matched a turn of another.  It doesn't change
-    isolation: what the commands' PATH holds runs confined, and the one lookup on it before
-    confinement, the sandbox launcher's bwrap, finds the guard first (``_launcher`` pins what it
-    finds by digest).  A PATH not built on this process's CLI PATH counts whole."""
+def commands_path_key(ad, path: str | None, dirs: list[str] | None) -> dict | str | None:
+    """How the commands' PATH counts in a launch's fingerprint.  ``CodexAdapter.commands_path``
+    makes it ``<guard>:<dirs>:<the CLI's PATH>``, deduplicated, from ``dirs`` (the repo's usable
+    review_path); it counts as {"guard", "review_path"}, and the CLI's own PATH
+    (``Adapter.cli_path``) not at all (#334).  The CLI's PATH is the worker process's own: an
+    agent-bus build's wrapper puts its own store directories, its Python's and its dependencies'
+    there, and the caller's PATH after them, so evidence from one build or caller never matched a
+    turn of another.  It doesn't change isolation: what the commands' PATH holds runs confined,
+    and the one lookup on it before confinement, the sandbox launcher's bwrap, finds the guard
+    first (``_launcher`` pins what it finds by digest).  The directories are taken as given, not
+    worked out from the PATH, where one already on the CLI's PATH can't be told apart (codex-1 on
+    #335).  A PATH not made that way from them counts whole."""
     if path is None:
         return None
     entries = path.split(os.pathsep)
-    base = ad.cli_path()
-    for k in range(len(entries) + 1):
-        if list(dict.fromkeys(entries[:k] + base)) == entries:
-            return entries[:k]
+    review = list(dict.fromkeys(dirs or ()))
+    if entries and entries == list(dict.fromkeys([entries[0], *review, *ad.cli_path()])):
+        return {"guard": entries[0], "review_path": [d for d in review if d != entries[0]]}
     return path
 
 
@@ -200,7 +200,8 @@ def _changed(old: dict, new: dict) -> list[str]:
     return [names.get(k, k) for k in sorted(set(old) | set(new)) if old.get(k) != new.get(k)]
 
 
-def gate(bus, config, ad, mode: str, launch_dir: str, cwd: str, path: str | None = None) -> dict:
+def gate(bus, config, ad, mode: str, launch_dir: str, cwd: str, path: str | None = None,
+         dirs: list[str] | None = None) -> dict:
     """Whether a headless launch of ``ad`` may go ahead (see ``describe`` for the arguments):
     {"ok": bool, "gated": bool, "error": an ISOLATION_UNVERIFIED message or None,
     "waived": the capabilities let through on a waiver, "fingerprint", "descriptor", "check"}."""
@@ -210,7 +211,7 @@ def gate(bus, config, ad, mode: str, launch_dir: str, cwd: str, path: str | None
         return out
     name = ad.participant
     hint = HINT.format(name=name)
-    desc, problems = describe(bus, ad, mode, launch_dir, cwd, path)
+    desc, problems = describe(bus, ad, mode, launch_dir, cwd, path, dirs)
     what = f"{name}'s {mode} turns"
     if desc is not None:
         what += f" ({desc['version']}, recipe {desc['recipe']}, web search {'on' if desc['web_search'] else 'off'})"

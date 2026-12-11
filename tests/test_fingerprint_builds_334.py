@@ -38,7 +38,7 @@ def describe(env, repo, dirs, mode="commands"):
     """(fingerprint, descriptor, the commands' PATH) of a launch in ``repo`` with ``dirs`` first."""
     ad = adapter("codex", cfg.Config.load(), repo=repo)
     path = ad.commands_path(dirs) if mode == "commands" else None
-    desc, problems = isolation.describe(env["bus"], ad, mode, repo, repo, path)
+    desc, problems = isolation.describe(env["bus"], ad, mode, repo, repo, path, dirs)
     assert not problems, problems
     return isolation.fingerprint(desc), desc, path
 
@@ -56,7 +56,7 @@ def test_two_agent_bus_builds_compute_the_same_fingerprint(env, gated, builds):
     assert a not in json.dumps(desc_a) and b not in json.dumps(desc_b)
     # What does count: the pinned bwrap's directory, then the review_path directories.
     guard = path_a.split(os.pathsep)[0]
-    assert desc_a["commands_path"] == [guard, d] and desc_a["sandbox_launcher"]["sha256"]
+    assert desc_a["commands_path"] == {"guard": guard, "review_path": [d]} and desc_a["sandbox_launcher"]["sha256"]
     read_only_b = describe(env, repo, [d], mode="read-only")[0]
     builds("aaaa")
     assert describe(env, repo, [d], mode="read-only")[0] == read_only_b
@@ -90,14 +90,32 @@ def test_another_bwrap_first_on_the_clis_path_still_changes_it(env, gated, build
     assert describe(env, repo, [d])[0] != base
 
 
-def test_a_path_not_built_on_the_clis_own_counts_whole(env):
+def test_a_path_not_made_from_its_directories_counts_whole(env):
     ad = adapter("codex", cfg.Config.load())
-    assert isolation.commands_path_key(ad, "/a") == "/a"
-    assert isolation.commands_path_key(ad, None) is None
-    cli = ad.cli_path()
-    assert isolation.commands_path_key(ad, os.pathsep.join(["/g", "/d", *dict.fromkeys(cli)])) == ["/g", "/d"]
-    # A review_path directory already on the CLI's PATH, where it would be anyway, adds nothing.
-    assert isolation.commands_path_key(ad, os.pathsep.join(["/g", *dict.fromkeys(cli)])) == ["/g"]
+    cli = list(dict.fromkeys(ad.cli_path()))
+    assert isolation.commands_path_key(ad, None, ["/d"]) is None
+    assert isolation.commands_path_key(ad, "/a", ["/d"]) == "/a"
+    made = os.pathsep.join(["/g", "/d", *cli])
+    assert isolation.commands_path_key(ad, made, ["/d"]) == {"guard": "/g", "review_path": ["/d"]}
+    assert isolation.commands_path_key(ad, made, ["/e"]) == made  # not these directories'
+    assert isolation.commands_path_key(ad, os.pathsep.join(["/g", "/d", "/x", *cli]), ["/d"]) != {
+        "guard": "/g", "review_path": ["/d"]}
+
+
+def test_a_review_dir_already_first_on_the_callers_path_still_counts(env, gated, builds, monkeypatch):
+    # codex-1 on #335: a review_path directory the caller already has first on its PATH (doctor run
+    # from a shell with the tools on PATH) is the same launch as a wrapped worker's, and still counts.
+    sign_in(env)
+    repo, d = str(env["repo"]), os.path.realpath(tools(env))
+    other = os.path.realpath(tools(env, name="other"))
+    builds("aaaa")
+    wrapped = describe(env, repo, [d])
+    monkeypatch.setenv("PATH", f"{d}{os.pathsep}{os.environ['PATH']}")
+    first = describe(env, repo, [d])
+    assert first[0] == wrapped[0] and first[1]["commands_path"]["review_path"] == [d]
+    # And two configurations each already first on their caller's PATH stay apart.
+    monkeypatch.setenv("PATH", f"{other}{os.pathsep}{os.environ['PATH']}")
+    assert describe(env, repo, [other])[0] != first[0]
 
 
 def test_old_evidence_stops_counting(env):
@@ -111,8 +129,9 @@ def test_evidence_from_one_build_lets_another_builds_review_run(env, no_spawn, g
     opt_in(env, review_path=[d])
     repo = str(env["repo"])
     builds("installed")
-    fp = pass_isolation(env, mode="commands", repo=repo,
-                        path=adapter("codex", cfg.Config.load(), repo=repo).commands_path([os.path.realpath(d)]))
+    dirs = [os.path.realpath(d)]
+    fp = pass_isolation(env, mode="commands", repo=repo, dirs=dirs,
+                        path=adapter("codex", cfg.Config.load(), repo=repo).commands_path(dirs))
     head = builds("head")
     tid, by = run_review(env, monkeypatch, reviewers=("codex",))
     path = policy_path(by["codex"]["argv"])
