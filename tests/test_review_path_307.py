@@ -131,8 +131,8 @@ def test_a_resumed_pass_gets_the_prefix_in_short(env, no_spawn, monkeypatch, no_
     Worker(bus, bus.jobs(tid)[-1]["id"]).run()
     c = calls(env)[-1]
     assert "resume" in c["argv"]
-    brief = prompts.COMMANDS_BLOCK_BRIEF.format(
-        path=c["cwd"], head=h2, network=prompts.PEER_COMMANDS_NET_BRIEF,
+    brief = prompts.COMMANDS_FOR_PASS.format(
+        network=prompts.PEER_COMMANDS_NET_BRIEF,
         tools=prompts.COMMANDS_TOOLS_PREFIX_BRIEF.format(prefix=path_prefix([os.path.realpath(d)])))
     assert brief in c["prompt"] and prompts.COMMANDS_TOOLS_NONE_BRIEF not in c["prompt"]
 

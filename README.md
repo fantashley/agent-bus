@@ -498,8 +498,8 @@ finding (fixed, withdrawn or still blocking: `withdrawn` when the feature that i
 removed from the change, `fixed` when it ships with a correction), and a new blocking finding must come from behavior
 the latest changes introduced or exposed, unless it is a newly substantiated `high`, and say why
 it wasn't visible on the earlier head. A resumed pass with findings to settle is a lighter
-confirmation pass (#159): its prompt leads with the path of the head's copy (in its short
-Commands block on a turn that may run commands, #311), then the ids still
+confirmation pass (#159): its prompt leads with the path of the head's copy (on a turn that may
+run commands, that its working directory moved there, #311), then the ids still
 awaiting the reviewer's decision, one entry each (#234): its `path:line` and first sentence (the session has the
 full text in its own verdict; one it kept blocking with new text is quoted whole), where the
 same-base interdiff moved that line on the new head (`now 214`; not after a rebase, nor for a
@@ -508,11 +508,13 @@ since that name it (a list item or paragraph naming its id, moved there once, un
 it names; a note with a code fence stays whole) and of
 relayed PR replies to it, each with the head it was sent for, and a pointer to any note from the
 human user or other reviewer's verdict that names it. Then come the interdiff, the rest of your
-notes (what wasn't moved) and `testing`; after them, how the copy may be used (saying the
-earlier pass's copy is gone). It doesn't repeat
+notes (what wasn't moved) and `testing`; after them, the setup the session already has (#321):
+the rest of the short Commands block or how the read-only copy may be used (saying the earlier
+pass's copy is gone), then the rules. It doesn't repeat
 what the session already has (#304): the read commands from the reviewer's first pass are named rather
 than listed, with how to read the head it last reviewed, and the commit messages are only named
-when they read the same as the ones that session was given (a `commits` event records them); the
+when they read the same as the ones that session was given (a `commits` event records them), or
+only the new ones listed when the head just added commits on top of those (#321); the
 severity rules, the time limit's progress notes and the sandbox rules come in short, and the
 rules for settling findings too once that session has settled some in a verdict before. In every review prompt, each of your notes on the thread is labelled with the head of
 the review pass that followed it, and the `testing` note with its head.
@@ -980,8 +982,10 @@ pinned head (issue #17). It is off unless a `repos` entry covering the repo sets
   #98): nothing in the copy needs removing, since the copy goes after the pass. Wherever the
   prompt first names the copy, it calls it writable, never read-only (#304). Under the head
   commit, in place of the "Copy of the head:" line, one Commands block gives the copy's path,
-  the commands' `PATH` and their network. A resumed pass (a follow-up or a pushback) gets the
-  same block in short under its new head, so it needn't look for them again (#311). It says plainly
+  the commands' `PATH` and their network. A resumed pushback gets the same block in short under
+  its head, so it needn't look for them again (#311); a resumed follow-up gets only the moved
+  working directory there, and the rest of the short block after the diff, so its open findings
+  and the interdiff come first (#321). It says plainly
   that commands get agent-bus's own `PATH`, not the project's development shell: the project's
   test runner may be missing (the `python` there has no pytest), and `nix develop` or `nix
   build` can't run, since the sandbox blocks the Unix socket to the Nix daemon and `~/.cache`

@@ -99,11 +99,13 @@ def test_a_follow_up_leads_with_the_findings_and_the_interdiff(env, no_spawn, mo
     first, second, third = _three_passes(env, monkeypatch)
     for p in (second, third):
         top, rest = p.split("```diff")
-        # The short Commands block (#311), then the findings; the version comes later.
-        assert "your working directory has moved to a writable copy" in top and "Awaiting your decision" in top
-        assert top.index("Commands:") < top.index("Awaiting your decision")
+        # The moved working directory (#311), then the findings (#321); the version comes later,
+        # and the rest of the Commands block after the diff.
+        assert "Your working directory has moved to this pass's writable copy" in top
+        assert top.index("has moved") < top.index("Awaiting your decision")
         assert "Verdict format: v" not in top and "read-only copy" not in p
-        assert "Commands:" not in rest and "paths are gone" in flat(top)
+        assert "Commands for this pass" not in top and "Commands for this pass" in rest
+        assert "earlier pass's are gone" in flat(top)
         assert prompts.TIME_LIMIT_BRIEF.split("{")[0] in p and "shows the latest one to the requester" not in p
     # The second pass's session hadn't settled findings before: the follow-up rules in full.
     assert '"fixed": it ships with a correction' in second and "as your last\nverdict did" not in second
