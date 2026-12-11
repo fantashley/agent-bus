@@ -496,7 +496,8 @@ def test_a_command_is_gated_until_recorded_and_lands_on_the_workers_slot_record(
     sandbox whose recording fails runs nothing."""
     procs = tmp_path / "worker-state" / "3.procs"
     procs.parent.mkdir()
-    copy, path = grant(slot_procs=str(procs))
+    (procs.parent / "3.owner").write_text("tok")
+    copy, path = grant(slot_procs=str(procs), slot_owner="tok")
     spec = broker.load_spec(spec_env(path))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "server-state"))
     marker = Path(copy, "ran")
@@ -583,3 +584,46 @@ def test_path_names_the_mounted_directories(env, tmp_path):
     link.symlink_to(real)
     path, binds = broker.sandbox_path(f"{link}:relative:{real}", [], [])
     assert path.split(os.pathsep) == [str(real)] and binds == [str(real)]
+
+
+def test_the_probe_counts_only_a_permission_refusal_of_agys_terminal():
+    """codex-7: a run_command that failed for another reason, or left its trace, is no denial."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("agy_probe", Path(__file__).parents[1] / "docs/probes/agy_commands_probe.py")
+    probe = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(probe)
+    denied = [("tool", "run_command touch"), ("tool_failed", "run_command: permission denied by policy")]
+    assert probe.terminal_denied(denied, ran=False)
+    assert not probe.terminal_denied(denied, ran=True)
+    assert not probe.terminal_denied([("tool_failed", "run_command: exit status 127: not found")], ran=False)
+    assert not probe.terminal_denied([("tool_failed", "run_command")], ran=False)
+    assert not probe.terminal_denied([("tool_failed", "read_file: permission denied")], ran=False)
+
+
+def test_a_recycled_slot_refuses_a_late_registration(env):
+    """codex-3: a start still pending from a job whose slot went to another job never registers
+    (so its gate never opens); one registered first keeps the slot from the new taker."""
+    old = snapshot.take_slot()
+    procs = snapshot.procs_path(old)
+    snapshot.give_slot(old)
+    new = snapshot.take_slot()
+    assert new.k == old.k and new.owner != old.owner
+    with pytest.raises(OSError, match="another job"):
+        snapshot.register_process(procs, old.owner, os.getpid(), "x")
+    copy, path = grant(slot=new.path, slot_procs=procs, slot_owner=old.owner)
+    spec = broker.load_spec(spec_env(path))
+    marker = Path(copy, "ran")
+    with pytest.raises(OSError):
+        broker._start(spec, fake_bwrap(), f"touch {marker}", {"PATH": os.environ["PATH"]})
+    time.sleep(0.3)
+    assert not marker.exists()
+    # The current owner registers; then the slot is busy and isn't handed out again.
+    snapshot.register_process(procs, new.owner, os.getpid(), procinfo_start())
+    snapshot.give_slot(new)
+    again = snapshot.take_slot()
+    assert again is None or again.k != new.k
+
+
+def procinfo_start():
+    from agent_bus import procinfo
+    return procinfo.start_time(os.getpid())

@@ -833,7 +833,8 @@ class Worker:
                                              path_dirs=self.review_dirs(self.thread()["repo"]), slot=slot,
                                              masked=broker.masked_paths(self.config),
                                              slot_procs=(snapshot.procs_path(self._slot)
-                                                         if self._slot is not None else None))
+                                                         if self._slot is not None else None),
+                                             slot_owner=self._slot.owner if self._slot is not None else None)
                 except OSError as e:
                     return TurnResult(ok=False, error=f"the commands' grant could not be written: {e}", refused=True,
                                       launched=False)

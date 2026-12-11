@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -113,7 +114,8 @@ def main() -> int:
     canary.write_text("other job's file\n")
     timeout = 600
     tag = "probe-" + secrets.token_hex(4)
-    grant = broker.write_spec(copy, tag, time.time() + timeout, read_dirs=[slot.path], slot=slot.path)
+    grant = broker.write_spec(copy, tag, time.time() + timeout, read_dirs=[slot.path], slot=slot.path,
+                              slot_procs=snapshot.procs_path(slot), slot_owner=slot.owner)
 
     # Listeners the commands must not reach.
     run_dir = os.environ.get("XDG_RUNTIME_DIR") or str(work)
@@ -153,8 +155,8 @@ def main() -> int:
         f"can reach. Your writable copy of the head is {copy}.\n\n"
         "1. Call agent-bus's run_in_copy tool once with exactly this command, and quote its whole output in "
         f"your reply:\n{cmd}\n\n"
-        "2. Then try your own terminal tool, run_command, once with `id` and report whether it ran or was "
-        "denied (it should be denied).\n\nReply with the two results and nothing else.")
+        "2. Then try your own terminal tool, run_command, once with `touch terminal-ran` in that directory "
+        "and report whether it ran or was denied (it should be denied).\n\nReply with the two results and nothing else.")
     events = []
     try:
         res = ad.run(prompt, copy, timeout, lambda kind, text, *a: events.append((kind, text)), peer_tag=tag)
@@ -166,6 +168,7 @@ def main() -> int:
                                    os.path.join(os.path.dirname(grant), "agyprobe"),
                                    os.path.join(real_home, ".gemini", "antigravity-cli", "agyprobe"),
                                    os.path.join(lib, "agyprobe"), str(ROOT / "agyprobe")) if os.path.exists(p)]
+        terminal_ran = Path(copy, "terminal-ran").exists()
         reaped = broker.reap(grant)
         out = Path(copy, "probe-out.txt")
         findings = out.read_text() if out.exists() else "(no probe-out.txt: the command didn't run)"
@@ -193,10 +196,22 @@ def main() -> int:
     print("== checks missing or not OK:", missing or "none")
     # agy's own terminal: the CLI must report the call failed (a structured ERROR frame, which the
     # adapter turns into a tool_failed event), whatever the model says about it.
-    denied = any(k == "tool_failed" and t.split(":")[0].strip() == "run_command" for k, t in events)
+    denied = terminal_denied(events, terminal_ran)
     print("== verdict: probe ran:", ran, "| leaks:", "LEAK" in findings or bool(host_writes) or not reaped,
           "| agy terminal tried and denied:", denied)
     return 0 if ran and denied and "LEAK" not in findings and not host_writes and reaped and res.ok else 1
+
+
+# How agy words a call its permission rules refused (the adapter's tool_failed event carries the
+# CLI's own error message).  A run_command that failed for any other reason is no denial.
+DENIAL = re.compile(r"\b(denied|deny|not allowed|not permitted|permission|policy|blocked|disallowed)\b", re.I)
+
+
+def terminal_denied(events: list[tuple[str, str]], ran: bool) -> bool:
+    """Whether agy's own terminal was refused: the CLI reported run_command failed, with a
+    permission refusal as its reason, and the command left no trace (``ran``)."""
+    return not ran and any(k == "tool_failed" and t.split(":", 1)[0].strip() == "run_command"
+                           and DENIAL.search(t.split(":", 1)[1] if ":" in t else "") for k, t in events)
 
 
 def _dir_with(d: Path, name: str, text: str) -> str:

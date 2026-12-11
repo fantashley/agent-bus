@@ -584,10 +584,12 @@ def slot_paths() -> list[str]:
 
 @dataclass
 class Slot:
-    """A read slot this job holds: ``path``, its number, and its lock's descriptor."""
+    """A read slot this job holds: ``path``, its number, its lock's descriptor, and the token
+    of this allocation (``take_slot``; a command grant names it: codex-3)."""
     path: str
     fd: int = field(repr=False)
     k: int = 0
+    owner: str = ""
 
 
 def _own_dir(path: str) -> bool:
@@ -607,6 +609,40 @@ def _pool_ok() -> bool:
 
 def _procs(k: int) -> Path:
     return cfg.state_dir() / "read-slots" / f"{k}.procs"
+
+
+def _registry(procs: str) -> tuple[str, str]:
+    """A slot's owner token file and its registration lock, beside its busy record ``procs``."""
+    base = procs[: -len(".procs")] if procs.endswith(".procs") else procs
+    return base + ".owner", base + ".reg"
+
+
+@contextmanager
+def _registering(procs: str):
+    fd = os.open(_registry(procs)[1], os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def register_process(procs: str, owner: str, pid: int, start: str) -> None:
+    """Record a process (a command sandbox, broker.py) on a slot's busy record ``procs``, if the
+    slot is still the allocation ``owner`` names (codex-3): under the slot's registration lock,
+    which ``take_slot`` holds while it checks the record and hands the slot to a new owner.  So
+    the process is either recorded before a new taker looks (which then passes the slot over), or
+    refused.  Raises OSError when it isn't recorded."""
+    with _registering(procs):
+        try:
+            current = Path(_registry(procs)[0]).read_text().strip()
+        except OSError as e:
+            raise OSError("the read slot's allocation can't be checked") from e
+        if not owner or current != owner:
+            raise OSError("the read slot has gone to another job")
+        fd = os.open(procs, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "a") as f:
+            f.write(f"{pid} {start}\n")
 
 
 def procs_path(slot: Slot) -> str:
@@ -700,11 +736,22 @@ def take_slot(usable: Callable[[str], bool] | None = None) -> Slot | None:
         except OSError:
             os.close(fd)
             continue
-        if _busy(k) or not _empty(path):  # a dead worker's CLI still reads it, or leftovers
+        procs = str(_procs(k))
+        try:
+            with _registering(procs):  # no command registers on it meanwhile (codex-3)
+                if _busy(k) or not _empty(path):  # a dead worker's CLI still reads it, or leftovers
+                    os.close(fd)
+                    continue
+                _procs(k).unlink(missing_ok=True)
+                owner = uuid.uuid4().hex
+                tmp = _registry(procs)[0] + ".tmp"
+                Path(tmp).unlink(missing_ok=True)
+                Path(tmp).write_text(owner)
+                os.replace(tmp, _registry(procs)[0])
+        except OSError:
             os.close(fd)
             continue
-        _procs(k).unlink(missing_ok=True)
-        return Slot(path=path, fd=fd, k=k)
+        return Slot(path=path, fd=fd, k=k, owner=owner)
     return None
 
 

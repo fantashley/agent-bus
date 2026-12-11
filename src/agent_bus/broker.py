@@ -192,6 +192,7 @@ class Spec:
     masked: list[str] = field(default_factory=list)      # the worker's masked_paths
     slot: str | None = None   # the job's read slot
     slot_procs: str | None = None  # the worker's busy record for that slot, which gets each command
+    slot_owner: str | None = None  # the worker's allocation of that slot (snapshot.take_slot)
     dir: str = ""             # the spec's own directory (pids, lock)
 
 
@@ -201,14 +202,15 @@ def work_top() -> str:
 
 
 def write_spec(copy: str, tag: str, deadline: float, read_dirs: list[str] = (), path_dirs: list[str] = (),
-               slot: str | None = None, masked: list[str] = (), slot_procs: str | None = None) -> str:
+               slot: str | None = None, masked: list[str] = (), slot_procs: str | None = None,
+               slot_owner: str | None = None) -> str:
     """Write a turn's spec beside its copy (``<copy>.cmd/spec.json``, never inside it: the commands
     can write only the copy) and return its path.  Raises OSError if it can't."""
     d = Path(copy + ".cmd")
     d.mkdir(mode=0o700)
     data = {"version": 1, "tag": tag, "copy": copy, "deadline": deadline, "read_dirs": list(read_dirs),
             "path_dirs": list(path_dirs), "masked": list(masked), "slot": slot,
-            "slot_procs": slot_procs}
+            "slot_procs": slot_procs, "slot_owner": slot_owner}
     path = d / SPEC_NAME
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "w") as f:
@@ -264,7 +266,9 @@ def load_spec(env: dict[str, str] | os._Environ | None = None, now: float | None
             or not all(isinstance(x, list) and all(isinstance(p, str) and os.path.isabs(p) for p in x)
                        for x in lists)
             or not all(data.get(k) is None or (isinstance(data.get(k), str) and os.path.isabs(data[k]))
-                       for k in ("slot", "slot_procs"))):
+                       for k in ("slot", "slot_procs"))
+            or not (data.get("slot_owner") is None or isinstance(data.get("slot_owner"), str))
+            or (data.get("slot") is not None and not (data.get("slot_procs") and data.get("slot_owner")))):
         raise SpecError("the command grant is malformed")
     if data.get("tag") != tag:
         raise SpecError("the command grant belongs to another turn")
@@ -274,7 +278,7 @@ def load_spec(env: dict[str, str] | os._Environ | None = None, now: float | None
         raise SpecError("this turn's time for commands is up")
     return Spec(tag=tag, copy=copy, deadline=float(deadline), read_dirs=lists[0], path_dirs=lists[1],
                 masked=lists[2], slot=data.get("slot"), slot_procs=data.get("slot_procs"),
-                dir=os.path.dirname(real))
+                slot_owner=data.get("slot_owner"), dir=os.path.dirname(real))
 
 
 def _inside(path: str, top: str) -> bool:
@@ -510,14 +514,11 @@ def _record(spec: Spec, pid: int) -> None:
     start = procinfo.start_time(pid)
     if not start:
         raise OSError(f"can't read process {pid}'s start time")
-    line = f"{pid} {start}\n"
-    targets = [os.path.join(spec.dir, PIDS_NAME)]
-    if spec.slot_procs:
-        targets.append(spec.slot_procs)
-    for t in targets:
-        fd = os.open(t, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "a") as f:
-            f.write(line)
+    fd = os.open(os.path.join(spec.dir, PIDS_NAME), os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "a") as f:
+        f.write(f"{pid} {start}\n")
+    if spec.slot_procs:  # only while the slot is still this job's (codex-3)
+        snapshot.register_process(spec.slot_procs, spec.slot_owner or "", pid, start)
 
 
 def _kill_group(pid: int) -> None:
