@@ -466,15 +466,22 @@ when it ends:
 {path}{tools}{network}"""
 
 # COMMANDS_BLOCK's {tools}: what the commands' PATH holds.  COMMANDS_TOOLS_NONE without a
-# review_path for the repo (#306's wording); COMMANDS_TOOLS with one (#307): directories the
-# owner set up (a venv's bin, a toolchain, a Nix package's bin), put on PATH by a prefix the
-# confined shell evaluates, never by the CLI's own environment (codex looks up its sandbox
-# launcher on that PATH before confinement: codex in t-d5a832).  {prefix}: PATH=<dirs>:"$PATH".
+# review_path for the repo (#306's wording).  With one (#307): directories the owner set up (a
+# venv's bin, a toolchain, a Nix package's bin).  COMMANDS_TOOLS when they are already first on
+# the commands' PATH (#319: codex's, behind a pinned bwrap, CodexAdapter.commands_path; the
+# broker's), so a test runs as it is; {example}: pytest's or a placeholder (example_command).
+# COMMANDS_TOOLS_PREFIX otherwise: a prefix the confined shell evaluates, never the CLI's own
+# environment (codex looks up its sandbox launcher on that PATH before confinement: codex in
+# t-d5a832).  {prefix}: PATH=<dirs>:"$PATH".
 COMMANDS_TOOLS_NONE = """
 - PATH: agent-bus's, not the project's dev shell, so its test runner may be missing (that Python
   has no pytest), and nix develop or nix build can't reach the Nix daemon here. Then check with a
   short script or by reading the test, and say what you couldn't run."""
 COMMANDS_TOOLS = """
+- PATH: the project's test tools come first, so run a check as it is, e.g. `{example}`.
+  nix develop and nix build can't reach the Nix daemon here. If a tool is still missing, check
+  with a short script or by reading the test, and say what you couldn't run."""
+COMMANDS_TOOLS_PREFIX = """
 - PATH: the project's test tools are in directories the owner set up; put them first by starting
   a command with {prefix}
   e.g. `{prefix} <test runner> <one test file>`. nix develop and nix build can't reach the Nix
@@ -545,6 +552,9 @@ COMMANDS_TOOLS_NONE_BRIEF = """
 - PATH: agent-bus's, not the project's dev shell (pytest may be missing; nix develop can't run
   here)."""
 COMMANDS_TOOLS_BRIEF = """
+- PATH: the project's test tools come first (e.g. `{example}`; nix develop still can't run
+  here)."""
+COMMANDS_TOOLS_PREFIX_BRIEF = """
 - PATH: the project's test tools come first when a command starts with this prefix (nix develop
   still can't run here): {prefix}"""
 

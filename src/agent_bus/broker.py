@@ -8,8 +8,9 @@ the agent-bus MCP server agy already loads, and that server runs each one here, 
 own bubblewrap sandbox, built by construction rather than by masking:
 
 - **filesystem:** an allowlist, not the host root: the system directories (``/usr``, ``/bin``,
-  ``/sbin``, ``/lib*``, ``/nix/store``), named ``/etc`` entries, the real directories on PATH and
-  in the repo's ``review_path`` (none in, or holding, a path commands can't read), read-only;
+  ``/sbin``, ``/lib*``, ``/nix/store``), named ``/etc`` entries, the real directories in the
+  repo's ``review_path`` (first on the commands' PATH) and on PATH (none in, or holding, a path
+  commands can't read), read-only;
   the turn's copy of the head read-write; the job's own read slot read-only; an empty tmpfs for
   ``/tmp`` and ``$HOME``.  No ``/run``, ``/var`` or ``/nix/var``: no host socket, agent CLI home,
   credential store or agent-bus state is there at all;
@@ -352,13 +353,15 @@ def _fixed_binds(masked: list[str] = ()) -> list[tuple[str, str]]:
 
 
 def sandbox_path(path: str, extra: list[str], masked: list[str]) -> tuple[str, list[str]]:
-    """The PATH a command gets and the directories bound for it (codex-6): each entry of ``path``
-    (then ``extra``, the review_path directories) by its real location, kept when a fixed mount
-    already holds it or it is ``usable_dir``, in order and once each; relative entries dropped."""
+    """The PATH a command gets and the directories bound for it (codex-6): each of ``extra`` (the
+    review_path directories, first so a host tool can't shadow them, #319), then each entry of
+    ``path``, by its real location, kept when a fixed mount already holds it or it is
+    ``usable_dir``, in order and once each; relative entries dropped.  The broker's own bwrap
+    comes from agent-bus's PATH (``bwrap_path``), never this one."""
     fixed = [p for kind, p in _fixed_binds(masked) if kind == "dir"]
     keep: list[str] = []
     bind: list[str] = []
-    for d in [*path.split(os.pathsep), *extra]:
+    for d in [*extra, *path.split(os.pathsep)]:
         if not os.path.isabs(d):
             continue
         real = os.path.realpath(d)

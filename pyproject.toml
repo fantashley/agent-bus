@@ -17,3 +17,5 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# A targeted test in a reviewer's copy of the head imports that copy's code (#319).
+pythonpath = ["src"]

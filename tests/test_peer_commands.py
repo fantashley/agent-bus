@@ -101,7 +101,7 @@ def test_codex_runs_commands_under_agent_bus_profile(env):
         assert 'shell_environment_policy.inherit="core"' in configs and "allow_login_shell=false" in configs
         assert "features.shell_snapshot=false" in configs  # it sources ~/.bashrc into commands
         assert ('shell_environment_policy.set={"AGENT_BUS_PEER"="j-1", "GIT_TERMINAL_PROMPT"="0", '
-                f'"ZDOTDIR"="{copy}.no-startup-files", "BASH_ENV"="", "ENV"=""}}') in configs
+                f'"ZDOTDIR"="{copy}.no-startup-files", "BASH_ENV"="", "ENV"="", "SHLVL"="1"}}') in configs
         fs = filesystem(configs)
         assert fs[":root"] == "read" and fs[copy] == "write"
         assert [k for k, v in fs.items() if v != "none"] == [":root", copy]

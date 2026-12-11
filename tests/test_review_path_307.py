@@ -1,7 +1,9 @@
 """#307: a repo's ``review_path`` names directories, set up by the owner (a venv's bin, a
-toolchain, a Nix package's bin), that a review turn running commands (#17) puts first on PATH
-through a prefix its confined shell evaluates.  agent-bus builds and installs nothing, and the
-CLI's own environment (where codex looks up its sandbox launcher) is unchanged."""
+toolchain, a Nix package's bin), that a review turn running commands (#17) puts first on PATH.
+agent-bus builds and installs nothing, and the CLI's own environment (where codex looks up its
+sandbox launcher) is unchanged.  Since #319 they are on the commands' PATH behind a pinned bwrap
+(test_review_path_on_path_319.py); the tests here are of the prefix a turn gets when no bwrap
+can be pinned (``no_pin``)."""
 import json
 import os
 import re
@@ -9,7 +11,7 @@ import re
 import pytest
 
 from agent_bus import config as cfg
-from agent_bus import headbuild, prompts, snapshot
+from agent_bus import headbuild, peers, prompts, snapshot
 from agent_bus.db import HUMAN
 from agent_bus.service import Service
 from agent_bus.worker import Worker, path_prefix
@@ -17,6 +19,12 @@ from agent_bus.worker import Worker, path_prefix
 from test_peer_commands import flag_values, opt_in, run_review
 from test_read_repos import calls, set_repos
 from test_review_rounds import git_repo
+
+
+@pytest.fixture
+def no_pin(monkeypatch):
+    """No bwrap to pin on the commands' PATH: codex's turn gets the prompt's prefix (#307)."""
+    monkeypatch.setattr(peers, "bwrap_guard", lambda path: None)
 
 
 def flat(text: str) -> str:
@@ -68,7 +76,7 @@ def test_a_malformed_review_path_is_refused_when_the_config_loads(env, value, me
         cfg.Config.load()
 
 
-def test_a_command_turn_gets_the_prefix_and_the_cli_its_own_path(env, no_spawn, monkeypatch):
+def test_a_command_turn_gets_the_prefix_and_the_cli_its_own_path(env, no_spawn, monkeypatch, no_pin):
     d = tools_dir(env)
     opt_in(env, review_path=[d])
     monkeypatch.setenv("FAKE_LOG_ENV", "PATH")
@@ -76,18 +84,18 @@ def test_a_command_turn_gets_the_prefix_and_the_cli_its_own_path(env, no_spawn, 
     codex, claude = by["codex"], by["claude"]
     prefix = path_prefix([os.path.realpath(d)])
     block = prompts.COMMANDS_BLOCK.format(path=codex["cwd"], network=prompts.PEER_COMMANDS_NET,
-                                          tools=prompts.COMMANDS_TOOLS.format(prefix=prefix))
+                                          tools=prompts.COMMANDS_TOOLS_PREFIX.format(prefix=prefix))
     assert block in codex["prompt"] and prompts.COMMANDS_TOOLS_NONE not in codex["prompt"]
     assert "never the project's whole test suite" in flat(codex["prompt"])  # still targeted checks only
     # Not in the CLI's environment, nor in the commands' environment policy: only the prompt.
-    assert d not in " ".join(codex["argv"]) and d not in json.dumps(codex["env"])
+    assert "PATH=" not in " ".join(codex["argv"]) and d not in " ".join(codex["argv"]) and d not in json.dumps(codex["env"])
     # A read-only reviewer is told nothing about it.
     assert d not in claude["prompt"] and "test tools" not in claude["prompt"]
     events = [e["text"] for e in env["bus"].events(tid, kind="review_path")]
     assert events == [f"reviewers' PATH prefix: {os.path.realpath(d)}"]
 
 
-def test_unusable_directories_are_left_out_with_an_event(env, no_spawn, monkeypatch):
+def test_unusable_directories_are_left_out_with_an_event(env, no_spawn, monkeypatch, no_pin):
     good = tools_dir(env)
     ssh = env["tmp"] / "home" / ".ssh"
     ssh.mkdir(parents=True)
@@ -110,7 +118,7 @@ def test_with_no_usable_directory_the_turn_is_told_tools_may_be_missing(env, no_
     assert prompts.COMMANDS_TOOLS_NONE in by["codex"]["prompt"] and "PATH=" not in by["codex"]["prompt"]
 
 
-def test_a_resumed_pass_gets_the_prefix_in_short(env, no_spawn, monkeypatch):
+def test_a_resumed_pass_gets_the_prefix_in_short(env, no_spawn, monkeypatch, no_pin):
     d = tools_dir(env)
     opt_in(env, review_path=[d])
     bus, repo = env["bus"], env["repo"]
@@ -125,7 +133,7 @@ def test_a_resumed_pass_gets_the_prefix_in_short(env, no_spawn, monkeypatch):
     assert "resume" in c["argv"]
     brief = prompts.COMMANDS_BLOCK_BRIEF.format(
         path=c["cwd"], head=h2, network=prompts.PEER_COMMANDS_NET_BRIEF,
-        tools=prompts.COMMANDS_TOOLS_BRIEF.format(prefix=path_prefix([os.path.realpath(d)])))
+        tools=prompts.COMMANDS_TOOLS_PREFIX_BRIEF.format(prefix=path_prefix([os.path.realpath(d)])))
     assert brief in c["prompt"] and prompts.COMMANDS_TOOLS_NONE_BRIEF not in c["prompt"]
 
 
@@ -138,7 +146,7 @@ def test_the_prompts_still_forbid_the_whole_suite():
     for text in (prompts.ACCESS_COMMANDS, prompts.COMMANDS_BLOCK_BRIEF):
         assert "whole test suite" in flat(text)
     assert "{tools}" in prompts.COMMANDS_BLOCK and "{tools}" in prompts.COMMANDS_BLOCK_BRIEF
-    assert "{prefix}" in prompts.COMMANDS_TOOLS and "{prefix}" in prompts.COMMANDS_TOOLS_BRIEF
+    assert "{prefix}" in prompts.COMMANDS_TOOLS_PREFIX and "{prefix}" in prompts.COMMANDS_TOOLS_PREFIX_BRIEF
 
 
 def test_a_head_build_must_name_review_path_when_config_uses_it(tmp_path, monkeypatch):
@@ -153,7 +161,7 @@ def test_a_head_build_must_name_review_path_when_config_uses_it(tmp_path, monkey
     assert "review_path" in headbuild.FEATURES
 
 
-def test_a_directory_inside_another_participants_codex_home_is_left_out(env, no_spawn, monkeypatch):
+def test_a_directory_inside_another_participants_codex_home_is_left_out(env, no_spawn, monkeypatch, no_pin):
     # The turn's masks cover every participant's codex_home (CodexAdapter.other_envs), so the
     # prefix leaves out a directory there, and one reached by a symlink into it (codex-1).
     home = env["tmp"] / "codex-work"
