@@ -84,9 +84,10 @@ def test_the_verdict_format_is_stated_once_at_the_end(env, no_spawn, monkeypatch
     claude.request_review("codex", str(repo), base, h2, prev_head_commit_id=h1)
     run_job(bus, tid)
     p = calls(env)[-1]["prompt"]
-    # The statuses are explained once, at the end; the lead's example (#325) names them and points there.
-    assert p.index('"withdrawn": the feature') > p.index("```diff") and p.count('"withdrawn": the feature') == 1
-    assert p.count('"earlier" list') == 1
+    # The statuses are explained once, at the end (since #348 in the checklist); the lead's example
+    # (#325) names them and points there.
+    assert p.index('"withdrawn" (removed') > p.index("```diff") and p.count('"withdrawn" (removed') == 1
+    assert p.count('by its "earlier" entry') == 1
 
 
 def test_a_changed_open_finding_and_an_omitted_earlier_are_spelled_out():
@@ -113,4 +114,6 @@ def test_an_approved_reviewers_follow_up_says_earlier_is_left_out(env, no_spawn,
     h2 = commit("two\n")
     claude.request_review("codex", str(repo), base, h2, prev_head_commit_id=h1)
     run_job(bus, tid)
-    assert prompts.VERDICT_NONE_OPEN in calls(env)[-1]["prompt"]
+    # Resumed: said in the checklist (#348), with the approval's framing.
+    p = calls(env)[-1]["prompt"]
+    assert prompts.FOLLOWUP_FIELDS_NONE_OPEN in p and "Prior low findings need no entry" in p

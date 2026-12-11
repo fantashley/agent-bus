@@ -61,5 +61,5 @@ def test_a_resumed_follow_up_shows_the_example_after_the_findings(env, no_spawn,
         top = p[:p.index("Your open blocking findings")]
         assert "only targeted checks there, never the whole test suite" in top
         assert p.count("whole test suite") == 1 and p.index("- PATH:") < p.index("Your open blocking findings")
-        # The full rules still once, at the end.
-        assert p.count("Approve only when every entry") == 1 and p.index("Approve only when") > p.index("```diff")
+        # The settling rules still once, at the end (since #348 in the checklist).
+        assert p.count("only when each is") == 1 and p.index("only when each is") > p.index("```diff")

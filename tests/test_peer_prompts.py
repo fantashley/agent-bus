@@ -415,12 +415,12 @@ def test_a_confirmation_pass_leads_with_the_open_findings(env, no_spawn, monkeyp
     order = ["its read-only copy (exactly head", "Your open blocking findings", "Awaiting your decision: codex-1.",
              "Your verdict settles each in \"earlier\"", "settle it in your verdict (the format is at the end)", "```diff", prompts.REPLIES_IN_LEAD,
              f"Testing done on head {h2[:12]}", "pytest: 12 passed",
-             "settle the findings listed at the top", "End your reply with your verdict"]
+             "Settle each open finding (codex-1)", "as on your first pass, and nothing after it"]
     assert [p.index(s) for s in order] == sorted(p.index(s) for s in order)
     assert p.count("its read-only copy (exactly head") == 1
     # The note isn't repeated below the diff (#234).
     assert p.count("`release_lock` now runs") == 1
-    assert "why it wasn't visible on\nthe earlier head" in p
+    assert "introduced\n  or exposed since your last pass" in p  # the checklist's new-findings rule (#348)
     # The snapshot's path first, then the commands by name with the pinned ids.
     assert f"(read-only git commands, with base\n{base} and head {h2}" in p
     assert "git -C" not in p and "git -C" in first

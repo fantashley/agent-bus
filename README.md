@@ -1037,7 +1037,11 @@ pinned head (issue #17). It is off unless a `repos` entry covering the repo sets
   example) and network, the time limit and the verdict's shape, then its open findings (with an
   example verdict that closes them and a still-blocking entry with its text and line updated) and
   the interdiff; the reading, history and sandbox rules its session had on its first pass are one
-  pointer line after the diff (#321, #339). It says plainly
+  pointer line after the diff (#321, #339), and the converge, severity and verdict-format rules
+  one short checklist: settle each open finding (in full on the first pass that settles them,
+  in short after), new findings only on new code, a one-line severity rule, the verdict's fields
+  (#348). The long-review warning, the review-only note and the format label stay; a fresh
+  session, or a head under `self_hosted_prompts` that edits those rules, gets them in full. It says plainly
   that commands get agent-bus's own `PATH`, not the project's development shell: the project's
   test runner may be missing (the `python` there has no pytest), and `nix develop` or `nix
   build` can't run, since the sandbox blocks the Unix socket to the Nix daemon and `~/.cache`
