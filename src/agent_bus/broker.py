@@ -131,8 +131,8 @@ _SOCKET_NR = {"x86_64": 41, "aarch64": 198}
 _SOCKETPAIR_NR = {"x86_64": 53, "aarch64": 199}
 _IO_URING_NRS = (425, 426, 427)  # io_uring_setup, _enter, _register: the same on both
 _X32_BIT = 0x40000000
-_AF_UNIX = 1
-_SOCK_DGRAM = 2
+_AF_UNIX, _AF_INET, _AF_INET6, _AF_NETLINK = 1, 2, 10, 16
+_SOCK_STREAM, _SOCK_SEQPACKET = 1, 5
 _SOCK_TYPE_MASK = 0xF  # the type, without SOCK_NONBLOCK and SOCK_CLOEXEC
 _RET_ALLOW = 0x7FFF0000
 _RET_ERRNO = 0x00050000
@@ -146,19 +146,21 @@ def _arch() -> str | None:
 
 
 def seccomp_filter(arch: str) -> bytes:
-    """The filter every broker command runs under (no Unix socket can reach anything outside the
-    sandbox, wherever one is bound):
+    """The filter every broker command runs under: nothing outside the sandbox is reachable through
+    a socket, wherever one is bound (allowlists, t-6daba8):
 
-    - ``socket(AF_UNIX, ...)`` fails with EACCES: no pathname or abstract Unix socket is opened;
-    - ``socketpair(AF_UNIX, SOCK_DGRAM, ...)`` too (codex-1, t-6daba8): an unbound datagram socket
-      can ``sendto`` any pathname socket.  A stream or seqpacket pair stays allowed (connected to
-      each other only: tools use them between their own processes);
+    - ``socket()`` only for AF_INET, AF_INET6 (the sandbox's own network namespace: a loopback of
+      its own, nothing else) and AF_NETLINK (address lookups); any other family, Unix and vsock
+      included, fails with EACCES;
+    - ``socketpair()`` only for a Unix stream or seqpacket pair, connected to each other only (tools
+      use them between their own processes); a datagram pair (SOCK_DGRAM, or SOCK_RAW, which the
+      kernel makes one), whose sockets could ``sendto`` a host pathname socket, fails with EACCES;
     - io_uring fails with EPERM (its socket operation would bypass the check), and so does any
       syscall of another ABI (i386 or x32 on x86_64, whose socketcall would too).
 
     Everything else is allowed."""
-    deny, deny_unix = _RET_ERRNO | _EPERM, _RET_ERRNO | _EACCES
-    # (code, true label or None, false label or None, k); labels resolve to relative jumps.
+    deny, deny_sock = _RET_ERRNO | _EPERM, _RET_ERRNO | _EACCES
+    # (label, code, true label, false label, k); a missing label is the next instruction.
     prog: list[tuple] = [
         ("arch", _LD_W_ABS, None, None, 4),
         (None, _JEQ_K, "nr", "deny", _AUDIT_ARCH[arch]),
@@ -169,14 +171,17 @@ def seccomp_filter(arch: str) -> bytes:
         (None, _JEQ_K, "deny", None, _IO_URING_NRS[0]),
         (None, _JEQ_K, "deny", None, _IO_URING_NRS[1]),
         (None, _JEQ_K, "deny", "allow", _IO_URING_NRS[2]),
-        ("socket", _LD_W_ABS, None, None, 16),          # args[0], low 32 bits (little-endian)
-        (None, _JEQ_K, "deny_unix", "allow", _AF_UNIX),
-        ("pair", _LD_W_ABS, None, None, 16),            # args[0]: the domain
-        (None, _JEQ_K, None, "allow", _AF_UNIX),
+        ("socket", _LD_W_ABS, None, None, 16),          # args[0], the family (low 32 bits)
+        (None, _JEQ_K, "allow", None, _AF_INET),
+        (None, _JEQ_K, "allow", None, _AF_INET6),
+        (None, _JEQ_K, "allow", "deny_sock", _AF_NETLINK),
+        ("pair", _LD_W_ABS, None, None, 16),            # args[0]: the family
+        (None, _JEQ_K, None, "deny_sock", _AF_UNIX),
         (None, _LD_W_ABS, None, None, 24),              # args[1]: the type
         (None, _AND_K, None, None, _SOCK_TYPE_MASK),
-        (None, _JEQ_K, "deny_unix", "allow", _SOCK_DGRAM),
-        ("deny_unix", _RET_K, None, None, deny_unix),
+        (None, _JEQ_K, "allow", None, _SOCK_STREAM),
+        (None, _JEQ_K, "allow", "deny_sock", _SOCK_SEQPACKET),
+        ("deny_sock", _RET_K, None, None, deny_sock),
         ("deny", _RET_K, None, None, deny),
         ("allow", _RET_K, None, None, _RET_ALLOW),
     ]

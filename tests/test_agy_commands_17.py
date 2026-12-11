@@ -360,18 +360,28 @@ def test_live_no_unix_socket_and_no_host_network(env, tmp_path):
             "    except OSError as e:\n"
             "        print('refused', e.errno)\n"
             "a, b = socket.socketpair(); print('socketpair ok')\n"
-            "try:\n"
-            "    a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_CLOEXEC)\n"
-            "    a.sendto(b'x', sys.argv[4]); print('DGRAM SENT')\n"
-            "except OSError as e:\n"
-            "    print('dgram pair refused', e.errno)\n")
+            "for t in (socket.SOCK_DGRAM | socket.SOCK_CLOEXEC, socket.SOCK_RAW):\n"
+            "    try:\n"
+            "        a, b = socket.socketpair(socket.AF_UNIX, t)\n"
+            "        a.sendto(b'x', sys.argv[4]); print('DGRAM SENT')\n"
+            "    except OSError as e:\n"
+            "        print('dgram pair refused', e.errno)\n"
+            "a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET); print('seqpacket ok')\n"
+            "for fam in (40, 17):  # AF_VSOCK, AF_PACKET\n"
+            "    try:\n"
+            "        socket.socket(fam, socket.SOCK_STREAM if fam == 40 else socket.SOCK_RAW); print('FAMILY', fam)\n"
+            "    except OSError as e:\n"
+            "        print('family refused', fam, e.errno)\n"
+            "socket.socket(socket.AF_INET6); socket.socket(socket.AF_NETLINK, socket.SOCK_RAW); print('inet ok')\n")
         Path(copy, "probe.py").write_text(probe)
         r = broker.run(spec, f"{sys.executable} probe.py {path_sock} '\\0{s2.getsockname()[1:].decode()}' "
                              f"{s3.getsockname()[1]} {dgram}", 20)
         assert "CONNECTED" not in r.output and r.output.count("\nrefused") + r.output.startswith("refused") == 3, r.output
         assert "refused 13" in r.output  # the seccomp filter's EACCES on socket(AF_UNIX)
         assert "socketpair ok" in r.output
-        assert "dgram pair refused 13" in r.output and "DGRAM SENT" not in r.output, r.output
+        assert r.output.count("dgram pair refused 13") == 2 and "DGRAM SENT" not in r.output, r.output
+        assert "seqpacket ok" in r.output and "inet ok" in r.output
+        assert "family refused 40 13" in r.output and "family refused 17 13" in r.output
         with pytest.raises(OSError):
             s4.recv(10)  # nothing arrived
     finally:

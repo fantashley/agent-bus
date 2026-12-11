@@ -1090,8 +1090,10 @@ tool of the agent-bus MCP server agy already loads, in a sandbox of its own:
   the job's read slot read-only and the copy read-write; an empty tmpfs for `/tmp` and `$HOME`;
   the root itself read-only. No `/run`, `/var` or `/nix/var`: no D-Bus, ssh-agent, gpg-agent,
   tmux or Docker socket, no Nix daemon, no agent CLI home, no agent-bus state or other slot is
-  there at all. A seccomp filter refuses `socket(AF_UNIX)` (EACCES), so no Unix socket can be
-  opened even if one lies in a bound directory, and io_uring and other syscall ABIs (EPERM). The
+  there at all. A seccomp filter allows `socket()` only for AF_INET, AF_INET6 and AF_NETLINK
+  and `socketpair()` only for a Unix stream or seqpacket pair (anything else, Unix and vsock
+  sockets and datagram pairs included, gets EACCES), so no socket can reach one that lies in a
+  bound directory; it also refuses io_uring and other syscall ABIs (EPERM). The
   network namespace is the sandbox's own: nothing outside it is reachable, the host's 127.0.0.1
   included, though a test may start its own server on the sandbox's loopback. The environment is
   a fixed list (`PATH`, `HOME`, `TMPDIR`, `LANG`, `USER`, `AGENT_BUS_PEER`,
