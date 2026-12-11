@@ -40,6 +40,8 @@ from .peers import (ADAPTERS, Adapter, CheckIns, TurnResult, adapter, cli_versio
                     fenced_body, format_usage, participant_envs)
 
 LEASE_S = 120
+# What the thread's notices on its upstream source files (#332) start with.
+UPSTREAM_NOTICE = "UPSTREAM_SOURCES_"
 # The longest wrap-up turn after a review pass timed out without a verdict (#289).
 WRAPUP_S = 180.0
 # When a review pass gets a check-in (#292): these shares of its time limit.
@@ -723,9 +725,55 @@ class Worker:
             except Exception as e:  # noqa: BLE001 (never what fails a turn)
                 copy = snapshot.ReadCopy(repo="upstream sources", commit="", reason=f"it could not be made ({e!r})")
         copy.reason = _escaped(copy.reason)
-        self.event("snapshot", f"copy of {len(sources)} upstream source files at {copy.path}" if copy.path
-                   else f"no copy of the upstream source files: {copy.reason}")
+        copy.failed = {k: _escaped(v) for k, v in copy.failed.items()}
+        self.event("snapshot", f"copy of {len(copy.files)} of {len(sources)} upstream source files at {copy.path}"
+                   if copy.path else f"no copy of the upstream source files: {copy.reason}")
+        for where, why in copy.failed.items():
+            self.event("snapshot", f"no copy of upstream source file {where}: {why}")
+        self.upstream_notice(sources, copy)
         return copy
+
+    def upstream_notice(self, sources: list[dict], copy: snapshot.ReadCopy) -> None:
+        """Tell the thread (its requester's ``wait`` returns it) which upstream source files the
+        peers go on without, and why, or which were taken at the commit a tag object points at
+        (#332).  Not again while the thread's latest such notice says the same (codex-2); a job
+        that fetches every file after one that didn't says so, quietly."""
+        if self.debriefing or self.cancelled():
+            return
+        missing = [s for s in sources if not copy.path or upstream.local(s) in copy.failed]
+        taken = [s for s in sources if copy.path and upstream.local(s) in copy.resolved]
+        try:
+            latest = next((m["body"] for m in reversed(self.bus.history(self.thread_id)["messages"])
+                           if m["sender"] == SYSTEM and m["body"].startswith(UPSTREAM_NOTICE)), None)
+        except BusError as e:
+            self.event("error", f"upstream sources notice not posted: {e.code}: {e.message}")
+            return
+
+        def name(s: dict) -> str:
+            return f"{s['repo']}@{s['commit_id']}:{s['path']}"
+        lines = []
+        if missing:
+            lines.append(f"UPSTREAM_SOURCES_MISSING: {len(missing)} of {len(sources)} upstream source files could "
+                         "not be fetched, so the peers go on without them (each peer is told which and why):")
+            lines += [f"- {name(s)}: {copy.failed.get(upstream.local(s)) or copy.reason or 'no copy'}"
+                      for s in missing]
+            lines.append("To give the peers what they say, paste the lines they need in evidence, or start a new "
+                         "request with corrected pins (upstream_sources are fixed when a thread starts).")
+        if taken:
+            lines.append("UPSTREAM_SOURCES_RESOLVED: pinned at an annotated tag object's id, so fetched at the commit it points at (pin that "
+                         "commit next time):")
+            lines += [f"- {name(s)}: commit {copy.resolved[upstream.local(s)]}" for s in taken]
+        if not lines:
+            if latest is None or not latest.startswith("UPSTREAM_SOURCES_MISSING"):
+                return
+            lines.append(f"UPSTREAM_SOURCES_FETCHED: all {len(sources)} upstream source files were fetched this time.")
+        body = _escaped("\n".join(lines))
+        if body == latest:
+            return
+        try:
+            self.system(body, quiet=not missing)
+        except BusError as e:  # never what fails a turn
+            self.event("error", f"upstream sources notice not posted: {e.code}: {e.message}")
 
     def upstream_note(self, t: dict) -> str:
         """Where the peer reads the thread's upstream source files (#300), each by its full
@@ -734,10 +782,20 @@ class Worker:
         if not sources:
             return ""
         copy = self.upstream_copy(t)
-        lines = [prompts.UPSTREAM_FILE.format(repo=s["repo"], commit=s["commit_id"], path=s["path"],
-                                              where=(prompts.UPSTREAM_AT.format(path=os.path.join(
-                                                  copy.path, upstream.local(s))) if copy is not None and copy.path
-                                                  else prompts.UPSTREAM_NONE))
+
+        def where(s: dict) -> str:
+            at = upstream.local(s)
+            if copy is not None and at in copy.failed:  # with no copy at all too (codex-1)
+                return prompts.UPSTREAM_FAILED.format(reason=copy.failed[at])
+            if copy is None or not copy.path:
+                return prompts.UPSTREAM_NONE
+            if at not in copy.files:
+                return prompts.UPSTREAM_FAILED.format(reason=copy.failed.get(at) or "it could not be fetched")
+            out = prompts.UPSTREAM_AT.format(path=os.path.join(copy.path, at))
+            if at in copy.resolved:
+                out += prompts.UPSTREAM_TAG.format(commit=copy.resolved[at], tag=s["commit_id"])
+            return out
+        lines = [prompts.UPSTREAM_FILE.format(repo=s["repo"], commit=s["commit_id"], path=s["path"], where=where(s))
                  for s in sources]
         reason = "" if copy is None or copy.path else prompts.UPSTREAM_WHY.format(
             reason=copy.reason or "it could not be made")

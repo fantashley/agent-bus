@@ -1079,6 +1079,10 @@ class ReadCopy:
     skipped: int = 0  # symlinks and submodules left out
     reason: str = ""
     mode: str = "failed"  # "full", "over_cap" or "failed"
+    # Upstream sources only (#332): why each file not in the copy isn't, and the commit each
+    # file pinned at a tag object's id was fetched at, both by its path in the copy.
+    failed: dict[str, str] = field(default_factory=dict)
+    resolved: dict[str, str] = field(default_factory=dict)
 
 
 def resolve_rev(repo: str, rev: str | None) -> tuple[str, list[str]]:

@@ -33,7 +33,7 @@ def fake_fetch(files, seen=None):
         if body is None:
             raise OSError("not found at that commit (HTTP 404)")
         if len(body) > limit:
-            raise OSError(f"over {limit // 1024} KiB")
+            raise OSError(f"over {upstream.size_text(limit)}")
         return body
     return fetch
 
@@ -129,16 +129,23 @@ def test_fetch_reads_exact_bytes_caps_them_and_refuses_redirects(env, monkeypatc
         with pytest.raises(OSError, match="deadline"):
             upstream.fetch({**src, "path": "slow"}, 1000, start + 0.5)
         assert time.monotonic() - start < 1.5
-        # One cut-short file: no copy at all.
+        # One cut-short file: a copy of the other one, and why not that one (#332).
         srcs = [src, {**src, "path": "short"}]
         copy = upstream.ensure("t-9", srcs, 1 << 30)
-        assert copy.path is None and "cut short" in copy.reason
-        assert list((snapshot.root() / "t-9" / ".read").iterdir()) == []
+        assert copy.files == [upstream.local(src)] and "cut short" in copy.failed[upstream.local(srcs[1])]
+        copy = upstream.ensure("t-8", srcs[1:], 1 << 30)
+        assert copy.path is None and copy.reason == "none of the 1 files could be fetched"
+        assert list((snapshot.root() / "t-8" / ".read").iterdir()) == []
     finally:
         server.shutdown()
 
 
-def test_ensure_writes_a_read_only_copy_all_or_nothing(env):
+def no_tags(repo, object_id, deadline):
+    return None
+
+
+def test_ensure_writes_a_read_only_copy_of_what_it_could_fetch(env, monkeypatch):
+    monkeypatch.setattr(upstream, "tag_commit", no_tags)
     srcs = upstream.parse([HM, LIB])
     files = {upstream.url(srcs[0]): b"{ config, ... }:\n", upstream.url(srcs[1]): b"def get(): ...\n"}
     seen = []
@@ -150,15 +157,24 @@ def test_ensure_writes_a_read_only_copy_all_or_nothing(env):
     assert not os.stat(target).st_mode & 0o222 and not os.stat(copy.path).st_mode & stat.S_IWUSR
     # Reused, not fetched again.
     assert upstream.ensure("t-1", srcs, 1 << 30, fetcher=fake_fetch({}, seen)).path == copy.path and len(seen) == 2
-    # One missing file: no copy at all, and why.
-    bad = upstream.ensure("t-2", srcs, 1 << 30, fetcher=fake_fetch({upstream.url(srcs[0]): b"x"}))
-    assert bad.path is None and "psf/requests@bbbbbbbbbbbb:src/requests/api.py: not found" in bad.reason
-    rdir = snapshot.root() / "t-2" / ".read"
-    assert [p.name for p in rdir.iterdir()] == []  # the partial copy is gone
-    # Over the total cap (or max_snapshot_bytes): none either.
+    # One missing file: a copy of the other, and why not that one (#332).
+    part = upstream.ensure("t-2", srcs, 1 << 30, fetcher=fake_fetch({upstream.url(srcs[0]): b"x"}))
+    assert part.path and part.files == [upstream.local(srcs[0])]
+    assert part.failed == {upstream.local(srcs[1]): "not found at that commit (HTTP 404); nor is bbbbbbbbbbbb a "
+                                                     "tag object there"}
+    assert not os.path.exists(os.path.join(part.path, upstream.local(srcs[1])))
+    # Reused with what it says of the missing one.
+    again = upstream.ensure("t-2", srcs, 1 << 30, fetcher=fake_fetch({}))
+    assert (again.path, again.files, again.failed) == (part.path, part.files, part.failed)
+    # None fetched: no copy, nothing left behind.
+    none = upstream.ensure("t-5", srcs, 1 << 30, fetcher=fake_fetch({}))
+    assert none.path is None and none.reason == "none of the 2 files could be fetched" and len(none.failed) == 2
+    assert list((snapshot.root() / "t-5" / ".read").iterdir()) == []
+    # Over the total cap (or max_snapshot_bytes): the first file, not the one past the cap.
     big = {upstream.url(s): b"x" * 600 for s in srcs}
     over = upstream.ensure("t-3", srcs, 1000, fetcher=fake_fetch(big))
-    assert over.path is None and "over" in over.reason
+    assert over.files == [upstream.local(srcs[0])]
+    assert over.failed[upstream.local(srcs[1])] == ("over 400 bytes (what is left of the 1000 bytes the files may take together)")
     assert upstream.ensure("t-4", srcs, 0, fetcher=fake_fetch(files)).reason.startswith("snapshots are turned off")
 
 
@@ -226,7 +242,7 @@ def test_every_peer_is_told_each_file_s_path_and_reads_it(env, no_spawn, monkeyp
     Worker(bus, bus.jobs(tid)[-1]["id"]).run()
     assert bus.review_standings(tid)["complete"]
     made = [e["text"] for e in bus.events(tid, kind="snapshot") if "upstream" in e["text"]]
-    assert made and made[0].startswith("copy of 2 upstream source files at ")
+    assert made and made[0].startswith("copy of 2 of 2 upstream source files at ")
     path = made[0].rsplit(" at ", 1)[1]
     by = {c["agent"]: c for c in calls(env)}
     for agent in ("claude", "copilot", "antigravity"):

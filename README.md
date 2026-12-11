@@ -172,8 +172,9 @@ When the change depends on how a third-party file behaves (a library function, a
 a flake input) and that repository isn't on this machine, name the files in `upstream_sources`
 on `start_discussion` or `request_review` (MCP only for now): at most 16 entries, each
 `owner/repo@<full commit id>:path/to/file` for a GitHub repository. Only a full commit id is
-taken, never a branch or tag, which can move: `git ls-remote https://github.com/OWNER/REPO REF`
-gives a ref's commit, and a flake input's is its `rev` in `flake.lock`. A path that is tool
+taken, never a branch or tag, which can move: `git ls-remote https://github.com/OWNER/REPO REF REF^{}`
+gives a ref's commit (for an annotated tag, the id on the `REF^{}` line: the first one is the
+tag object's), and a flake input's is its `rev` in `flake.lock`. A path that is tool
 configuration (as above) is refused. Like `read_repos`, only the request that starts a review
 takes them, and a repeat of it must name the same files.
 
@@ -181,11 +182,23 @@ Before the thread's first peer turn, the worker fetches each file from
 `https://raw.githubusercontent.com/<owner>/<repo>/<commit>/<path>` with an anonymous GET: no
 proxy from the environment, no redirects followed, no credentials or cookies. Each file may be
 at most 512 KiB, all of them 2 MiB (and no more than `max_snapshot_bytes`), fetched within 20
-seconds in all. The copy is all or nothing: every file, read-only, under the thread's snapshot
-directory (`.read/u-<digest>/<owner>/<repo>/<commit>/<path>`), removed with it; a later job on
-the thread fetches the same files again. Every prompt names each file, its commit and its full
-path in the copy, or why there is no copy (a 404, a file over the cap, the deadline), so every
-peer, Antigravity included, reads it with the tools it has. A request whose repo or read repo
+seconds in all. Each file is fetched on its own: the copy holds every file that came, read-only,
+under the thread's snapshot directory (`.read/u-<digest>/<owner>/<repo>/<commit>/<path>`),
+removed with it; a later job on the thread fetches the same files again. Every prompt names each
+file, its commit and its full path in the copy, or why that file has no copy (a 404, a file over
+the cap, the deadline), so every peer, Antigravity included, reads it with the tools it has. When
+a file is missing, the thread also gets an `UPSTREAM_SOURCES_MISSING` notice, which the
+requester's `wait` returns, naming each missing file and why; the peers go on without it (paste
+the lines they need in evidence, or start a new request with corrected pins).
+
+A 404 may mean the id is an annotated tag's object id, not a commit's. agent-bus then asks
+`https://api.github.com/repos/<owner>/<repo>/git/tags/<id>` (the same anonymous GET, within the
+same deadline, once per id): if it is a tag object, the file is fetched at the commit it points
+at (through at most 3 tags of tags), which the tag object's id pins as firmly as a commit id
+(its id is the hash of its content, its target included). The prompts name that commit and a
+routine `UPSTREAM_SOURCES_RESOLVED` notice tells the requester to pin it next time. When the API
+can't answer (unreachable, or its anonymous rate limit spent), the reason says how to find the
+commit: `gh api repos/<owner>/<repo>/git/tags/<id> --jq .object.sha`. A request whose repo or read repo
 turns web search off (`"web_search": false` in its `repos` entry) is refused, and a thread whose
 config turned it off since gets no copy. A review that names upstream sources stays read-only
 for every reviewer, as with `read_repos`.
