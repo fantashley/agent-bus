@@ -2491,21 +2491,33 @@ class Worker:
             # a read-only copy may be used for, that a pass of another head ran in another
             # directory (#253) and a pointer to the first pass's rules come after the diff (#304).
             moved = copy_gone(mine, refs)
+            review_only = bool(refs.get("review_only"))
+            overview = self.review_overview(t, refs, inter, "interdiff", given=self.commits_baseline(reviewer),
+                                            seen_round=mine.get("round") or 0)
+            reading = self.reading_note(refs, snap, diff=inter, since=refs["prev_head_commit_id"],
+                                        mention=mention, brief=True, path_note=False, outlines=outlines,
+                                        moved=moved, pointer=True)
+            if checklist_ok():
+                # One checklist after the diff in place of the converge rules, the severity rules
+                # and the verdict format (#348); the long-review warning, REVIEW_ONLY and the
+                # format label stay.
+                converge = followup_checklist(mine, prior, refs.get("prev_head_commit_id"),
+                                              "request_changes" in others.values())
+                severity, verdict = "", verdict_tail(review_only).lstrip("\n")
+            else:
+                # The resumed session had the severity rules and the verdict format in full (#196);
+                # the time limit is in the block at the top (#339).
+                converge = "\n" + (prompts.CONFIRM if prior else framing)
+                severity = "\n" + severity_brief()
+                verdict = verdict_format(prior, review_only, brief=True, settled=settled_before(mine))
+            if (overview + reading).endswith("\n"):  # a blank line already (no reading note): one only
+                converge = converge[1:]
             prompt = prompts.REVIEW_FOLLOWUP.format(
                 head=refs["head_commit_id"], prev=refs["prev_head_commit_id"], replies=replies, lead=lead,
                 where=self.followup_top(reviewer, snap, refs["repo"], bool(prior), moved), rebase=rebase_note,
-                reading=self.reading_note(refs, snap, diff=inter, since=refs["prev_head_commit_id"],
-                                          mention=mention, brief=True, path_note=False, outlines=outlines,
-                                          moved=moved, pointer=True),
-                converge=prompts.CONFIRM if prior else framing,
-                # The resumed session had the severity rules and the verdict format in full (#196);
-                # the time limit is in the block at the top (#339).
-                severity=severity_brief(), budget=budget_note(t), time_limit="",
-                overview=self.review_overview(t, refs, inter, "interdiff", given=self.commits_baseline(reviewer),
-                                              seen_round=mine.get("round") or 0),
-                diff_heading=inter_heading, diff=inter,
-                verdict_format=verdict_format(prior, bool(refs.get("review_only")), brief=True,
-                                              settled=settled_before(mine)))
+                reading=reading, overview=overview, converge=converge, severity=severity,
+                budget="\n" + budget if (budget := budget_note(t)) else "", time_limit="",
+                diff_heading=inter_heading, diff=inter, verdict_format=verdict)
         else:
             prompt = fresh
         asked = requested_note(t, refs)
@@ -4498,6 +4510,38 @@ def severity_brief() -> str:
     return prompts.SEVERITY if prompts.SEVERITY != headprompts.prompts.SEVERITY else prompts.SEVERITY_BRIEF
 
 
+# The rules a resumed follow-up's checklist stands for (#348).
+CHECKLIST_FOR = ("SEVERITY", "CONFIRM", "CONVERGE", "ALREADY_APPROVED", "APPROVED_OTHERS", "APPROVED_AUTHOR")
+
+
+def checklist_ok() -> bool:
+    """Whether a resumed follow-up ends with FOLLOWUP_CHECKLIST (#348): unless this pass's prompts
+    are the head's and it edits a rule the checklist stands for, which then goes in as before (as
+    severity_brief does), so a reviewer of that change reads the head's text."""
+    return all(getattr(prompts, n) == getattr(headprompts.prompts, n) for n in CHECKLIST_FOR)
+
+
+def followup_checklist(mine: dict, prior: dict[str, dict], prev: str | None, others_asked: bool) -> str:
+    """A resumed follow-up's checklist after the diff (#348): settling its open findings (in full
+    on the first pass that settles them, else in short), or after an approval what moved the head."""
+    if prior:
+        ids = ", ".join(prior)
+        if settled_before(mine):
+            settle = prompts.FOLLOWUP_SETTLE_BRIEF.format(ids=ids)
+        else:
+            regraded = json.dumps({"id": next(iter(prior)), "file": "src/app.py", "line": 12, "severity": "low",
+                                   "comment": "Now a non-blocking note."})
+            settle = prompts.FOLLOWUP_SETTLE.format(ids=ids, regraded=regraded)
+    elif mine["data"].get("verdict") == "approve":
+        settle = prompts.FOLLOWUP_APPROVED.format(
+            prev=prev or mine["data"].get("head_commit_id") or "the last head",
+            why=prompts.APPROVED_OTHERS if others_asked else prompts.APPROVED_AUTHOR)
+    else:
+        settle = ""
+    return prompts.FOLLOWUP_CHECKLIST.format(
+        settle=settle, fields=prompts.FOLLOWUP_FIELDS if prior else prompts.FOLLOWUP_FIELDS_NONE_OPEN)
+
+
 def settled_before(mine: dict | None) -> bool:
     """Whether the reviewer's last verdict settled earlier findings in an "earlier" list, so the
     session that wrote it had VERDICT_FOLLOWUP in full (#304)."""
@@ -4556,6 +4600,15 @@ def verdict_skeleton(ids: list[str]) -> str:
     return json.dumps({**out, "findings": []})
 
 
+def verdict_tail(review_only: bool) -> str:
+    """What follows every verdict format (and a resumed follow-up's checklist, #348): the
+    review-only note, the format label with its version (#161) and which prompts the pass uses."""
+    label = (prompts.FORMAT_LABEL_HEAD.format(version=prompts.VERDICT_FORMAT_VERSION, head=HEAD_BUILD[:12],
+                                              build=build_label()) if HEAD_BUILD else
+             prompts.FORMAT_LABEL.format(version=prompts.VERDICT_FORMAT_VERSION, build=build_label()))
+    return (prompts.REVIEW_ONLY if review_only else "") + "\n" + label + headprompts.note()
+
+
 def verdict_format(prior: dict[str, dict], review_only: bool = False, brief: bool = False,
                    followup: bool = False, settled: bool = False) -> str:
     """How the verdict ends (#93), with a complete follow-up example when it has earlier
@@ -4566,10 +4619,7 @@ def verdict_format(prior: dict[str, dict], review_only: bool = False, brief: boo
     when nothing of its own is open (#294); a resumed one always is.  ``settled``: a resumed
     session that settled earlier findings before (settled_before) gets the follow-up rules in
     short (#304)."""
-    label = (prompts.FORMAT_LABEL_HEAD.format(version=prompts.VERDICT_FORMAT_VERSION, head=HEAD_BUILD[:12],
-                                              build=build_label()) if HEAD_BUILD else
-             prompts.FORMAT_LABEL.format(version=prompts.VERDICT_FORMAT_VERSION, build=build_label()))
-    tail = (prompts.REVIEW_ONLY if review_only else "") + "\n" + label + headprompts.note()
+    tail = verdict_tail(review_only)
     base = prompts.VERDICT_BRIEF if brief else prompts.VERDICT_FORMAT
     if not prior:
         return base + (prompts.VERDICT_NONE_OPEN if followup or brief else "") + tail

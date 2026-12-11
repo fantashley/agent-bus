@@ -12,7 +12,7 @@ from agent_bus.db import HUMAN, BusError
 from agent_bus.peers import extract_reply, fenced_body
 from agent_bus.service import Service
 from agent_bus.worker import (Worker, diff_overview, normalize_verdict, settle_earlier, settlement_problem,
-                               verdict_problem)
+                               verdict_format, verdict_problem)
 from test_review_rounds import BOTH, calls, git_repo, run_job
 
 
@@ -47,11 +47,11 @@ def test_an_approving_reviewer_gets_the_approved_framing_not_converge(env, no_sp
     run_job(bus, tid)
     codex2, agy2 = calls(env)[2:4]
     assert codex2["agent"] == "codex" and agy2["agent"] == "antigravity"
-    assert f"on a change you approved at {h1}" in codex2["prompt"]
+    assert f"You approved this change at {h1}" in codex2["prompt"]  # in the checklist since #348
     assert "other reviewers asked for changes" in codex2["prompt"]
     assert "fixed, withdrawn, or still blocking" not in codex2["prompt"]
     assert "The same rules apply as before" in codex2["prompt"] and "say which are" not in codex2["prompt"]
-    assert "settle the findings listed at the top" in agy2["prompt"]
+    assert "Settle each open finding" in agy2["prompt"]
     assert "you approved at" not in agy2["prompt"]
 
 
@@ -101,8 +101,11 @@ def test_findings_get_stable_ids_and_follow_ups_settle_them(env, no_spawn, monke
     # One complete follow-up verdict example (#126, #159): valid JSON, with "earlier", using this
     # reviewer's own ids; since #265 it closes them all and keeps a non-blocking note.
     examples = [json.loads(line) for line in p.splitlines() if line.startswith('{"verdict"')]
-    # Since #325 also the lead's compact one, with no findings, before the diff.
-    lead, closed = [e for e in examples if e.get("earlier")]
+    # Since #325 also the lead's compact one, with no findings, before the diff; since #348 a
+    # resumed pass has only that one (its checklist has none), and a fresh one the complete one.
+    (lead,) = [e for e in examples if e.get("earlier")]
+    closed = [json.loads(line) for line in verdict_format({"codex-1": {}, "codex-2": {}}).splitlines()
+              if line.startswith('{"verdict"') and '"low"' in line][0]
     assert lead["findings"] == [] and [e["id"] for e in lead["earlier"]] == ["codex-1", "codex-2"]
     assert closed["verdict"] == "approve" and [(e["id"], e["status"]) for e in closed["earlier"]] == [
         ("codex-1", "fixed"), ("codex-2", "fixed")]

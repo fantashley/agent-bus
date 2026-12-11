@@ -7,7 +7,7 @@ import re
 from agent_bus import prompts, usages, worker
 from agent_bus.db import HUMAN
 from agent_bus.service import Service
-from agent_bus.worker import Worker, verdict_format
+from agent_bus.worker import Worker, verdict_format, verdict_skeleton
 
 from test_peer_commands import opt_in, run_review
 from test_read_repos import calls
@@ -110,10 +110,11 @@ def test_a_follow_up_leads_with_the_findings_and_the_interdiff(env, no_spawn, mo
         assert "- Time: about" in top and "- Time: about" not in rest
         assert prompts.TIME_LIMIT_BRIEF.split("{")[0] not in p and "shows the latest one to the requester" not in p
     # The second pass's session hadn't settled findings before: the follow-up rules in full.
-    assert '"fixed": it ships with a correction' in second and "as your last\nverdict did" not in second
-    # The third's had: in short, with the list to fill in still prefilled.
-    assert '"fixed": it ships with a correction' not in third and "as your last\nverdict did" in third
-    assert '[{"id": "codex-1", "status": "fixed | withdrawn | still_blocking", "note": "..."}]' in third
+    # Since #348 both in the checklist after the diff, with the example (its ids prefilled) in the lead.
+    assert '"pre_existing": true' in second and "as your last verdict did" not in second
+    # The third's had: in short.
+    assert '"pre_existing": true' not in third and "as your last verdict did" in third
+    assert verdict_skeleton(["codex-1"]) in third
     assert len(third) < len(second) < len(first)
 
 

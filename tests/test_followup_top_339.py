@@ -140,8 +140,9 @@ def test_the_third_pass_keeps_the_short_verdict_rules_at_the_end(env, no_spawn, 
     _, second, third = _three_passes(env, monkeypatch)
     for p in (second, third):
         assert p.count("This pass, in short") == 1
-        assert p.rindex("Approve only when every entry") > p.index("```diff")
-    assert "as your last\nverdict did" in third
+        # The settling rules in the checklist after the diff (#348): in short once it settled before.
+        assert p.rindex('only when each is "fixed"') > p.index("```diff")
+    assert "as your last verdict did" in third and "as your last verdict did" not in second
 
 
 def test_the_head_supplied_templates_keep_their_fields():
