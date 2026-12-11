@@ -567,9 +567,10 @@ FOLLOWUP_COPY_READ = """
 # The wording of SNAPSHOT_GONE, which the tail had before #339.
 FOLLOWUP_COPY_GONE = """
   The copy from your earlier pass was deleted when that pass ended, so its path no longer exists."""
-# No copy (codex in t-dc771b: say where reading the head is explained).
+# No copy (codex in t-dc771b: say where reading the head is explained), with no method: one
+# without a shell can't read the head by its ids (codex-1 of t-9c5e65).
 FOLLOWUP_COPY_NONE = """
-- Copy: none on this pass; read the head by its pinned ids, as the note below the diff says."""
+- Copy: none on this pass; how to read the head is in the note below the diff."""
 FOLLOWUP_VERDICT = """one JSON object at the end ("verdict", "summary", "findings", "earlier"): an example
   is under your open findings, the full format at the end."""
 FOLLOWUP_VERDICT_NONE_OPEN = """one JSON object at the end ("verdict", "summary", "findings"), with no "earlier":
@@ -621,8 +622,14 @@ Read files there, not from the working copy."""
 SNAPSHOT_GONE = """
 The copy from your earlier pass was deleted when that pass ended, so its path no longer exists."""
 
-# A resumed pass's pointer to its first pass's reading, history and sandbox rules (#339: one line).
 HISTORY_BRIEF = """
+For history and the other pinned commits, use the read-only {tools} commands from your first
+pass with base {base} and head {head}; for the head you last reviewed, use its id (at the top of
+this prompt) in place of the head's."""
+
+# HISTORY_BRIEF on a resumed follow-up (#339): one pointer to its first pass's reading, history
+# and sandbox rules.  Installed only; a pushback keeps HISTORY_BRIEF (codex-2 of t-9c5e65).
+HISTORY_POINTER = """
 Reading, history and sandbox rules: as on your first pass (read-only {tools} commands, with base
 {base} and head {head}, or the head you last reviewed)."""
 

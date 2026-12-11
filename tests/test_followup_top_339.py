@@ -53,7 +53,7 @@ def test_the_short_block_holds_the_copy_commands_time_and_verdict(env, no_spawn,
     # Nothing of it is repeated after the diff; the first pass's rules are one pointer line.
     for gone in ("- PATH:", "- Network:", "Time limit:", "Commands for this pass", "whole test suite"):
         assert gone not in tail, gone
-    pointer = prompts.HISTORY_BRIEF.format(tools="git", base=base, head=h2)
+    pointer = prompts.HISTORY_POINTER.format(tools="git", base=base, head=h2)
     assert pointer in tail and pointer.strip().count("\n") == 1
     # A fresh session's prompt keeps the full rules.
     assert "For history and the other pinned commits:" in first and "This pass, in short" not in first
@@ -82,14 +82,47 @@ def test_with_no_open_findings_the_verdict_line_leaves_out_earlier(env, no_spawn
     assert "The copy from your earlier pass was deleted" in top
 
 
-def test_with_no_copy_the_block_says_how_to_read_the_head(env, no_spawn, monkeypatch):
+def no_copy(env):
     path = env["tmp"] / "config" / "agent-bus" / "config.json"
     path.write_text(json.dumps({**json.loads(path.read_text()), "max_snapshot_bytes": 0}))
+
+
+def test_with_no_copy_the_block_says_how_to_read_the_head(env, no_spawn, monkeypatch):
+    no_copy(env)
     _, c, _, _ = two_passes(env, monkeypatch)
     top, tail = split(c["prompt"])
     assert prompts.FOLLOWUP_COPY_NONE in top
     # The note it points at, after the diff, with the stale-path warning.
     assert "Reading the pinned head" in tail and prompts.SNAPSHOT_GONE in tail
+
+
+def test_with_no_copy_a_reviewer_without_a_shell_is_given_no_method_it_lacks(env, no_spawn, monkeypatch):
+    """codex-1 of t-9c5e65: Antigravity can't read the head by its ids; its note says the diff."""
+    no_copy(env)
+    _, c, _, _ = two_passes(env, monkeypatch, agent="antigravity")
+    p = c["argv"][-1]
+    top, tail = split(p[p.index("The change you reviewed earlier"):])
+    assert prompts.FOLLOWUP_COPY_NONE in top and "pinned ids" not in top
+    assert prompts.READ_HEAD_FILES in tail
+
+
+def test_a_resumed_pushback_keeps_its_history_note(env, no_spawn, monkeypatch):
+    """codex-2 of t-9c5e65: only a follow-up's history note is cut to the pointer."""
+    opt_in(env)
+    bus, repo = env["bus"], env["repo"]
+    base, commit = git_repo(repo)
+    h1 = commit("one\n")
+    monkeypatch.setenv("FAKE_REPLY_CODEX", HIGH)
+    claude = Service(bus, "claude", bus.register_session("claude"))
+    tid = claude.request_review("codex", str(repo), base, h1)["thread"]["id"]
+    run_job(bus, tid)
+    claude.send("codex-1: that path never runs.", thread=tid)
+    claude.request_review("codex", str(repo), base, h1, prev_head_commit_id=h1)
+    run_job(bus, tid)
+    p = calls(env)[-1]["prompt"]
+    assert "push back" in p and "This pass, in short" not in p
+    assert prompts.HISTORY_BRIEF.format(tools="git", base=base, head=h1) in p
+    assert "Reading, history and sandbox rules" not in p and "\nCommands: your working directory has moved" in p
 
 
 def test_antigravity_keeps_its_run_in_copy_line_and_its_file_list(env, no_spawn, monkeypatch):
@@ -115,5 +148,5 @@ def test_the_head_supplied_templates_keep_their_fields():
     # HISTORY_BRIEF and REVIEW_FOLLOWUP are in NAMES: an older head's text still loads (same fields).
     assert {"HISTORY_BRIEF", "REVIEW_FOLLOWUP"} <= set(headprompts.NAMES)
     assert set(headprompts.fields(prompts.HISTORY_BRIEF)) == {"tools", "base", "head"}
-    for name in ("FOLLOWUP_TOP", "FOLLOWUP_COPY_COMMANDS", "LEAD_VERDICT"):
+    for name in ("FOLLOWUP_TOP", "FOLLOWUP_COPY_COMMANDS", "LEAD_VERDICT", "HISTORY_POINTER"):
         assert name not in headprompts.NAMES  # installed only

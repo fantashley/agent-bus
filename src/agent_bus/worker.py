@@ -2414,7 +2414,7 @@ class Worker:
                 where=self.followup_top(reviewer, snap, refs["repo"], bool(prior), moved), rebase=rebase_note,
                 reading=self.reading_note(refs, snap, diff=inter, since=refs["prev_head_commit_id"],
                                           mention=mention, brief=True, path_note=False, outlines=outlines,
-                                          moved=moved),
+                                          moved=moved, pointer=True),
                 converge=prompts.CONFIRM if prior else framing,
                 # The resumed session had the severity rules and the verdict format in full (#196);
                 # the time limit is in the block at the top (#339).
@@ -2836,7 +2836,7 @@ class Worker:
     def reading_note(self, refs: dict, snap: snapshot.Snapshot | None = None, listing: bool = True,
                      diff: str | None = None, since: str | None = None, mention: list[str] | None = None,
                      brief: bool = False, path_note: bool = True, outlines: dict[str, str] | None = None,
-                     moved: bool = False) -> str:
+                     moved: bool = False, pointer: bool = False) -> str:
         """How the reviewer can read the pinned head: the snapshot's path (#111), with its
         file list for a reviewer that can't list directories or search, and where the names
         ``diff`` defines or edits are used at the head (#117); copyable read-only git
@@ -2849,8 +2849,9 @@ class Worker:
         and the commands named rather than listed (#159).  ``path_note``: False when the
         prompt gives the copy's path elsewhere (a follow-up's, at the top: #186).  ``outlines``:
         for a resumed session, the outlines it was given (see outlined_baseline).  ``moved``: a
-        resumed follow-up whose earlier pass's copy is gone (copy_gone)."""
-        out = self._reading_note(refs, snap, listing, since, brief, path_note, moved)
+        resumed follow-up whose earlier pass's copy is gone (copy_gone).  ``pointer``: a resumed
+        follow-up's, whose history commands are one pointer line (HISTORY_POINTER, #339)."""
+        out = self._reading_note(refs, snap, listing, since, brief, path_note, moved, pointer)
         try:
             ad = ADAPTERS[self.config.harness_of(refs["reviewer"])]
         except (KeyError, ValueError):
@@ -3014,7 +3015,7 @@ class Worker:
 
     def _reading_note(self, refs: dict, snap: snapshot.Snapshot | None, listing: bool,
                       since: str | None = None, brief: bool = False, path_note: bool = True,
-                      moved: bool = False) -> str:
+                      moved: bool = False, pointer: bool = False) -> str:
         try:
             ad = ADAPTERS[self.config.harness_of(refs["reviewer"])]
         except (KeyError, ValueError):
@@ -3076,7 +3077,8 @@ class Worker:
                                                  ("jj (with --ignore-working-copy)", kind == "jj")) if ok)
             base = (f"{ids['base']} (in git, the empty tree {snapshot.EMPTY_TREE})"
                     if ids["base"] == snapshot.ROOT_COMMIT and git_readable(refs["repo"], kind) else ids["base"])
-            out += prompts.HISTORY_BRIEF.format(tools=tools, base=base, head=ids["head"])
+            out += (prompts.HISTORY_POINTER if pointer else prompts.HISTORY_BRIEF).format(
+                tools=tools, base=base, head=ids["head"])
         elif shell and commands:
             out += prompts.SNAPSHOT_HISTORY.format(commands=commands.format(**ids))
         return out
@@ -3117,7 +3119,7 @@ class Worker:
         """A resumed follow-up's short block under the new head (#339): this pass's copy (on a
         turn that may run commands, its working directory, limits, PATH and network), the time
         limit and the verdict's shape.  The rest of its first pass's rules is a pointer after the
-        diff (HISTORY_BRIEF)."""
+        diff (HISTORY_POINTER)."""
         if snap.path and self.commands_on(reviewer, snap, repo):
             copy = prompts.FOLLOWUP_COPY_COMMANDS.format(path=snap.path,
                                                          tools=self.commands_tools(reviewer, brief=True),
