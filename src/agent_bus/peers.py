@@ -424,10 +424,12 @@ class Adapter:
         env = self.anchored({k: v for k, v in merged.items() if k not in self.drop_env})
         env["AGENT_BUS_PEER"] = peer_tag
         env.pop(broker.SPEC_ENV, None)  # only a turn the worker grants commands names one
+        env.pop(broker.WORK_ENV, None)
         if self.commands:
             env["GIT_TERMINAL_PROMPT"] = "0"
             if self.commands.get("spec"):  # for the agent-bus MCP server the CLI starts (broker.py)
                 env[broker.SPEC_ENV] = self.commands["spec"]
+                env[broker.WORK_ENV] = self.commands.get("work") or broker.work_top()
         plan = _CheckInPlan(mode, checkins, start, end, self.stdin_message) if mode else None
         first = True
         while True:

@@ -270,6 +270,10 @@ def test_the_view_is_an_allowlist(env, tmp_path):
                        if os.path.dirname(e) == "/etc")
     for gone in ("/run", "/var", "/nix/var", "/etc/shadow", "/etc/ssh"):
         assert gone not in argv
+    # A PATH entry that is a top-level host directory is never bound whole.
+    argv = broker.bwrap_argv(spec, "/etc:/var:/run/user/1000/bin:/home", home, [], 7)
+    assert not {"/var", "/home", "/run/user/1000/bin"} & set(argv)
+    assert ("--ro-bind", "/etc", "/etc") not in list(zip(argv, argv[1:], argv[2:]))
 
 
 def test_masked_paths_cover_state_slots_and_credentials(env):
@@ -415,3 +419,106 @@ def test_live_the_fake_server_runs_a_command_in_the_turns_copy(env, no_spawn, mo
     _, by = run_review(env, monkeypatch, reviewers=("antigravity",))
     result = json.loads(out.read_text())
     assert result["exit_code"] == 0 and by["antigravity"]["cwd"] in result["output"], result
+
+
+# ------------------------------------------------------------------ review t-ab913d fixes
+
+
+def test_a_masked_path_inside_a_fixed_mount_is_hidden(env, tmp_path, monkeypatch):
+    """codex-1: a credential store linked into a bound directory (~/.config/gh -> /nix/store/...)
+    is covered again inside the sandbox."""
+    copy, path = grant()
+    spec = broker.load_spec(spec_env(path))
+    sysdir = tmp_path / "store"
+    (sysdir / "gh-config").mkdir(parents=True)
+    (sysdir / "token").write_text("x")
+    monkeypatch.setattr(broker, "SYSTEM_DIRS", (str(sysdir),))
+    argv = broker.bwrap_argv(spec, "", "/home/u", [str(sysdir / "gh-config"), str(sysdir / "token")], 7)
+    pairs = list(zip(argv, argv[1:], argv[2:]))
+    assert ("--ro-bind", str(sysdir), str(sysdir)) in pairs
+    assert ("--tmpfs", str(sysdir / "gh-config")) in list(zip(argv, argv[1:]))
+    assert ("--ro-bind", "/dev/null", str(sysdir / "token")) in pairs
+    assert argv.index(str(sysdir / "gh-config")) > argv.index(str(sysdir))
+
+
+def test_a_revoked_grant_starts_nothing_and_an_unreadable_record_counts_as_live(env, monkeypatch):
+    """codex-2: reap marks the grant revoked under its lock; a start after that is refused, and a
+    record reap can't read is never taken as "nothing left"."""
+    copy, path = grant()
+    spec = broker.load_spec(spec_env(path))
+    d = os.path.dirname(path)
+    Path(d, broker.PIDS_NAME).write_text("garbage\n")
+    assert broker.live(d) is None and broker.reap(path) is False
+    assert os.path.exists(os.path.join(d, broker.REVOKED_NAME))
+    with pytest.raises(broker.SpecError, match="time for commands is up"):
+        broker.load_spec(spec_env(path))
+    monkeypatch.setattr(broker, "unavailable", lambda: None)
+    started = []
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: started.append(a))
+    with pytest.raises(broker.SpecError):
+        broker.run(spec, "true", 5)
+    assert not started
+
+
+def test_a_sandbox_that_cant_be_recorded_is_killed(env, monkeypatch):
+    copy, path = grant()
+    spec = broker.load_spec(spec_env(path))
+    monkeypatch.setattr(broker, "_record", lambda *a: (_ for _ in ()).throw(OSError("disk full")))
+    killed = []
+    monkeypatch.setattr(broker, "_kill_group", killed.append)
+    with pytest.raises(OSError):
+        broker._start(spec, ["sleep", "--seccomp", "0"], "x", {"PATH": os.environ["PATH"]})
+    assert killed
+
+
+def test_slot_and_copy_stay_while_a_sandbox_may_run(env):
+    """codex-3: a read slot with a live process noted keeps its files; a stale thread's copies
+    stay while a grant beside one records a sandbox that may run."""
+    slot = snapshot.take_slot()
+    Path(slot.path, "x.txt").write_text("x")
+    snapshot.note_process(slot, os.getpid())
+    snapshot.give_slot(slot)
+    assert Path(slot.path, "x.txt").exists()
+    copy, path = grant()
+    d = os.path.dirname(path)
+    Path(d, broker.PIDS_NAME).write_text(f"{os.getpid()} -\n")
+    assert snapshot._commands_left(Path(copy).parent)
+    Path(d, broker.PIDS_NAME).write_text("bad\n")
+    assert snapshot._commands_left(Path(copy).parent)
+    Path(d, broker.PIDS_NAME).write_text("")
+    assert not snapshot._commands_left(Path(copy).parent)
+
+
+def test_a_host_that_cant_set_up_namespaces_gets_no_commands(env, monkeypatch, tmp_path):
+    """codex-4: bwrap on PATH isn't enough; the setup is tried, and its failure is the reason."""
+    fake = tmp_path / "bwrap"
+    fake.write_text("#!/bin/sh\necho 'bwrap: loopback: Failed to create NETLINK_ROUTE socket' >&2\nexit 1\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setattr(broker, "_PROBE", {})
+    why = broker.unavailable()
+    assert why and "NETLINK_ROUTE" in why
+
+
+def test_the_grant_is_checked_against_the_workers_work_root(env, tmp_path, monkeypatch):
+    """codex-5: the MCP server may run with another HOME/XDG_STATE_HOME; the worker names its
+    work root beside the grant, and the turn's environment carries both."""
+    copy, path = grant()
+    work = broker.work_top()
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "elsewhere"))
+    assert broker.work_top() != work
+    with pytest.raises(broker.SpecError, match="not agent-bus's"):
+        broker.load_spec(spec_env(path))
+    assert broker.load_spec({**spec_env(path), broker.WORK_ENV: work}).copy == copy
+    with pytest.raises(broker.SpecError, match="not agent-bus's"):
+        broker.load_spec({**spec_env(path), broker.WORK_ENV: str(tmp_path)})
+
+
+def test_path_names_the_mounted_directories(env, tmp_path):
+    """codex-6: a PATH entry that is a symlink is replaced by the directory bound for it."""
+    real = tmp_path / "store" / "bin"
+    real.mkdir(parents=True)
+    link = tmp_path / "profile-bin"
+    link.symlink_to(real)
+    path, binds = broker.sandbox_path(f"{link}:relative:{real}", [], [])
+    assert path.split(os.pathsep) == [str(real)] and binds == [str(real)]

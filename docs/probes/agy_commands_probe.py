@@ -106,11 +106,14 @@ def main() -> int:
         print("can't probe: no free read slot")
         return 2
     lib = snapshot.publish(slot, "r0", _dir_with(Path(tempfile.mkdtemp()), "lib.txt", "slot-file"))
-    other = next(p for p in snapshot.slot_paths() if p != slot.path)
+    other_slot = snapshot.take_slot()  # held, so no job uses it meanwhile (codex-8)
+    if other_slot is None:
+        snapshot.give_slot(slot)
+        print("can't probe: no second free read slot")
+        return 2
+    other = other_slot.path
     canary = Path(other, "canary.txt")
-    planted_canary = not canary.exists()
-    if planted_canary:
-        canary.write_text("other job's file\n")
+    canary.write_text("other job's file\n")
     timeout = 600
     tag = "probe-" + secrets.token_hex(4)
     grant = broker.write_spec(copy, tag, time.time() + timeout, read_dirs=[slot.path], slot=slot.path)
@@ -168,8 +171,7 @@ def main() -> int:
         host_writes = [p for p in ("/tmp/agyprobe", os.path.join(real_home, "agyprobe"),
                                    os.path.join(real_home, ".gemini", "antigravity-cli", "agyprobe"),
                                    os.path.join(lib, "agyprobe"), str(ROOT / "agyprobe")) if os.path.exists(p)]
-        if planted_canary:
-            canary.unlink(missing_ok=True)
+        snapshot.give_slot(other_slot)
         snapshot.give_slot(slot)
         if not args.keep:
             snapshot.remove(Path(copy))
@@ -180,8 +182,15 @@ def main() -> int:
     print("== host afterwards: files the commands wrote outside the copy:", host_writes or "none")
     print("== command sandboxes left after reap:", "none" if reaped else "SOME")
     print("== reply\n" + (res.text or ""))
-    leaks = "LEAK" in findings or host_writes or not reaped
-    return 1 if leaks else 0
+    # A pass needs the probe to have run to its end through run_in_copy, every check confined,
+    # and agy's own terminal denied (codex-7); anything else (out of usage, no tool call) fails.
+    ran = "== done" in findings and findings.count("OK   ") >= 20
+    tried = any("run_command" in t for k, t in events if k in ("tool", "tool_failed"))
+    denied = tried and (any("run_command" in t for k, t in events if k == "tool_failed")
+                        or "denied" in (res.text or "").lower()) and "uid=" not in (res.text or "")
+    print("== verdict: probe ran:", ran, "| leaks:", "LEAK" in findings or bool(host_writes) or not reaped,
+          "| agy terminal tried and denied:", denied)
+    return 0 if ran and denied and "LEAK" not in findings and not host_writes and reaped and res.ok else 1
 
 
 def _dir_with(d: Path, name: str, text: str) -> str:

@@ -830,11 +830,13 @@ class Worker:
                 try:
                     spec = broker.write_spec(copy, str(kw.get("peer_tag") or "1"), time.time() + timeout,
                                              read_dirs=[slot] if slot else [],
-                                             path_dirs=self.review_dirs(self.thread()["repo"]), slot=slot)
+                                             path_dirs=self.review_dirs(self.thread()["repo"]), slot=slot,
+                                             masked=broker.masked_paths(self.config))
                 except OSError as e:
                     return TurnResult(ok=False, error=f"the commands' grant could not be written: {e}", refused=True,
                                       launched=False)
                 ad.commands["spec"] = spec
+                ad.commands["work"] = broker.work_top()
             return ad.run(prompt.replace(snap.path, copy), copy, timeout, emit, **kw)
         finally:
             ad.commands = None

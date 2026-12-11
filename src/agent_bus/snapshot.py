@@ -708,7 +708,8 @@ def give_slot(slot: Slot | None) -> None:
     if slot is None:
         return
     try:
-        _empty(slot.path)
+        if not _busy(slot.k):  # a command sandbox still reading it keeps it, for a sweep (codex-3)
+            _empty(slot.path)
     finally:
         release(slot.fd)
 
@@ -826,12 +827,24 @@ def sweep(bus, only: str | None = None) -> None:
                 os.close(fd)
                 continue  # a running job's turns read it
             try:
-                if stale(bus, p.name):
+                if stale(bus, p.name) and not _commands_left(p):
                     remove(p)
             finally:
                 os.close(fd)
     if only is None:
         sweep_slots()
+
+
+def _commands_left(thread_dir: Path) -> bool:
+    """Whether a command sandbox agent-bus started for a turn in this thread's writable copies may
+    still run (broker.py: recorded beside each copy, ``<copy>.cmd``): then the copies stay, for a
+    later sweep (codex-3).  A record that can't be read counts as running."""
+    from . import broker
+    try:
+        grants = [e.path for e in os.scandir(thread_dir) if e.name.endswith(".cmd") and e.is_dir(follow_symlinks=False)]
+    except OSError:
+        return False
+    return any(broker.live(g) is not False for g in grants)
 
 
 # The most files a resumed follow-up lists as added to or removed from the copy (#126).

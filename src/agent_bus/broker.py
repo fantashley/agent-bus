@@ -67,15 +67,53 @@ ETC_ENTRIES = ("passwd", "group", "nsswitch.conf", "hosts", "host.conf", "localt
 SYMLINKS = ("/run/current-system",)
 
 
+_PROBE: dict[str, tuple[float, str | None]] = {}
+PROBE_TTL_S = 600
+
+
 def unavailable() -> str | None:
     """Why this host can't run broker commands, or None: Linux on x86_64 or aarch64 (the seccomp
-    filter's architectures), with bwrap on PATH."""
+    filter's architectures), with a bwrap on PATH that can set up the sandbox's namespaces here
+    (a host or container may refuse user or network namespaces: codex-4).  The setup is tried for
+    real, at most every ``PROBE_TTL_S``."""
     if platform.system() != "Linux":
         return f"agent-bus runs Antigravity's commands only on Linux (this is {platform.system()})"
     if _arch() is None:
         return f"agent-bus's seccomp filter has no build for {platform.machine()}"
-    if shutil.which("bwrap") is None:
+    bwrap = shutil.which("bwrap")
+    if bwrap is None:
         return "bwrap (bubblewrap) is not on agent-bus's PATH"
+    cached = _PROBE.get(bwrap)
+    if cached is None or time.time() - cached[0] > PROBE_TTL_S:
+        cached = (time.time(), _probe(bwrap))
+        _PROBE[bwrap] = cached
+    return cached[1]
+
+
+def _probe(bwrap: str) -> str | None:
+    """Set up the sandbox's namespaces, seccomp filter and mounts around ``true``."""
+    rfd, wfd = os.pipe()
+    try:
+        os.write(wfd, seccomp_filter(_arch()))
+        os.close(wfd)
+        wfd = -1
+        argv = [bwrap, "--unshare-all", "--die-with-parent", "--new-session", "--seccomp", str(rfd),
+                "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
+        for d in SYSTEM_DIRS:
+            if os.path.lexists(d):
+                argv += (["--symlink", os.readlink(d), d] if os.path.islink(d) else ["--ro-bind", d, d])
+        out = subprocess.run([*argv, "--remount-ro", "/", "--", _shell(), "-c", "exit 0"], capture_output=True,
+                             text=True, timeout=30,
+                             stdin=subprocess.DEVNULL, pass_fds=(rfd,), env={"PATH": "/usr/bin:/bin"})
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return f"bwrap could not be run ({e})"
+    finally:
+        os.close(rfd)
+        if wfd >= 0:
+            os.close(wfd)
+    if out.returncode != 0:
+        why = (out.stderr.strip().splitlines() or ["no output"])[-1][:200]
+        return f"bwrap can't set up the sandbox here ({why})"
     return None
 
 
@@ -127,6 +165,14 @@ def seccomp_filter(arch: str) -> bytes:
 
 # ---------------------------------------------------------------- the per-turn grant
 
+# Beside the copy, in the grant's directory: the grant, the command sandboxes started under it,
+# the lock that orders their starts against the worker's reap, and the mark that ends the grant.
+LOCK_NAME = "lock"
+REVOKED_NAME = "revoked"
+# Names the worker's work root in the CLI's environment, with the grant (codex-5): the MCP server
+# may run with another HOME or XDG_STATE_HOME than the worker, so it doesn't work it out itself.
+WORK_ENV = "AGENT_BUS_WORK_ROOT"
+
 
 @dataclass
 class Spec:
@@ -136,18 +182,24 @@ class Spec:
     deadline: float     # epoch seconds: no command runs past it
     read_dirs: list[str] = field(default_factory=list)   # read-only: the job's read slot
     path_dirs: list[str] = field(default_factory=list)   # read-only: review_path directories
+    masked: list[str] = field(default_factory=list)      # the worker's masked_paths
     slot: str | None = None   # the job's read slot, whose busy record gets each command
-    dir: str = ""             # the spec's own directory (pids)
+    dir: str = ""             # the spec's own directory (pids, lock)
+
+
+def work_top() -> str:
+    """The real location of the directory every bus database's work roots are in."""
+    return os.path.realpath(snapshot.work_root().parent)
 
 
 def write_spec(copy: str, tag: str, deadline: float, read_dirs: list[str] = (), path_dirs: list[str] = (),
-               slot: str | None = None) -> str:
+               slot: str | None = None, masked: list[str] = ()) -> str:
     """Write a turn's spec beside its copy (``<copy>.cmd/spec.json``, never inside it: the commands
     can write only the copy) and return its path.  Raises OSError if it can't."""
     d = Path(copy + ".cmd")
     d.mkdir(mode=0o700)
     data = {"version": 1, "tag": tag, "copy": copy, "deadline": deadline, "read_dirs": list(read_dirs),
-            "path_dirs": list(path_dirs), "slot": slot}
+            "path_dirs": list(path_dirs), "masked": list(masked), "slot": slot}
     path = d / SPEC_NAME
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "w") as f:
@@ -161,19 +213,25 @@ class SpecError(Exception):
 
 def load_spec(env: dict[str, str] | os._Environ | None = None, now: float | None = None) -> Spec:
     """The grant named by ``SPEC_ENV`` in ``env``, checked: a regular file of this user's, mode
-    0600, in a directory of its own beside a copy under agent-bus's work root, whose tag is this
-    process's ``AGENT_BUS_PEER`` and whose deadline hasn't passed.  Raises SpecError saying why not."""
+    0600, in a directory of its own beside a copy under agent-bus's work root (``WORK_ENV``, as
+    the worker names it, else this process's), whose tag is this process's ``AGENT_BUS_PEER``,
+    which the worker hasn't revoked and whose deadline hasn't passed.  Raises SpecError saying
+    why not."""
     env = os.environ if env is None else env
     path = env.get(SPEC_ENV)
     if not path:
         raise SpecError("this turn may not run commands")
     tag = env.get("AGENT_BUS_PEER")
     if not tag:
-        raise SpecError("run_command is only for a headless agent-bus reviewer")
-    work = os.path.realpath(snapshot.work_root().parent)
+        raise SpecError("run_in_copy is only for a headless agent-bus reviewer")
+    work = env.get(WORK_ENV) or work_top()
     real = os.path.realpath(path)
-    if real != os.path.abspath(path) or not _inside(real, work):
+    # <work top>/<bus>/<thread>/<copy>.cmd/spec.json, the work top named as snapshot.work_root names it.
+    if (not os.path.isabs(work) or not os.path.basename(os.path.realpath(work)).endswith("-work")
+            or real != os.path.abspath(path) or os.path.dirname(os.path.dirname(os.path.dirname(
+                os.path.dirname(real)))) != os.path.realpath(work)):
         raise SpecError("the command grant is not agent-bus's")
+    work = os.path.realpath(work)
     try:
         st = os.lstat(real)
         dst = os.lstat(os.path.dirname(real))
@@ -183,6 +241,8 @@ def load_spec(env: dict[str, str] | os._Environ | None = None, now: float | None
     if (not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_mode & 0o077
             or not stat.S_ISDIR(dst.st_mode) or dst.st_uid != uid or dst.st_mode & 0o077):
         raise SpecError("the command grant is not agent-bus's")
+    if os.path.lexists(os.path.join(os.path.dirname(real), REVOKED_NAME)):
+        raise SpecError("this turn's time for commands is up")
     try:
         data = json.loads(Path(real).read_text())
     except (OSError, ValueError) as e:
@@ -190,7 +250,7 @@ def load_spec(env: dict[str, str] | os._Environ | None = None, now: float | None
     if not isinstance(data, dict) or data.get("version") != 1:
         raise SpecError("the command grant is from another agent-bus version")
     copy, deadline = data.get("copy"), data.get("deadline")
-    lists = [data.get("read_dirs") or [], data.get("path_dirs") or []]
+    lists = [data.get("read_dirs") or [], data.get("path_dirs") or [], data.get("masked") or []]
     if (not isinstance(copy, str) or not isinstance(deadline, (int, float)) or isinstance(deadline, bool)
             or not all(isinstance(x, list) and all(isinstance(p, str) and os.path.isabs(p) for p in x)
                        for x in lists)
@@ -203,7 +263,7 @@ def load_spec(env: dict[str, str] | os._Environ | None = None, now: float | None
     if (time.time() if now is None else now) >= deadline - DEADLINE_MARGIN_S:
         raise SpecError("this turn's time for commands is up")
     return Spec(tag=tag, copy=copy, deadline=float(deadline), read_dirs=lists[0], path_dirs=lists[1],
-                slot=data.get("slot"), dir=os.path.dirname(real))
+                masked=lists[2], slot=data.get("slot"), dir=os.path.dirname(real))
 
 
 def _inside(path: str, top: str) -> bool:
@@ -214,59 +274,95 @@ def _inside(path: str, top: str) -> bool:
 
 
 def masked_paths(config: cfg.Config | None = None) -> list[str]:
-    """Paths no bound directory may be in or hold: the credential stores, agent CLI homes and
-    agent-bus's state and copies as ``peers.credential_paths`` lists them (every participant's),
-    and the read slots."""
+    """Paths a command may never read, wherever they are (a credential linked into /nix/store
+    included: codex-1): the credential stores, agent CLI homes and agent-bus's state and copies as
+    ``peers.credential_paths`` lists them (every participant's), and the read slots."""
     from .peers import credential_paths, participant_envs
     also = participant_envs(config) if config is not None else ()
-    return credential_paths(extra=(snapshot.slot_top(),), also=also)
+    return credential_paths(extra=(snapshot.slot_top(), work_top()), also=also)
+
+
+# Never bound whole from PATH or review_path, whatever they hold: the host's top-level directories
+# (sockets, devices, other users' files), only directories below them.
+TOP_DIRS = frozenset({"/", "/etc", "/run", "/var", "/home", "/root", "/proc", "/sys", "/dev", "/tmp", "/nix",
+                      "/nix/var", "/usr", "/opt", "/srv", "/mnt", "/media", "/boot"})
 
 
 def usable_dir(d: str, masked: list[str]) -> str | None:
-    """``d``'s real location if a command may read it: an existing directory, not in or holding a
-    masked path; else None."""
+    """``d``'s real location if a command may read it: an existing directory below the host's
+    top-level ones, not in or holding a masked path; else None."""
     real = os.path.realpath(d)
-    if not os.path.isdir(real) or any(_inside(real, m) or _inside(m, real) for m in masked):
+    if (real in TOP_DIRS or real.startswith("/run/user/") or not os.path.isdir(real)
+            or any(_inside(real, m) or _inside(m, real) for m in masked)):
         return None
     return real
 
 
+def _fixed_binds() -> list[tuple[str, str]]:
+    """The system directories and /etc entries every sandbox gets: ("dir", path) to bind read-only,
+    ("link", path) to re-create as a symlink."""
+    out = []
+    for p in [*SYSTEM_DIRS, *(os.path.join("/etc", n) for n in ETC_ENTRIES)]:
+        if os.path.lexists(p):
+            out.append(("link" if os.path.islink(p) else "dir", p))
+    return out
+
+
+def sandbox_path(path: str, extra: list[str], masked: list[str]) -> tuple[str, list[str]]:
+    """The PATH a command gets and the directories bound for it (codex-6): each entry of ``path``
+    (then ``extra``, the review_path directories) by its real location, kept when a fixed mount
+    already holds it or it is ``usable_dir``, in order and once each; relative entries dropped."""
+    fixed = [p for kind, p in _fixed_binds() if kind == "dir"]
+    keep: list[str] = []
+    bind: list[str] = []
+    for d in [*path.split(os.pathsep), *extra]:
+        if not os.path.isabs(d):
+            continue
+        real = os.path.realpath(d)
+        if any(_inside(real, f) for f in fixed) and os.path.isdir(real) \
+                and not any(_inside(real, m) for m in masked):
+            pass
+        else:
+            real = usable_dir(d, masked)
+            if real is None:
+                continue
+            if not any(_inside(real, b) for b in bind):
+                bind.append(real)
+        if real not in keep:
+            keep.append(real)
+    return os.pathsep.join(keep), bind
+
+
 def bwrap_argv(spec: Spec, path: str, home: str, masked: list[str], seccomp_fd: int) -> list[str]:
     """The bwrap command line one command runs under (see the module docstring), before its
-    ``sh -c``.  ``path``: the PATH it gets, whose directories are bound read-only where they
+    ``sh -c``.  ``path``: the agent-bus PATH, whose directories are bound read-only where they
     aren't already (and usable)."""
     # The tmpfs mounts first: a bind under $HOME (a PATH directory, the copy) goes on top of it.
     argv = ["bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--seccomp", str(seccomp_fd),
             "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", home]
     bound: list[str] = []
-
-    def covered(p: str) -> bool:
-        return any(_inside(p, b) for b in bound)
-
-    def bind(src: str, dest: str | None = None, ro: bool = True) -> None:
-        dest = dest or src
-        if os.path.islink(src):
-            argv.extend(["--symlink", os.readlink(src), dest])
+    for kind, p in _fixed_binds():
+        if kind == "link":
+            argv += ["--symlink", os.readlink(p), p]
         else:
-            argv.extend(["--ro-bind" if ro else "--bind", src, dest])
-            bound.append(dest)
-
-    for d in SYSTEM_DIRS:
-        if os.path.lexists(d):
-            bind(d)
-    for name in ETC_ENTRIES:
-        p = os.path.join("/etc", name)
-        if os.path.lexists(p):
-            bind(p)
+            argv += ["--ro-bind", p, p]
+            bound.append(p)
     for p in SYMLINKS:
         if os.path.islink(p):
-            argv.extend(["--symlink", os.readlink(p), p])
-    for d in [*path.split(os.pathsep), *spec.path_dirs]:
-        if not os.path.isabs(d):
+            argv += ["--symlink", os.readlink(p), p]
+    for d in sandbox_path(path, spec.path_dirs, masked)[1]:
+        argv += ["--ro-bind", d, d]
+        bound.append(d)
+    # A masked path inside anything bound so far is hidden again (codex-1): a credential store
+    # linked into /nix/store, say.  Before the copy and the slot go in: the work root and the slots
+    # are masked paths too.
+    for m in masked:
+        if not any(_inside(m, b) for b in bound) or os.path.islink(m):
             continue
-        real = usable_dir(d, masked)
-        if real is not None and not covered(real):
-            bind(real)
+        if os.path.isdir(m):
+            argv += ["--tmpfs", m]
+        elif os.path.isfile(m):
+            argv += ["--ro-bind", "/dev/null", m]
     for d in spec.read_dirs:
         if os.path.isdir(d):
             argv += ["--ro-bind", d, d]
@@ -277,7 +373,8 @@ def bwrap_argv(spec: Spec, path: str, home: str, masked: list[str], seccomp_fd: 
 
 
 def command_env(spec: Spec, path: str, home: str) -> dict[str, str]:
-    """The whole environment a command gets: no credential, no shell startup file."""
+    """The whole environment a command gets: no credential, no shell startup file.  ``path``: the
+    sandbox's own (``sandbox_path``)."""
     env = {"PATH": path, "HOME": home, "TMPDIR": "/tmp", "TERM": "dumb", "AGENT_BUS_PEER": spec.tag,
            "GIT_TERMINAL_PROMPT": "0", "ZDOTDIR": "/nonexistent-agent-bus", "BASH_ENV": "", "ENV": "",
            "PAGER": "cat", "GIT_PAGER": "cat"}
@@ -288,6 +385,7 @@ def command_env(spec: Spec, path: str, home: str) -> dict[str, str]:
 
 
 def _shell() -> str:
+    """A POSIX shell inside the sandbox: /bin and /usr are bound (or linked) as on the host."""
     for sh in ("/bin/sh", "/usr/bin/sh"):
         if os.path.exists(sh):
             return sh
@@ -304,31 +402,22 @@ class Result:
 
 def run(spec: Spec, command: str, timeout_s: float | None = None, config: cfg.Config | None = None) -> Result:
     """Run ``command`` with ``sh -c`` in ``spec``'s sandbox; its exit code and output (head and
-    tail).  Raises SpecError when it can't run (no time left, no sandbox here)."""
+    tail).  Raises SpecError when it can't run (no time left, the grant revoked, no sandbox here)."""
     why = unavailable()
     if why:
         raise SpecError(why)
     left = spec.deadline - DEADLINE_MARGIN_S - time.time()
-    limit = min(float(timeout_s or DEFAULT_TIMEOUT_S), MAX_TIMEOUT_S, left)
+    asked = DEFAULT_TIMEOUT_S if timeout_s is None else max(1.0, float(timeout_s))
+    limit = min(asked, MAX_TIMEOUT_S, left)
     if limit < 1:
         raise SpecError("this turn's time for commands is up")
-    path = os.environ.get("PATH", "/usr/bin:/bin")
     home = os.path.expanduser("~")
-    if not os.path.isabs(home):
+    if not os.path.isabs(home) or home == "/":
         home = "/home/agent-bus"
-    rfd, wfd = os.pipe()
-    try:
-        os.write(wfd, seccomp_filter(_arch()))
-        os.close(wfd)
-        wfd = -1
-        argv = bwrap_argv(spec, path, home, masked_paths(config), rfd) + ["--", _shell(), "-c", command]
-        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                env=command_env(spec, path, home), pass_fds=(rfd,), start_new_session=True)
-    finally:
-        os.close(rfd)
-        if wfd >= 0:
-            os.close(wfd)
-    _record(spec, proc.pid)
+    masked = sorted(set(masked_paths(config)) | set(spec.masked))
+    path, _ = sandbox_path(os.environ.get("PATH", "/usr/bin:/bin"), spec.path_dirs, masked)
+    proc = _start(spec, bwrap_argv(spec, os.environ.get("PATH", "/usr/bin:/bin"), home, masked, -1),
+                  command, command_env(spec, path, home))
     out = _Capped(OUTPUT_CAP)
     reader = threading.Thread(target=out.drain, args=(proc.stdout,), daemon=True)
     reader.start()
@@ -345,18 +434,59 @@ def run(spec: Spec, command: str, timeout_s: float | None = None, config: cfg.Co
                   omitted=out.omitted)
 
 
+def _start(spec: Spec, argv: list[str], command: str, env: dict[str, str]) -> subprocess.Popen:
+    """Start one command's sandbox and record it, under the grant's lock (codex-2): the worker's
+    ``reap`` takes it exclusively and marks the grant revoked, so a start either is recorded before
+    the reap reads the record, or sees the mark and doesn't happen.  A sandbox that can't be
+    recorded is killed before this returns."""
+    import fcntl
+    try:
+        lock = os.open(os.path.join(spec.dir, LOCK_NAME), os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError as e:
+        raise SpecError("this turn's time for commands is up") from e
+    try:
+        fcntl.flock(lock, fcntl.LOCK_SH)
+        if os.path.lexists(os.path.join(spec.dir, REVOKED_NAME)):
+            raise SpecError("this turn's time for commands is up")
+        rfd, wfd = os.pipe()
+        try:
+            os.write(wfd, seccomp_filter(_arch()))
+            os.close(wfd)
+            wfd = -1
+            i = argv.index("--seccomp") + 1
+            argv = [*argv[:i], str(rfd), *argv[i + 1:]]
+            proc = subprocess.Popen([*argv, "--", _shell(), "-c", command], stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, pass_fds=(rfd,),
+                                    start_new_session=True)
+        finally:
+            os.close(rfd)
+            if wfd >= 0:
+                os.close(wfd)
+        try:
+            _record(spec, proc.pid)
+        except BaseException:
+            _kill_group(proc.pid)
+            proc.kill()
+            proc.wait()
+            raise
+        return proc
+    finally:
+        os.close(lock)
+
+
 def _record(spec: Spec, pid: int) -> None:
     """Note a command's sandbox (pid and start time) for ``reap``, and on the job's read slot so
     the slot stays taken while it lives (``snapshot.note_process``)."""
     line = f"{pid} {procinfo.start_time(pid) or '-'}\n"
-    with open(os.path.join(spec.dir, PIDS_NAME), "a") as f:
+    fd = os.open(os.path.join(spec.dir, PIDS_NAME), os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "a") as f:
         f.write(line)
     if spec.slot:
         try:
             k = int(os.path.basename(spec.slot))
-            snapshot.note_process(snapshot.Slot(path=spec.slot, fd=-1, k=k), pid)
-        except (ValueError, OSError):
-            pass
+        except ValueError:
+            return
+        snapshot.note_process(snapshot.Slot(path=spec.slot, fd=-1, k=k), pid)
 
 
 def _kill_group(pid: int) -> None:
@@ -366,38 +496,78 @@ def _kill_group(pid: int) -> None:
         pass
 
 
+def live(spec_dir: str) -> bool | None:
+    """Whether a command sandbox recorded in ``spec_dir`` may still run: True, False, or None when
+    the record can't be read (then it may)."""
+    try:
+        lines = Path(spec_dir, PIDS_NAME).read_text().splitlines()
+    except FileNotFoundError:
+        return False
+    except (OSError, UnicodeError):
+        return None
+    return bool(_alive(lines)) if all(_parse(line) for line in lines) else None
+
+
+def _parse(line: str) -> tuple[int, str] | None:
+    pid, _, start = line.partition(" ")
+    try:
+        return int(pid), start
+    except ValueError:
+        return None
+
+
+def _alive(lines: list[str]) -> list[tuple[int, str]]:
+    out = []
+    for line in lines:
+        rec = _parse(line)
+        if rec and procinfo.alive(rec[0]) and (rec[1] == "-" or procinfo.start_time(rec[0]) == rec[1]):
+            out.append(rec)
+    return out
+
+
 def reap(spec_path: str, wait_s: float = 10) -> bool:
-    """Kill every command sandbox a turn's spec recorded that still runs (the same process: its
-    start time matches), and wait until they are gone; then remove the spec's directory.  The
-    worker calls it after the turn's CLI has ended, before it removes the copy.  Returns whether
-    none is left."""
+    """End a turn's grant: mark it revoked (no command starts after this), kill every command
+    sandbox it recorded that still runs (the same process: its start time matches), and wait until
+    they are gone; then remove the grant's directory.  The worker calls it after the turn's CLI
+    has ended, before it removes the copy or lets the slot go.  Returns whether none is left: a
+    record that can't be read counts as one left (codex-2)."""
+    import fcntl
     d = os.path.dirname(spec_path)
+    if not os.path.isdir(d):
+        return True
+    try:
+        lock = os.open(os.path.join(d, LOCK_NAME), os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # waits for a start in progress to be recorded
+        Path(d, REVOKED_NAME).touch()
+    except OSError:
+        return False
+    finally:
+        os.close(lock)
     try:
         lines = Path(d, PIDS_NAME).read_text().splitlines()
-    except OSError:
+    except FileNotFoundError:
         lines = []
-    live = []
-    for line in lines:
-        pid, _, start = line.partition(" ")
+    except (OSError, UnicodeError):
+        return False
+    if not all(_parse(line) for line in lines):
+        return False
+    left = _alive(lines)
+    for pid, _ in left:
+        _kill_group(pid)
         try:
-            n = int(pid)
-        except ValueError:
-            continue
-        if procinfo.alive(n) and (start == "-" or procinfo.start_time(n) == start):
-            _kill_group(n)
-            try:
-                os.kill(n, signal.SIGKILL)
-            except OSError:
-                pass
-            live.append((n, start))
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
     end = time.time() + wait_s
-    while live and time.time() < end:
-        live = [(n, s) for n, s in live if procinfo.alive(n) and (s == "-" or procinfo.start_time(n) == s)]
-        if live:
-            time.sleep(0.05)
-    if not live:
+    while left and time.time() < end:
+        time.sleep(0.05)
+        left = [(n, st) for n, st in left if procinfo.alive(n) and (st == "-" or procinfo.start_time(n) == st)]
+    if not left:
         snapshot.remove(Path(d))
-    return not live
+    return not left
 
 
 class _Capped:
