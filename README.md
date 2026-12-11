@@ -369,7 +369,10 @@ same things in parallel:
   and every reviewer of a checkout whose path contains the PATH separator (`:`, which a
   relative PATH entry can't be anchored to), run in the checkout and get the snapshot as an
   added directory (`--add-dir`; Codex reads it in its read-only
-  sandbox). Discussions and debriefs run in the checkout. Antigravity, which
+  sandbox). Discussions and debriefs run in the checkout, except Antigravity's debrief of a
+  review, which resumes in the thread's scratch directory: agy lists every directory a
+  conversation's turns have used under its workspace, and the checkout would join them. A
+  resumed Antigravity pass is told to read only the current head's copy. Antigravity, which
   can't list directories or search, also gets the snapshot's file list (capped). A pass's
   later turns on the same head reuse the snapshot; it is removed once no job is running on the
   thread (the next pass makes it again), and each worker sweeps stale ones when it starts. A

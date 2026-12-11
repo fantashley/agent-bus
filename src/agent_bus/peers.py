@@ -218,9 +218,13 @@ class Adapter:
     lists_files: bool = True
     # A full snapshot of a review's head is the turn's working directory, not just an added one
     # (#249).  Only for a CLI that resumes a session by its id wherever it runs: each head has a
-    # copy of its own, and debriefs run in the checkout.  Claude Code keeps sessions per
-    # project directory; Copilot's resume from another directory is untested.
+    # copy of its own, and debriefs run in the checkout (but see keeps_workspaces).  Claude Code
+    # keeps sessions per project directory; Copilot's resume from another directory is untested.
     snapshot_cwd: bool = False
+    # A resumed turn's harness header lists every directory the conversation's turns ran in or
+    # added, not only this turn's (#294): so a review's debrief, which needs no copy of the
+    # head, resumes in the thread's scratch directory rather than adding the live checkout.
+    keeps_workspaces: bool = False
     # The harness can run a review's commands confined to a disposable writable copy of its head,
     # with network to public hosts only (#17): a repo's ``peer_commands`` applies to it.
     runs_commands: bool = False
@@ -2291,8 +2295,15 @@ class AntigravityAdapter(Adapter):
     # agy's own config (#54).
     # 18: the MCP check reads agy's config under the turn's HOME only, and refuses a turn with
     # AGY_CONFIG_DIR set elsewhere (#286).
-    recipe = "18"
+    # 19: a review's debrief resumes in the thread's scratch directory, not the checkout (#294).
+    recipe = "19"
     snapshot_cwd = True
+    # agy 1.5.27 (live probes, 2026-12-11, #294): a resumed conversation's "Active Workspaces"
+    # is the sorted union of every turn's working and added directories.  A review pass in the
+    # snapshot listed the agent directory, scratch and snapshot only; resuming it in the
+    # checkout, as debriefs did, added the checkout, and resuming it in a new head's copy kept
+    # the earlier head's.  The model then reads the whole list as this turn's.
+    keeps_workspaces = True
     # agy 1.5.13 declares search_web (Google-grounded search, run server side) but no page
     # fetch.  `search_web(*)` and `read_url(*)` deny rules are ignored, but a custom
     # agent's `tools` list removes it (live probes, 2026-11-23): see peer_agent.

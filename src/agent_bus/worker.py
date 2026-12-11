@@ -864,6 +864,12 @@ class Worker:
             # The CLI, and what it runs by a relative path, are still found from the checkout.
             # The scratch directory stays the first added one, for agy's spilled prompt parts.
             ad.launch_dir, cwd = launch_dir, snap.path
+        elif (self.debriefing and t["kind"] == "review" and ad.keeps_workspaces and add_dirs
+              and os.pathsep not in launch_dir):
+            # A review's debrief needs no copy of the head, and in the checkout it would add the
+            # checkout to every directory agy lists for the conversation (#294): it resumes in
+            # the scratch directory, already one of the conversation's, with the same argv.
+            ad.launch_dir, cwd = launch_dir, add_dirs[0]
         if snap is not None and snap.path and cwd != snap.path:
             add_dirs = add_dirs + [snap.path]
         if any(c.path for c in read):
@@ -2898,7 +2904,7 @@ class Worker:
             return "" if moved or resumed else prompts.PEER_COMMANDS
         ad = ADAPTERS[self.config.harness_of(reviewer)]
         if not ad.lists_files:
-            return prompts.SNAPSHOT_CWD_PATHS.format(path=snap.path)
+            return prompts.SNAPSHOT_CWD_PATHS.format(path=snap.path) + (prompts.SNAPSHOT_CWD_EARLIER if resumed else "")
         return prompts.SNAPSHOT_CWD + (prompts.SNAPSHOT_CWD_MOVED.format(path=snap.path) if moved and ad.shell else "")
 
     def snapshot_brief(self, reviewer: str, snap: snapshot.Snapshot, repo: str) -> str:

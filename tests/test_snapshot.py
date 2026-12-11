@@ -212,6 +212,8 @@ def test_every_reviewer_reads_the_snapshot(env, no_spawn, monkeypatch):
         # codex's working directory; agy's workspace, not its working directory (#265).
         assert ("It is also your working directory" in c["prompt"]) == (agent == "codex"), agent
         assert ("This copy is in your workspace" in c["prompt"]) == (agent == "antigravity"), agent
+        # A first pass's workspace holds only this turn's directories: no warning about others (#294).
+        assert "from earlier turns of this conversation" not in c["prompt"] and "live checkout, even" not in c["prompt"]
         # The copy's path right by the head's id (#265).
         assert f"Head commit: {head}\nCopy of the head: {path}\n" in c["prompt"], agent
         assert ("Files in the copy (" in c["prompt"]) == (agent == "antigravity"), agent
@@ -219,7 +221,7 @@ def test_every_reviewer_reads_the_snapshot(env, no_spawn, monkeypatch):
     # read_file takes absolute paths, so it gets the copy's (#253).
     assert "relative paths, searches and globs" in by["codex"]["prompt"]
     assert "relative paths, searches and globs" not in by["antigravity"]["prompt"]
-    assert f"Read files by their absolute paths in the copy, {path}/<path>," in by["antigravity"]["prompt"]
+    assert f"Read files by their absolute paths in the copy, {path}/<path>." in by["antigravity"]["prompt"]
     assert "\nsrc/other.py\n" in by["antigravity"]["prompt"] and "dep.js" not in by["antigravity"]["prompt"]
     assert f"git -C {repo} --no-replace-objects log" in by["codex"]["prompt"] and "For history and the other pinned commits" in by["codex"]["prompt"]
     # The thread is resolved: its snapshot is gone.
@@ -380,6 +382,8 @@ def test_delta_needs_a_baseline_the_session_was_given(env, no_spawn):
     # Now full: the same session resumes in the copy, and is told so.
     assert "--conversation" in calls(env)[-1]["argv"] and calls(env)[-1]["cwd"] == os.path.realpath(sparse)
     assert "This copy is in your workspace" in calls(env)[-1]["prompt"]
+    # agy still lists the checkout its first pass ran in (#294): read none of the earlier ones.
+    assert "Your workspace may also list other copies of the repository\nfrom earlier turns" in calls(env)[-1]["prompt"]
     h2 = commit("two\n")
     claude.request_review("antigravity", str(repo), base, h2, prev_head_commit_id=h1)
     Worker(bus, bus.jobs(tid)[-1]["id"]).run()
