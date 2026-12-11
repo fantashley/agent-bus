@@ -83,10 +83,11 @@ def test_a_command_turn_gets_the_prefix_and_the_cli_its_own_path(env, no_spawn, 
     tid, by = run_review(env, monkeypatch)
     codex, claude = by["codex"], by["claude"]
     prefix = path_prefix([os.path.realpath(d)])
-    block = prompts.COMMANDS_BLOCK.format(path=codex["cwd"], network=prompts.PEER_COMMANDS_NET,
-                                          tools=prompts.COMMANDS_TOOLS_PREFIX.format(prefix=prefix))
+    block = prompts.FIRST_COPY_COMMANDS.format(path=codex["cwd"], network=prompts.PEER_COMMANDS_NET,
+                                               output=prompts.FIRST_OUTPUT_CLAUSE,
+                                               tools=prompts.COMMANDS_TOOLS_PREFIX.format(prefix=prefix))
     assert block in codex["prompt"] and prompts.COMMANDS_TOOLS_NONE not in codex["prompt"]
-    assert "never the project's whole test suite" in flat(codex["prompt"])  # still targeted checks only
+    assert "never the whole test suite" in flat(codex["prompt"])  # still targeted checks only
     # Not in the CLI's environment, nor in the commands' environment policy: only the prompt.
     assert "PATH=" not in " ".join(codex["argv"]) and d not in " ".join(codex["argv"]) and d not in json.dumps(codex["env"])
     # A read-only reviewer is told nothing about it.
@@ -143,9 +144,9 @@ def test_the_prefix_quotes_each_directory():
 
 
 def test_the_prompts_still_forbid_the_whole_suite():
-    for text in (prompts.ACCESS_COMMANDS, prompts.COMMANDS_BLOCK_BRIEF):
+    for text in (prompts.FIRST_COPY_COMMANDS, prompts.COMMANDS_BLOCK_BRIEF):
         assert "whole test suite" in flat(text)
-    assert "{tools}" in prompts.COMMANDS_BLOCK and "{tools}" in prompts.COMMANDS_BLOCK_BRIEF
+    assert "{tools}" in prompts.FIRST_COPY_COMMANDS and "{tools}" in prompts.COMMANDS_BLOCK_BRIEF
     assert "{prefix}" in prompts.COMMANDS_TOOLS_PREFIX and "{prefix}" in prompts.COMMANDS_TOOLS_PREFIX_BRIEF
 
 

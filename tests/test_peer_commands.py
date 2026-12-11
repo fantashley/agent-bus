@@ -341,12 +341,12 @@ def test_an_opted_in_review_runs_codex_in_a_writable_copy(env, no_spawn, monkeyp
     # Web search is on, so the shell reaches public hosts.
     assert f"permissions.{CODEX_PROFILE}.network.enabled=true" in flag_values(codex_call["argv"], "-c")
     assert "- " + prompts.ACCESS_COMMANDS in codex_call["prompt"] and prompts.PEER_COMMANDS in codex_call["prompt"]
-    # The copy, PATH and network in one block under the head commit (#17).
-    block = prompts.COMMANDS_BLOCK.format(path=codex_call["cwd"], tools=prompts.COMMANDS_TOOLS_NONE,
-                                          network=prompts.PEER_COMMANDS_NET)
-    assert block in codex_call["prompt"] and "Copy of the head:" not in codex_call["prompt"]
-    assert codex_call["prompt"].index("Head commit:") < codex_call["prompt"].index(block) \
-        < codex_call["prompt"].index("In short:")
+    # The copy, its limits, PATH and network in one block under the head commit (#17, #343).
+    block = prompts.FIRST_COPY_COMMANDS.format(path=codex_call["cwd"], output=prompts.FIRST_OUTPUT_CLAUSE,
+                                               tools=prompts.COMMANDS_TOOLS_NONE, network=prompts.PEER_COMMANDS_NET)
+    assert block in codex_call["prompt"] and "- Copy:" not in codex_call["prompt"]
+    assert codex_call["prompt"].index("Head commit:") < codex_call["prompt"].index("This pass, in short:") \
+        < codex_call["prompt"].index(block) < codex_call["prompt"].index("- Time: about")
     assert prompts.SNAPSHOT_CWD not in codex_call["prompt"]
     # The read-only snapshot is out of the commands' reach: the prompt names the copy instead.
     assert str(snapshot.root()) not in codex_call["prompt"] and codex_call["cwd"] in codex_call["prompt"]
@@ -374,9 +374,9 @@ def test_without_the_opt_in_codex_stays_read_only(env, no_spawn, monkeypatch):
 
 def test_the_prompt_forbids_the_whole_suite():
     # The owner's rule (2026-12-03): the author and CI run the suite; reviewers check findings.
-    flat = re.sub(r"\s+", " ", prompts.ACCESS_COMMANDS)
-    assert ("Run only targeted checks that confirm or rule out a specific finding (a single test file or "
-            "test, a small repro script, rg/grep, a quick build of one target), never the project's whole test "
+    flat = re.sub(r"\s+", " ", prompts.FIRST_COPY_COMMANDS)
+    assert ("only targeted checks there that confirm or rule out a specific finding (one test file or "
+            "test, a small repro script, rg/grep, a quick build of one target), never the whole test "
             "suite or `nix flake check`: the author and CI already run them.") in flat
     assert "never the whole test suite or `nix flake check`" in re.sub(r"\s+", " ", prompts.COMMANDS_BLOCK_BRIEF)
 

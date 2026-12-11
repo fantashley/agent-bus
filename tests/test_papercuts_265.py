@@ -136,14 +136,14 @@ def test_a_first_review_prompt_starts_with_a_short_block(env, no_spawn, monkeypa
         "thread"]["id"]
     Worker(bus, bus.jobs(tid)[-1]["id"]).run()
     by = {c["agent"]: c["prompt"] for c in calls(env)}
-    for agent, where in (("codex", prompts.SHORT_CWD), ("antigravity", prompts.SHORT_PATHS)):
+    for agent, where in (("codex", prompts.FIRST_WHERE_CWD), ("antigravity", prompts.FIRST_WHERE_PATHS)):
         p = by[agent]
-        block = p[p.index("Copy of the head: "):p.index("Changed files in this change:")]
+        block = p[p.index("This pass, in short:"):p.index("Changed files in this change:")]
         # The verdict's format only at the end (#298): the block points there.
         # Since #325 with a compact example that points there.
-        assert f"\n- Read files: {where}.\n- Time: about " in block and "- Answer: end your reply with one JSON " \
-            "object, e.g.\n  " + verdict_skeleton([]) + "\n" in block and "for a whole file" not in block
-        assert (prompts.SHORT_OUTPUT in block) == (agent == "codex")  # only a shell's output is cut short
+        assert f"\n- Copy: the head's read-only copy{where}:\n" in block and "- Verdict: end your reply with one " \
+            "JSON object, e.g.\n  " + verdict_skeleton([]) + "\n" in block and "for a whole file" not in block
+        assert (prompts.FIRST_OUTPUT in block) == (agent == "codex")  # only a shell's output is cut short
         assert "time limit" not in p  # said once, in the block
 
 

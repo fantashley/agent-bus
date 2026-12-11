@@ -56,7 +56,7 @@ def test_the_short_block_holds_the_copy_commands_time_and_verdict(env, no_spawn,
     pointer = prompts.HISTORY_POINTER.format(tools="git", base=base, head=h2)
     assert pointer in tail and pointer.strip().count("\n") == 1
     # A fresh session's prompt keeps the full rules.
-    assert "For history and the other pinned commits:" in first and "This pass, in short" not in first
+    assert "For history and the other pinned commits:" in first and "everything else is as on" not in first
     assert prompts.READ_TIP_SHELL.strip() in first
 
 
