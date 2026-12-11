@@ -98,9 +98,10 @@ def test_debrief_resumes_the_review_session_with_the_same_hardening(env, no_spaw
     assert debrief["codex_home"] == review["codex_home"] and debrief["peer_env"] and review["peer_env"]
     resume_flag = {"claude": "--resume", "codex": "resume", "antigravity": "--conversation"}[reviewer]
     assert resume_flag in debrief["argv"] and before[2] in debrief["argv"]
-    # A debrief has no snapshot: it runs in the checkout, whichever directory the review ran in
-    # (#249); agy's in the scratch directory, so its workspace list doesn't gain the checkout (#294).
-    where = (cfg.state_dir() / "scratch" / tid) if reviewer == "antigravity" else env["repo"]
+    # A debrief has no snapshot, nor needs the checkout: it resumes in the scratch directory,
+    # whichever directory the review ran in (#249), so agy's workspace list doesn't gain the
+    # checkout (#294), and a checkout deleted or replaced since is never where it starts (#344).
+    where = cfg.state_dir() / "scratch" / tid
     assert debrief["cwd"] == os.path.realpath(where)
     hardening = {"claude": ["--permission-mode", "dontAsk", "--strict-mcp-config"],
                  "codex": ['sandbox_mode="read-only"', 'approval_policy="never"', "mcp_servers.github.enabled=false"],

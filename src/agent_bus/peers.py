@@ -221,8 +221,9 @@ class Adapter:
     lists_files: bool = True
     # A full snapshot of a review's head is the turn's working directory, not just an added one
     # (#249).  Only for a CLI that resumes a session by its id wherever it runs: each head has a
-    # copy of its own, and debriefs run in the checkout (but see keeps_workspaces).  Claude Code
-    # keeps sessions per project directory; Copilot's resume from another directory is untested.
+    # copy of its own (debriefs resume in the thread's scratch directory, see resumes_elsewhere).
+    # Claude Code keeps sessions per project directory; Copilot's resume from another directory
+    # is untested.
     snapshot_cwd: bool = False
     # The harness's file reads come back with line numbers.  Copilot's don't (#313: copilot ran
     # a separate search to cite lines), so its first pass gets prompts.SEARCH_LINES.
@@ -231,6 +232,11 @@ class Adapter:
     # added, not only this turn's (#294): so a review's debrief, which needs no copy of the
     # head, resumes in the thread's scratch directory rather than adding the live checkout.
     keeps_workspaces: bool = False
+    # The harness resumes a session by its id from a directory other than the one it ran in, even
+    # once that one is deleted: its debriefs resume in the thread's scratch directory, never the
+    # checkout, which may be gone or replaced since (#344).  Copilot's is untested, so its debrief
+    # runs in the checkout, and is refused while that is gone.
+    resumes_elsewhere: bool = False
     # The harness can run a review's commands confined to a disposable writable copy of its head,
     # with network to public hosts only (#17): a repo's ``peer_commands`` applies to it.
     runs_commands: bool = False
@@ -261,6 +267,9 @@ class Adapter:
     # run in (a review's snapshot, #249): the command, a relative or empty PATH entry and a
     # configured relative directory still resolve from here, never from the reviewed tree.
     launch_dir: str | None = None
+    # Set by the worker on a debrief (#344): where the CLI's ``--version`` probes run (the
+    # thread's scratch directory), so nothing runs in a checkout found from ``launch_dir``.
+    probe_dir: str | None = None
     # Starts every turn's prompt, resumed ones included: agent-bus's rules for a headless turn
     # outrank the harness's own interactive-mode instructions (#110).  agy's is longer, and
     # its adapter adds it itself.
@@ -342,12 +351,13 @@ class Adapter:
 
     def anchored(self, env: dict[str, str]) -> dict[str, str]:
         """``env`` with its relative and empty PATH entries resolved from ``launch_dir``: the
-        CLI, an env shebang or a helper it runs by name never comes from the reviewed tree.  The
-        worker sets no ``launch_dir`` whose path has the PATH separator (``Worker.in_snapshot``)."""
+        CLI, an env shebang or a helper it runs by name never comes from the reviewed tree.  A
+        review turn has no ``launch_dir`` whose path has the PATH separator (``Worker.in_snapshot``);
+        a debrief may (#344), and then those entries are left out, never anchored to the turn's
+        own directory."""
         if not self.launch_dir or "PATH" not in env:
             return env
-        path = os.pathsep.join(e if os.path.isabs(e) else os.path.join(self.launch_dir, e or ".")
-                               for e in env["PATH"].split(os.pathsep))
+        path = os.pathsep.join(path_dirs(env["PATH"], self.launch_dir))
         return {**env, "PATH": path}
 
     def setting_args(self) -> list[str]:
@@ -724,6 +734,20 @@ class Adapter:
         return TurnResult(ok=True, text=text, external_id=st.external_id, usage=st.usage, partial_usage=partial, limits=limits)
 
 
+def path_dirs(path: str, base: str) -> list[str]:
+    """A PATH's directories as a launch from ``base`` searches them (``cli_identity`` and
+    ``Adapter.anchored`` alike, codex-7 on #345): a relative or empty entry resolved against
+    ``base``, unless ``base`` has the PATH separator in it, which a PATH can't hold: such entries
+    are then left out (a debrief's CLI found from such a checkout, #344).  Never empty, which
+    would search the working directory: the system default then."""
+    entries = path.split(os.pathsep)
+    if os.pathsep in base:
+        dirs = [e for e in entries if os.path.isabs(e)]
+    else:
+        dirs = [e if os.path.isabs(e) else os.path.join(base, e or ".") for e in entries]
+    return dirs or os.defpath.split(os.pathsep)
+
+
 def cli_identity(command: str, cwd: str | None = None) -> tuple[str, str] | None:
     """(path to launch, identity) of the CLI a turn in ``cwd`` would run.  The identity
     is the resolved real path plus its device, inode, size, mtime and ctime, so a rebuilt,
@@ -736,9 +760,7 @@ def cli_identity(command: str, cwd: str | None = None) -> tuple[str, str] | None
         found = command if os.path.isabs(command) else os.path.join(base, command)
         found = found if os.access(found, os.X_OK) else None
     else:
-        path = os.pathsep.join(e if os.path.isabs(e) else os.path.join(base, e or ".")
-                               for e in os.environ.get("PATH", os.defpath).split(os.pathsep))
-        found = shutil.which(command, path=path)
+        found = shutil.which(command, path=os.pathsep.join(path_dirs(os.environ.get("PATH", os.defpath), base)))
     if not found:
         return None
     # Fingerprint the resolved binary, but keep the path the turn would launch: a
@@ -760,9 +782,10 @@ VERSION_PROBE_TIMEOUT_S = 10
 VERSION_TIMEOUT_COOLDOWN_S = 60
 
 
-def cli_version(bus, agent: str, command: str, cwd: str | None = None) -> str:
+def cli_version(bus, agent: str, command: str, cwd: str | None = None, run_in: str | None = None) -> str:
     """The CLI's own ``--version`` line, probed once per binary identity and cached in
-    the bus (issue #32).  "unknown" when it can't be found or doesn't say.  A miss is
+    the bus (issue #32).  ``cwd`` resolves a relative command or PATH entry; the probe runs
+    there, or in ``run_in`` (a debrief's scratch directory, never its checkout, #344).  "unknown" when it can't be found or doesn't say.  A miss is
     probed under a per-binary file lock, so concurrent jobs share one probe and its
     answer.  A probe that times out isn't cached: the identity answers "unknown" at
     once for a cooldown, then the next caller probes again (issue #41)."""
@@ -792,7 +815,7 @@ def cli_version(bus, agent: str, command: str, cwd: str | None = None) -> str:
         found = settled()
         if found is not None:
             return found
-        version = probe_version(launch, cwd)
+        version = probe_version(launch, run_in or cwd)
         if version is None:
             bus.set_cli_version_timeout(key, agent, launch, time.time() + VERSION_TIMEOUT_COOLDOWN_S)
             return "unknown"
@@ -1468,6 +1491,9 @@ class ClaudeAdapter(Adapter):
     # resumes a session by its id from another directory (live probe, 2026-12-11), so each
     # pass's new copy keeps the conversation.  Its other turns stay in the checkout (#249).
     commands_in_snapshot = True
+    # Also once that directory is deleted (live probe, Claude Code 2.1.345, 2026-12-11: a session
+    # started in a directory that was then removed resumed by id from another, remembering it; #344).
+    resumes_elsewhere = True
     broker_server = "agent-bus"
     broker_tool = f"mcp__{broker_server}__run_in_copy"
     # The variables Claude Code's own model authentication reads: kept on a turn that runs
@@ -1957,6 +1983,9 @@ class CodexAdapter(Adapter):
     # Commands run in codex's read-only sandbox.
     shell = True
     snapshot_cwd = True
+    # `exec -C <dir> resume <id>` also once the session's first directory is deleted (live probe,
+    # codex-cli 0.175.0, 2026-12-11: it resumed the session there and remembered it; #344).
+    resumes_elsewhere = True
     runs_commands = True
     model_auth_env = ("OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL")
 
@@ -2576,6 +2605,9 @@ class AntigravityAdapter(Adapter):
     # a scrubbed environment and the spec file's name; the terminal stays denied.
     recipe = "20"
     snapshot_cwd = True
+    # agy looks a conversation up by id in its own store and takes the turn's directories afresh
+    # (recipe note 16; #344).
+    resumes_elsewhere = True
     # agy 1.5.27 (live probes, 2026-12-11, #294): a resumed conversation's "Active Workspaces"
     # is the sorted union of every turn's working and added directories.  A review pass in the
     # snapshot listed the agent directory, scratch and snapshot only; resuming it in the
