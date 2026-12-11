@@ -314,6 +314,7 @@ Errors come back as `{"error": CODE, "message": ...}`. The message usually says 
 | `DEBRIEF_UNAVAILABLE` | no peer can be debriefed (see the message); nothing more to do |
 | `DEBRIEF_USED` | that peer already gave its debrief on this thread |
 | `HUMAN_ONLY` | only the human user can do that (resume, cancel); ask them |
+| `ISOLATION_UNVERIFIED` | that peer's turns can't be shown read-only for its current CLI build and launch settings (no passing `agent-bus doctor --live` check, or MCP servers not accounted for); pick another peer or tell the user, who runs the command the message gives |
 | `NO_SESSION` | that peer has no session on the thread to resume, so it can't be debriefed |
 | `NO_SUCH_MESSAGE` | check the message id (`history` shows them) |
 | `NO_SUCH_THREAD` | check the thread id (`threads` lists them) |

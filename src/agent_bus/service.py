@@ -637,6 +637,27 @@ class Service:
         if block:
             raise BusError(quota.code(block), quota.message(agent, role, block, self.config))
 
+    def _isolation_refusal(self, agent: str, repo: str | None, read: list[dict] | None, kind: str) -> str | None:
+        """Why the isolation gate (#32, t-b8903b) would refuse ``agent``'s turns on a new thread of
+        ``kind`` in ``repo``, or None: the worker's gate decides each turn; this only fails fast.
+        A review in a repo with ``peer_commands`` is checked as a turn that runs commands."""
+        from . import isolation
+        from .peers import ADAPTERS, adapter
+        from .worker import usable_review_dirs
+        if self.config.harness_of(agent) not in isolation.GATED:
+            return None
+        ad = adapter(agent, self.config, repo=repo, read_repos=[r["repo"] for r in read or []])
+        mode, path = "read-only", None
+        if kind == "review" and repo and ADAPTERS[self.config.harness_of(agent)].runs_commands \
+                and self.config.peer_commands(repo) and not ad.commands_unavailable():
+            mode, path = "commands", ad.commands_path(usable_review_dirs(self.config, repo)[0])
+        return isolation.gate(self.bus, self.config, ad, mode, repo or "/", repo, path)["error"]
+
+    def _isolation_check(self, agent: str, repo: str | None, read: list[dict] | None, kind: str) -> None:
+        why = self._isolation_refusal(agent, repo, read, kind)
+        if why:
+            raise BusError("ISOLATION_UNVERIFIED", why.removeprefix("ISOLATION_UNVERIFIED: "))
+
     def start_discussion(self, question: str, peers: list[str] | None = None, repo: str | None = None,
                          context_refs: list[str] | None = None, max_rounds: int | None = None,
                          deadline_minutes: int | None = None, watch: bool = False,
@@ -691,6 +712,20 @@ class Service:
             raise ValueError("a discussion needs at least one peer")
         repo_path = self._allowed_repo(repo) if repo else None
         read = self._read_repos(read_repos, repo_path)
+        # Isolation not shown for this launch (#32, t-b8903b): left out of a default roster (and
+        # reported), refused when named.
+        unverified: dict[str, str] = {}
+        for p in list(peers):
+            why = self._isolation_refusal(p, repo_path, read, "discussion")
+            if why and defaulted:
+                unverified[p] = why
+                peers.remove(p)
+                settings.pop(p, None)
+            elif why:
+                raise BusError("ISOLATION_UNVERIFIED", why.removeprefix("ISOLATION_UNVERIFIED: "))
+        if not peers:
+            raise BusError("ISOLATION_UNVERIFIED", "no peer can take a turn: " + " ".join(
+                w.removeprefix("ISOLATION_UNVERIFIED: ") for w in unverified.values()))
         upstream_files = self._upstream(upstream_sources, repo_path, read)
         rounds = max(1, min(int(max_rounds or self.config.max_rounds), 10))
         minutes = max(1, min(int(deadline_minutes or self.config.deadline_minutes), 240))
@@ -713,12 +748,14 @@ class Service:
                 self.bus.post(t["id"], self.agent, question.strip(), session_id=self.session_id)
         self.bus.post(t["id"], SYSTEM, f"Discussion started by {'the human user' if self.agent == HUMAN else self.agent} "
                       f"with {', '.join(participants)}; up to {rounds} rounds."
-                      + "".join(f" Left out: {quota.message(p, 'peer', b, self.config)}" for p, b in skipped.items()),
+                      + "".join(f" Left out: {quota.message(p, 'peer', b, self.config)}" for p, b in skipped.items())
+                      + "".join(f" Left out: {w}" for w in unverified.values()),
                       kind="status", data={"quiet": True})
         job = self._dispatch(t["id"], "discussion", {"mode": "start"}, f"{t['id']}:start")
         res: dict[str, Any] = {"thread": thread_summary(self.bus.thread(t["id"])), "job": job}
-        if skipped:
-            res["skipped_peers"] = {p: quota.summary(b) for p, b in skipped.items()}
+        if skipped or unverified:
+            res["skipped_peers"] = {**{p: quota.summary(b) for p, b in skipped.items()},
+                                    **{p: {"reason": "isolation_unverified", "message": w} for p, w in unverified.items()}}
         if self.agent != HUMAN:
             res["next"] = ("Round 1 is blind. Post your own initial view now with "
                            f"send(thread=\"{t['id']}\", kind=\"proposal\", body=...) before reading anything, "
@@ -858,6 +895,8 @@ class Service:
         base_commit_id, head_commit_id, prev_head_commit_id = self._resolve_review_ids(
             repo_path, base_commit_id, head_commit_id, prev_head_commit_id)
         read = self._read_repos(read_repos, repo_path)
+        if prev_head_commit_id is None:  # a follow-up's turns meet the worker's gate (#32)
+            self._isolation_check(reviewer, repo_path, read, "review")
         upstream_files = self._upstream(upstream_sources, repo_path, read)
         request = [base_commit_id, prev_head_commit_id, head_commit_id]
         refs = {"reviewer": reviewer, "repo": repo_path, "change_id": change_id,
@@ -1442,6 +1481,9 @@ class Service:
         base_commit_id, head_commit_id, prev_head_commit_id = self._resolve_review_ids(
             repo_path, base_commit_id, head_commit_id, prev_head_commit_id)
         read = self._read_repos(read_repos, repo_path)
+        if prev_head_commit_id is None:  # a follow-up's turns meet the worker's gate (#32)
+            for r in order:
+                self._isolation_check(r, repo_path, read, "review")
         upstream_files = self._upstream(upstream_sources, repo_path, read)
         goal = f"Review {change_id or head_commit_id[:12]} in {os.path.basename(repo_path)} by {', '.join(order)}"
         request = [base_commit_id, prev_head_commit_id, head_commit_id]

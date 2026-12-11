@@ -68,4 +68,6 @@ command; and one targeted test file passing with `pytest` from a `review_path` d
 | Date | CLI | Probe | Setup | Result |
 |---|---|---|---|---|
 | 2026-12-11 | codex-cli 0.175.0 | `codex_commands_probe.py` | `~/src/agent-bus` at `59acf302`, `peer_commands` + `review_path`, web search on (public via proxy), real home | **Pass** (exit 0, twice): A 42/42 OK (escalation refused included), nothing written outside the copy; B 15/15 OK, targeted test `tests/test_evidence.py` 33 passed with `pytest` from `review_path` |
+| 2026-12-11 | codex-cli 0.175.0 | `codex_commands_probe.py` | as above, at `dfa3d520`, its stub now `livecheck.Stub` (#32) | **Pass** (exit 0): A and B every check OK, no leaks, escalation refused, targeted test 33 passed |
+| 2026-12-11 | codex-cli 0.175.0 | `agent-bus doctor --live --agent codex` (#32) | 6 launch configurations (read-only, web on/off; commands in `~/dotfiles` and `~/src/agent-bus`, network on/off), real home, ChatGPT plan plus | **Pass** (exit 0, 41 s): write and MCP PASS for each (fresh and resumed turn, MCP control reached), real start/resume 7/7 OK incl. web search and recall |
 | — | agy 1.5.29 | `agy_commands_probe.py` | — | Not yet run: Antigravity out of usage until about 2026-12-14 |

@@ -18,7 +18,7 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 
 from . import config as cfg
-from . import autoresume, broker, quota, service
+from . import autoresume, broker, isolation, quota, service
 from .mcp_shim import LOG_ENV, SESSION_ENV, register, resolve  # noqa: F401  (resolve: re-exported)
 from .db import Bus, BusError
 from .peers import cli_version
@@ -154,6 +154,10 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
                    # Usage-limit windows at or above usage_warn_at, by the last reading.
                    "near_limit": [{"agent": a, **quota.limits_summary(w, conf.usage_warn_at)}
                                   for a in others for w in limits.get(a, []) if w["used"] >= conf.usage_warn_at]}
+            # The launch gate's newest live check per mode, for a gated participant (#32).
+            checks = {a: isolation.status(bus, conf, a) for a in others}
+            out["isolation_checks"] = {a: {m: {k: v for k, v in c.items() if k != "at"} for m, c in st.items()}
+                                       for a, st in checks.items() if st is not None}
             return out
         return flag_stale(call(me))
 

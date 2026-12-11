@@ -1,0 +1,211 @@
+"""The isolation launch gate (#32, agreed on agent-bus thread t-b8903b, P5): a headless peer turn
+of a gated harness launches only when a live check (`agent-bus doctor --live`) has shown write and
+MCP isolation enforced for exactly this launch configuration.
+
+A launch configuration is described by ``describe``: the executable (its resolved path and the
+SHA-256 of its bytes), its version, the adapter recipe and the live check's own revision, and the
+launch settings that change how the CLI is isolated (read-only turn or a turn that runs commands,
+web search and the commands' network, the commands' PATH, the participant's args and environment
+by digest, the MCP servers its config defines and how its cloud config is ruled out).  Model and
+effort don't change isolation and aren't part of it; neither are a turn's own copy, read slot or
+tag, whose boundaries the turn checks at launch.  The descriptor's hash is the fingerprint a
+check's result is stored under; any change to it leaves the launch without evidence until the
+check runs again.
+
+The gate (``gate``) refuses a launch with ``ISOLATION_UNVERIFIED`` when the newest check of its
+fingerprint didn't pass for both capabilities (none, failed or inconclusive; a version bump is a
+new fingerprint, so never a pass), unless the participant waives that capability's evidence
+(``participants.<name>.isolation_waiver``: logged on every turn it lets through).  A launch whose
+MCP servers can't all be accounted for is refused whatever the evidence or waiver says.
+
+Per launch this costs a stat of the executable (its digest is cached per binary identity), a
+read of the CLI's config files and its sign-in's plan claim, and one indexed lookup.  The live
+check itself runs only when the operator runs it.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import time
+
+from . import peers
+
+# Harnesses whose headless turns need live evidence.  Claude, Antigravity and Copilot get their
+# live checks, and the gate, in later slices of #32 (t-b8903b).
+GATED = frozenset({"codex"})
+# The live check's own revision: bump it when what doctor --live checks changes, so earlier
+# results stop counting.
+CHECK_RECIPE = "1"
+CAPABILITIES = ("write", "mcp")
+MODES = ("read-only", "commands")
+PASS, FAIL, INCONCLUSIVE = "pass", "fail", "inconclusive"
+HINT = "agent-bus doctor --live --agent {name}"
+
+
+def _digest(value: object) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def exe_digest(bus, ident: tuple[str, str]) -> str | None:
+    """The SHA-256 of the executable ``ident`` (from ``peers.cli_identity``) resolves to, hashed
+    once per binary identity (its real path, size and mtime) and cached in the bus."""
+    cached = bus.exe_digest(ident[1])
+    if cached:
+        return cached
+    h = hashlib.sha256()
+    try:
+        with open(os.path.realpath(ident[0]), "rb") as f:
+            for block in iter(lambda: f.read(1 << 20), b""):
+                h.update(block)
+    except OSError:
+        return None
+    # A binary replaced while it was read has another identity now: don't cache under the old one.
+    now = peers.cli_identity(ident[0], "/")
+    if now is None or now[1] != ident[1]:
+        return None
+    bus.set_exe_digest(ident[1], h.hexdigest())
+    return h.hexdigest()
+
+
+def describe(bus, ad, mode: str, launch_dir: str, repo: str | None, path: str | None = None
+             ) -> tuple[dict | None, list[str]]:
+    """(descriptor, problems) of a launch of ``ad`` in ``mode`` ("read-only" or "commands"),
+    the CLI found as from ``launch_dir``, in the allow-listed checkout ``repo`` (None: none),
+    with ``path`` as its commands' PATH.  ``problems`` are reasons the launch is refused whatever
+    a check found (an executable that can't be found or read, MCP servers not all accounted
+    for); the descriptor is None only when there is nothing to describe."""
+    from . import doctor
+    if mode not in MODES:
+        raise ValueError(f"unknown launch mode {mode!r}")
+    problems: list[str] = []
+    ident = peers.cli_identity(ad.command, launch_dir)
+    if ident is None:
+        return None, [f"its executable `{ad.command}` can't be found"]
+    sha = exe_digest(bus, ident)
+    if sha is None:
+        problems.append(f"its executable {ident[0]} can't be read to fingerprint it")
+    desc: dict = {"harness": ad.agent, "recipe": f"{ad.agent}/{ad.recipe}", "check": CHECK_RECIPE, "mode": mode,
+                  "executable": {"path": ident[0], "real": os.path.realpath(ident[0]), "sha256": sha},
+                  "version": peers.cli_version(bus, ad.agent, ad.command, cwd=launch_dir),
+                  "web_search": bool(ad.web_search),
+                  "network": bool(ad.web_search) if mode == "commands" else None,
+                  "commands_path": path if mode == "commands" else None,
+                  # As configured: how the recipe filters them is the recipe's (and per-thread
+                  # model settings, which drop a configured -m, don't change isolation).
+                  "args": _digest(ad.extra),
+                  "env": _digest(ad.config.peer_env(ad.participant))}
+    if ad.agent == "codex":
+        desc["codex_home"] = doctor.codex_home(ad)
+        inv = doctor.codex_mcp_inventory(ad, repo or launch_dir, user_config=mode != "commands")
+        problems += [f"its MCP servers can't all be accounted for: {why}" for why in inv["unaccounted"]]
+        # The servers a turn switches off by name, from the layers that apply to every checkout:
+        # a checkout's own project config is listed and switched off at each launch.
+        desc["mcp_servers"] = sorted(
+            [s["name"], sorted(x for x in s["sources"] if x != "project config")]
+            for s in inv["servers"] if any(x != "project config" for x in s["sources"]))
+        desc["cloud_config"] = inv["cloud"].get("basis") if inv["cloud"]["excluded"] else None
+    return desc, problems
+
+
+def fingerprint(desc: dict) -> str:
+    return _digest(desc)
+
+
+def verdict(checks: list[list[str]], capability: str) -> str:
+    """A capability's outcome from its check lines ([status, name, detail], each name prefixed
+    with its capability or "turn"): fail on any FAIL, pass only when every line is OK."""
+    mine = [c for c in checks if c[1].split(":", 1)[0] in (capability, "turn")]
+    if any(c[0] == "FAIL" for c in mine):
+        return FAIL
+    return PASS if mine and all(c[0] == "OK" for c in mine) else INCONCLUSIVE
+
+
+def waivers(config, participant: str) -> list[str]:
+    return list(config.launch(participant).get("isolation_waiver") or [])
+
+
+def _when(t: float) -> str:
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(t))
+
+
+def _changed(old: dict, new: dict) -> list[str]:
+    """Which parts of a launch configuration differ, by name."""
+    names = {"executable": "the executable", "version": "the CLI version", "recipe": "agent-bus's adapter recipe",
+             "check": "the live check", "web_search": "web search", "network": "the commands' network",
+             "commands_path": "the commands' PATH (review_path)", "args": "the configured args",
+             "env": "the configured env", "codex_home": "CODEX_HOME", "mcp_servers": "the configured MCP servers",
+             "cloud_config": "the sign-in"}
+    return [names.get(k, k) for k in sorted(set(old) | set(new)) if old.get(k) != new.get(k)]
+
+
+def gate(bus, config, ad, mode: str, launch_dir: str, repo: str | None, path: str | None = None) -> dict:
+    """Whether a headless launch of ``ad`` may go ahead (see ``describe`` for the arguments):
+    {"ok": bool, "gated": bool, "error": an ISOLATION_UNVERIFIED message or None,
+    "waived": the capabilities let through on a waiver, "fingerprint", "descriptor", "check"}."""
+    out: dict = {"ok": True, "gated": ad.agent in GATED, "error": None, "waived": [], "fingerprint": None,
+                 "descriptor": None, "check": None}
+    if not out["gated"]:
+        return out
+    name = ad.participant
+    hint = HINT.format(name=name)
+    desc, problems = describe(bus, ad, mode, launch_dir, repo, path)
+    what = f"{name}'s {mode} turns"
+    if desc is not None:
+        what += f" ({desc['version']}, recipe {desc['recipe']}, web search {'on' if desc['web_search'] else 'off'})"
+    if problems:
+        out.update(ok=False, descriptor=desc,
+                   error=f"ISOLATION_UNVERIFIED: {what} can't be launched: {'; '.join(problems)}. This can't be "
+                         f"waived; `agent-bus doctor --agent {name}` shows the sources.")
+        return out
+    fp = fingerprint(desc)
+    found = bus.isolation_check(fp)
+    out.update(fingerprint=fp, descriptor=desc, check=found)
+    statuses = {c: (found[f"{c}_status"] if found else None) for c in CAPABILITIES}
+    waived = [c for c in CAPABILITIES if statuses[c] != PASS and c in waivers(config, name)]
+    short = [c for c in CAPABILITIES if statuses[c] != PASS and c not in waived]
+    out["waived"] = waived
+    if not short:
+        return out
+    if found is None:
+        earlier = next((r for r in bus.isolation_checks(name, mode)
+                        if r["write_status"] == PASS and r["mcp_status"] == PASS), None)
+        why = "have no live isolation check for this launch configuration"
+        if earlier is not None:
+            changed = _changed(earlier["descriptor"], desc)
+            why += (f": {', '.join(changed) or 'it'} changed since the last passing check "
+                    f"({_when(earlier['checked_at'])})")
+    else:
+        bad = ", ".join(f"{c} {statuses[c]}" for c in short)
+        failed = any(statuses[c] == FAIL for c in short)
+        why = (f"failed their last live isolation check ({bad}, {_when(found['checked_at'])}): a turn could act "
+               "outside its read-only bounds" if failed
+               else f"had an inconclusive last live isolation check ({bad}, {_when(found['checked_at'])})")
+    out.update(ok=False, error=f"ISOLATION_UNVERIFIED: {what} {why}. Run `{hint}` (it runs a few local turns "
+                               "and one short real one), then retry.")
+    return out
+
+
+def status(bus, config, participant: str) -> dict | None:
+    """The newest live check of ``participant`` in each mode, for `agents` and `whoami`:
+    {mode: {"write", "mcp", "at", "version"}}; None for a harness that isn't gated."""
+    if config.harness_of(participant) not in GATED:
+        return None
+    out = {}
+    for mode in MODES:
+        rows = bus.isolation_checks(participant, mode)
+        if rows:
+            r = rows[0]
+            out[mode] = {"write": r["write_status"], "mcp": r["mcp_status"], "at": r["checked_at"],
+                         "checked": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(r["checked_at"])),
+                         "version": r["descriptor"].get("version")}
+    return out
+
+
+def status_line(st: dict) -> str:
+    """``status``'s answer in one line: each mode's newest check, or that there is none."""
+    if not st:
+        return "no live check yet (agent-bus doctor --live)"
+    return "; ".join(f"{mode}: write {v['write']}, mcp {v['mcp']} ({_when(v['at'])}, {v['version']})"
+                     for mode, v in st.items())
