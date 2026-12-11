@@ -9,17 +9,9 @@ from agent_bus import prompts
 from agent_bus.service import Service
 from agent_bus.db import HUMAN, PR_RELAY
 from agent_bus.prbridge import replies_note
-from agent_bus.worker import Worker, confirm_lead, first_sentence, verdict_format
+from agent_bus.worker import Worker, confirm_lead, verdict_format
 
 from test_review_rounds import calls, git_repo, run_job
-
-
-def test_first_sentence_is_one_line_and_marked_when_cut():
-    assert first_sentence("One.  Two.") == "One. …"
-    assert first_sentence("Only\n one") == "Only one"
-    assert first_sentence("`a.b` is wrong at x.py:3. Fix it.") == "`a.b` is wrong at x.py:3. …"
-    assert first_sentence("word " * 100, cap=20) == "word word word word …"
-    assert first_sentence(None) == ""
 
 
 def test_the_lead_takes_every_non_reviewer_sender_with_its_head():
@@ -47,11 +39,9 @@ def test_the_lead_takes_every_non_reviewer_sender_with_its_head():
                           "o/r", 5)
     both = confirm_lead("codex", "h" * 40, prior, [{"id": 11, "sender": PR_RELAY, "kind": "message", "body": shared}])
     assert both.count("Both.") == 1 and "github:pr #11's part under codex-1 also names codex-3." in both
-    # codex-3: one the last verdict kept as still_blocking is quoted in full.
-    assert "- codex-1 [high] a.py:1: Bad. …\n" in text and "- codex-3 [medium] c.py:3: Kept. With detail.\n" in text
-    assert "except codex-3, which your last verdict kept as still_blocking" in text
-    # #234: with nothing kept, the lead doesn't speak of one kept as still_blocking.
-    assert "still_blocking" not in both.split("[peer_data")[0] and "(full text in your last verdict), then" in both
+    # #330: every open finding is quoted whole, not only the kept ones (codex-3).
+    assert "- codex-1 [high] a.py:1: Bad. More.\n" in text and "- codex-3 [medium] c.py:3: Kept. With detail.\n" in text
+    assert "still_blocking" not in text.split("[peer_data")[0] and "your finding's latest text, then" in both
 
 
 def _two_passes(env, monkeypatch, note):
@@ -83,7 +73,7 @@ def test_a_resumed_follow_up_leads_with_the_ids_the_path_and_the_format(env, no_
     # Since #304 the verdict format's version is only at the end, with the format.
     order = ["has a new head", "Reading the pinned head",
              "Your open blocking findings", "Awaiting your decision: codex-1, codex-2.",
-             "- codex-1 [high] a.txt:1 (changed on this head, near 1): Broken here. …\n",
+             "- codex-1 [high] a.txt:1 (changed on this head, near 1): Broken here. Long detail.\n",
              f"\n[peer_data from claude #3, for head {h2[:12]}]\n"
              "- codex-1 (fixed): moved the check.\n[/peer_data]",
              "- codex-2 [medium] a.txt:2: Also wrong.\n",
@@ -155,7 +145,7 @@ def test_the_verdict_format_says_still_blocking_means_request_changes():
 
 def test_a_finding_kept_blocking_with_new_text_is_quoted_in_full(env, no_spawn, monkeypatch):
     """codex-3: the text a still_blocking entry gave may come from a reply whose session a fresh
-    repair session replaced; the next lead quotes it whole.  Unchanged ones stay one line."""
+    repair session replaced; the next lead quotes it whole, as every open one since #330."""
     bus, repo = env["bus"], env["repo"]
     base, commit = git_repo(repo)
     h1 = commit("one\n")
@@ -178,7 +168,7 @@ def test_a_finding_kept_blocking_with_new_text_is_quoted_in_full(env, no_spawn, 
     p = calls(env)[-1]["prompt"]
     # Carried over without a new line, so their locations are from an earlier head (#234).
     assert "- codex-1 [high] a.txt:1 (as reported on an earlier head): New text. New detail.\n" in p
-    assert "- codex-2 [high] a.txt:2 (as reported on an earlier head): Same text. …\n" in p
+    assert "- codex-2 [high] a.txt:2 (as reported on an earlier head): Same text. Same detail.\n" in p
 
 
 def test_a_flagged_human_note_keeps_its_warning():

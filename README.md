@@ -517,8 +517,9 @@ the latest changes introduced or exposed, unless it is a newly substantiated `hi
 it wasn't visible on the earlier head. A resumed pass with findings to settle is a lighter
 confirmation pass (#159): its prompt leads with the path of the head's copy (on a turn that may
 run commands, that its working directory moved there, #311), then the ids still
-awaiting the reviewer's decision, one entry each (#234): its `path:line` and first sentence (the session has the
-full text in its own verdict; one it kept blocking with new text is quoted whole), where the
+awaiting the reviewer's decision, one entry each (#234): its `path:line` and latest text (#330; a
+long one cut at 1,500 characters, marked, unless the last verdict kept it blocking with new text,
+and 12,000 in all), where the
 same-base interdiff moved that line on the new head (`now 214`; not after a rebase, nor for a
 finding carried over from an earlier head, which is labelled so), then the parts of your notes
 since that name it (a list item or paragraph naming its id, moved there once, under the first id

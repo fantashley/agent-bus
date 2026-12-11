@@ -51,10 +51,10 @@ def test_a_follow_up_lead_bounds_the_kept_findings_text():
     lead = confirm_lead("codex", "h" * 40, prior, kept=set(prior))
     assert sum(map(len, re.findall("x{50,}", lead))) <= worker.EARLIER_TEXT_CAP
     assert lead.count("… (cut short)") == 3 and all(f"- {fid} [high]" in lead for fid in prior)
-    # One under the cap is still whole, and a finding not kept still gets its first sentence.
+    # One under the cap is still whole, and since #330 so is a short one not kept.
     lead = confirm_lead("codex", "h" * 40, {**prior, "codex-9": {**prior["codex-1"], "comment": "One. Two."}},
                         kept={"codex-1"})
-    assert prior["codex-1"]["comment"] in lead and "One. …" in lead
+    assert prior["codex-1"]["comment"] in lead and "a.py:1: One. Two.\n" in lead
 
 
 def test_a_reviewers_first_pass_is_not_announced_as_a_follow_up(env, no_spawn):

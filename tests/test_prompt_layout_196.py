@@ -56,7 +56,7 @@ def test_a_confirmation_pass_says_the_earlier_copy_is_gone_and_how_to_read_the_o
     run_job(bus, tid)
     p = calls(env)[-1]["prompt"]
     assert f"(you last reviewed {h1})" in p
-    assert "- codex-1 [high] a.txt:1 (changed on this head, near 1): Broken. …\n" in p  # its first sentence since #212
+    assert "- codex-1 [high] a.txt:1 (changed on this head, near 1): Broken. Second sentence.\n" in p  # whole since #330
     assert "The copy from your earlier pass was deleted when that pass ended" in p
     # Its shell kept the earlier copy as its default directory (#253).
     assert calls(env)[-1]["cwd"] == os.path.realpath(snapshot.root() / tid / h2)
