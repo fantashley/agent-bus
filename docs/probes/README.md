@@ -10,6 +10,7 @@ library), on the machine and in the account whose reviews they vouch for.
 | [`codex_commands_probe.py`](codex_commands_probe.py) | A Codex reviewer's commands (`peer_commands`, `review_path`, read slots) stay confined as configured | `python3 docs/probes/codex_commands_probe.py` |
 | [`agy_commands_probe.py`](agy_commands_probe.py) | An Antigravity reviewer's brokered commands (`offline_commands`) stay confined, and agy's own terminal is refused | `python3 docs/probes/agy_commands_probe.py` |
 | [`claude_commands_probe.py`](claude_commands_probe.py) | A Claude reviewer's brokered commands (`offline_commands`) stay confined, and Claude Code declares no Bash, Edit or Write | `python3 docs/probes/claude_commands_probe.py` |
+| [`codex_upgrade_check.py`](codex_upgrade_check.py) | Not a live probe (no model turn, nothing paid): whether a codex release changed the source `doctor.CODEX_CLOUD_VERIFIED` rests on; the README's [Upgrading Codex](../../README.md#upgrading-codex) | `python3 docs/probes/codex_upgrade_check.py [--version X]` |
 | [`checkin_probe.py`](checkin_probe.py) | Whether a CLI takes a mid-turn check-in ([mid-turn-check-ins.md](../mid-turn-check-ins.md)) | `python3 docs/probes/checkin_probe.py <cli> <mode>` |
 
 ## Release probes for reviewer commands (#17)
