@@ -1179,6 +1179,16 @@ beforehand in whatever way suits the project (issue #307, agreed on thread t-d5a
 - **Self-hosted reviews:** a config that sets `review_path` anywhere runs a review on the head's
   build only if its `self-host-info` names the `review_path` feature.
 
+### Release probes
+
+Two live probes check that the command modes in use stay confined, run from your real home
+(a scratch `HOME` hid two failures in #269) with planted fake credentials, never real ones:
+`python3 docs/probes/codex_commands_probe.py` for Codex and `python3
+docs/probes/agy_commands_probe.py` for Antigravity's brokered commands. Plain `python3` on
+Linux with `bwrap`, no Nix; each costs one model turn. Rerun the CLI's probe after upgrading it
+or changing how a command turn is built, and record the result in
+[docs/probes/README.md](docs/probes/README.md).
+
 ## Out of usage
 
 When a peer's turn fails because its agent ran out of usage, agent-bus notices, stops spending
