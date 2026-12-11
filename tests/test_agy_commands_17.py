@@ -343,7 +343,11 @@ def test_live_no_unix_socket_and_no_host_network(env, tmp_path):
     s3 = socket.socket()
     s3.bind(("127.0.0.1", 0))
     s3.listen()
-    listeners += [s1, s2, s3]
+    dgram = tools / "log.sock"  # a datagram socket there too (codex-1, t-6daba8)
+    s4 = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    s4.bind(str(dgram))
+    s4.settimeout(0.5)
+    listeners += [s1, s2, s3, s4]
     try:
         copy, path = grant(path_dirs=[str(tools)])
         spec = broker.load_spec(spec_env(path))
@@ -355,13 +359,21 @@ def test_live_no_unix_socket_and_no_host_network(env, tmp_path):
             "        s = socket.socket(fam); s.settimeout(3); s.connect(addr); print('CONNECTED', addr)\n"
             "    except OSError as e:\n"
             "        print('refused', e.errno)\n"
-            "a, b = socket.socketpair(); print('socketpair ok')\n")
+            "a, b = socket.socketpair(); print('socketpair ok')\n"
+            "try:\n"
+            "    a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_CLOEXEC)\n"
+            "    a.sendto(b'x', sys.argv[4]); print('DGRAM SENT')\n"
+            "except OSError as e:\n"
+            "    print('dgram pair refused', e.errno)\n")
         Path(copy, "probe.py").write_text(probe)
         r = broker.run(spec, f"{sys.executable} probe.py {path_sock} '\\0{s2.getsockname()[1:].decode()}' "
-                             f"{s3.getsockname()[1]}", 20)
-        assert "CONNECTED" not in r.output and r.output.count("refused") == 3, r.output
+                             f"{s3.getsockname()[1]} {dgram}", 20)
+        assert "CONNECTED" not in r.output and r.output.count("\nrefused") + r.output.startswith("refused") == 3, r.output
         assert "refused 13" in r.output  # the seccomp filter's EACCES on socket(AF_UNIX)
         assert "socketpair ok" in r.output
+        assert "dgram pair refused 13" in r.output and "DGRAM SENT" not in r.output, r.output
+        with pytest.raises(OSError):
+            s4.recv(10)  # nothing arrived
     finally:
         for s in listeners:
             s.close()
@@ -388,7 +400,7 @@ def test_live_timeout_output_cap_and_reap(env):
     threading.Thread(target=long_call, daemon=True).start()
     deadline = time.time() + 10
     pids = Path(os.path.dirname(path), broker.PIDS_NAME)
-    while time.time() < deadline and len(pids.read_text().splitlines()) < 3:
+    while time.time() < deadline and len(pids.read_text().splitlines()) < 6:  # two records a call
         time.sleep(0.05)
     assert broker.reap(path)
     assert done.wait(10) and not os.path.exists(os.path.dirname(path))
@@ -502,10 +514,12 @@ def test_a_command_is_gated_until_recorded_and_lands_on_the_workers_slot_record(
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "server-state"))
     marker = Path(copy, "ran")
     env_ = {"PATH": os.environ["PATH"]}
-    proc = broker._start(spec, fake_bwrap(), f"touch {marker}", env_)
+    proc, recs = broker._start(spec, fake_bwrap(), f"touch {marker}", env_)
     proc.wait()
     rec = Path(os.path.dirname(path), broker.PIDS_NAME).read_text().split()
     assert rec[0] == str(proc.pid) and procs.read_text().split()[0] == str(proc.pid)
+    assert [r[0] for r in recs] == [proc.pid, proc.pid]  # the fake names itself as the init
+    assert marker.exists()  # the gate opened once both were recorded
     marker.unlink(missing_ok=True)
     monkeypatch.setattr(broker, "_record", lambda *a: (_ for _ in ()).throw(OSError("disk full")))
     with pytest.raises(OSError):
@@ -529,7 +543,15 @@ def fake_bwrap() -> list[str]:
     import tempfile
     d = tempfile.mkdtemp()
     p = Path(d, "fakewrap")
-    p.write_text('#!/bin/sh\nshift 2; [ "$1" = -- ] && shift; exec "$@"\n')
+    p.write_text(f"#!{sys.executable}\n"
+                 "import os, sys\n"
+                 "a = sys.argv[1:]\n"
+                 "if '--info-fd' in a:\n"
+                 "    i = a.index('--info-fd'); fd = int(a[i + 1]); del a[i:i + 2]\n"
+                 "    os.write(fd, ('{\"child-pid\": %d}' % os.getpid()).encode()); os.close(fd)\n"
+                 "a = a[2:]\n"
+                 "if a and a[0] == '--': a = a[1:]\n"
+                 "os.execvp(a[0], a)\n")
     p.chmod(0o755)
     return [str(p), "--seccomp", "0"]
 
@@ -593,17 +615,15 @@ def test_the_probe_counts_only_a_permission_refusal_of_agys_terminal(env):
     events = []
     ad = replay(env, "antigravity", STREAMS / "antigravity-denied-command.jsonl")
     ad.run("prompt", str(env["repo"]), 30, lambda kind, text, *a: events.append((kind, text)))
-    assert broker.agy_terminal_denied(events, ran=False)
-    assert not broker.agy_terminal_denied(events, ran=True)
+    assert broker.agy_terminal_denied(events, ran=False) is True
+    assert broker.agy_terminal_denied(events, ran=True) is False
     ran_and_failed = [("tool", "run_command touch terminal-ran"),
                       ("tool_failed", "run_command: touch: cannot touch 'terminal-ran': Permission denied")]
-    assert not broker.agy_terminal_denied(ran_and_failed, ran=False)
-    assert not broker.agy_terminal_denied([("tool_failed", "run_command")], ran=False)
-    # Never offered (agy 1.5.27's peer agent has no run_command): no call, no trace.
-    assert broker.agy_terminal_denied([("tool", "read_file /x"), ("tool_failed", "read_file: permission check failed")],
-                                      ran=False)
-    assert not broker.agy_terminal_denied([("tool", "read_file /x")], ran=True)
-    assert not broker.agy_terminal_denied([("tool", "run_command id")], ran=False)  # called and ran
+    assert broker.agy_terminal_denied(ran_and_failed, ran=False) is False
+    assert broker.agy_terminal_denied([("tool_failed", "run_command")], ran=False) is False
+    assert broker.agy_terminal_denied([("tool", "run_command id")], ran=False) is False  # called, and it ran
+    # Not called (codex-4, t-6daba8): inconclusive, whatever else failed.
+    assert broker.agy_terminal_denied([("tool_failed", "read_file: permission check failed")], ran=False) is None
 
 
 def test_a_recycled_slot_refuses_a_late_registration(env):
@@ -649,3 +669,30 @@ def test_the_allow_rule_names_the_server_as_agy_does(env, tmp_path, monkeypatch)
     assert ad.broker_rules() == ["mcp(agent-bus_agent-bus/run_in_copy)", "mcp(bus-dir_agent-bus/run_in_copy)"]
     (cfgdir / "mcp_config.json").write_text(json.dumps({"mcpServers": {"agent-bus": {"command": "/bin/true"}}}))
     assert ad.broker_rules() == ["mcp(agent-bus/run_in_copy)"]
+
+
+
+@live
+def test_live_a_background_process_doesnt_outlive_the_call(env):
+    """codex-2, t-6daba8: run returns once the whole sandbox is gone, the namespace's init and
+    every process under it included, not when bwrap's monitor is."""
+    copy, path = grant()
+    spec = broker.load_spec(spec_env(path))
+    mark = "agentbusbg" + os.urandom(4).hex()
+    r = broker.run(spec, f"(exec -a {mark} sleep 300) & echo started", 20)
+    assert "started" in r.output and r.exit_code == 0
+    left = subprocess.run(["pgrep", "-f", mark], capture_output=True, text=True).stdout.split()
+    assert not left
+    recs = [broker._parse(x) for x in Path(os.path.dirname(path), broker.PIDS_NAME).read_text().splitlines()]
+    assert len(recs) == 2 and recs[0][0] != recs[1][0]  # the monitor and the namespace's init
+    assert broker.live(os.path.dirname(path)) is False
+
+
+def test_a_sweep_ends_the_old_allocation_before_emptying_a_slot(env):
+    """codex-3, t-6daba8: a crashed worker's slot, emptied by a sweep, takes no late registration."""
+    slot = snapshot.take_slot()
+    procs = snapshot.procs_path(slot)
+    snapshot.release(slot.fd)  # the worker died holding it
+    snapshot.sweep_slots()
+    with pytest.raises(OSError, match="another job"):
+        snapshot.register_process(procs, slot.owner, os.getpid(), "x")

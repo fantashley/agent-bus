@@ -645,6 +645,17 @@ def register_process(procs: str, owner: str, pid: int, start: str) -> None:
             f.write(f"{pid} {start}\n")
 
 
+def _new_owner(procs: str) -> str:
+    """A new allocation token for the slot whose busy record is ``procs`` (under its registration
+    lock): grants naming the old one can register nothing on it any more."""
+    owner = uuid.uuid4().hex
+    tmp = _registry(procs)[0] + ".tmp"
+    Path(tmp).unlink(missing_ok=True)
+    Path(tmp).write_text(owner)
+    os.replace(tmp, _registry(procs)[0])
+    return owner
+
+
 def procs_path(slot: Slot) -> str:
     """Where ``slot``'s busy record is: named in a command grant (broker.py), whose MCP server may
     run with another state directory than the worker (codex-5)."""
@@ -743,11 +754,7 @@ def take_slot(usable: Callable[[str], bool] | None = None) -> Slot | None:
                     os.close(fd)
                     continue
                 _procs(k).unlink(missing_ok=True)
-                owner = uuid.uuid4().hex
-                tmp = _registry(procs)[0] + ".tmp"
-                Path(tmp).unlink(missing_ok=True)
-                Path(tmp).write_text(owner)
-                os.replace(tmp, _registry(procs)[0])
+                owner = _new_owner(procs)
         except OSError:
             os.close(fd)
             continue
@@ -796,8 +803,13 @@ def sweep_slots() -> None:
             continue
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            if not _busy(k):
-                _empty(path)
+            # The check and the emptying under the registration lock, with the old allocation
+            # ended first: a command start still in flight for a crashed worker's job then either
+            # registered before (the slot is busy and stays) or is refused (codex-3, t-6daba8).
+            with _registering(str(_procs(k))):
+                if not _busy(k):
+                    _new_owner(str(_procs(k)))
+                    _empty(path)
         except OSError:
             pass
         finally:

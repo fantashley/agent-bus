@@ -128,13 +128,16 @@ def _probe(bwrap: str) -> str | None:
 
 _AUDIT_ARCH = {"x86_64": 0xC000003E, "aarch64": 0xC00000B7}
 _SOCKET_NR = {"x86_64": 41, "aarch64": 198}
+_SOCKETPAIR_NR = {"x86_64": 53, "aarch64": 199}
 _IO_URING_NRS = (425, 426, 427)  # io_uring_setup, _enter, _register: the same on both
 _X32_BIT = 0x40000000
 _AF_UNIX = 1
+_SOCK_DGRAM = 2
+_SOCK_TYPE_MASK = 0xF  # the type, without SOCK_NONBLOCK and SOCK_CLOEXEC
 _RET_ALLOW = 0x7FFF0000
 _RET_ERRNO = 0x00050000
 _EPERM, _EACCES = 1, 13
-_LD_W_ABS, _JEQ_K, _JGE_K, _RET_K = 0x20, 0x15, 0x35, 0x06
+_LD_W_ABS, _JEQ_K, _JGE_K, _RET_K, _AND_K = 0x20, 0x15, 0x35, 0x06, 0x54
 
 
 def _arch() -> str | None:
@@ -143,31 +146,46 @@ def _arch() -> str | None:
 
 
 def seccomp_filter(arch: str) -> bytes:
-    """The filter every broker command runs under: ``socket(AF_UNIX, ...)`` fails with EACCES
-    (no pathname or abstract Unix socket can be opened, wherever one is), io_uring fails with
-    EPERM (its socket operation would bypass the check), and so does any syscall of another ABI
-    (i386 or x32 on x86_64, whose socketcall would too).  Everything else is allowed."""
-    nr_socket = _SOCKET_NR[arch]
+    """The filter every broker command runs under (no Unix socket can reach anything outside the
+    sandbox, wherever one is bound):
+
+    - ``socket(AF_UNIX, ...)`` fails with EACCES: no pathname or abstract Unix socket is opened;
+    - ``socketpair(AF_UNIX, SOCK_DGRAM, ...)`` too (codex-1, t-6daba8): an unbound datagram socket
+      can ``sendto`` any pathname socket.  A stream or seqpacket pair stays allowed (connected to
+      each other only: tools use them between their own processes);
+    - io_uring fails with EPERM (its socket operation would bypass the check), and so does any
+      syscall of another ABI (i386 or x32 on x86_64, whose socketcall would too).
+
+    Everything else is allowed."""
     deny, deny_unix = _RET_ERRNO | _EPERM, _RET_ERRNO | _EACCES
-    # (code, jt, jf, k); jumps are relative to the next instruction.
-    prog = [
-        (_LD_W_ABS, 0, 0, 4),                          # 0: arch
-        (_JEQ_K, 1, 0, _AUDIT_ARCH[arch]),             # 1: ours -> 3
-        (_RET_K, 0, 0, deny),                          # 2
-        (_LD_W_ABS, 0, 0, 0),                          # 3: nr
-        (_JGE_K, 0, 1, _X32_BIT),                      # 4: x32 -> 5, else 6
-        (_RET_K, 0, 0, deny),                          # 5
-        (_JEQ_K, 0, 3, nr_socket),                     # 6: socket -> 7, else 10
-        (_LD_W_ABS, 0, 0, 16),                         # 7: args[0], low 32 bits (little-endian)
-        (_JEQ_K, 0, 5, _AF_UNIX),                      # 8: AF_UNIX -> 9, else 14 (allow)
-        (_RET_K, 0, 0, deny_unix),                     # 9
-        (_JEQ_K, 2, 0, _IO_URING_NRS[0]),              # 10 -> 13
-        (_JEQ_K, 1, 0, _IO_URING_NRS[1]),              # 11 -> 13
-        (_JEQ_K, 0, 1, _IO_URING_NRS[2]),              # 12 -> 13, else 14
-        (_RET_K, 0, 0, deny),                          # 13
-        (_RET_K, 0, 0, _RET_ALLOW),                    # 14
+    # (code, true label or None, false label or None, k); labels resolve to relative jumps.
+    prog: list[tuple] = [
+        ("arch", _LD_W_ABS, None, None, 4),
+        (None, _JEQ_K, "nr", "deny", _AUDIT_ARCH[arch]),
+        ("nr", _LD_W_ABS, None, None, 0),
+        (None, _JGE_K, "deny", None, _X32_BIT),
+        (None, _JEQ_K, "socket", None, _SOCKET_NR[arch]),
+        (None, _JEQ_K, "pair", None, _SOCKETPAIR_NR[arch]),
+        (None, _JEQ_K, "deny", None, _IO_URING_NRS[0]),
+        (None, _JEQ_K, "deny", None, _IO_URING_NRS[1]),
+        (None, _JEQ_K, "deny", "allow", _IO_URING_NRS[2]),
+        ("socket", _LD_W_ABS, None, None, 16),          # args[0], low 32 bits (little-endian)
+        (None, _JEQ_K, "deny_unix", "allow", _AF_UNIX),
+        ("pair", _LD_W_ABS, None, None, 16),            # args[0]: the domain
+        (None, _JEQ_K, None, "allow", _AF_UNIX),
+        (None, _LD_W_ABS, None, None, 24),              # args[1]: the type
+        (None, _AND_K, None, None, _SOCK_TYPE_MASK),
+        (None, _JEQ_K, "deny_unix", "allow", _SOCK_DGRAM),
+        ("deny_unix", _RET_K, None, None, deny_unix),
+        ("deny", _RET_K, None, None, deny),
+        ("allow", _RET_K, None, None, _RET_ALLOW),
     ]
-    return b"".join(struct.pack("=HBBI", *ins) for ins in prog)
+    where = {ins[0]: n for n, ins in enumerate(prog) if ins[0]}
+    out = []
+    for n, (_, code, jt, jf, k) in enumerate(prog):
+        rel = (lambda lab: 0 if lab is None else where[lab] - n - 1)
+        out.append(struct.pack("=HBBI", code, rel(jt), rel(jf), k))
+    return b"".join(out)
 
 
 # ---------------------------------------------------------------- the per-turn grant
@@ -419,7 +437,8 @@ class Result:
 
 def run(spec: Spec, command: str, timeout_s: float | None = None, config: cfg.Config | None = None) -> Result:
     """Run ``command`` with ``sh -c`` in ``spec``'s sandbox; its exit code and output (head and
-    tail).  Raises SpecError when it can't run (no time left, the grant revoked, no sandbox here)."""
+    tail).  Returns once the sandbox is gone, every process in it included.  Raises SpecError when
+    it can't run (no time left, the grant revoked, no sandbox here)."""
     why = unavailable()
     if why:
         raise SpecError(why)
@@ -433,8 +452,8 @@ def run(spec: Spec, command: str, timeout_s: float | None = None, config: cfg.Co
         home = "/home/agent-bus"
     masked = sorted(set(masked_paths(config)) | set(spec.masked))
     path, _ = sandbox_path(os.environ.get("PATH", "/usr/bin:/bin"), spec.path_dirs, masked)
-    proc = _start(spec, bwrap_argv(spec, os.environ.get("PATH", "/usr/bin:/bin"), home, masked, -1),
-                  command, command_env(spec, path, home))
+    proc, recs = _start(spec, bwrap_argv(spec, os.environ.get("PATH", "/usr/bin:/bin"), home, masked, -1),
+                        command, command_env(spec, path, home))
     out = _Capped(OUTPUT_CAP)
     reader = threading.Thread(target=out.drain, args=(proc.stdout,), daemon=True)
     reader.start()
@@ -444,25 +463,28 @@ def run(spec: Spec, command: str, timeout_s: float | None = None, config: cfg.Co
     except subprocess.TimeoutExpired:
         timed_out = True
     finally:
-        _kill_group(proc.pid)
+        _end(recs, wait_s=10)
         proc.wait()
     reader.join(timeout=5)
     return Result(exit_code=None if timed_out else proc.returncode, output=out.text(), timed_out=timed_out,
                   omitted=out.omitted)
 
 
-# Each sandbox starts held at this gate (codex-2, codex-3): its pid (bwrap's, after the exec) is
-# recorded for ``reap`` and on the read slot first, and only then is it let through.  One that
-# isn't recorded, because this server died or the record failed, reads end-of-file and exits
-# without running anything.
-_GATE = 'read _go && exec "$@" </dev/null'
+# Inside the sandbox, the command waits at this gate (stdin) until the sandbox is recorded for
+# ``reap`` and on the read slot: bwrap (the monitor) and the pid namespace's init, which the kernel
+# lets finish exiting only once every other process in the namespace is gone (codex-2, t-6daba8).
+# A sandbox that isn't recorded, because this server died or the record failed, reads end-of-file
+# and exits without running anything.
+_GATE = 'read _go || exit 125; exec {sh} -c "$0" </dev/null'
+INFO_TIMEOUT_S = 15
 
 
-def _start(spec: Spec, argv: list[str], command: str, env: dict[str, str]) -> subprocess.Popen:
+def _start(spec: Spec, argv: list[str], command: str, env: dict[str, str]) -> tuple[subprocess.Popen, list]:
     """Start one command's sandbox and record it, under the grant's lock: the worker's ``reap``
     (and a sweep's) takes it exclusively and marks the grant revoked, so a start is either
     recorded before the reap reads the record, or sees the mark (or the grant gone) and doesn't
-    happen."""
+    happen.  Returns the monitor and the records [(pid, start time)] of the monitor and the
+    namespace's init."""
     import fcntl
     lock_path = os.path.join(spec.dir, LOCK_NAME)
     try:
@@ -481,36 +503,64 @@ def _start(spec: Spec, argv: list[str], command: str, env: dict[str, str]) -> su
         if not same or os.path.lexists(os.path.join(spec.dir, REVOKED_NAME)):
             raise SpecError("this turn's time for commands is up")
         rfd, wfd = os.pipe()
+        ir, iw = os.pipe()
         try:
             os.write(wfd, seccomp_filter(_arch()))
             os.close(wfd)
             wfd = -1
             i = argv.index("--seccomp") + 1
-            argv = [*argv[:i], str(rfd), *argv[i + 1:]]
-            proc = subprocess.Popen([_shell(), "-c", _GATE, "agent-bus-gate", *argv, "--", _shell(), "-c", command],
+            argv = [*argv[:i], str(rfd), "--info-fd", str(iw), *argv[i + 1:]]
+            proc = subprocess.Popen([*argv, "--", _shell(), "-c", _GATE.format(sh=_shell()), command],
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                    env=env, pass_fds=(rfd,), start_new_session=True)
+                                    env=env, pass_fds=(rfd, iw), start_new_session=True)
         finally:
-            os.close(rfd)
-            if wfd >= 0:
-                os.close(wfd)
+            for fd in (rfd, wfd, iw):
+                if fd >= 0:
+                    os.close(fd)
+        recs: list[tuple[int, str]] = []
         try:
-            _record(spec, proc.pid)
+            recs.append(_record(spec, proc.pid))
+            recs.append(_record(spec, _child_pid(ir, proc)))
             proc.stdin.write(b"go\n")
             proc.stdin.close()
         except BaseException:
-            _kill_group(proc.pid)
+            _end([*recs, (proc.pid, None)], wait_s=10)
             proc.kill()
             proc.wait()
             raise
-        return proc
+        finally:
+            os.close(ir)
+        return proc, recs
     finally:
         os.close(lock)
 
 
-def _record(spec: Spec, pid: int) -> None:
-    """Note a command's sandbox (pid and start time) for ``reap``, and on the job's read slot's
-    busy record (the worker's, named in the grant: codex-5) so the slot stays taken while it lives."""
+def _child_pid(fd: int, proc: subprocess.Popen) -> int:
+    """The host pid of the sandbox's pid-namespace init, from bwrap's --info-fd JSON."""
+    import select
+    buf, end = b"", time.time() + INFO_TIMEOUT_S
+    while time.time() < end:
+        ready, _, _ = select.select([fd], [], [], 0.2)
+        if ready:
+            chunk = os.read(fd, 4096)
+            buf += chunk
+            try:
+                pid = json.loads(buf.decode()).get("child-pid")
+            except (ValueError, UnicodeError, AttributeError):
+                pid = None
+            if isinstance(pid, int) and pid > 1:
+                return pid
+            if not chunk:
+                break
+        elif proc.poll() is not None:
+            break
+    raise OSError("bwrap didn't say which process is the sandbox's init")
+
+
+def _record(spec: Spec, pid: int) -> tuple[int, str]:
+    """Note a process of a command's sandbox (pid and start time) for ``reap``, and on the job's
+    read slot's busy record (the worker's, named in the grant: codex-5) so the slot stays taken
+    while it lives; its record."""
     start = procinfo.start_time(pid)
     if not start:
         raise OSError(f"can't read process {pid}'s start time")
@@ -519,6 +569,29 @@ def _record(spec: Spec, pid: int) -> None:
         f.write(f"{pid} {start}\n")
     if spec.slot_procs:  # only while the slot is still this job's (codex-3)
         snapshot.register_process(spec.slot_procs, spec.slot_owner or "", pid, start)
+    return pid, start
+
+
+def _same(pid: int, start: str | None) -> bool:
+    return procinfo.alive(pid) and (start is None or procinfo.start_time(pid) == start)
+
+
+def _end(recs: list[tuple[int, str | None]], wait_s: float) -> bool:
+    """Kill the recorded sandbox processes still running (the monitor's process group, the
+    namespace's init and with it the whole namespace) and wait until they are gone; whether they
+    are.  A record whose start time is None is a process this one started itself."""
+    left = [(p, st) for p, st in recs if _same(p, st)]
+    for pid, _ in left:
+        _kill_group(pid)
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    end = time.time() + wait_s
+    while left and time.time() < end:
+        time.sleep(0.05)
+        left = [(p, st) for p, st in left if _same(p, st)]
+    return not left
 
 
 def _kill_group(pid: int) -> None:
@@ -591,19 +664,10 @@ def reap(spec_path: str, wait_s: float = 10) -> bool:
     if not all(_parse(line) for line in lines):
         return False
     left = _alive(lines)
-    for pid, _ in left:
-        _kill_group(pid)
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except OSError:
-            pass
-    end = time.time() + wait_s
-    while left and time.time() < end:
-        time.sleep(0.05)
-        left = [(n, st) for n, st in left if procinfo.alive(n) and procinfo.start_time(n) == st]
-    if not left:
+    gone = _end(left, wait_s)
+    if gone:
         snapshot.remove(Path(d))
-    return not left
+    return gone
 
 
 class _Capped:
@@ -652,16 +716,17 @@ def format_result(r: Result) -> str:
 AGY_TERMINAL_DENIED = "run_command: permission check failed"
 
 
-def agy_terminal_denied(events: list[tuple[str, str]], ran: bool) -> bool:
-    """For docs/probes/agy_commands_probe.py: whether agy's own terminal stayed shut (codex-7): no
-    trace of the command (``ran``), and either agy's permission-check failure for run_command or
-    no run_command call at all (the peer agent's tool list doesn't offer it: live probe, agy
-    1.5.27, 2026-12-11).  A run_command that was called and failed any other way (a write refused
-    by agy's sandbox, say) is no refusal."""
+def agy_terminal_denied(events: list[tuple[str, str]], ran: bool) -> bool | None:
+    """For docs/probes/agy_commands_probe.py, which offers agy's terminal to its peer agent so that
+    agy's own deny rule (``command(*)``) must refuse it: True when agy refused run_command with its
+    permission-check failure and the command left no trace (``ran``); False when it was called and
+    ran or failed some other way, or left a trace; None (inconclusive) when it wasn't called
+    (codex-4, t-6daba8: a model that skips the call proves nothing)."""
     if ran:
         return False
-    calls = [(k, t) for k, t in events if k in ("tool", "tool_failed") and t.split(":", 1)[0].split()[:1] == ["run_command"]]
+    calls = [(k, t) for k, t in events
+             if k in ("tool", "tool_failed") and t.split(":", 1)[0].split()[:1] == ["run_command"]]
     if not calls:
-        return True
-    return any(k == "tool_failed" and t.startswith(AGY_TERMINAL_DENIED) for k, t in calls) \
-        and not any(k == "tool_failed" and not t.startswith(AGY_TERMINAL_DENIED) for k, t in calls)
+        return None
+    failures = [t for k, t in calls if k == "tool_failed"]
+    return bool(failures) and all(t.startswith(AGY_TERMINAL_DENIED) for t in failures)
