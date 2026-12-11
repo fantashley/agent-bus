@@ -706,3 +706,36 @@ def test_a_sweep_ends_the_old_allocation_before_emptying_a_slot(env):
     snapshot.sweep_slots()
     with pytest.raises(OSError, match="another job"):
         snapshot.register_process(procs, slot.owner, os.getpid(), "x")
+
+
+
+def test_a_failed_start_leaves_no_descriptor_open(env, monkeypatch):
+    """codex-6, t-6daba8: Popen failing (an oversized argument, say) closes every pipe end."""
+    copy, path = grant()
+    spec = broker.load_spec(spec_env(path))
+    before = len(os.listdir("/proc/self/fd"))
+
+    def boom(*a, **k):
+        raise OSError(7, "Argument list too long")
+    monkeypatch.setattr(subprocess, "Popen", boom)
+    for _ in range(5):
+        with pytest.raises(OSError):
+            broker._start(spec, fake_bwrap(), "x", {"PATH": os.environ["PATH"]})
+    assert len(os.listdir("/proc/self/fd")) == before
+
+
+def test_a_sandbox_that_doesnt_end_fails_the_call_and_ends_the_grant(env, monkeypatch):
+    """codex-2, t-6daba8: run doesn't report a result while the sandbox may still run, and no
+    further command starts in that copy."""
+    copy, path = grant()
+    spec = broker.load_spec(spec_env(path))
+    monkeypatch.setattr(broker, "unavailable", lambda: None)
+    proc = subprocess.Popen(["sleep", "0.1"], stdout=subprocess.PIPE)
+    monkeypatch.setattr(broker, "_start", lambda *a: (proc, [(proc.pid, None)]))
+    monkeypatch.setattr(broker, "_end", lambda recs, wait_s: False)
+    with pytest.raises(broker.SpecError, match="didn't end"):
+        broker.run(spec, "true", 5)
+    with pytest.raises(broker.SpecError, match="time for commands is up"):
+        broker.load_spec(spec_env(path))
+    proc.wait()
+    proc.stdout.close()

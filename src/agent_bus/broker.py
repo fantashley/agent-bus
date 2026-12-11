@@ -468,8 +468,17 @@ def run(spec: Spec, command: str, timeout_s: float | None = None, config: cfg.Co
     except subprocess.TimeoutExpired:
         timed_out = True
     finally:
-        _end(recs, wait_s=10)
-        proc.wait()
+        gone = _end(recs, wait_s=10)
+        if gone:
+            proc.wait()
+    if not gone:
+        # A sandbox that didn't end (codex-2, t-6daba8): no command starts in this copy any more,
+        # and the worker's reap, which finds it recorded, keeps the copy and the slot.
+        try:
+            Path(spec.dir, REVOKED_NAME).touch()
+        except OSError:
+            pass
+        raise SpecError("a command's sandbox didn't end: no more commands this turn")
     reader.join(timeout=5)
     return Result(exit_code=None if timed_out else proc.returncode, output=out.text(), timed_out=timed_out,
                   omitted=out.omitted)
@@ -507,34 +516,38 @@ def _start(spec: Spec, argv: list[str], command: str, env: dict[str, str]) -> tu
             same = False
         if not same or os.path.lexists(os.path.join(spec.dir, REVOKED_NAME)):
             raise SpecError("this turn's time for commands is up")
-        rfd, wfd = os.pipe()
-        ir, iw = os.pipe()
+        fds: list[int] = []  # every pipe end this call still holds, closed on every path (codex-6)
         try:
+            rfd, wfd = os.pipe()
+            fds += [rfd, wfd]
+            ir, iw = os.pipe()
+            fds += [ir, iw]
             os.write(wfd, seccomp_filter(_arch()))
             os.close(wfd)
-            wfd = -1
+            fds.remove(wfd)
             i = argv.index("--seccomp") + 1
             argv = [*argv[:i], str(rfd), "--info-fd", str(iw), *argv[i + 1:]]
             proc = subprocess.Popen([*argv, "--", _shell(), "-c", _GATE.format(sh=_shell()), command],
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     env=env, pass_fds=(rfd, iw), start_new_session=True)
+            for fd in (rfd, iw):  # the sandbox's ends: bwrap has them now
+                os.close(fd)
+                fds.remove(fd)
+            recs: list[tuple[int, str]] = []
+            try:
+                recs.append(_record(spec, proc.pid))
+                recs.append(_record(spec, _child_pid(ir, proc)))
+                proc.stdin.write(b"go\n")
+                proc.stdin.close()
+            except BaseException:
+                _end([*recs, (proc.pid, None)], wait_s=10)
+                proc.kill()
+                proc.wait()
+                proc.stdout.close()
+                raise
         finally:
-            for fd in (rfd, wfd, iw):
-                if fd >= 0:
-                    os.close(fd)
-        recs: list[tuple[int, str]] = []
-        try:
-            recs.append(_record(spec, proc.pid))
-            recs.append(_record(spec, _child_pid(ir, proc)))
-            proc.stdin.write(b"go\n")
-            proc.stdin.close()
-        except BaseException:
-            _end([*recs, (proc.pid, None)], wait_s=10)
-            proc.kill()
-            proc.wait()
-            raise
-        finally:
-            os.close(ir)
+            for fd in fds:
+                os.close(fd)
         return proc, recs
     finally:
         os.close(lock)
