@@ -99,7 +99,29 @@ if agent == "antigravity":
     prompt = argv[argv.index("--print") + 1]
 elif agent == "claude" and "--input-format" in argv and argv[argv.index("--input-format") + 1] == "stream-json":
     import threading
-    prompt = json.loads(sys.stdin.readline())["message"]["content"]
+
+    def answer(req):
+        """Claude Code's answers to agent-bus's startup questions (#32, codex-5 on PR #347), as the
+        argv sets the session up; FAKE_CLAUDE_HANDSHAKE (JSON: subtype -> fields) replaces them."""
+        sub = req["request"]["subtype"]
+        val = (lambda f: argv[argv.index(f) + 1] if f in argv[:-1] else None)
+        if sub == "initialize":
+            body = {"current_permission_mode": val("--permission-mode"),
+                    "account": {"subscriptionType": "Claude Max", "apiProvider": "firstParty"}}
+        else:
+            body = {"mcpServers": [{"name": n, "status": "connected"}
+                                   for n in json.loads(val("--mcp-config") or "{}").get("mcpServers", {})]}
+        body.update(json.loads(os.environ.get("FAKE_CLAUDE_HANDSHAKE") or "{}").get(sub, {}))
+        print(json.dumps({"type": "control_response", "response": {"subtype": "success",
+                                                                   "request_id": req["request_id"], "response": body}}),
+              flush=True)
+
+    while True:
+        first = json.loads(sys.stdin.readline())
+        if first.get("type") != "control_request":
+            break
+        answer(first)
+    prompt = first["message"]["content"]
 
     def read_rest():
         for line in sys.stdin:
@@ -210,6 +232,26 @@ def out(obj):
     print(json.dumps(obj), flush=True)
 
 
+def claude_init():
+    """Claude Code's system/init, as the session's argv sets it up (#32): its permission mode, the
+    built-in tools of --tools, and each --mcp-config server, connected, with a run_in_copy tool
+    for agent-bus's.  FAKE_CLAUDE_INIT (JSON) replaces fields; FAKE_CLAUDE_NO_INIT leaves it out."""
+    if os.environ.get("FAKE_CLAUDE_NO_INIT"):
+        return
+    def value(flag):
+        return argv[argv.index(flag) + 1] if flag in argv[:-1] else None
+    tools = [t for t in (value("--tools") or "").split(",") if t]
+    servers = []
+    if value("--mcp-config"):
+        for name in json.loads(value("--mcp-config")).get("mcpServers", {}):
+            servers.append({"name": name, "status": "connected"})
+            tools.append(f"mcp__{name}__run_in_copy" if name == "agent-bus" else f"mcp__{name}__tool")
+    init = {"type": "system", "subtype": "init", "session_id": sid, "permissionMode": value("--permission-mode"),
+            "tools": tools, "mcp_servers": servers}
+    init.update(json.loads(os.environ.get("FAKE_CLAUDE_INIT") or "{}"))
+    out(init)
+
+
 def listed(var):
     return agent in [a for a in os.environ.get(var, "").split(",") if a]
 
@@ -221,7 +263,7 @@ if resumed and listed("FAKE_RESUME_FAILS"):
 if (listed("FAKE_EXHAUSTED") or (listed("FAKE_EXHAUSTED_LATER") and "round 1, which is blind" not in prompt)
         or (listed("FAKE_EXHAUSTED_REPAIR") and repair)):
     if agent == "claude":
-        out({"type": "system", "subtype": "init", "session_id": sid})
+        claude_init()
         out({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": 4102444800,
                                                               "rateLimitType": "five_hour", "isUsingOverage": False},
              "session_id": sid})
@@ -247,7 +289,7 @@ if (listed("FAKE_EXHAUSTED") or (listed("FAKE_EXHAUSTED_LATER") and "round 1, wh
 if (behaviour == "silent" or (repair and listed("FAKE_SILENT_REPAIR")) or listed("FAKE_SILENT")
         or (listed("FAKE_SILENT_LATER") and "round 1, which is blind" not in prompt)):
     if agent == "claude":
-        out({"type": "system", "subtype": "init", "session_id": sid})
+        claude_init()
     elif agent == "codex":
         out({"type": "thread.started", "thread_id": sid})
     elif agent == "copilot":
@@ -335,7 +377,7 @@ if behaviour == "newevents":
     out({"type": "brand_new_event"} if agent != "antigravity" else {"event": "brand_new_event"})
 
 if agent == "claude":
-    out({"type": "system", "subtype": "init", "session_id": sid})
+    claude_init()
     tool_steps()
     out({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read", "input": {"file_path": "x"}}]}, "session_id": sid})
     out({"type": "assistant", "message": {"content": [{"type": "text", "text": reply}]}, "session_id": sid})

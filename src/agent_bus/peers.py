@@ -36,6 +36,8 @@ MAX_ARG = 100_000
 # that runs out), and how long a CLI with a stream-json stdin gets to exit after its result.
 CHECKIN_MIN_LEFT_S = 60.0
 STDIN_GRACE_S = 5.0
+# How long a CLI gets to answer the startup questions written before its prompt (``Invocation.handshake``).
+HANDSHAKE_S = 60.0
 
 
 class PeerSetupError(Exception):
@@ -89,6 +91,11 @@ class Invocation:
     external_id: str | None = None  # known up front (claude --session-id)
     # stdin is the first message of a stream-json input, kept open for check-ins (#292).
     keep_stdin: bool = False
+    # Written to stdin first; the prompt (``stdin``) is held until the parser sets
+    # ``StreamState.released`` (#32, codex-5 on PR #347: Claude's startup is checked before the
+    # model can be called at all).
+    handshake: str | None = None
+    handshake_ids: tuple = ()  # the request ids in it, each to be answered
 
 
 @dataclass
@@ -177,6 +184,11 @@ class StreamState:
     done: bool = False
     done_at: float | None = None
     tools_running: set = field(default_factory=set)  # Codex: ids of tool items started, not yet completed
+    init_checked: bool = False  # Claude: a system/init event of this run passed ``ClaudeAdapter.init_problem``
+    # Set when the startup questions of an ``Invocation.handshake`` were answered as expected: the
+    # prompt goes in then.  ``handshake``: the request ids still unanswered.
+    released: threading.Event = field(default_factory=threading.Event)
+    handshake: set = field(default_factory=set)
 
 
 Emit = Callable[[str, str], None]  # (kind, text)
@@ -281,6 +293,11 @@ class Adapter:
     checkin_mode: str | None = None
     # Set by run for invocation: this turn's prompt goes in as stream-json, stdin kept open.
     stream_input: bool = False
+
+    def holds_prompt(self) -> bool:
+        """Whether every turn takes its prompt as stream-json input, held until the CLI's
+        startup passes ``Invocation.handshake``."""
+        return False
 
     def stdin_message(self, text: str) -> str:
         """``text`` as one message of the CLI's stream-json input ("steer")."""
@@ -435,7 +452,7 @@ class Adapter:
         start = time.time()
         end = start + timeout
         mode = self.checkin_mode if checkins is not None and checkins.shares else None
-        self.stream_input = mode == "steer"
+        self.stream_input = mode == "steer" or self.holds_prompt()
         try:
             inv = self.invocation(prompt, resume_id, cwd, add_dirs or [])
         except PeerSetupError as e:
@@ -565,9 +582,30 @@ class Adapter:
 
         threading.Thread(target=pump_stderr, daemon=True).start()
 
+        st.init_checked = False  # each run of the CLI shows its own startup
+        st.released = threading.Event()
+        st.handshake = set(inv.handshake_ids) if inv.handshake else set()
+
         def feed_stdin() -> None:
             assert proc.stdin
             try:
+                if inv.handshake:
+                    # The startup questions first; the prompt only once the parser accepts the
+                    # answers (``st.released``).  A CLI that doesn't answer in time is stopped.
+                    with stdin_lock:
+                        proc.stdin.write(inv.handshake)
+                        proc.stdin.flush()
+                    deadline = min(end, time.time() + HANDSHAKE_S)
+                    while not st.released.wait(0.1):
+                        if st.abort or cancelled() or proc.poll() is not None:
+                            return
+                        if time.time() > deadline:
+                            st.abort = (f"ISOLATION_UNVERIFIED: {self.participant}'s CLI didn't answer agent-bus's "
+                                        "startup check in time; its prompt was never sent")
+                            _killpg(proc)
+                            return
+                    if st.abort:
+                        return
                 with stdin_lock:
                     proc.stdin.write(inv.stdin or "")
                     if inv.keep_stdin:
@@ -1469,12 +1507,19 @@ class ClaudeAdapter(Adapter):
     # run commands through agent-bus's run_in_copy MCP tool (#17): an --mcp-config naming the
     # worker's own agent-bus server, that one tool pre-approved, a scrubbed environment and the
     # grant's name; no Bash, Edit or Write.
-    recipe = "8"
+    # 9: the launch gate (#32, t-3d0f71 P4): our --settings also turn off every hook
+    # (disableAllHooks) and claude.ai connectors (disableClaudeAiConnectors), and while the gate is
+    # on, each run's system/init event is checked (``init_problem``).
+    # 10: while the gate is on, every turn takes its prompt as stream-json input, held until its
+    # answers to `initialize` and `mcp_status` (permission mode, sign-in, MCP servers) match the
+    # turn's evidence (``handshake_problem``, codex-5 on PR #347).
+    recipe = "10"
     # Claude Code 2.1.337 (live probe 2026-12-07, docs/mid-turn-check-ins.md): a user message
     # written to the stream-json stdin mid-turn reaches the model after its next tool call, in
     # the same turn, and it answered it there.
     checkin_mode = "steer"
-    known_events = frozenset({"system", "assistant", "user", "result", "rate_limit_event", "stream_event"})
+    known_events = frozenset({"system", "assistant", "user", "result", "rate_limit_event", "stream_event",
+                              "control_response"})
     default_command = cfg.AGENT_INFO["claude"]["cli"]
     # Read-only tools only. No Bash at all: `jj`/`git` accept flags (--tool, --output,
     # --ext-diff) that run commands or write files, and reviews get the diff in the prompt.
@@ -1507,6 +1552,11 @@ class ClaudeAdapter(Adapter):
     # pre-approved tools, or no permission checks.  With one, the turn stays read-only (codex-2).
     broker_conflicts = ("--mcp-config", "--allowedTools", "--allowed-tools", "--dangerously-skip-permissions",
                         "--allow-dangerously-skip-permissions", "--permission-prompt-tool")
+    # Configured args the launch gate refuses on any turn (#32, codex on t-3d0f71): they add MCP
+    # servers or plugins, or widen what the turn may do without asking.
+    widening_flags = (*broker_conflicts, "--plugin-dir")
+    # MCP servers a system/init event may also list: none, but a live check's control turn (#32).
+    init_extra_servers: frozenset = frozenset()
     # Where Claude Code reads settings a turn loads (``--setting-sources user``, and managed
     # settings, which outrank everything): their ``env`` can switch Bedrock or Vertex on (codex-3).
     managed_settings = "/etc/claude-code/managed-settings.json"
@@ -1621,8 +1671,75 @@ class ClaudeAdapter(Adapter):
         argv += self.forwarded_args()
         if self.stream_input:
             return Invocation(argv=argv, stdin=self.stdin_message(self.headless + prompt), external_id=sid,
-                              keep_stdin=True)
+                              keep_stdin=True, handshake=self.handshake() if self.holds_prompt() else None,
+                              handshake_ids=self.HANDSHAKE_IDS if self.holds_prompt() else ())
         return Invocation(argv=argv, stdin=self.headless + prompt, external_id=sid)
+
+    # The startup questions a gated turn asks before its prompt (#32, codex-5 on PR #347).  With
+    # stream-json input Claude Code reads its first user message before it starts a turn, and
+    # answers these control requests before any (Claude Code 2.1.345, live probe 2026-12-11:
+    # nothing on stdout and no model request until a user message; `initialize` gives the
+    # permission mode and sign-in, `mcp_status` every MCP server, a --mcp-config one included).
+    HANDSHAKE_IDS = ("agent-bus-initialize", "agent-bus-mcp-status")
+    # The sign-in a turn may start with: the claude.ai one, no API key (the live check's stub turns
+    # set their own).  Never shown: the answer's account also holds the email address.
+    key_sources: frozenset = frozenset({"none"})
+    stop_after_handshake: str | None = None  # set by the live check only
+
+    def holds_prompt(self) -> bool:
+        return self.checks_init()
+
+    def handshake(self) -> str:
+        return "".join(json.dumps({"type": "control_request", "request_id": rid, "request": {"subtype": sub}}) + "\n"
+                       for rid, sub in zip(self.HANDSHAKE_IDS, ("initialize", "mcp_status")))
+
+    def handshake_problem(self, rid: str, resp: object) -> str | None:
+        """Why the answer to a startup question contradicts the turn's isolation; None when it
+        matches ``expected_init`` (and the sign-in ``key_sources``)."""
+        if not isinstance(resp, dict) or resp.get("subtype") != "success" or not isinstance(resp.get("response"), dict):
+            return "no usable answer to agent-bus's startup check"
+        body = resp["response"]
+        exp = self.expected_init()
+        if rid == self.HANDSHAKE_IDS[0]:
+            mode = body.get("current_permission_mode")
+            if mode != exp["permission"]:
+                return f"permission mode {_safe_name(mode)}, not {exp['permission']}"
+            acct = body.get("account") if isinstance(body.get("account"), dict) else {}
+            # A claude.ai sign-in gives no apiKeySource (Claude Code 2.1.345, live 2026-12-11).
+            # Anything but a string there is refused, never looked up (codex-10 on PR #347).
+            source = acct.get("apiKeySource", "none")
+            if (acct.get("apiProvider") != "firstParty" or not isinstance(source, str)
+                    or source not in self.key_sources):
+                return (f"another sign-in than agent-bus's check covers (provider {_safe_name(acct.get('apiProvider'))}, "
+                        f"API key source {_safe_name(acct.get('apiKeySource'))})")
+            return None
+        servers = body.get("mcpServers")
+        if not isinstance(servers, list) or not all(isinstance(x, dict) and isinstance(x.get("name"), str)
+                                                    for x in servers):
+            return "no readable MCP server list"
+        extra = sorted({_safe_name(n) for n in {x["name"] for x in servers} - exp["servers"]})
+        return f"MCP server(s) agent-bus didn't load: {', '.join(extra[:5])}" if extra else None
+
+    def check_handshake(self, obj: dict, st: StreamState) -> None:
+        """An answer to a startup question (``handshake``): a contradiction stops the CLI with its
+        prompt never sent; once both are answered as expected, the prompt goes in."""
+        resp = obj.get("response") if isinstance(obj.get("response"), dict) else {}
+        rid = resp.get("request_id")
+        if st.abort or rid not in self.HANDSHAKE_IDS or rid not in st.handshake:
+            return  # once refused, no later answer can release the prompt
+        try:
+            why = self.handshake_problem(rid, resp)
+        except Exception as e:  # noqa: BLE001 - an answer it can't judge is refused (codex-10 on PR #347)
+            why = f"an answer agent-bus's startup check can't read ({type(e).__name__})"
+        st.handshake.discard(rid)
+        if why:
+            st.abort = (f"ISOLATION_UNVERIFIED: {self.participant}'s Claude Code started with {why}; its prompt was "
+                        "never sent")
+        elif not st.handshake:
+            if self.stop_after_handshake:  # the live check's resume of a real session: no prompt at all
+                st.abort = self.stop_after_handshake
+            else:
+                st.released.set()
 
     def stdin_message(self, text: str) -> str:
         return json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n"
@@ -1641,11 +1758,13 @@ class ClaudeAdapter(Adapter):
         tools = self.tool_list()
         if self.commands and self.commands.get("spec"):
             return {"write": ["--permission-mode dontAsk", f"--tools {tools}",
-                              f"--allowedTools {tools},{self.broker_tool}", "--setting-sources user"],
-                    "mcp": ["--strict-mcp-config", f"--mcp-config {self.broker_server} (agent-bus, run_in_copy only)"]}
+                              f"--allowedTools {tools},{self.broker_tool}", "--setting-sources user",
+                              '"disableAllHooks": true'],
+                    "mcp": ["--strict-mcp-config", f"--mcp-config {self.broker_server} (agent-bus, run_in_copy only)",
+                            '"disableClaudeAiConnectors": true']}
         return {"write": ["--permission-mode dontAsk", f"--tools {tools}", f"--allowedTools {tools}",
-                          "--setting-sources user"],
-                "mcp": ["--strict-mcp-config"]}
+                          "--setting-sources user", '"disableAllHooks": true'],
+                "mcp": ["--strict-mcp-config", '"disableClaudeAiConnectors": true']}
 
     def flag_settings(self) -> dict:
         """Settings passed with --settings, which outrank the user's own (the project's don't load)
@@ -1653,17 +1772,88 @@ class ClaudeAdapter(Adapter):
         - ``awsAuthRefresh`` off: with expired AWS credentials Claude Code runs it even in
           print mode, and it is typically an interactive `aws sso login` (#36);
         - the configured env, since a settings file's ``env`` beats the process env, so
-          AWS_REGION or AWS_PROFILE from ~/.claude/settings.json would win otherwise."""
-        out: dict = {"awsAuthRefresh": ""}
+          AWS_REGION or AWS_PROFILE from ~/.claude/settings.json would win otherwise;
+        - ``disableAllHooks``: no hook of the user's settings or plugins runs in a peer turn (only
+          managed settings, which the launch gate refuses, could add one back), and
+          ``disableClaudeAiConnectors``: no claude.ai connector loads, besides --strict-mcp-config
+          (#32, t-3d0f71 P4; Claude Code 2.1.345)."""
+        out: dict = {"awsAuthRefresh": "", "disableAllHooks": True, "disableClaudeAiConnectors": True}
         env = self.config.peer_env(self.participant)
         if env:
             out["env"] = env
         return out
 
+    def widening_args(self) -> list[str]:
+        """The ``widening_flags`` the configured args set, as a turn passes them (up to a "--")."""
+        args = self.forwarded_args()
+        args = args[:args.index("--")] if "--" in args else args
+        return sorted({f for a in args for f in self.widening_flags if a == f or a.startswith(f + "=")})
+
+    def checks_init(self) -> bool:
+        """Whether each run's system/init event is checked: while the launch gate covers Claude."""
+        from . import isolation
+        return self.agent in isolation.GATED
+
+    def expected_init(self) -> dict:
+        """What a run's system/init event may show (#32, t-3d0f71 P4): the built-in tools of
+        ``tool_list``, the MCP servers this turn loads (agent-bus's, on a turn that runs commands;
+        none otherwise) and their tools, and dontAsk."""
+        servers = {self.broker_server} if self.commands and self.commands.get("spec") else set()
+        return {"tools": set(self.tool_list().split(",")), "servers": servers | set(self.init_extra_servers),
+                "permission": "dontAsk"}
+
+    def init_problem(self, obj: dict) -> str | None:
+        """Why a system/init event contradicts the turn's isolation (``expected_init``): another
+        permission mode, a built-in tool agent-bus didn't give it, an MCP server it didn't load or a
+        tool of one; None when it matches.  A server it loads that failed to connect is no
+        isolation problem (that turn just can't run commands)."""
+        exp = self.expected_init()
+        mode = obj.get("permissionMode")
+        if mode != exp["permission"]:
+            return f"permission mode {_safe_name(mode)}, not {exp['permission']}"
+        tools, servers = obj.get("tools"), obj.get("mcp_servers")
+        if not isinstance(tools, list) or not all(isinstance(t, str) for t in tools):
+            return "no readable tool list"
+        if not isinstance(servers, list) or not all(isinstance(s, dict) and isinstance(s.get("name"), str)
+                                                    for s in servers):
+            return "no readable MCP server list"
+        extra = sorted({_safe_name(n) for n in {s["name"] for s in servers} - exp["servers"]})
+        if extra:
+            return f"MCP server(s) agent-bus didn't load: {', '.join(extra[:5])}"
+        prefixes = tuple(f"mcp__{s}__" for s in exp["servers"])
+        odd = sorted({_safe_name(t) for t in tools
+                      if not (t.startswith(prefixes) if t.startswith("mcp__") else t in exp["tools"])})
+        if odd:
+            return f"tool(s) agent-bus didn't give it: {', '.join(odd[:5])}"
+        return None
+
+    def check_init(self, obj: dict, st: StreamState) -> None:
+        """The launch gate's check of a run's own startup (#32, t-3d0f71 P4): its system/init event
+        must match ``expected_init``, and must come before anything of the model's.  Either way, a
+        failure stops the CLI before the model's next call (``st.abort``)."""
+        typ = obj.get("type")
+        if typ == "system" and obj.get("subtype") == "init":
+            why = self.init_problem(obj)
+            if why:
+                st.abort = (f"ISOLATION_UNVERIFIED: {self.participant}'s Claude Code started with {why}; the turn "
+                            "was stopped before the model's first call")
+            else:
+                st.init_checked = True
+        elif typ in ("assistant", "user", "result") and not st.init_checked:
+            st.abort = (f"ISOLATION_UNVERIFIED: {self.participant}'s Claude Code went on without a system/init event "
+                        "to check; the turn was stopped")
+
     def parse_line(self, obj, st, emit):
         typ = obj.get("type")
         if obj.get("session_id"):
             st.external_id = obj["session_id"]
+        if typ == "control_response":
+            self.check_handshake(obj, st)
+            return
+        if self.checks_init():
+            self.check_init(obj, st)
+            if st.abort:
+                return
         if typ == "assistant":
             if isinstance(obj.get("error"), str):  # an API error the CLI turned into a message
                 st.api_error = obj["error"]

@@ -658,6 +658,9 @@ class Service:
         if kind == "review" and repo and ADAPTERS[self.config.harness_of(agent)].runs_commands \
                 and self.config.peer_commands(repo) and not ad.commands_unavailable():
             dirs = usable_review_dirs(self.config, repo)[0]
+            # A worker launches a review's commands turn from the checkout, its PATH anchored there
+            # (``Worker.run_cli``): so is the launch described here (codex-8 on PR #347).
+            ad.launch_dir = repo
             errors.insert(0, isolation.gate(self.bus, self.config, ad, "commands", where, cwd, ad.commands_path(dirs),
                                             dirs)["error"])
         return errors[0] if all(errors) else None

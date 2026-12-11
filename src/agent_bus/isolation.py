@@ -16,6 +16,12 @@ code is covered by its adapter recipe and ``CHECK_RECIPE``.  The descriptor's ha
 check's result is stored under; any change to it leaves the launch without evidence until the
 check runs again.
 
+A Claude launch is described by the same common part (no sandbox launcher: its commands run in
+agent-bus's own sandbox) and what else could change its tools, MCP servers or hooks
+(``doctor.claude_policy``: its sign-in, its user settings and enabled plugins); a managed or
+server-managed source, or any sign-in but a personal claude.ai plan, refuses it outright
+(t-3d0f71, P4).
+
 The gate (``gate``) refuses a launch with ``ISOLATION_UNVERIFIED`` when the newest check of its
 fingerprint didn't pass for both capabilities (none, failed or inconclusive; a version bump is a
 new fingerprint, so never a pass), unless the participant waives that capability's evidence
@@ -33,18 +39,21 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from pathlib import Path
 import time
 
 from . import peers
 
-# Harnesses whose headless turns need live evidence.  Claude, Antigravity and Copilot get their
-# live checks, and the gate, in later slices of #32 (t-b8903b).
-GATED = frozenset({"codex"})
-# The live check's own revision: bump it when what doctor --live checks changes, or how a launch
-# is described (``describe``), so earlier results stop counting.  4: the commands' PATH is
-# described without the CLI's own PATH, which held the computing agent-bus build's directories
-# (#334).
-CHECK_RECIPE = "4"
+# Harnesses whose headless turns need live evidence: Codex since #331, Claude since the slice
+# agreed on t-3d0f71 (P4).  Antigravity and Copilot get their live checks, and the gate, in later
+# slices of #32 (t-b8903b).
+GATED = frozenset({"codex", "claude"})
+# Each harness's live check revision: bump one when what doctor --live checks for it changes, or
+# how its launch is described (``describe``), so earlier results stop counting; the other
+# harness's evidence stands.  codex 4: the commands' PATH is described without the CLI's own PATH,
+# which held the computing agent-bus build's directories (#334).  claude 1: the first.
+CHECK_RECIPES = {"codex": "4", "claude": "2"}
+CHECK_RECIPE = CHECK_RECIPES["codex"]
 CAPABILITIES = ("write", "mcp")
 MODES = ("read-only", "commands")
 PASS, FAIL, INCONCLUSIVE = "pass", "fail", "inconclusive"
@@ -53,6 +62,11 @@ HINT = "agent-bus doctor --live --agent {name}"
 # (#337, ``Worker.recheck_sign_in``): a waiver doesn't let that launch through, only a new
 # `doctor --live` result does (codex-1 on PR #340).
 SIGN_IN_RECHECK = "mcp:sign-in recheck"
+# The check line a Claude turn's own recheck adds (#32, t-3d0f71 P4): its startup (system/init)
+# contradicted the evidence, or its sign-in changed while it ran.  "turn:" withdraws both
+# capabilities, and likewise can't be waived.
+TURN_RECHECK = "turn:recheck"
+RECHECKS = (SIGN_IN_RECHECK, TURN_RECHECK)
 
 
 def _digest(value: object) -> str:
@@ -110,19 +124,28 @@ def describe(bus, ad, mode: str, launch_dir: str, cwd: str, path: str | None = N
     sha = exe_digest(bus, ident)
     if sha is None:
         problems.append(f"its executable {ident[0]} can't be read to fingerprint it")
-    desc: dict = {"harness": ad.agent, "recipe": f"{ad.agent}/{ad.recipe}", "check": CHECK_RECIPE, "mode": mode,
+    desc: dict = {"harness": ad.agent, "recipe": f"{ad.agent}/{ad.recipe}", "check": CHECK_RECIPES.get(ad.agent, "0"),
+                  "mode": mode,
                   "executable": {"path": ident[0], "real": os.path.realpath(ident[0]), "sha256": sha},
                   "version": peers.cli_version(bus, ad.agent, ad.command, cwd=launch_dir, run_in=ad.probe_dir),
                   "web_search": bool(ad.web_search),
                   "network": bool(ad.web_search) if mode == "commands" else None,
                   "commands_path": commands_path_key(ad, path, dirs) if mode == "commands" else None,
-                  "sandbox_launcher": _launcher(bus, ad, launch_dir, path) if mode == "commands" else None,
+                  # A brokered harness's commands run in agent-bus's own sandbox, whose bwrap is
+                  # agent-bus's (``broker.bwrap_path``), never one the CLI finds.
+                  "sandbox_launcher": (None if mode != "commands"
+                                       else _broker_launcher(bus, ad, launch_dir) if ad.brokered
+                                       else _launcher(bus, ad, launch_dir, path)),
                   # As configured: how the recipe filters them is the recipe's (and per-thread
                   # model settings, which drop a configured -m, don't change isolation).
                   "args": _digest(ad.extra),
                   "env": _digest(ad.config.peer_env(ad.participant))}
     launcher = desc["sandbox_launcher"]
-    if launcher and launcher.get("bwrap") != "bundled" and not launcher.get("sha256"):
+    if launcher and "broker" in launcher and not (launcher["broker"] and launcher["bwrap"]):
+        problems.append("its commands' sandbox can't be fingerprinted: "
+                        + ("agent-bus's broker code can't be read" if not launcher["broker"]
+                           else launcher.get("why") or "no bwrap on the PATH the broker gets"))
+    elif launcher and launcher.get("bwrap") != "bundled" and not launcher.get("sha256"):
         problems.append(f"its sandbox launcher {launcher['bwrap']} can't be read to fingerprint it")
     if ad.agent == "codex":
         desc["codex_home"] = doctor.codex_home(ad)
@@ -134,6 +157,23 @@ def describe(bus, ad, mode: str, launch_dir: str, cwd: str, path: str | None = N
             [s["name"], sorted(x for x in s["sources"] if x != "project config")]
             for s in inv["servers"] if any(x != "project config" for x in s["sources"]))
         desc["cloud_config"] = inv["cloud"].get("basis") if inv["cloud"]["excluded"] else None
+    elif ad.agent == "claude":
+        pol = doctor.claude_policy(ad)
+        problems += [f"its Claude Code settings or sign-in can't all be accounted for: {why}"
+                     for why in pol["unaccounted"]]
+        widen = ad.widening_args()
+        if widen:
+            problems.append(f"its configured args set {', '.join(widen)}, which would add MCP servers or plugins, or "
+                            "widen what a turn may do")
+        desc["claude_auth"] = pol["basis"]
+        desc["claude_settings"] = pol["settings"]
+        desc["plugins"] = pol["plugins"]
+        if mode == "commands":
+            # The review_path directories the broker binds first on the commands' PATH (#319), as
+            # ``Worker.tools_plan`` keeps them, whichever caller gives them.
+            from . import broker
+            kept = broker.sandbox_path("", list(dirs or ()), broker.masked_paths(ad.config))[0].split(os.pathsep)
+            desc["commands_path"] = {"review_path": [d for d in dict.fromkeys(dirs or ()) if d in kept]}
     return desc, problems
 
 
@@ -156,6 +196,43 @@ def commands_path_key(ad, path: str | None, dirs: list[str] | None) -> dict | st
     if entries and entries == list(dict.fromkeys([entries[0], *review, *ad.cli_path()])):
         return {"guard": entries[0], "review_path": [d for d in review if d != entries[0]]}
     return path
+
+
+BROKER_MODULES = ("broker.py", "procinfo.py", "snapshot.py")
+
+
+def _broker_launcher(bus, ad, launch_dir: str) -> dict:
+    """The sandbox of a brokered harness's commands (codex-8 on PR #347): the bwrap agent-bus's
+    broker finds on the PATH the turn's MCP server inherits (``broker.bwrap_path``), by identity
+    and digest, and a digest of the broker's own sandbox code, which is this build's
+    (``ClaudeAdapter.broker_command``)."""
+    import hashlib
+    import shutil
+    h = hashlib.sha256()
+    here = os.path.dirname(os.path.realpath(__file__))
+    for name in BROKER_MODULES:
+        try:
+            h.update(name.encode() + b"\0" + Path(here, name).read_bytes() + b"\0")
+        except OSError:
+            return {"bwrap": None, "broker": None}
+    # The PATH the turn's CLI gets, and its MCP server with it: anchored to the turn's launch
+    # directory as ``Adapter.anchored`` does it (codex-8 on PR #347).  Unanchored, a relative entry
+    # would be searched from the server's own directory, the reviewed copy: refused.
+    raw = {**os.environ, **ad.child_env()}.get("PATH")
+    if raw is None:
+        search = os.defpath
+    elif ad.launch_dir:
+        search = os.pathsep.join(peers.path_dirs(raw, ad.launch_dir))
+    elif all(os.path.isabs(e) for e in raw.split(os.pathsep)):
+        search = raw
+    else:
+        return {"bwrap": None, "broker": h.hexdigest(),
+                "why": "its PATH has relative entries, which the broker would search from the reviewed copy"}
+    found = shutil.which("bwrap", path=search)
+    ident = peers.cli_identity(found, launch_dir) if found else None
+    if ident is None:
+        return {"bwrap": None, "broker": h.hexdigest()}
+    return {"bwrap": os.path.realpath(ident[0]), "sha256": exe_digest(bus, ident), "broker": h.hexdigest()}
 
 
 def _launcher(bus, ad, launch_dir: str, path: str | None) -> dict:
@@ -201,7 +278,8 @@ def _changed(old: dict, new: dict) -> list[str]:
              "commands_path": "the commands' PATH (review_path)", "sandbox_launcher": "the sandbox's bwrap",
              "args": "the configured args",
              "env": "the configured env", "codex_home": "CODEX_HOME", "mcp_servers": "the configured MCP servers",
-             "cloud_config": "the sign-in"}
+             "cloud_config": "the sign-in", "claude_auth": "the sign-in",
+             "claude_settings": "Claude Code's user settings", "plugins": "the enabled Claude Code plugins"}
     return [names.get(k, k) for k in sorted(set(old) | set(new)) if old.get(k) != new.get(k)]
 
 
@@ -228,10 +306,13 @@ def gate(bus, config, ad, mode: str, launch_dir: str, cwd: str, path: str | None
     fp = fingerprint(desc)
     found = bus.isolation_check(fp)
     out.update(fingerprint=fp, descriptor=desc, check=found)
-    if found and any(c[1] == SIGN_IN_RECHECK for c in found["checks"]):
-        out.update(ok=False, error=f"ISOLATION_UNVERIFIED: {what} had their MCP isolation evidence withdrawn "
-                                   f"({_when(found['checked_at'])}): a turn's Codex sign-in changed while it ran, so "
-                                   f"a managed config's MCP servers may have started. This can't be waived; run "
+    recheck = next((c for c in reversed(found["checks"]) if c[1] in RECHECKS), None) if found else None
+    if recheck is not None:
+        why = ("a turn's Codex sign-in changed while it ran, so a managed config's MCP servers may have started"
+               if recheck[1] == SIGN_IN_RECHECK else f"after a turn, {recheck[2] or 'its launch changed'}")
+        out.update(ok=False, error=f"ISOLATION_UNVERIFIED: {what} had their "
+                                   f"{'MCP ' if recheck[1] == SIGN_IN_RECHECK else ''}isolation evidence withdrawn "
+                                   f"({_when(found['checked_at'])}): {why}. This can't be waived; run "
                                    f"`{hint}`, then retry.")
         return out
     statuses = {c: (found[f"{c}_status"] if found else None) for c in CAPABILITIES}

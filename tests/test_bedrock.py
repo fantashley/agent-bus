@@ -139,7 +139,7 @@ def test_turn_gets_the_env_and_agent_bus_owned_settings(env, monkeypatch):
     monkeypatch.setenv("FAKE_LOG_ENV", "AWS_PROFILE,AWS_REGION,CLAUDE_CODE_USE_BEDROCK")
     conf = cfg.Config.load()
     ad = adapter("claude", conf)
-    assert ad.recipe == "8"
+    assert ad.recipe == "10"
     res = ad.run("hello", str(env["repo"]), 30, lambda k, t: None)
     assert res.ok, res.error
     call = calls(env, "claude")[-1]
@@ -147,11 +147,12 @@ def test_turn_gets_the_env_and_agent_bus_owned_settings(env, monkeypatch):
     argv = call["argv"]
     assert argv.count("--settings") == 1  # the configured one is dropped
     settings = json.loads(argv[argv.index("--settings") + 1])
-    assert settings == {"awsAuthRefresh": "", "env": BEDROCK}
+    assert settings == {"awsAuthRefresh": "", "disableAllHooks": True, "disableClaudeAiConnectors": True, "env": BEDROCK}
     # Without any env the refresh is still switched off: user settings may pick Bedrock.
     configure(env, claude={"env": {}, "args": []})
     argv = adapter("claude", cfg.Config.load()).invocation("p", "sid", str(env["repo"]), []).argv
-    assert json.loads(argv[argv.index("--settings") + 1]) == {"awsAuthRefresh": ""}
+    assert json.loads(argv[argv.index("--settings") + 1]) == {"awsAuthRefresh": "", "disableAllHooks": True,
+                                                              "disableClaudeAiConnectors": True}
 
 
 def test_env_reaches_codex_and_changes_fingerprints_only_when_set(env, monkeypatch):

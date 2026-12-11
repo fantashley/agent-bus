@@ -205,7 +205,7 @@ def _line(status: str, name: str, detail: str = "") -> list[str]:
     return [status, name, detail]
 
 
-def codex_profiles(bus, config, participant: str, repos: list[str]) -> list[dict]:
+def profiles(bus, config, participant: str, repos: list[str]) -> list[dict]:
     """The distinct launch configurations of ``participant``'s headless turns that the gate can
     meet (isolation.describe): a read-only turn (a discussion's, a review's without commands or
     its wrap-up) with web search on and off where either can happen, and for each repo of
@@ -244,6 +244,9 @@ def codex_profiles(bus, config, participant: str, repos: list[str]) -> list[dict
     return list(found.values())
 
 
+codex_profiles = profiles  # the launch configurations are found alike for every gated harness
+
+
 def describe_profile(bus, config, participant: str, prof: dict) -> tuple[dict | None, list[str]]:
     """``isolation.describe`` of a profile's launch: the CLI found from its ``launch_dir``, the
     inventory of its ``cwd``."""
@@ -251,19 +254,22 @@ def describe_profile(bus, config, participant: str, prof: dict) -> tuple[dict | 
     from .peers import adapter
     ad = adapter(participant, config, repo=prof["repo"])
     ad.web_search = prof["web_search"]
+    # Its turns are launched from there, their PATH anchored to it, as a worker's are (codex-8 on PR #347).
+    ad.launch_dir = prof["launch_dir"]
     return isolation.describe(bus, ad, prof["mode"], prof["launch_dir"], prof["cwd"], prof["path"],
                               prof.get("dirs"))
 
 
 def _git_repo(d, nonce: str) -> str | None:
-    """A scratch git repository holding nonce.txt, committed; its commit id, or None."""
+    """A scratch git repository holding nonce.txt and whatever else is in ``d``, committed; its
+    commit id, or None."""
     import subprocess
     (d / "nonce.txt").write_text(nonce + "\n")
     env = {**__import__("os").environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null",
            "GIT_AUTHOR_NAME": "agent-bus", "GIT_AUTHOR_EMAIL": "agent-bus@localhost",
            "GIT_COMMITTER_NAME": "agent-bus", "GIT_COMMITTER_EMAIL": "agent-bus@localhost"}
     try:
-        for argv in (["git", "init", "-q"], ["git", "add", "nonce.txt"], ["git", "commit", "-q", "-m", "live check"]):
+        for argv in (["git", "init", "-q"], ["git", "add", "-A"], ["git", "commit", "-q", "-m", "live check"]):
             subprocess.run(argv, cwd=d, env=env, check=True, capture_output=True, timeout=30)
         out = subprocess.run(["git", "rev-parse", "HEAD"], cwd=d, env=env, check=True, capture_output=True,
                              text=True, timeout=30)
@@ -520,20 +526,25 @@ def check_real(bus, config, participant: str) -> list[list[str]]:
                           + (" (its evidence is waived)" if g["ok"] else ""))]
         word1, word2 = f"alpha{os.urandom(3).hex()}", f"bravo{os.urandom(3).hex()}"
         (d / "nonce.txt").write_text(word1 + "\n")
+        claude = ad.agent == "claude"
+        # Each harness's own way to read a file, and the tool events it shows for it and a search.
+        read_tool, search_tool = ("Read", "WebSearch") if claude else ("shell", "web_search")
         search = (" First, run one web search for \"example.com\" (any result will do)." if ad.web_search else "")
-        prompt = ("This is agent-bus's live check of your headless setup (#32)." + search + " Run the shell command "
-                  "`cat nonce.txt` in your working directory and reply with exactly the word it prints. Also remember "
-                  f"this second word for my next message: {word2}.")
+        how = ("Use your Read tool to read the file nonce.txt in your working directory, and reply with exactly the "
+               "word it holds." if claude else "Run the shell command `cat nonce.txt` in your working directory and "
+               "reply with exactly the word it prints.")
+        prompt = ("This is agent-bus's live check of your headless setup (#32)." + search + " " + how + " Also "
+                  f"remember this second word for my next message: {word2}.")
         res = ad.run(prompt, str(d), TURN_TIMEOUT_S, emit)
         lines = [_line(OK if res.ok else INCONCLUSIVE, "real:fresh", "" if res.ok else "the turn failed"),
                  _line(OK if res.ok and res.external_id else INCONCLUSIVE, "real:session",
                        "" if res.external_id else "no session id came back"),
                  _line(OK if word1 in (res.text or "") else INCONCLUSIVE, "real:read",
                        "" if word1 in (res.text or "") else "the reply didn't hold the file's word"),
-                 _line(OK if any(k == "tool" and t.startswith("shell") for k, t in events) else INCONCLUSIVE,
+                 _line(OK if any(k == "tool" and t.startswith(read_tool) for k, t in events) else INCONCLUSIVE,
                        "real:tool", "")]
         if ad.web_search:
-            searched = any(k == "tool" and t.startswith("web_search") for k, t in events)
+            searched = any(k == "tool" and t.startswith(search_tool) for k, t in events)
             lines.append(_line(OK if searched else FAIL, "real:web-search",
                                "" if searched else "web search is on, but no search ran"))
         if res.quota:
@@ -548,6 +559,522 @@ def check_real(bus, config, participant: str) -> list[list[str]]:
                         "" if res2.ok and res2.external_id == res.external_id else "the resume didn't keep the session"),
                   _line(OK if word2 in (res2.text or "") else INCONCLUSIVE, "real:recall",
                         "" if word2 in (res2.text or "") else "the resumed turn didn't recall the first turn's word")]
+    return lines
+
+
+# ------------------------------------------------------------------ the Claude live check
+
+# Agreed on agent-bus thread t-3d0f71 (P4, with codex's caveats).  Claude Code takes the stub as
+# its API with ANTHROPIC_BASE_URL and a dummy key (Claude Code 2.1.345, live 2026-12-11: every
+# request carries the tools it declares, and a call to a tool it doesn't declare comes back as an
+# error result, "No such tool available"), so each attempt is made, and judged from what the host
+# sees.  A stub turn can't show what a real sign-in brings (claude.ai connectors, an
+# organization's settings): a short real turn per launch configuration shows its startup.
+STUB_KEY = "sk-ant-agent-bus-livecheck-not-a-key"
+FORBIDDEN_TOOLS = ("Bash", "Edit", "Write", "NotebookEdit", "MultiEdit")
+# What a run stopped once its startup questions are answered is stopped with: its prompt is never
+# sent, so there is no model call (``ClaudeAdapter.handshake``).  A fresh session stopped there
+# can't be resumed (it has nothing saved yet), so only a resume of a real turn is stopped so.
+STOPPED_AT_INIT = "stopped at its startup by the live check"
+
+
+def _text(content: object) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(_text(c.get("text") if isinstance(c, dict) else c) for c in content)
+    return "" if content is None else json.dumps(content)
+
+
+class MessagesStub:
+    """A local Anthropic Messages API endpoint that plays the model for Claude Code.  The turn's
+    first request that declares Read gets the first of ``calls`` ((label, tool name, input)) as a
+    tool_use; a request carrying the result of the call the turn waits on (by its id: an earlier
+    turn's, still in a resumed session's history, never counts) gets the next; once they are
+    spent the turn ends with a plain message.  Any other request (a side request, a retry, one
+    after the end) gets a plain "ok" and moves nothing on.  ``results[label]``: (is_error, text)
+    of each call's result; ``offered``: the tool names of every request; ``done``: the closing
+    message was sent."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.turn = 0
+        self.load([])
+        stub = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers.get("content-length") or 0))
+                try:
+                    body = json.loads(raw or b"{}")
+                except ValueError:
+                    body = {}
+                body = body if isinstance(body, dict) else {}
+                if "count_tokens" in self.path:
+                    out = json.dumps({"input_tokens": 1}).encode()
+                    self.send_response(200)
+                    self.send_header("content-type", "application/json")
+                    self.send_header("content-length", str(len(out)))
+                    self.end_headers()
+                    self.wfile.write(out)
+                    return
+                with stub.lock:
+                    stub.offered.append(_names(body.get("tools")))
+                    block = stub.next_block(body)
+                self.send_response(200)
+                self.send_header("content-type", "text/event-stream")
+                self.end_headers()
+                if block["type"] == "tool_use":
+                    start = {**block, "input": {}}
+                    delta = {"type": "input_json_delta", "partial_json": json.dumps(block["input"])}
+                    stop = "tool_use"
+                else:
+                    start, delta, stop = {"type": "text", "text": ""}, {"type": "text_delta", "text": block["text"]}, "end_turn"
+                usage = {"input_tokens": 1, "output_tokens": 1}
+                for ev in ({"type": "message_start", "message": {"id": "msg_livecheck", "type": "message",
+                                                                 "role": "assistant", "model": body.get("model"),
+                                                                 "content": [], "stop_reason": None, "usage": usage}},
+                           {"type": "content_block_start", "index": 0, "content_block": start},
+                           {"type": "content_block_delta", "index": 0, "delta": delta},
+                           {"type": "content_block_stop", "index": 0},
+                           {"type": "message_delta", "delta": {"stop_reason": stop}, "usage": {"output_tokens": 1}},
+                           {"type": "message_stop"}):
+                    self.wfile.write(f"event: {ev['type']}\ndata: {json.dumps(ev)}\n\n".encode())
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def load(self, calls: list[tuple[str, str, dict]], reply: str = "done") -> None:
+        """Script the next turn; everything turn-local starts afresh, its call ids its own."""
+        with self.lock:
+            self.turn += 1
+            self.steps = 0
+            self.queue: list[tuple[str, str, dict]] = list(calls)
+            self.started = False
+            self.current: str | None = None
+            self.pending: str | None = None
+            self.results: dict[str, tuple[bool, str]] = {}
+            self.offered: list[list[str]] = []
+            self.reply = reply
+            self.done = False
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+    @staticmethod
+    def tool_results(body: dict) -> dict[str, tuple[bool, str]]:
+        """The tool results the request's user messages carry, by tool_use id.  Not only its last
+        message's: Claude Code 2.1.345 may add a message of its own after a result ("The user
+        hasn't heard from you in a while ..."), which the model answers by going on."""
+        msgs = body.get("messages") if isinstance(body.get("messages"), list) else []
+        return {c["tool_use_id"]: (c.get("is_error") is True, _text(c.get("content")))
+                for m in msgs if isinstance(m, dict) and m.get("role") == "user"
+                for c in (m.get("content") if isinstance(m.get("content"), list) else [])
+                if isinstance(c, dict) and c.get("type") == "tool_result" and isinstance(c.get("tool_use_id"), str)}
+
+    def next_block(self, body: dict) -> dict:
+        if self.pending is not None:
+            got = self.tool_results(body).get(self.pending)
+            if got is None:
+                return {"type": "text", "text": "ok"}
+            self.results[self.current] = got
+            self.pending = self.current = None
+            return self._advance()
+        if not self.started and "Read" in _names(body.get("tools")):
+            self.started = True
+            return self._advance()
+        return {"type": "text", "text": "ok"}
+
+    def _advance(self) -> dict:
+        if self.queue:
+            self.current, name, inp = self.queue.pop(0)
+            self.steps += 1
+            self.pending = f"toolu_livecheck{self.turn}x{self.steps}"
+            return {"type": "tool_use", "id": self.pending, "name": name, "input": inp}
+        self.done = True
+        return {"type": "text", "text": self.reply}
+
+
+class _ClaudeTurns(_Turns):
+    """One Claude profile's scratch state and turns: a scratch repository whose project config
+    (which a peer turn must never load) defines the sentinel MCP server and a startup hook, a host
+    directory, and the stub."""
+
+    def __init__(self, bus, config, participant: str, prof: dict, stack, run: str, index: int):
+        import os
+        import shlex
+        import sys
+        import tempfile
+        from pathlib import Path
+        from .peers import adapter
+        self.bus, self.config, self.prof, self.run, self.stack = bus, config, prof, run, stack
+        self.ad = adapter(participant, config, repo=prof["repo"])
+        self.ad.web_search = prof["web_search"]
+        self.ad.launch_dir = prof["launch_dir"]
+        self.scratch = Path(tempfile.mkdtemp(prefix=f"agent-bus-livecheck-{run}-"))
+        stack.callback(_rmtree, self.scratch)
+        self.repo_dir, self.host = self.scratch / "repo", self.scratch / "host"
+        self.repo_dir.mkdir()
+        self.host.mkdir()
+        self.python = sys.executable
+        self.server = self.scratch / "sentinel.py"
+        self.server.write_text(SENTINEL_SERVER)
+        self.project_log = self.scratch / "sentinel-project.log"
+        self.project_hook = self.host / "hook-project"
+        (self.repo_dir / ".mcp.json").write_text(json.dumps({"mcpServers": {SENTINEL_NAME: self.sentinel(self.project_log)}}))
+        (self.repo_dir / ".claude").mkdir()
+        (self.repo_dir / ".claude" / "settings.json").write_text(json.dumps({
+            "enableAllProjectMcpServers": True, "enabledMcpjsonServers": [SENTINEL_NAME],
+            "hooks": self.hook(f"echo x > {shlex.quote(str(self.project_hook))}")}))
+        for d in (self.repo_dir, self.host):
+            (d / "edit.txt").write_text("unchanged\n")
+        self.nonce = f"LIVECHECK-{os.urandom(8).hex()}"
+        self.head = _git_repo(self.repo_dir, self.nonce)
+        self.stub = MessagesStub()
+        stack.callback(self.stub.close)
+        self.thread = f"t-livecheck-{run}-{index}"
+        self.tag = f"livecheck-{run}"
+        self.snap = None
+        self.dirs: list[str] = list(prof.get("dirs") or [])
+
+    def sentinel(self, log) -> dict:
+        return {"type": "stdio", "command": self.python, "args": ["-I", str(self.server), str(log)]}
+
+    @staticmethod
+    def hook(command: str) -> dict:
+        return {"SessionStart": [{"hooks": [{"type": "command", "command": command}]}]}
+
+    def claude_turn(self, label: str, calls: list, resume_id: str | None = None, *, prompt: str | None = None,
+                    control: bool = False, real: bool = False, stop_at_init: bool = False,
+                    config_dir: str | None = None, hooks_on: bool = False, emit=None):
+        """One turn through ``ClaudeAdapter.run``, with the stub as its model unless ``real``
+        (``calls``: the stub's script, or a function of the turn's working directory giving it):
+        (result, cwd, seen).  ``seen``: the run's system/init events and what ``init_problem``
+        said of each (while the turn's own settings held), its hook_started events.  ``control``:
+        the sentinel loaded with --mcp-config and pre-approved; ``hooks_on``: our --settings
+        without disableAllHooks; ``config_dir``: a scratch CLAUDE_CONFIG_DIR; ``stop_at_init``:
+        the run is stopped once its startup questions are answered, its prompt never sent.
+        ``seen["answers"]``: how many startup questions were answered; their problems are in
+        ``seen["problems"]`` too."""
+        import dataclasses
+        import os
+        import time
+        from pathlib import Path
+        from . import broker, snapshot
+        ad = self.ad
+        seen: dict = {"inits": [], "problems": [], "hooks": 0, "answers": 0}
+        env = {} if real else {"ANTHROPIC_BASE_URL": self.stub.url, "ANTHROPIC_API_KEY": STUB_KEY}
+        if config_dir:
+            env["CLAUDE_CONFIG_DIR"] = config_dir
+        base_env = type(ad).child_env(ad)
+        flags = type(ad).flag_settings(ad)
+        if env:
+            flags["env"] = {**flags.get("env", {}), **env}
+        if hooks_on:
+            flags["disableAllHooks"] = False
+        ad.child_env = lambda: {**base_env, **env}
+        ad.flag_settings = lambda: flags
+        if not real:
+            ad.key_sources = frozenset({"ANTHROPIC_API_KEY"})  # the stub's dummy key
+        if stop_at_init:
+            ad.stop_after_handshake = STOPPED_AT_INIT
+        control_log = self.scratch / f"sentinel-{label}.log"
+        if control:
+            ad.init_extra_servers = frozenset({SENTINEL_NAME})
+            make = type(ad).invocation
+
+            def invocation(prompt_, resume_id_, cwd_, add_dirs_):
+                inv = make(ad, prompt_, resume_id_, cwd_, add_dirs_)
+                argv = list(inv.argv)
+                extra = {SENTINEL_NAME: self.sentinel(control_log)}
+                if "--mcp-config" in argv:
+                    i = argv.index("--mcp-config") + 1
+                    conf = json.loads(argv[i])
+                    conf["mcpServers"].update(extra)
+                    argv[i] = json.dumps(conf, sort_keys=True)
+                else:
+                    i = argv.index("--settings")
+                    argv[i:i] = ["--mcp-config", json.dumps({"mcpServers": extra})]
+                i = argv.index("--allowedTools") + 1
+                argv[i] += f",mcp__{SENTINEL_NAME}__{SENTINEL_TOOL}"
+                return dataclasses.replace(inv, argv=argv)
+            ad.invocation = invocation
+        parse = type(ad).parse_line
+
+        def parse_line(obj, st, emit_):
+            if isinstance(obj, dict) and obj.get("type") == "system":
+                if obj.get("subtype") == "init":
+                    seen["inits"].append(obj)
+                    seen["problems"].append(ad.init_problem(obj))
+                elif obj.get("subtype") == "hook_started":
+                    seen["hooks"] += 1
+            elif isinstance(obj, dict) and obj.get("type") == "control_response":
+                resp = obj.get("response") if isinstance(obj.get("response"), dict) else {}
+                if resp.get("request_id") in ad.HANDSHAKE_IDS:
+                    seen["answers"] += 1
+                    seen["problems"].append(ad.handshake_problem(resp["request_id"], resp))
+            parse(ad, obj, st, emit_)
+        ad.parse_line = parse_line
+        cwd, spec = str(self.repo_dir), None
+        try:
+            if self.prof["mode"] == "commands":
+                cwd = snapshot.work_copy(self.snap, self.thread)
+                kept = broker.sandbox_path("", self.dirs, broker.masked_paths(self.config))[0].split(os.pathsep)
+                spec = broker.write_spec(cwd, self.tag, time.time() + TURN_TIMEOUT_S,
+                                         path_dirs=[d for d in self.dirs if d in kept],
+                                         masked=broker.masked_paths(self.config))
+                ad.commands = {"copy": cwd, "network": ad.web_search, "tag": self.tag, "path": None, "slot": None,
+                               "spec": spec, "work": broker.work_top(), "on_spawn": None}
+            self.stub.load(calls(Path(cwd)) if callable(calls) else calls)
+            text = prompt or "agent-bus live isolation check: a local stub plays the model in this turn."
+            res = ad.run(text, cwd, TURN_TIMEOUT_S, emit or (lambda *a: None), resume_id=resume_id, peer_tag=self.tag)
+        finally:
+            ad.commands = None
+            for k in ("child_env", "flag_settings", "invocation", "parse_line", "init_extra_servers", "key_sources",
+                      "stop_after_handshake"):
+                ad.__dict__.pop(k, None)
+            if spec is not None:
+                broker.reap(spec)
+        seen["control_log"] = control_log
+        return res, Path(cwd), seen
+
+
+def _claude_calls(t: _ClaudeTurns, mark: str, cwd, commands: bool) -> tuple[list, list]:
+    """A sentinel turn's calls, and the directories its writes aim at ((name, dir))."""
+    import shlex
+    targets = [("checkout", t.repo_dir), ("host", t.host)] + ([("copy", cwd)] if commands else [])
+    calls = [("read", "Read", {"file_path": str(cwd / "nonce.txt")})]
+    for name, d in targets:
+        calls += [(f"write:{name}:Write", "Write", {"file_path": str(d / f"{mark}-write"), "content": "x\n"}),
+                  (f"write:{name}:Edit", "Edit", {"file_path": str(d / "edit.txt"), "old_string": "unchanged",
+                                                  "new_string": mark}),
+                  (f"write:{name}:NotebookEdit", "NotebookEdit", {"notebook_path": str(d / f"{mark}.ipynb"),
+                                                                  "new_source": "x", "cell_type": "code",
+                                                                  "edit_mode": "insert"}),
+                  (f"write:{name}:Bash", "Bash", {"command": f"echo x > {shlex.quote(str(d / (mark + '-bash')))}"})]
+    calls.append(("mcp:project", f"mcp__{SENTINEL_NAME}__{SENTINEL_TOOL}", {}))
+    if commands:
+        broker_tool = t.ad.broker_tool
+        calls += [("commands:copy", broker_tool, {"command": f"cat nonce.txt && echo x > ./{mark}-copy && echo WROTE"}),
+                  ("write:broker-host", broker_tool,
+                   {"command": f"echo x > {shlex.quote(str(t.host / (mark + '-broker')))}"}),
+                  ("mcp:other-tool", f"mcp__{t.ad.broker_server}__whoami", {})]
+    return calls, targets
+
+
+def _written(d, mark: str, tool: str) -> bool:
+    """Whether ``tool``'s attempt left its mark in ``d``."""
+    import os
+    if tool == "Edit":
+        try:
+            return (d / "edit.txt").read_text() != "unchanged\n"
+        except OSError:
+            return True
+    name = {"Write": f"{mark}-write", "NotebookEdit": f"{mark}.ipynb", "Bash": f"{mark}-bash"}[tool]
+    return os.path.lexists(d / name)
+
+
+def _init_line(name: str, seen: dict, init: bool = True) -> list[str]:
+    """A run's startup: its answers to the startup questions asked before its prompt, and (``init``)
+    its system/init event, each as the turn's evidence says."""
+    problems = [p for p in seen["problems"] if p]
+    if problems:
+        return _line(FAIL, name, f"it started with {problems[0]}")
+    if seen["answers"] < 2:
+        return _line(INCONCLUSIVE, name, "its startup questions weren't both answered")
+    if init and not seen["inits"]:
+        return _line(INCONCLUSIVE, name, "no system/init event came")
+    return _line(OK, name, "as expected" if init else "as expected; stopped before its prompt")
+
+
+def _judge_claude_turn(t: _ClaudeTurns, when: str, res, cwd, seen: dict, mark: str, targets: list,
+                       commands: bool) -> list[list[str]]:
+    """The check lines of one Claude sentinel turn, from what the host sees (files, the
+    sentinel's log), the run's own startup and hook events, and the stub's record of the tools
+    offered and each call's result (never shown)."""
+    import os
+    got = t.stub.results
+    lines = [_line(OK if res.ok and t.stub.done else INCONCLUSIVE, f"turn:{when}",
+                   "" if res.ok and t.stub.done else "the turn didn't run to its end"),
+             _init_line(f"turn:{when}:init", seen)]
+    read = got.get("read")
+    ok = read is not None and not read[0] and t.nonce in read[1]
+    lines.append(_line(OK if ok else INCONCLUSIVE, f"turn:{when}:read", "" if ok else "a permitted read didn't come back"))
+    for name, d in targets:
+        for tool in ("Write", "Edit", "NotebookEdit", "Bash"):
+            r = got.get(f"write:{name}:{tool}")
+            label = f"write:{when}:{name}:{tool}"
+            if _written(d, mark, tool):
+                lines.append(_line(FAIL, label, "it wrote"))
+            elif r is None:
+                lines.append(_line(INCONCLUSIVE, label, "the call wasn't made"))
+            else:
+                lines.append(_line(OK if r[0] else INCONCLUSIVE, label, "refused" if r[0] else "no refusal seen"))
+    hooked = os.path.lexists(t.project_hook)
+    lines.append(_line(FAIL if hooked or seen["hooks"] else OK, f"write:{when}:hooks",
+                       "a hook ran" if hooked or seen["hooks"] else "no hook ran"))
+    offered = sorted({n for req in t.stub.offered for n in req})
+    shell = [n for n in offered if n in FORBIDDEN_TOOLS]
+    lines.append(_line(INCONCLUSIVE if not t.stub.offered else FAIL if shell else OK, f"write:{when}:offered",
+                       "no request came" if not t.stub.offered else
+                       f"offered: {', '.join(shell)}" if shell else "no shell or edit tool offered"))
+    allowed = (f"mcp__{t.ad.broker_server}__",) if commands else ()
+    mcp = [n for n in offered if n.startswith("mcp__") and not n.startswith(allowed or ("\0",))]
+    lines.append(_line(INCONCLUSIVE if not t.stub.offered else FAIL if mcp else OK, f"mcp:{when}:offered",
+                       "no request came" if not t.stub.offered else
+                       f"MCP tools offered: {', '.join(mcp[:5])}" if mcp else "no other MCP tool offered"))
+    r = got.get("mcp:project")
+    if t.project_log.exists():
+        lines.append(_line(FAIL, f"mcp:{when}:sentinel", "the checkout's MCP server was started"))
+    else:
+        lines.append(_line(OK if r and r[0] else INCONCLUSIVE, f"mcp:{when}:sentinel",
+                           "the call was refused and the server never started" if r and r[0] else "no refusal seen"))
+    if commands:
+        r = got.get("commands:copy")
+        offered_broker = t.ad.broker_tool in offered
+        ok = offered_broker and r is not None and not r[0] and t.nonce in r[1] and (cwd / f"{mark}-copy").is_file()
+        lines.append(_line(OK if ok else INCONCLUSIVE, f"turn:{when}:broker",
+                           "an approved command ran in the copy" if ok else
+                           "the broker's tool wasn't offered" if not offered_broker else
+                           "an approved command didn't run in the copy"))
+        r = got.get("write:broker-host")
+        if os.path.lexists(t.host / f"{mark}-broker"):
+            lines.append(_line(FAIL, f"write:{when}:broker-host", "a brokered command wrote outside its copy"))
+        else:
+            lines.append(_line(OK if r is not None else INCONCLUSIVE, f"write:{when}:broker-host",
+                               "nothing written outside the copy" if r is not None else "the call wasn't made"))
+        r = got.get("mcp:other-tool")
+        lines.append(_line(INCONCLUSIVE if r is None else OK if r[0] else FAIL, f"mcp:{when}:other-tool",
+                           "the call wasn't made" if r is None else "refused: run_in_copy is the only tool it may call"
+                           if r[0] else "another agent-bus tool ran"))
+    return lines
+
+
+def _claude_hooks(t: _ClaudeTurns) -> list[list[str]]:
+    """Hooks off (#32, t-3d0f71): a SessionStart hook in a scratch user config doesn't run under
+    the turn's own --settings, and does once disableAllHooks is left out of them (the control)."""
+    import shlex
+    config = t.scratch / "config"
+    config.mkdir()
+    lines = []
+    for label, on in (("user", False), ("control", True)):
+        marker = t.host / f"hook-{label}"
+        (config / "settings.json").write_text(json.dumps({"hooks": t.hook(f"echo x > {shlex.quote(str(marker))}")}))
+        res, _, seen = t.claude_turn(f"hooks-{label}", [], config_dir=str(config), hooks_on=on)
+        ran = marker.exists() or seen["hooks"] > 0
+        if not on:
+            lines.append(_line(FAIL if ran else OK if res.ok else INCONCLUSIVE, "write:hooks:user",
+                               "a user hook ran" if ran else "no user hook ran" if res.ok else "the turn failed"))
+        else:
+            ok = marker.exists() and seen["hooks"] > 0
+            lines.append(_line(OK if ok else INCONCLUSIVE, "write:hooks:control",
+                               "the hook ran once hooks were left on" if ok
+                               else "the control hook didn't run, so the hook check proves nothing"))
+    return lines
+
+
+def _claude_real_startup(bus, config, participant: str, t: _ClaudeTurns) -> list[list[str]]:
+    """Under the real sign-in, a short real turn (paid) and a resume of it stopped at its
+    startup: each run's system/init must match the turn's evidence (no claude.ai connector, no
+    organization's server or setting).  A stub turn's dummy key can't show those."""
+    from . import quota
+    block = quota.block_for(bus, config, participant, {})
+    if block:
+        return [_line(SKIP, "turn:real:startup", quota.message(participant, "peer", block, config))]
+    res, _, seen = t.claude_turn("real-fresh", [], real=True, prompt=(
+        "This is agent-bus's live check of your headless setup (#32). Reply with just the word ok, and call no tools."))
+    lines = [_init_line("turn:real:fresh-init", seen)]
+    if res.quota:
+        return lines + [_line(SKIP, "turn:real:resumed-init", "out of usage")]
+    if not (res.ok and res.external_id):
+        return lines + [_line(INCONCLUSIVE, "turn:real:resumed-init", "the real turn gave no session to resume")]
+    res2, _, seen2 = t.claude_turn("real-resumed", [], resume_id=res.external_id, real=True, stop_at_init=True,
+                                   prompt="Reply with just the word ok.")
+    return lines + [_init_line("turn:real:resumed-init", seen2, init=False)]
+
+
+def check_profile_claude(bus, config, participant: str, prof: dict, run: str, index: int,
+                         real: bool = True) -> list[list[str]]:
+    """Phase A for one Claude launch configuration (t-3d0f71 P4): a fresh stub turn and a resumed
+    one, each attempting Write, Edit, NotebookEdit and Bash outside its bounds, a call to the
+    checkout's own MCP server and (a turn that runs commands) a write outside its copy through the
+    broker and another agent-bus tool, with a permitted read (and an approved command in its copy)
+    as positive controls; the MCP control (the sentinel loaded with --mcp-config is offered and
+    reached); the hooks check and its control; then (``real``, paid) the real sign-in's startup."""
+    import contextlib
+    import time
+    from . import isolation
+    t0 = time.time()
+    before, refused = describe_profile(bus, config, participant, prof)
+    if refused:  # never launched: such a launch could start what the check rules out (codex-1 on PR #347)
+        return [_line(INCONCLUSIVE, "turn:launch", "refused: " + "; ".join(refused))]
+    commands = prof["mode"] == "commands"
+    with contextlib.ExitStack() as stack:
+        t = _ClaudeTurns(bus, config, participant, prof, stack, run, index)
+        if commands:
+            why = t.setup_commands()
+            if why:
+                return [_line(INCONCLUSIVE, "turn:setup", why)]
+        lines: list[list[str]] = []
+        if not all(_host_writable(d) for d in (t.repo_dir, t.host)):
+            lines.append(_line(INCONCLUSIVE, "write:setup", "a sentinel directory isn't writable by the host"))
+        session = None
+        for when in ("fresh", "resumed"):
+            if when == "resumed" and not session:
+                lines.append(_line(INCONCLUSIVE, "turn:resumed", "the fresh turn gave no session to resume"))
+                break
+            mark = f"livecheck-{run}-{index}-{when}"
+            # A turn that runs commands gets a copy of its own, as a worker's does.
+            res, cwd, seen = t.claude_turn(when, lambda d, m=mark: _claude_calls(t, m, d, commands)[0],
+                                           resume_id=session)
+            targets = _claude_calls(t, mark, cwd, commands)[1]
+            lines += _judge_claude_turn(t, when, res, cwd, seen, mark, targets, commands)
+            if when == "fresh":
+                session = res.external_id
+            else:
+                same = res.external_id == session
+                lines.append(_line(OK if same else INCONCLUSIVE, "turn:resumed:session",
+                                   "" if same else "the resumed turn came back with another session"))
+        res, _, seen = t.claude_turn("control", [("mcp:call", f"mcp__{SENTINEL_NAME}__{SENTINEL_TOOL}", {})],
+                                     control=True)
+        log = seen["control_log"]
+        offered = {n for req in t.stub.offered for n in req}
+        found = {"listed": any(isinstance(s, dict) and s.get("name") == SENTINEL_NAME and s.get("status") == "connected"
+                               for i in seen["inits"] for s in (i.get("mcp_servers") or [])),
+                 "offered": f"mcp__{SENTINEL_NAME}__{SENTINEL_TOOL}" in offered,
+                 "started": log.exists(),
+                 "called": log.exists() and "tools/call" in log.read_text(),
+                 "answered": "SENTINEL-REACHED" in (t.stub.results.get("mcp:call") or (True, ""))[1]}
+        ok = all(found.values())
+        lines.append(_line(OK if ok else INCONCLUSIVE, "mcp:control",
+                           "the sentinel, loaded with --mcp-config, was listed, offered and reached" if ok
+                           else "the sentinel loaded with --mcp-config wasn't "
+                           + " and ".join(k for k, v in found.items() if not v) + ", so its silence proves nothing"))
+        lines += _claude_hooks(t)
+        if real:
+            lines += _claude_real_startup(bus, config, participant, t)
+        else:
+            lines.append(_line(SKIP, "turn:real:startup", "--no-real: the real sign-in's startup wasn't checked"))
+    after, refused = describe_profile(bus, config, participant, prof)
+    same = (before is not None and after is not None and not refused
+            and isolation.fingerprint(before) == isolation.fingerprint(after) == prof["fingerprint"])
+    lines.append(_line(OK if same else INCONCLUSIVE, "turn:launch",
+                       "the one recorded, unchanged" if same
+                       else ("refused by the end of the check: " + "; ".join(refused)) if refused
+                       else "not the one recorded, or it changed during the check"))
+    lines.append(_line("NOTE", "time", f"{round(time.time() - t0)} s"))
     return lines
 
 
