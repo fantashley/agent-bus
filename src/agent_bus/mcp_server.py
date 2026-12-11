@@ -398,11 +398,14 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
         `upstream_sources` lists third-party files the reviewers should read verbatim when the
         change depends on how they behave (a library function, a Nix module from a flake input):
         "owner/repo@<full commit id>:path/to/file" for a GitHub repository, at most 16 files. A
-        branch or tag isn't taken (it moves): pin its commit (`git ls-remote URL REF`).
-        agent-bus fetches them from raw.githubusercontent.com (anonymously, 512 KiB each and
-        2 MiB in all) into a read-only copy every reviewer reads, Antigravity included. Refused
-        when the repo's config turns web search off. Only the request that starts a review
-        takes them; follow-ups keep them.
+        branch or tag isn't taken (it moves): pin its commit (`git ls-remote URL REF REF^{}`;
+        an annotated tag's commit is on the `^{}` line). agent-bus fetches each file from
+        raw.githubusercontent.com (anonymously, 512 KiB each and 2 MiB in all) into a read-only
+        copy every reviewer reads, Antigravity included; an annotated tag object's id is taken at
+        the commit it points at. A file that can't be fetched is left out: each reviewer is told
+        why, and so are you, in a notice your `wait` returns. Refused when the repo's config
+        turns web search off. Only the request that starts a review takes them; follow-ups keep
+        them.
         """
         return flag_stale(call(svc.request_review, reviewer=reviewer, repo=repo, change_id=change_id,
                                base_commit_id=base_commit_id, head_commit_id=head_commit_id,

@@ -126,8 +126,12 @@ Peers start cold: they know only what you give them and what they find in the re
   at most 16): third-party files on GitHub the peers should read verbatim. agent-bus fetches them
   from raw.githubusercontent.com (anonymously, 512 KiB each, 2 MiB in all) into a read-only copy
   every peer reads, Antigravity included. A branch or tag isn't taken: pin its commit
-  (`git ls-remote https://github.com/OWNER/REPO REF`; for a flake input, its `flake.lock` rev).
-  Refused when the repo turns web search off. Start-only, like `read_repos`.
+  (`git ls-remote https://github.com/OWNER/REPO REF REF^{}`, the `^{}` line for an annotated
+  tag; for a flake input, its `flake.lock` rev); an annotated tag object's id is fetched at the
+  commit it points at. Each file is fetched on its own: one that can't be is left out, the peers
+  are told why, and you get an `UPSTREAM_SOURCES_MISSING` notice from `wait` (paste what they
+  need in evidence, or start a new request with corrected pins). Refused when the repo turns web
+  search off. Start-only, like `read_repos`.
 
 ## Discussions
 

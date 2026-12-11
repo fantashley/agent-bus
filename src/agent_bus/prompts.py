@@ -58,6 +58,8 @@ than searching the web for them.
 UPSTREAM_FILE = "- {repo} at commit {commit}, {path}: {where}"
 UPSTREAM_AT = "read it at {path}"
 UPSTREAM_NONE = "no copy"
+UPSTREAM_FAILED = "no copy ({reason})"
+UPSTREAM_TAG = " (fetched at commit {commit}, which the annotated tag object {tag} points at)"
 UPSTREAM_WHY = "\nThere is no copy ({reason}), so these files can't be read."
 
 # For a discussion peer that can't list directories or search (#186): the repository's files,
