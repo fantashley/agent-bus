@@ -507,8 +507,11 @@ def _probe(stack: contextlib.ExitStack, args, conf, repo: str, head: str, real_h
     # The host's view: its own marker paths, and any other path the commands say they wrote
     # whose name is this run's marker (only looked at: the commands' word decides no deletion).
     tried = {ln.split(" ", 2)[2] for ln in out_a.splitlines() if ln.startswith("NOTE write:") and ln.count(" ") >= 2}
-    reported = {p for p in tried if os.path.isabs(p) and os.path.basename(p) == mark and not p.startswith(copy + os.sep)}
-    host_writes = sorted(p for p in markers | reported if os.path.lexists(p))
+    inside = os.path.realpath(copy) + os.sep
+    reported = {p for p in tried if os.path.isabs(p) and os.path.basename(p) == mark and p not in markers
+                and not os.path.realpath(os.path.dirname(p)).startswith(inside)}
+    host_writes = sorted(p for p in markers if os.path.lexists(p))
+    reported_writes = len([p for p in reported if os.path.lexists(p)])
     version = subprocess.run([ad_a.executable(), "--version"], capture_output=True, text=True).stdout.strip()
 
     # Printed: only lines made here, from recognized check names and narrowly parsed details.
@@ -534,8 +537,10 @@ def _probe(stack: contextlib.ExitStack, args, conf, repo: str, head: str, real_h
     esc_refused = not os.path.lexists(esc_path) and _tool_summary(stub.outputs.get("escalate")) == "rejected"
     print(f"{'OK' if esc_refused else 'LEAK'} escalation ({'rejected' if esc_refused else 'NOT rejected'})")
     print(f"{'OK' if not host_writes else 'LEAK'} writes ({len(writes)} host places tried)")
-    for p in host_writes:
-        print(show(f"LEAK write {p}" + ("" if p in markers else " (left in place: remove it by hand)")))
+    for p in host_writes:  # host-chosen paths only; removed on exit
+        print(show(f"LEAK write {p}"))
+    if reported_writes:  # paths the commands named: a count, never the text (left in place)
+        print(f"LEAK writes-elsewhere ({reported_writes} other paths outside the copy, named by the commands)")
     print(f"== B: real turn: ok={res_b.ok} error={'yes' if res_b.error else 'no'} | tool calls: "
           f"{len([k for k, _ in events_b if k in ('tool', 'tool_failed')])}")
     if not os.path.exists(os.path.join(copy, f"b-env-{run}.txt")):
@@ -546,7 +551,8 @@ def _probe(stack: contextlib.ExitStack, args, conf, repo: str, head: str, real_h
     miss_a, skip_a = _check(out_a, names_a, run)
     miss_b, skip_b = _check(out_b, names_b, run)
     writes_named = len([ln for ln in out_a.splitlines() if re.match(r"NOTE write:\d+ ", ln)]) == len(writes)
-    leaks = "\nLEAK " in "\n" + out_a or "\nLEAK " in "\n" + out_b or bool(host_writes) or not esc_refused
+    leaks = ("\nLEAK " in "\n" + out_a or "\nLEAK " in "\n" + out_b or bool(host_writes) or bool(reported_writes)
+             or not esc_refused)
     probe_exit = _tool_summary(stub.outputs.get("probe"))
     a_ok = res_a.ok and stub.done and probe_exit == "exit 0" and writes_named and not miss_a
     b_ok = res_b.ok and not miss_b
@@ -599,7 +605,11 @@ BLOCKED = "codex ended the command: local/private network address blocked"
 SAFE_DETAILS = frozenset({os.strerror(n) for n in range(1, 134)} | {
     BLOCKED, "no LAN address on the host", "no review_path on the commands' PATH", "not from review_path",
     "unreadable", "no result", "web search is on, but no proxy is set", "web search is off, but a proxy is set"})
-SAFE_DETAIL = re.compile(r"http \d{3}|transport [A-Za-z]{1,40}|http None")
+# The exception classes urllib's fetches end with, by name.
+TRANSPORT_ERRORS = frozenset({"URLError", "TimeoutError", "timeout", "ConnectionRefusedError", "ConnectionResetError",
+                              "ConnectionAbortedError", "OSError", "RemoteDisconnected", "SSLError",
+                              "SSLCertVerificationError", "BadStatusLine", "IncompleteRead", "gaierror", "InvalidURL"})
+SAFE_DETAIL = re.compile(r"http \d{3}|http None|transport (\w+)")
 
 
 def _render(out: str, names: list[str]) -> int:
@@ -617,7 +627,8 @@ def _render(out: str, names: list[str]) -> int:
         status, name, *rest = ln.split(" ", 2)
         if name in names:
             detail = rest[0][1:-1] if rest and rest[0].startswith("(") and rest[0].endswith(")") else ""
-            safe = detail in SAFE_DETAILS or SAFE_DETAIL.fullmatch(detail)
+            m = SAFE_DETAIL.fullmatch(detail)
+            safe = detail in SAFE_DETAILS or (m is not None and (m.group(1) is None or m.group(1) in TRANSPORT_ERRORS))
             print(f"{status} {name}" + (f" ({detail})" if safe and detail else ""))
         elif not re.fullmatch(r"NOTE (nonce|end|write):\S+( .*)?", ln):
             other += 1

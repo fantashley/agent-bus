@@ -82,3 +82,11 @@ def test_tool_results_are_summarized_never_echoed():
     assert probe._tool_summary("approval policy is Never; reject command — no") == "rejected"
     assert probe._tool_summary("anything else, maybe a value") == "other"
     assert probe._tool_summary(None) == "no result"
+
+
+def test_only_known_transport_errors_are_printed(capsys):
+    """codex-7 of #329, round 3: no free text after "transport"."""
+    probe = _codex_probe()
+    probe._render("OK public:direct (transport URLError)\nOK public:off (transport SECRETVALUE)",
+                  ["public:direct", "public:off"])
+    assert capsys.readouterr().out.splitlines() == ["OK public:direct (transport URLError)", "OK public:off"]
