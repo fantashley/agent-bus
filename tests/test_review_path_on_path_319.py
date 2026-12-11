@@ -104,7 +104,7 @@ def test_a_resumed_pass_gets_the_short_form(env, no_spawn, monkeypatch, host_bwr
     Worker(bus, bus.jobs(tid)[-1]["id"]).run()
     c = calls(env)[-1]
     assert "resume" in c["argv"]
-    brief = prompts.COMMANDS_FOR_PASS.format(
+    brief = prompts.FOLLOWUP_COPY_COMMANDS.format(path=c["cwd"],
         network=prompts.PEER_COMMANDS_NET_BRIEF,
         tools=prompts.COMMANDS_TOOLS_BRIEF.format(example="<test runner> <one test file>"))
     assert brief in c["prompt"] and "PATH=" not in c["prompt"]

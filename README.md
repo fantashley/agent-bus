@@ -1014,9 +1014,12 @@ pinned head (issue #17). It is off unless a `repos` entry covering the repo sets
   prompt first names the copy, it calls it writable, never read-only (#304). Under the head
   commit, in place of the "Copy of the head:" line, one Commands block gives the copy's path,
   the commands' `PATH` and their network. A resumed pushback gets the same block in short under
-  its head, so it needn't look for them again (#311); a resumed follow-up gets only the moved
-  working directory there, and the rest of the short block after the diff, so its open findings
-  and the interdiff come first (#321). It says plainly
+  its head, so it needn't look for them again (#311); a resumed follow-up gets one short block
+  there instead (#339): the moved working directory, the command limits, `PATH` (with a test
+  example) and network, the time limit and the verdict's shape, then its open findings (with an
+  example verdict that closes them and a still-blocking entry with its text and line updated) and
+  the interdiff; the reading, history and sandbox rules its session had on its first pass are one
+  pointer line after the diff (#321, #339). It says plainly
   that commands get agent-bus's own `PATH`, not the project's development shell: the project's
   test runner may be missing (the `python` there has no pytest), and `nix develop` or `nix
   build` can't run, since the sandbox blocks the Unix socket to the Nix daemon and `~/.cache`

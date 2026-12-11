@@ -2403,26 +2403,22 @@ class Worker:
                                     prior, said, labels, kept, splits, maps, placed,
                                     {fid for fid in prior if fid not in before}, refs["head_commit_id"])
                 replies = render_replies(notes([m for m in everything if m["id"] > since]), labels, splits)
-            # The copy's path goes up by the findings, where a reviewer starts reading (#186), and
-            # on a turn that may run commands, that its working directory moved (#311); the rest of
-            # its Commands block (#321: the open findings and the interdiff come first), what a
-            # read-only copy may be used for, and that a pass of another head ran in another
-            # directory (#253), come after the diff (#304).
-            runs = bool(snap.path) and self.commands_on(reviewer, snap, refs["repo"])
-            where = (prompts.COMMANDS_TOP.format(path=snap.path) if runs
-                     else self.snapshot_brief(reviewer, snap, refs["repo"]) + "\n" if snap.path else "")
+            # A short block goes up by the findings, where a reviewer starts reading (#186, #339):
+            # the copy's path (on a turn that may run commands, its moved working directory, #311,
+            # with this pass's PATH and network), the time limit and the verdict's shape.  What
+            # a read-only copy may be used for, that a pass of another head ran in another
+            # directory (#253) and a pointer to the first pass's rules come after the diff (#304).
+            moved = copy_gone(mine, refs)
             prompt = prompts.REVIEW_FOLLOWUP.format(
                 head=refs["head_commit_id"], prev=refs["prev_head_commit_id"], replies=replies, lead=lead,
-                where=where, rebase=rebase_note,
-                reading=(self.commands_for_pass(reviewer) if runs else "")
-                + self.reading_note(refs, snap, diff=inter, since=refs["prev_head_commit_id"],
-                                    mention=mention, brief=True, path_note=False, outlines=outlines,
-                                    moved=copy_gone(mine, refs)),
+                where=self.followup_top(reviewer, snap, refs["repo"], bool(prior), moved), rebase=rebase_note,
+                reading=self.reading_note(refs, snap, diff=inter, since=refs["prev_head_commit_id"],
+                                          mention=mention, brief=True, path_note=False, outlines=outlines,
+                                          moved=moved),
                 converge=prompts.CONFIRM if prior else framing,
-                # The resumed session had the severity rules and the verdict format in full (#196),
-                # and the time limit's progress notes (#304).
-                severity=severity_brief(), budget=budget_note(t),
-                time_limit=self.time_limit_note(brief=True),
+                # The resumed session had the severity rules and the verdict format in full (#196);
+                # the time limit is in the block at the top (#339).
+                severity=severity_brief(), budget=budget_note(t), time_limit="",
                 overview=self.review_overview(t, refs, inter, "interdiff", given=self.commits_baseline(reviewer),
                                               seen_round=mine.get("round") or 0),
                 diff_heading=inter_heading, diff=inter,
@@ -3044,12 +3040,10 @@ class Worker:
             out = self.snapshot_brief(reviewer, snap, refs["repo"]) + self.cwd_note(reviewer, snap, refs["repo"],
                                                                                    resumed=True)
         elif brief:
-            # The path is at the top of the follow-up (#186); how the copy may be used, and that
-            # the earlier pass's is gone, after the diff (#304).  A turn that may run commands
-            # says the latter in its own note.
-            runs = self.commands_on(reviewer, snap, refs["repo"])
-            out = (self.cwd_note(reviewer, snap, refs["repo"], moved=moved, resumed=True)
-                   + (prompts.SNAPSHOT_GONE if moved and not runs else ""))
+            # The path, and that the earlier pass's copy is gone, are at the top of the follow-up
+            # (#186, #339; a pushback's Commands block says so); how the copy may be used, after the
+            # diff (#304).
+            out = self.cwd_note(reviewer, snap, refs["repo"], moved=moved, resumed=True)
         else:
             # One description of the copy (#304): a turn that may run commands has a writable one.
             text = (prompts.SNAPSHOT_WRITABLE if self.commands_on(reviewer, snap, refs["repo"])
@@ -3118,11 +3112,24 @@ class Worker:
                                                        network=self.commands_network(reviewer, brief=True))
         return prompts.SNAPSHOT_BRIEF.format(path=snap.path, head=snap.head)
 
-    def commands_for_pass(self, reviewer: str) -> str:
-        """The rest of a resumed follow-up's Commands block, after the diff (#321): what may run in
-        the copy, its PATH and this pass's network (COMMANDS_TOP has the path, under the head)."""
-        return prompts.COMMANDS_FOR_PASS.format(tools=self.commands_tools(reviewer, brief=True),
-                                                network=self.commands_network(reviewer, brief=True))
+    def followup_top(self, reviewer: str, snap: snapshot.Snapshot, repo: str, open_findings: bool,
+                     moved: bool) -> str:
+        """A resumed follow-up's short block under the new head (#339): this pass's copy (on a
+        turn that may run commands, its working directory, limits, PATH and network), the time
+        limit and the verdict's shape.  The rest of its first pass's rules is a pointer after the
+        diff (HISTORY_BRIEF)."""
+        if snap.path and self.commands_on(reviewer, snap, repo):
+            copy = prompts.FOLLOWUP_COPY_COMMANDS.format(path=snap.path,
+                                                         tools=self.commands_tools(reviewer, brief=True),
+                                                         network=self.commands_network(reviewer, brief=True))
+        elif snap.path:
+            copy = prompts.FOLLOWUP_COPY_READ.format(path=snap.path, head=snap.head,
+                                                     gone=prompts.FOLLOWUP_COPY_GONE if moved else "")
+        else:
+            copy = prompts.FOLLOWUP_COPY_NONE
+        return prompts.FOLLOWUP_TOP.format(
+            copy=copy, limit=self.time_limit(clock=True),
+            verdict=prompts.FOLLOWUP_VERDICT if open_findings else prompts.FOLLOWUP_VERDICT_NONE_OPEN)
 
     def cwd_moved(self, reviewer: str, snap: snapshot.Snapshot | None, repo: str) -> str:
         """prompts.SNAPSHOT_CWD_MOVED for a resumed turn of ``reviewer`` that may run commands,
@@ -4337,7 +4344,9 @@ def confirm_lead(reviewer: str, prev: str, prior: dict[str, dict], notes: list[d
     unsaid = [fid for fid in prior if not parts[fid] and fid not in mentioned]
     if unsaid:
         text += "\n" + prompts.LEAD_NO_NOTE.format(ids=", ".join(unsaid))
-    text += "\n" + prompts.LEAD_VERDICT.format(example=verdict_skeleton(list(prior)))
+    kept = json.dumps({"id": next(iter(prior)), "status": "still_blocking", "note": "Why it still blocks.",
+                       "comment": "What is still wrong.", "line": 48})
+    text += "\n" + prompts.LEAD_VERDICT.format(example=verdict_skeleton(list(prior)), kept=kept)
     return prompts.CONFIRM_LEAD.format(prev=prev, findings=text)
 
 

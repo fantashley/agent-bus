@@ -412,17 +412,17 @@ def test_a_confirmation_pass_leads_with_the_open_findings(env, no_spawn, monkeyp
             "codex-1: `release_lock` now runs after the write.\n[/peer_data]") in p
     # The copy's path goes with the findings, before the interdiff (#186), and since #212 above
     # them; the note is labelled with the head it was sent for, and so is the testing note.
-    order = ["Reading the pinned head", "Your open blocking findings", "Awaiting your decision: codex-1.",
+    order = ["its read-only copy (exactly head", "Your open blocking findings", "Awaiting your decision: codex-1.",
              "Your verdict settles each in \"earlier\"", "settle it in your verdict (the format is at the end)", "```diff", prompts.REPLIES_IN_LEAD,
              f"Testing done on head {h2[:12]}", "pytest: 12 passed",
              "settle the findings listed at the top", "End your reply with your verdict"]
     assert [p.index(s) for s in order] == sorted(p.index(s) for s in order)
-    assert p.count("Reading the pinned head") == 1
+    assert p.count("its read-only copy (exactly head") == 1
     # The note isn't repeated below the diff (#234).
     assert p.count("`release_lock` now runs") == 1
     assert "why it wasn't visible on\nthe earlier head" in p
     # The snapshot's path first, then the commands by name with the pinned ids.
-    assert f"use the read-only git commands from your first\npass with base {base} and head {h2}" in p
+    assert f"(read-only git commands, with base\n{base} and head {h2}" in p
     assert "git -C" not in p and "git -C" in first
     assert "--no-replace-objects show" not in p and "For history and the other pinned commits:" in first
 

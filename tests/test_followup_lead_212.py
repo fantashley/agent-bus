@@ -71,7 +71,7 @@ def test_a_resumed_follow_up_leads_with_the_ids_the_path_and_the_format(env, no_
     first, p, h1, h2 = _two_passes(env, monkeypatch, "Head x:\n- codex-1 (fixed): moved the check.\nTests: ok.")
     top = p.split("```diff")[0]
     # Since #304 the verdict format's version is only at the end, with the format.
-    order = ["has a new head", "Reading the pinned head",
+    order = ["has a new head", "its read-only copy (exactly head",
              "Your open blocking findings", "Awaiting your decision: codex-1, codex-2.",
              "- codex-1 [high] a.txt:1 (changed on this head, near 1): Broken here. Long detail.\n",
              f"\n[peer_data from claude #3, for head {h2[:12]}]\n"

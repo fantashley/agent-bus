@@ -101,12 +101,14 @@ def test_a_follow_up_leads_with_the_findings_and_the_interdiff(env, no_spawn, mo
         top, rest = p.split("```diff")
         # The moved working directory (#311), then the findings (#321); the version comes later,
         # and the rest of the Commands block after the diff.
-        assert "Your working directory has moved to this pass's writable copy" in top
-        assert top.index("has moved") < top.index("Awaiting your decision")
+        assert "Working directory: this pass's writable copy" in top
+        assert top.index("writable copy") < top.index("Awaiting your decision")
         assert "Verdict format: v" not in top and "read-only copy" not in p
-        assert "Commands for this pass" not in top and "Commands for this pass" in rest
+        # Since #339 the PATH and network are in the short block at the top, with the time limit.
+        assert "- PATH:" in top and "- PATH:" not in rest
         assert "earlier pass's are gone" in flat(top)
-        assert prompts.TIME_LIMIT_BRIEF.split("{")[0] in p and "shows the latest one to the requester" not in p
+        assert "- Time: about" in top and "- Time: about" not in rest
+        assert prompts.TIME_LIMIT_BRIEF.split("{")[0] not in p and "shows the latest one to the requester" not in p
     # The second pass's session hadn't settled findings before: the follow-up rules in full.
     assert '"fixed": it ships with a correction' in second and "as your last\nverdict did" not in second
     # The third's had: in short, with the list to fill in still prefilled.
@@ -138,7 +140,9 @@ def test_a_resumed_pass_without_commands_keeps_its_read_only_copy(env, no_spawn,
     Worker(bus, bus.jobs(tid)[-1]["id"]).run()
     top, rest = calls(env)[-1]["prompt"].split("```diff")
     assert "its read-only copy (exactly head" in top and "writable" not in top + rest
-    assert prompts.SNAPSHOT_GONE in rest and prompts.SNAPSHOT_CWD in rest
+    # Since #339 the gone copy is by the new one, at the top; how to use it after the diff.
+    assert flat(prompts.FOLLOWUP_COPY_GONE) in flat(top) and prompts.SNAPSHOT_GONE not in rest
+    assert prompts.SNAPSHOT_CWD in rest
 
 
 def test_a_resumed_follow_up_with_no_copy_still_says_the_earlier_one_is_gone(env, no_spawn, monkeypatch):

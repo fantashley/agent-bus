@@ -56,9 +56,9 @@ def test_a_resumed_follow_up_shows_the_example_after_the_findings(env, no_spawn,
         lead = p[p.index("Your open blocking findings"):p.index("```diff")]
         assert verdict_skeleton(["codex-1"]) in lead
         assert lead.index("- codex-1 [high]") < lead.index(verdict_skeleton(["codex-1"]))
-        # The limits with the copy's path, above the findings; PATH and network after the diff.
+        # The limits with the copy's path, PATH and network, above the findings (#339).
         top = p[:p.index("Your open blocking findings")]
-        assert "Only targeted checks there, never the whole test suite" in top
-        assert p.count("whole test suite") == 1 and p.index("```diff") < p.index("- PATH:")
+        assert "only targeted checks there, never the whole test suite" in top
+        assert p.count("whole test suite") == 1 and p.index("- PATH:") < p.index("Your open blocking findings")
         # The full rules still once, at the end.
         assert p.count("Approve only when every entry") == 1 and p.index("Approve only when") > p.index("```diff")

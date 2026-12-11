@@ -49,10 +49,10 @@ def test_a_resumed_pass_that_may_run_commands_gets_the_short_permission(env, no_
     c = calls(env)[-1]
     assert "resume" in c["argv"]
     # No Rules list in a resumed prompt, so the permission comes with the copy, once.
-    # Since #321 the copy under the head, the rest after the diff.
-    brief = prompts.COMMANDS_FOR_PASS.format(network=prompts.PEER_COMMANDS_NET_BRIEF,  # with its network (codex-1)
-                                             tools=prompts.COMMANDS_TOOLS_NONE_BRIEF)
-    assert c["prompt"].count(brief) == 1 and c["prompt"].count(prompts.COMMANDS_TOP.format(path=c["cwd"])) == 1
+    # Since #339 the copy, the limits, PATH and network together in the short block at the top.
+    brief = prompts.FOLLOWUP_COPY_COMMANDS.format(path=c["cwd"], network=prompts.PEER_COMMANDS_NET_BRIEF,  # (codex-1)
+                                                  tools=prompts.COMMANDS_TOOLS_NONE_BRIEF)
+    assert c["prompt"].count(brief) == 1 and c["prompt"].index(brief) < c["prompt"].index("```diff")
     # One description of the copy (#304): writable, and no "read-only" for it, nor a moved note.
     assert "read-only copy" not in c["prompt"] and "has moved to /" not in c["prompt"]
     assert prompts.PEER_COMMANDS not in c["prompt"] and "Rules:" not in c["prompt"]

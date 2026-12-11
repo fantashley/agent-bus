@@ -1,0 +1,119 @@
+"""#339: a resumed follow-up leads with one short block (this pass's copy, its commands' limits,
+PATH and network, the time limit and the verdict's shape), the rules its session had on its first
+pass cut to one pointer line after the diff (t-dc771b); and the lead's verdict example shows a
+still_blocking entry with its text and line updated (codex in t-457ead and t-cff1bc)."""
+import json
+
+from agent_bus import headprompts, peers, prompts
+from agent_bus.db import HUMAN
+from agent_bus.service import Service
+
+from test_agy_commands_17 import offline
+from test_papercuts_304 import _three_passes
+from test_peer_commands import opt_in
+from test_read_repos import calls
+from test_review_rounds import git_repo, run_job
+
+HIGH = json.dumps({"verdict": "request_changes", "summary": "s", "findings": [
+    {"file": "a.txt", "line": 1, "severity": "high", "comment": "Broken."},
+    {"file": "a.txt", "line": 2, "severity": "medium", "comment": "Also wrong."}]})
+
+
+def two_passes(env, monkeypatch, agent="codex", reply=HIGH):
+    bus, repo = env["bus"], env["repo"]
+    base, commit = git_repo(repo)
+    h1 = commit("one\n")
+    monkeypatch.setenv(f"FAKE_REPLY_{agent.upper()}", reply)
+    claude = Service(bus, "claude", bus.register_session("claude"))
+    tid = claude.request_review(agent, str(repo), base, h1)["thread"]["id"]
+    run_job(bus, tid)
+    first = calls(env)[-1]["prompt"]
+    h2 = commit("two\n")
+    claude.request_review(agent, str(repo), base, h2, prev_head_commit_id=h1)
+    run_job(bus, tid)
+    return first, calls(env)[-1], base, h2
+
+
+def split(p: str) -> tuple[str, str]:
+    """The prompt before the open findings (or the diff, with none), and after the diff."""
+    head = p.index("Your open blocking findings") if "Your open blocking findings" in p else p.index("```diff")
+    return p[:head], p[p.index("```diff"):]
+
+
+def test_the_short_block_holds_the_copy_commands_time_and_verdict(env, no_spawn, monkeypatch):
+    opt_in(env)
+    first, c, base, h2 = two_passes(env, monkeypatch)
+    p = c["prompt"]
+    top, tail = split(p)
+    order = ["has a new head:", "This pass, in short (everything else is as on your first pass):",
+             "- Working directory: this pass's writable copy", c["cwd"], "- Commands: only targeted checks",
+             "- PATH:", "- Network:", "- Time: about", "- Verdict: one JSON object at the end"]
+    assert [top.index(s) for s in order] == sorted(top.index(s) for s in order)
+    assert 'an example\n  is under your open findings' in top
+    # Nothing of it is repeated after the diff; the first pass's rules are one pointer line.
+    for gone in ("- PATH:", "- Network:", "Time limit:", "Commands for this pass", "whole test suite"):
+        assert gone not in tail, gone
+    pointer = prompts.HISTORY_BRIEF.format(tools="git", base=base, head=h2)
+    assert pointer in tail and pointer.strip().count("\n") == 1
+    # A fresh session's prompt keeps the full rules.
+    assert "For history and the other pinned commits:" in first and "This pass, in short" not in first
+    assert prompts.READ_TIP_SHELL.strip() in first
+
+
+def test_the_lead_shows_a_still_blocking_entry_with_its_text_and_line(env, no_spawn, monkeypatch):
+    _, c, _, _ = two_passes(env, monkeypatch)
+    p = c["prompt"]
+    lead = p[p.index("Awaiting your decision"):p.index("```diff")]
+    line = lead.split("on this head (and no \"findings\" entry):\n", 1)[1].split("\n", 1)[0]
+    entry = json.loads(line)
+    assert entry["id"] == "codex-1" and entry["status"] == "still_blocking"
+    assert {"note", "comment", "line"} <= set(entry) and "severity" not in entry
+    # After the approving example that closes every open id.
+    assert lead.index('"earlier": [{"id": "codex-1", "status": "fixed"') < lead.index(line)
+
+
+def test_with_no_open_findings_the_verdict_line_leaves_out_earlier(env, no_spawn, monkeypatch):
+    _, c, _, _ = two_passes(env, monkeypatch, reply=json.dumps({"verdict": "approve", "summary": "s",
+                                                                 "findings": []}))
+    top, _ = split(c["prompt"])
+    assert prompts.FOLLOWUP_VERDICT_NONE_OPEN in top and "example" not in top
+    # A read-only copy: its path, and that the earlier pass's is gone, in the block.
+    assert "- Copy: its read-only copy (exactly head" in top
+    assert "The copy from your earlier pass was deleted" in top
+
+
+def test_with_no_copy_the_block_says_how_to_read_the_head(env, no_spawn, monkeypatch):
+    path = env["tmp"] / "config" / "agent-bus" / "config.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "max_snapshot_bytes": 0}))
+    _, c, _, _ = two_passes(env, monkeypatch)
+    top, tail = split(c["prompt"])
+    assert prompts.FOLLOWUP_COPY_NONE in top
+    # The note it points at, after the diff, with the stale-path warning.
+    assert "Reading the pinned head" in tail and prompts.SNAPSHOT_GONE in tail
+
+
+def test_antigravity_keeps_its_run_in_copy_line_and_its_file_list(env, no_spawn, monkeypatch):
+    opt_in(env)
+    offline(env)
+    monkeypatch.setattr(peers.AntigravityAdapter, "commands_unavailable", lambda self: None)
+    _, c, _, _ = two_passes(env, monkeypatch, agent="antigravity")
+    p = c["argv"][-1]
+    top, tail = split(p[p.index("The change you reviewed earlier"):])
+    assert "- How: agent-bus's run_in_copy tool" in top and "- PATH:" in top
+    assert "Files in the copy: the ones listed in your earlier pass" in tail
+
+
+def test_the_third_pass_keeps_the_short_verdict_rules_at_the_end(env, no_spawn, monkeypatch):
+    _, second, third = _three_passes(env, monkeypatch)
+    for p in (second, third):
+        assert p.count("This pass, in short") == 1
+        assert p.rindex("Approve only when every entry") > p.index("```diff")
+    assert "as your last\nverdict did" in third
+
+
+def test_the_head_supplied_templates_keep_their_fields():
+    # HISTORY_BRIEF and REVIEW_FOLLOWUP are in NAMES: an older head's text still loads (same fields).
+    assert {"HISTORY_BRIEF", "REVIEW_FOLLOWUP"} <= set(headprompts.NAMES)
+    assert set(headprompts.fields(prompts.HISTORY_BRIEF)) == {"tools", "base", "head"}
+    for name in ("FOLLOWUP_TOP", "FOLLOWUP_COPY_COMMANDS", "LEAD_VERDICT"):
+        assert name not in headprompts.NAMES  # installed only
