@@ -74,13 +74,17 @@ def test_the_verdict_format_is_stated_once_at_the_end(env, no_spawn, monkeypatch
     tid = claude.request_review("codex", str(repo), base, h1)["thread"]["id"]
     run_job(bus, tid)
     first = calls(env)[-1]["prompt"]
-    assert first.count('"findings"') == 2 and first.index('"findings"') > first.index("```diff")
+    # The full format once, at the end; since #325 a compact example in the short block points there.
+    short = first[first.index("In short:"):first.index("Severity, and what blocks")]
+    assert short.count('"findings"') == 1 and "The full format and its\n  rules are at the end." in short
+    assert first.count('"findings"') == 3 and first.count("for a whole file") == 1
+    assert first.index("for a whole file") > first.index("```diff")
     h2 = commit("two\n")
     claude.request_review("codex", str(repo), base, h2, prev_head_commit_id=h1)
     run_job(bus, tid)
     p = calls(env)[-1]["prompt"]
-    # The statuses are explained once, at the end; the lead points there.
-    assert p.index("withdrawn") > p.index("```diff") and p.count('"withdrawn": the feature') == 1
+    # The statuses are explained once, at the end; the lead's example (#325) names them and points there.
+    assert p.index('"withdrawn": the feature') > p.index("```diff") and p.count('"withdrawn": the feature') == 1
     assert p.count('"earlier" list') == 1
 
 

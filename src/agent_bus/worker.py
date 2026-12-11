@@ -2548,7 +2548,7 @@ class Worker:
                       "those findings are fixed" + ("." if earlier else " and look for problems not already raised."))
                      if any(m["kind"] == "review_verdict" and m["sender"] != refs["reviewer"]
                             for m in [*replies, *(earlier or [])]) else "")
-                  if refs.get("reviewers") else "") + self.review_short(refs, snap),
+                  if refs.get("reviewers") else "") + self.review_short(refs, snap, prior),
             focus=self.review_notes(t, refs, notes, focus),
             overview=self.review_overview(t, refs, diff, "change"),
             reading=self.reading_note(refs, snap, diff=diff, mention=mention),
@@ -2654,18 +2654,26 @@ class Worker:
             return prompts.PEER_COMMANDS_NET_BRIEF if ad.web_search else prompts.PEER_COMMANDS_NO_NET_BRIEF
         return prompts.PEER_COMMANDS_NET if ad.web_search else prompts.PEER_COMMANDS_NO_NET
 
-    def review_short(self, refs: dict, snap: snapshot.Snapshot | None) -> str:
+    def review_short(self, refs: dict, snap: snapshot.Snapshot | None, prior: dict[str, dict] | None = None) -> str:
         """The short block under a full review prompt's commit lines (#265): where the reviewer
-        reads files, its time limit (in place of TIME_LIMIT), output and verdict fields."""
+        reads files, its time limit (in place of TIME_LIMIT), its command limits and output, and
+        a compact verdict example (#325), with an "earlier" list for ``prior``'s open ids."""
         try:
             ad = ADAPTERS[self.config.harness_of(refs["reviewer"])]
         except (KeyError, ValueError):
             ad = None
-        where = (prompts.SHORT_HEAD if not self.in_snapshot(refs["reviewer"], snap, refs["repo"])
-                 else prompts.SHORT_COMMANDS if self.commands_on(refs["reviewer"], snap, refs["repo"])
+        inside = self.in_snapshot(refs["reviewer"], snap, refs["repo"])
+        runs = inside and self.commands_on(refs["reviewer"], snap, refs["repo"])
+        where = (prompts.SHORT_HEAD if not inside else prompts.SHORT_COMMANDS if runs
                  else prompts.SHORT_CWD if ad is None or ad.lists_files else prompts.SHORT_PATHS)
-        return prompts.REVIEW_SHORT.format(where=where, limit=self.time_limit(clock=True),
-                                           output=prompts.SHORT_OUTPUT if ad is not None and ad.shell else "")
+        shell = ad is not None and ad.shell
+        if runs:
+            output = prompts.SHORT_LIMITS_OUTPUT if shell else prompts.SHORT_LIMITS
+        else:
+            output = prompts.SHORT_OUTPUT if shell else ""
+        return prompts.REVIEW_SHORT.format(where=where, limit=self.time_limit(clock=True), output=output,
+                                           example=verdict_skeleton(list(prior or {})),
+                                           earlier=prompts.SHORT_EARLIER if prior else "")
 
     def time_limit(self, clock: bool = False, timeout: float | None = None) -> str:
         """The reviewer's time limit, as turn() will set it (#93): "N minutes".  ``clock``: with
@@ -4206,6 +4214,7 @@ def confirm_lead(reviewer: str, prev: str, prior: dict[str, dict], notes: list[d
     unsaid = [fid for fid in prior if not parts[fid] and fid not in mentioned]
     if unsaid:
         text += "\n" + prompts.LEAD_NO_NOTE.format(ids=", ".join(unsaid))
+    text += "\n" + prompts.LEAD_VERDICT.format(example=verdict_skeleton(list(prior)))
     return prompts.CONFIRM_LEAD.format(prev=prev, findings=text)
 
 
@@ -4282,6 +4291,15 @@ def path_prefix(dirs: list[str]) -> str:
     ``PATH=/a/bin:'/b c/bin':"$PATH"``.  Evaluated by the confined shell, so the sandbox's own
     launcher never sees them (codex looks up bwrap on its PATH before confinement)."""
     return "PATH=" + ":".join(shlex.quote(d) for d in dirs) + ':"$PATH"'
+
+
+def verdict_skeleton(ids: list[str]) -> str:
+    """A compact verdict example, valid JSON, for near the work (#325): approving with no findings,
+    and with ``ids``, the reviewer's open blocking findings, each settled in "earlier"."""
+    out: dict = {"verdict": "approve", "summary": "One paragraph."}
+    if ids:
+        out["earlier"] = [{"id": i, "status": "fixed", "note": "How it was fixed."} for i in ids]
+    return json.dumps({**out, "findings": []})
 
 
 def verdict_format(prior: dict[str, dict], review_only: bool = False, brief: bool = False,

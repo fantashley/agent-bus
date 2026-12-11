@@ -101,7 +101,9 @@ def test_findings_get_stable_ids_and_follow_ups_settle_them(env, no_spawn, monke
     # One complete follow-up verdict example (#126, #159): valid JSON, with "earlier", using this
     # reviewer's own ids; since #265 it closes them all and keeps a non-blocking note.
     examples = [json.loads(line) for line in p.splitlines() if line.startswith('{"verdict"')]
-    (closed,) = [e for e in examples if e.get("earlier")]
+    # Since #325 also the lead's compact one, with no findings, before the diff.
+    lead, closed = [e for e in examples if e.get("earlier")]
+    assert lead["findings"] == [] and [e["id"] for e in lead["earlier"]] == ["codex-1", "codex-2"]
     assert closed["verdict"] == "approve" and [(e["id"], e["status"]) for e in closed["earlier"]] == [
         ("codex-1", "fixed"), ("codex-2", "fixed")]
     assert [(f.get("id"), f["severity"]) for f in closed["findings"]] == [(None, "low")]

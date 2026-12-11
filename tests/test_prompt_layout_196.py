@@ -7,7 +7,7 @@ import subprocess
 from agent_bus import prompts, snapshot, usages
 from agent_bus.db import HUMAN
 from agent_bus.service import Service
-from agent_bus.worker import copy_gone, escaped_note, verdict_format
+from agent_bus.worker import copy_gone, escaped_note, verdict_format, verdict_skeleton
 
 from test_review_rounds import calls, git_repo, run_job
 from test_usage_defs import change
@@ -65,7 +65,9 @@ def test_a_confirmation_pass_says_the_earlier_copy_is_gone_and_how_to_read_the_o
     assert "for the head you last reviewed, use its id (at the top of\nthis prompt) in place of the head's" in p
     # How to update a carried-over finding: on its "earlier" entry since v4 (#151); one example (#196 again).
     assert '"still_blocking": it stays open (the verdict is then "request_changes"), with no "findings" entry' in p
-    assert "The updated text." not in p and p.count('{"verdict": ') == 1
+    # Since #325 the lead's compact example too.
+    assert "The updated text." not in p and p.count('{"verdict": ') == 2
+    assert p.index(verdict_skeleton(["codex-1"])) < p.index("```diff")
     # The resumed session had the severity rules and the verdict format in full on its first pass.
     assert prompts.SEVERITY_BRIEF in p and prompts.SEVERITY not in p
     assert prompts.VERDICT_BRIEF in p and prompts.VERDICT_FORMAT not in p

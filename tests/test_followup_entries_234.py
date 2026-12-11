@@ -227,6 +227,9 @@ def test_the_settlement_instructions_say_when_a_finding_is_withdrawn():
     assert rule in prompts.VERDICT_FOLLOWUP
     assert "withdrawn" not in prompts.CONFIRM_LEAD and "withdrawn" not in prompts.EARLIER_FINDINGS
     assert "the format is at the end" in prompts.CONFIRM_LEAD and "format at the end" in prompts.EARLIER_FINDINGS
+    # Since #325 the lead ends with a compact example naming the statuses; CONFIRM_LEAD, which a
+    # head may supply, doesn't refer to it (codex-1 of t-2089e7).
+    assert "it ships with a correction" not in prompts.LEAD_VERDICT and "above" not in prompts.CONFIRM_LEAD
 
 
 def _first_pass(env, monkeypatch, findings):

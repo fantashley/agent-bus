@@ -26,10 +26,11 @@ def test_a_resumed_follow_up_has_its_path_under_the_head_and_its_commands_once(e
         assert "has a new head:" in head and rest.startswith("\nYour working directory has moved")
         top = rest[:rest.index("Your open blocking findings")]
         assert "/agent-bus-work/" in top and "- PATH:" not in top
+        assert "Only targeted checks there" in top  # the limits by the path since #325
         # The rest of the block once, after the diff.
         block = p[p.index("Commands for this pass, in"):]
         assert p.index("```diff") < p.index("Commands for this pass, in")
-        assert "- Only targeted checks" in block and "- PATH:" in block and "- Network:" in block
+        assert "targeted checks" not in block and "- PATH:" in block and "- Network:" in block
         assert p.count("- PATH:") == 1 and p.count("- Network:") == 1
         assert p.count("whole test suite") == 1
 
