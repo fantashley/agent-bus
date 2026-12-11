@@ -24,7 +24,8 @@ Behaviour is driven by env vars so tests can script outcomes:
                   real one; the whole turn is written at once, then it waits to be stopped
   FAKE_APPROVE    comma-separated agents whose review verdicts approve (others request changes)
   FAKE_REPLY_<AGENT>  the whole reply of that agent (e.g. FAKE_REPLY_CODEX), to every prompt but
-                  a repair or a debrief (FAKE_REPAIR_<AGENT>: its reply to a repair)
+                  a repair or a debrief (FAKE_REPAIR_<AGENT>: its reply to a repair;
+                  FAKE_DEBRIEF_<AGENT>: to a debrief)
   FAKE_CLAUDE_USED / FAKE_CODEX_USED  how full the five_hour / primary usage-limit window is
                   (a fraction for claude's stream, a percentage in codex's rollout file)
   FAKE_RESUME_FAILS  comma-separated agents whose resumed turns fail (exit 1, nothing on
@@ -124,7 +125,7 @@ repair = "Reply again with only" in prompt
 reviewing = behaviour == "review" or any(k in prompt for k in ("Diff from base to head", "Interdiff",
                                                                  "has not changed the code"))
 if "agent-bus debrief of thread" in prompt:
-    reply = f"{agent} debrief: the prompts were clear."
+    reply = os.environ.get(f"FAKE_DEBRIEF_{agent.upper()}") or f"{agent} debrief: the prompts were clear."
 elif os.environ.get(f"FAKE_REPLY_{agent.upper()}") and not repair:
     reply = os.environ[f"FAKE_REPLY_{agent.upper()}"]
 elif os.environ.get(f"FAKE_REPAIR_{agent.upper()}") and repair:

@@ -37,7 +37,7 @@ def test_the_follow_up_format_prefills_the_earlier_list():
     text = verdict_format({"codex-1": {"id": "codex-1"}, "codex-4": {"id": "codex-4"}}, brief=True)
     template = re.search(r"in an \"earlier\" list, one entry each:\n(.*)\n", text)[1]
     assert [e["id"] for e in json.loads(template)] == ["codex-1", "codex-4"]
-    assert "A low finding of yours that is now fixed needs no entry." in text
+    assert "Prior low findings need no entry, whether fixed or still present." in text  # #313
     # Left as it is, the placeholder status settles nothing.
     v = normalize_verdict({"verdict": "approve", "summary": "s", "earlier": json.loads(template)})
     assert v["earlier"] == []

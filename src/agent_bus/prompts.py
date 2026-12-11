@@ -256,7 +256,7 @@ pre_existing finding keeps its severity but never blocks; a low one is a non-blo
 # The verdict format's version (#161): bump it whenever VERDICT_FORMAT, VERDICT_FOLLOWUP or
 # how the worker reads a verdict changes, so a reviewer of a change to them can tell which
 # format the running worker expects (worker.verdict_format names it, with the build).
-VERDICT_FORMAT_VERSION = 8  # v8 (#298, #294): one compact schema, and where a changed open finding goes
+VERDICT_FORMAT_VERSION = 9  # v9 (#313): prior low findings need no entry (v8, #298/#294: one compact schema)
 FORMAT_LABEL = """\
 (Verdict format v{version}, as the agent-bus worker running this review parses it (agent-bus \
 {build}). If the change under review edits this format, answer in this one: the change takes \
@@ -303,7 +303,8 @@ End your reply with your verdict, one JSON object in the format of your first pa
 
 # On a follow-up with no open blocking findings of the reviewer's own (#294): "earlier" is left out.
 VERDICT_NONE_OPEN = """
-You have no open blocking findings to settle, so the verdict has no "earlier" list."""
+You have no open blocking findings to settle, so the verdict has no "earlier" list, and your
+prior low findings need no entry, whether fixed or still present."""
 
 # Added to the verdict format on a pass that settles earlier blocking findings (#126): complete
 # follow-up verdicts, with "earlier", since a reviewer copying the first-pass example missed it.
@@ -324,7 +325,7 @@ The same object settles your open blocking findings ({ids}) in an "earlier" list
   alone keeps the file) or "also" (null drops it) on the entry: {kept}
 - If its severity changed (a blocker downgraded to low, say), list it in "findings" with its "id"
   and the new "severity" instead of an "earlier" entry: "findings": [{regraded}]
-- A new finding has no "id". A low finding of yours that is now fixed needs no entry.
+- A new finding has no "id". Prior low findings need no entry, whether fixed or still present.
 For example, closing {ids} with a non-blocking note left:
 {closed}
 Approve only when every entry is "fixed" or "withdrawn" and nothing in "findings" is high or medium
@@ -338,6 +339,7 @@ The same object settles your open blocking findings ({ids}) in an "earlier" list
 verdict did: {template}
 "still_blocking" takes any new "comment", "file", "line" or "also" on the entry; a changed
 severity goes in "findings" with the "id" instead: "findings": [{regraded}]
+Prior low findings need no entry, whether fixed or still present.
 Approve only when every entry is "fixed" or "withdrawn" and nothing in "findings" blocks."""
 
 # Added to the verdict format on a review-only review (#151): its findings may be relayed as
@@ -394,6 +396,12 @@ not from the repository's working copy, which may have moved on since."""
 # For a peer with a shell: a copyable command that numbers the lines (#117).
 SNAPSHOT_SHELL = """ With line numbers, for citing them:
   nl -ba {path}/<path>"""
+
+# For a peer that can search but whose reads aren't numbered (Copilot's view, #313): line numbers
+# from a search.  Running it in the copy, for relative paths, waits for a live test of Copilot's
+# resume from another directory.
+SEARCH_LINES = """ For line numbers to cite, search one file with rg or grep, with line
+numbers (-n) and a few lines of context (-C 3), rather than reading several whole files at once."""
 
 # Batched reads of several whole files were cut off as too long (#117).  Its own paragraph,
 # led by "Keep command output small", so it isn't lost after the commands above it (#122).
@@ -805,7 +813,8 @@ base breaks it."""
 REVIEW_SHORT = """
 
 In short:
-- Review: the change from base to head (the diff below), for blocking problems.
+- Review: the change from base to head (the diff below), for blocking problems: correctness bugs
+  first, then risky design choices; skip style nits unless asked.
 - Read files: {where}.
 - Time: about {limit}; near the limit, give your verdict from what you have.
 - Progress: before your first tool call, and when a check-in asks, one line of its own,
@@ -819,6 +828,9 @@ SHORT_HEAD = "at the head commit, as the reading notes below say"
 SHORT_OUTPUT = """
 - Output: keep each command's output small (long output is cut short)."""
 
+# Since #313 the checklist (severity, then the first-pass or converge rules) comes right after the
+# short block, ahead of the overview, the thread's history and the diff (copilot found it buried
+# under them); the verdict format stays last.
 REVIEW = """\
 You are {agent}, asked by {requester} to review a change, via agent-bus (thread {thread}).
 
@@ -835,6 +847,9 @@ Repository: {repo}
 Change: {change_id}
 Base commit: {base}
 Head commit: {head}{prev}{team}
+
+{severity}
+{converge}
 {overview}{reading}{time_limit}
 {focus}
 {diff_heading}
@@ -842,9 +857,6 @@ Head commit: {head}{prev}{team}
 {diff}
 ```
 
-Review for correctness bugs first, then risky design choices. Skip style nits unless asked.
-{severity}
-{converge}
 {verdict_format}
 """
 
