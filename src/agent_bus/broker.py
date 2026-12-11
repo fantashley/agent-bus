@@ -85,7 +85,7 @@ def unavailable() -> str | None:
     (a host or container may refuse user or network namespaces: codex-4).  The setup is tried for
     real, at most every ``PROBE_TTL_S``."""
     if platform.system() != "Linux":
-        return f"agent-bus runs Antigravity's commands only on Linux (this is {platform.system()})"
+        return f"agent-bus runs a reviewer's brokered commands only on Linux (this is {platform.system()})"
     if _arch() is None:
         return f"agent-bus's seccomp filter has no build for {platform.machine()}"
     bwrap = bwrap_path()

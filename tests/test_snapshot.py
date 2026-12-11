@@ -295,7 +295,7 @@ def test_a_checkout_path_with_the_path_separator_stays_in_the_checkout(env):
     """codex-1: a relative PATH entry can't be anchored to a checkout whose path has the PATH
     separator, so its turns stay in the checkout, as Claude's do."""
     from types import SimpleNamespace
-    me = SimpleNamespace(config=cfg.Config.load())
+    me = SimpleNamespace(config=cfg.Config.load(), debriefing=False, thread=lambda: {"kind": "review", "repo": "/work/review"})
     full = snapshot.Snapshot(head="a" * 40, path="/snap", mode="full")
     assert Worker.in_snapshot(me, "codex", full, "/work/review")
     assert not Worker.in_snapshot(me, "codex", full, f"/work/review{os.pathsep}branch")

@@ -82,7 +82,7 @@ def test_offline_commands_is_an_antigravity_opt_in(env):
     data["peers"]["antigravity"]["offline_commands"] = True
     data["peers"]["codex"]["offline_commands"] = True
     write_conf(env, data)
-    with pytest.raises(ValueError, match="applies only to the antigravity harness"):
+    with pytest.raises(ValueError, match="applies only to the antigravity and claude harnesses"):
         cfg.Config.load()
 
 
@@ -145,7 +145,7 @@ def test_an_opted_in_agy_review_runs_through_the_broker(env, no_spawn, monkeypat
                            "GIT_TERMINAL_PROMPT": "0"}
     p = call["argv"][-1]
     assert p.startswith(prompts.AGY_HEADLESS_COMMANDS)
-    assert prompts.BROKER_COMMANDS.format(limit=broker.MAX_TIMEOUT_S) in p
+    assert prompts.BROKER_COMMANDS.format(limit=broker.MAX_TIMEOUT_S, how=prompts.BROKER_HOW["antigravity"]) in p
     assert prompts.PEER_COMMANDS_NET not in p  # no network, whatever web search says
     assert "- " + prompts.ACCESS_COMMANDS in p
 

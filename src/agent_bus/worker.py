@@ -839,13 +839,22 @@ class Worker:
         (``Adapter.snapshot_cwd``).  Relative reads and searches then land on the pinned head,
         not the live checkout.  A sparse copy misses most files, so those turns stay in the
         checkout, with the copy added; so do turns on a checkout ``repo`` whose path has the PATH
-        separator, which a relative PATH entry can't be anchored to (``Adapter.anchored``)."""
+        separator, which a relative PATH entry can't be anchored to (``Adapter.anchored``).
+        A harness with ``commands_in_snapshot`` (Claude's) runs there only on a review pass whose
+        repo lets reviewers run commands and whose commands agent-bus can run (``broker_why``)."""
         try:
             ad = ADAPTERS[self.config.harness_of(reviewer)]
         except (KeyError, ValueError):
             return False
-        return bool(ad.snapshot_cwd and snap is not None and snap.path and snap.mode == "full"
-                    and os.pathsep not in repo)
+        if not (snap is not None and snap.path and snap.mode == "full" and os.pathsep not in repo):
+            return False
+        if ad.snapshot_cwd:
+            return True
+        if not ad.commands_in_snapshot or self.debriefing:
+            return False
+        t = self.thread()
+        return bool(t["kind"] == "review" and self.config.peer_commands(t["repo"])
+                    and (not ad.brokered or self.broker_why(reviewer) is None))
 
     def commands_on(self, reviewer: str, snap: snapshot.Snapshot | None, repo: str) -> bool:
         """Whether ``reviewer``'s review turns run commands in a disposable writable copy of the
@@ -1933,6 +1942,7 @@ class Worker:
                 ("read_slots",) if self.config.uses_peer_commands() else ()) + (
                 ("review_path",) if self.config.uses_review_path() else ()) + (
                 ("agy_commands",) if self.config.uses_offline_commands() else ()) + (
+                ("claude_commands",) if self.config.uses_offline_commands("claude") else ()) + (
                 ("evidence_amends",) if any("round" in it for it in ev.of(t)) else ()) + (
                 ("root_base",) if refs.get("base_commit_id") == snapshot.ROOT_COMMIT else ())
             if needs:
@@ -2754,8 +2764,10 @@ class Worker:
         t = self.thread()
         ad = adapter(reviewer, self.config, repo=t["repo"], read_repos=self.read_repo_paths(t))
         if ad.brokered:  # how agent-bus runs them, and with no network whatever web search says (#17)
-            return (prompts.BROKER_COMMANDS_BRIEF if brief else prompts.BROKER_COMMANDS).format(
-                limit=broker.MAX_TIMEOUT_S)
+            if brief:
+                return prompts.BROKER_COMMANDS_BRIEF.format(limit=broker.MAX_TIMEOUT_S)
+            return prompts.BROKER_COMMANDS.format(limit=broker.MAX_TIMEOUT_S,
+                                                  how=prompts.BROKER_HOW.get(ad.agent, prompts.BROKER_HOW["antigravity"]))
         if brief:
             return prompts.PEER_COMMANDS_NET_BRIEF if ad.web_search else prompts.PEER_COMMANDS_NO_NET_BRIEF
         return prompts.PEER_COMMANDS_NET if ad.web_search else prompts.PEER_COMMANDS_NO_NET
