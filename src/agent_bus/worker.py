@@ -2578,31 +2578,11 @@ class Worker:
         them: the human provisions them (a venv, a toolchain, a Nix package)."""
         if repo in self._review_dirs:
             return self._review_dirs[repo]
-        configured = self.config.review_path(repo)
-        usable: list[str] = []
-        if configured:
-            # The same masks a command turn gets (CodexAdapter.command_args): every participant's
-            # env and codex_home (codex-1).
-            # And the read slots (#17): another job's are masked.
-            masked = credential_paths(extra=(str(snapshot.slot_root()),), also=participant_envs(self.config))
-            skipped = []
-            for d in configured:
-                real = os.path.realpath(d)
-                why = ("is not a directory" if not os.path.isdir(real)
-                       else "is unreadable to commands (a credential store, agent-bus's state or read slots)"
-                       if any(real == m or real.startswith(m.rstrip(os.sep) + os.sep) for m in masked)
-                       else "has the PATH separator or a control character in its real location"
-                       if os.pathsep in real or any(ord(c) < 32 or ord(c) == 127 for c in real)
-                       # Bytes that aren't UTF-8 (surrogate escapes) can't go in a prompt or an event.
-                       else "has bytes that aren't UTF-8 in its real location" if not _utf8(real) else None)
-                if why:
-                    skipped.append(f"{_escaped(d)} {why}")
-                elif real not in usable:
-                    usable.append(real)
-            if skipped:
-                self.event("review_path", "left out of the reviewers' PATH prefix: " + "; ".join(skipped))
-            if usable:
-                self.event("review_path", "reviewers' PATH prefix: " + os.pathsep.join(usable))
+        usable, skipped = usable_review_dirs(self.config, repo)
+        if skipped:
+            self.event("review_path", "left out of the reviewers' PATH prefix: " + "; ".join(skipped))
+        if usable:
+            self.event("review_path", "reviewers' PATH prefix: " + os.pathsep.join(usable))
         self._review_dirs[repo] = usable
         return usable
 
@@ -4276,6 +4256,34 @@ def settled_before(mine: dict | None) -> bool:
     """Whether the reviewer's last verdict settled earlier findings in an "earlier" list, so the
     session that wrote it had VERDICT_FOLLOWUP in full (#304)."""
     return bool(((mine or {}).get("data") or {}).get("earlier"))
+
+
+def usable_review_dirs(config, repo: str) -> tuple[list[str], list[str]]:
+    """The repo's configured ``review_path`` directories a command turn may use (#307), each by
+    its real location, and a note on each one left out (``Worker.review_dirs``; also the release
+    probe's, docs/probes/codex_commands_probe.py)."""
+    configured = config.review_path(repo)
+    usable: list[str] = []
+    skipped: list[str] = []
+    if not configured:
+        return usable, skipped
+    # The same masks a command turn gets (CodexAdapter.command_args): every participant's env and
+    # codex_home (codex-1).  And the read slots (#17): another job's are masked.
+    masked = credential_paths(extra=(str(snapshot.slot_root()),), also=participant_envs(config))
+    for d in configured:
+        real = os.path.realpath(d)
+        why = ("is not a directory" if not os.path.isdir(real)
+               else "is unreadable to commands (a credential store, agent-bus's state or read slots)"
+               if any(real == m or real.startswith(m.rstrip(os.sep) + os.sep) for m in masked)
+               else "has the PATH separator or a control character in its real location"
+               if os.pathsep in real or any(ord(c) < 32 or ord(c) == 127 for c in real)
+               # Bytes that aren't UTF-8 (surrogate escapes) can't go in a prompt or an event.
+               else "has bytes that aren't UTF-8 in its real location" if not _utf8(real) else None)
+        if why:
+            skipped.append(f"{_escaped(d)} {why}")
+        elif real not in usable:
+            usable.append(real)
+    return usable, skipped
 
 
 def example_command(dirs: list[str]) -> str:

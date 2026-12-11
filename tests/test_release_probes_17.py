@@ -24,3 +24,38 @@ def test_probes_are_listed_with_how_to_run_them():
     readme = (PROBES / "README.md").read_text()
     for name in ("codex_commands_probe.py", "agy_commands_probe.py"):
         assert f"python3 docs/probes/{name}" in readme
+
+
+def _codex_probe():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("codex_commands_probe", PROBES / "codex_commands_probe.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_name_at_remote_is_the_remote_tracking_ref_in_a_git_repo(tmp_path):
+    """codex-9 of #329: main@origin never resolves to a stale or local main."""
+    probe = _codex_probe()
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+    up, repo = tmp_path / "up", tmp_path / "repo"
+    subprocess.run([*git, "init", "-q", "-b", "main", str(up)], check=True)
+    subprocess.run([*git, "-C", str(up), "commit", "-q", "--allow-empty", "-m", "one"], check=True)
+    subprocess.run([*git, "clone", "-q", str(up), str(repo)], check=True)
+    subprocess.run([*git, "-C", str(up), "commit", "-q", "--allow-empty", "-m", "two"], check=True)
+    subprocess.run([*git, "-C", str(repo), "fetch", "-q"], check=True)
+    local = subprocess.run(["git", "-C", str(repo), "rev-parse", "main"], capture_output=True, text=True).stdout.strip()
+    remote = subprocess.run(["git", "-C", str(up), "rev-parse", "main"], capture_output=True, text=True).stdout.strip()
+    assert local != remote
+    assert probe._rev(str(repo), "main@origin") == remote
+    assert probe._rev(str(repo), "nope@origin") is None
+
+
+def test_a_check_needs_the_runs_own_start_and_end_lines():
+    """codex-8 of #329: output from another run, or one cut short, isn't a pass."""
+    probe = _codex_probe()
+    body = "OK env:GH_TOKEN\nSKIP connect:host-lan (no LAN address on the host)"
+    assert probe._check(f"NOTE nonce:r1\n{body}\nNOTE end:r1", ["env:GH_TOKEN", "connect:host-lan"], "r1") == (
+        [], ["connect:host-lan"])
+    assert probe._check(f"NOTE nonce:r0\n{body}\nNOTE end:r0", ["env:GH_TOKEN"], "r1")[0] == ["nonce:r1", "end:r1"]
+    assert probe._check(f"NOTE nonce:r1\n{body}", ["env:GH_TOKEN", "own-slot"], "r1")[0] == ["own-slot", "end:r1"]
