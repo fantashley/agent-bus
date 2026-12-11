@@ -72,6 +72,29 @@ def test_cloud_config_needs_the_sign_in_in_auth_json(env):
     assert doctor.codex_cloud_config(home, version=v)["excluded"] is False
 
 
+def test_an_access_token_in_the_environment_keeps_cloud_config_unaccounted_for(env, monkeypatch):
+    """Codex signs in with CODEX_ACCESS_TOKEN ahead of auth.json (t-e2a73d codex-1)."""
+    sign_in(env)
+    home = str(codex_home(env))
+    got = doctor.codex_cloud_config(home, ["file"], VERIFIED_CODEX, access_token_env=True)
+    assert got["excluded"] is False and "CODEX_ACCESS_TOKEN" in got["why"]
+    ad = adapter("codex", cfg.Config.load())
+    monkeypatch.setenv("CODEX_ACCESS_TOKEN", " ")  # empty: Codex ignores it
+    assert doctor.codex_mcp_inventory(ad, str(env["repo"]), version=VERIFIED_CODEX)["cloud"]["excluded"] is True
+    monkeypatch.setenv("CODEX_ACCESS_TOKEN", "at-123")
+    inv = doctor.codex_mcp_inventory(ad, str(env["repo"]), version=VERIFIED_CODEX)
+    assert not inv["complete"] and "CODEX_ACCESS_TOKEN" in inv["unaccounted"][0]
+    # A turn that runs commands gets no such credential (scrubbed), so it can still be ruled out
+    # (t-6e9285 codex-1).
+    assert "CODEX_ACCESS_TOKEN" not in doctor.turn_env(ad, commands=True)
+    inv = doctor.codex_mcp_inventory(ad, str(env["repo"]), user_config=False, version=VERIFIED_CODEX)
+    assert inv["cloud"]["excluded"] is True and inv["complete"]
+    # A read-only turn whose own args skip the user config still gets it (t-6e9285 codex-3).
+    ad.extra = [*(ad.extra or []), "--ignore-user-config"]
+    inv = doctor.codex_mcp_inventory(ad, str(env["repo"]), version=VERIFIED_CODEX)
+    assert inv["cloud"]["excluded"] is False and "CODEX_ACCESS_TOKEN" in inv["unaccounted"][0]
+
+
 def test_cloud_config_is_ruled_out_only_on_a_verified_codex(env):
     sign_in(env)
     for version in (None, "codex-cli 0.176.0", "fake-codex 0.0.0"):

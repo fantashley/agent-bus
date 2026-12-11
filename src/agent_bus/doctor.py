@@ -48,20 +48,25 @@ CODEX_MANAGED = (Path("/etc/codex/managed_config.toml"), Path("/etc/codex/requir
 MACOS = sys.platform == "darwin"
 # Codex also loads a workspace-managed config bundle for some ChatGPT sign-ins, from a cache or
 # fetched at launch, and it can define MCP servers.  Codex 0.175.0 fetches it only for a sign-in
-# whose plan needs managed config (openai/codex@740b6bc27193e42ba1a741443760ab77a1bae243:
+# whose plan needs managed config (openai/codex@e238de1bcd1053af0d24da373a37391f5dd4df63, the commit tag rust-v0.175.0 points at:
 # cloud-config/src/chatgpt.rs ``ChatGptSource::auth`` and ``plan_requires_managed_config``:
 # business-like, education-like, enterprise and sci plans), or for a ``config_server`` in
 # /etc/codex/requirements.toml (a managed file, never interpreted here).  So it is ruled out
 # (t-b8903b) for an API-key sign-in, or a ChatGPT one whose plan claim is one of these, read
 # from CODEX_HOME/auth.json alone: no network, and no token or other field of it kept.  Team,
 # self-serve business, unknown or missing plans, and any other way of signing in, aren't ruled
-# out.  Only for the codex builds whose sign-in and cloud loading were read in their source
-# (codex-3 on #331): a new version is never assumed to behave the same, so it needs its own
-# reading of that source and an entry here.
+# out.  Nor is it while the turn's environment has CODEX_ACCESS_TOKEN (a command turn's never
+# does: it is scrubbed): Codex can sign in with that (a personal access token or an agent
+# identity, each with a plan of its own) ahead of the stored sign-in, as its login policy allows
+# (login/src/auth/manager.rs, t-e2a73d codex-1); CODEX_API_KEY, which can come first, is an API
+# key, which loads none.  Not modelled: a token refresh at startup that brings a
+# new plan claim (#337).  Only for the codex builds whose sign-in and cloud loading were read in
+# their source (codex-3 on #331): a new version is never assumed to behave the same, so it needs
+# its own reading of that source and an entry here.
 CODEX_PLANS_WITHOUT_CLOUD_CONFIG = frozenset({"free", "go", "plus", "pro", "prolite", "promax"})
 CODEX_CLOUD_VERIFIED = {
     # `codex --version` line: the source read for it.
-    "codex-cli 0.175.0": "openai/codex@740b6bc27193e42ba1a741443760ab77a1bae243 (tag rust-v0.175.0)",
+    "codex-cli 0.175.0": "openai/codex@e238de1bcd1053af0d24da373a37391f5dd4df63 (tag rust-v0.175.0)",
 }
 CODEX_CLOUD_CONFIG = ("workspace-managed cloud config (loaded for some ChatGPT sign-ins, possibly fetched at launch) "
                       "isn't ruled out")
@@ -108,18 +113,33 @@ def _name(value: object) -> str:
     return value if isinstance(value, str) else repr(value)
 
 
-def codex_cloud_config(home: str | None, stores: list | tuple = (), version: str | None = None) -> dict:
+def turn_env(ad: peers.Adapter, commands: bool) -> dict[str, str]:
+    """The environment ``ad``'s turn gets, as ``Adapter.run`` builds it: the worker's, the
+    participant's own on top, without the credentials a turn that runs commands must not see
+    (t-6e9285 codex-1), and without ``drop_env``."""
+    merged = {**os.environ, **ad.child_env()}
+    if commands:
+        merged = peers.scrubbed(merged, ad.model_auth_keep())
+    return {k: v for k, v in merged.items() if k not in ad.drop_env}
+
+
+def codex_cloud_config(home: str | None, stores: list | tuple = (), version: str | None = None,
+                       access_token_env: bool = False) -> dict:
     """Whether a Codex turn with ``home`` as CODEX_HOME can load a workspace-managed cloud config
     (see CODEX_PLANS_WITHOUT_CLOUD_CONFIG): {"excluded": bool, "basis": {"auth": ..., "plan": ...}
     when excluded, "why": a reason when not}.  ``stores``: every ``cli_auth_credentials_store``
     any layer the turn could load sets (a project layer loads only if trusted, so each counts):
     all must be "file", the default, which keeps the sign-in in auth.json.  ``version``: the CLI's
-    `--version` line, which must be in CODEX_CLOUD_VERIFIED."""
+    `--version` line, which must be in CODEX_CLOUD_VERIFIED.  ``access_token_env``: the turn's
+    environment has a non-empty CODEX_ACCESS_TOKEN, which Codex signs in with instead."""
     import base64
     import json
     if version not in CODEX_CLOUD_VERIFIED:
         return {"excluded": False, "why": f"how {_name(version or 'this codex')} loads it hasn't been checked "
                                           "against its source (doctor.CODEX_CLOUD_VERIFIED)"}
+    if access_token_env:
+        return {"excluded": False, "why": "the turn's environment has CODEX_ACCESS_TOKEN, which Codex can sign in "
+                                          "with ahead of auth.json"}
     other = [x for x in stores if x != "file"]
     if other:
         return {"excluded": False, "why": f"cli_auth_credentials_store is {_name(other[0])!r} in a layer the turn "
@@ -168,6 +188,7 @@ def codex_mcp_inventory(ad: peers.CodexAdapter, repo: str, user_config: bool = T
     home = codex_home(ad)
     # A participant whose own args skip the user config (codex-9 on #331).
     explicit = "--ignore-user-config" in (ad.extra or [])
+    commands = not user_config  # the caller's: a turn that runs commands (t-6e9285 codex-3)
     user_config = user_config and not explicit
     sources: list[dict] = []
     unaccounted: list[str] = []
@@ -286,7 +307,8 @@ def codex_mcp_inventory(ad: peers.CodexAdapter, repo: str, user_config: bool = T
     stores = [data["cli_auth_credentials_store"] for _label, data in layers if "cli_auth_credentials_store" in data]
     stores += [_codex_value(o) if "=" in o else None for o in overrides
                if _config_key(o) == "cli_auth_credentials_store"]
-    cloud = codex_cloud_config(home, stores, version)
+    token = turn_env(ad, commands=commands).get("CODEX_ACCESS_TOKEN")
+    cloud = codex_cloud_config(home, stores, version, access_token_env=bool(token and token.strip()))
     if not cloud["excluded"]:
         unaccounted.insert(0, f"{CODEX_CLOUD_CONFIG}: {cloud['why']}")
     else:

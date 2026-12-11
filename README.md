@@ -1434,13 +1434,16 @@ yet: run from `/` and not cached. For each agent it shows:
   `/etc/codex/managed_config.toml` or `requirements.toml` (which outrank agent-bus's overrides),
   macOS managed preferences, and Codex's workspace-managed cloud config unless the sign-in rules
   it out. Codex 0.175.0 fetches that bundle only for a ChatGPT plan that needs managed config
-  (business, education, enterprise; [codex source](https://github.com/openai/codex/blob/740b6bc27193e42ba1a741443760ab77a1bae243/codex-rs/cloud-config/src/chatgpt.rs)),
+  (business, education, enterprise; [codex source](https://github.com/openai/codex/blob/e238de1bcd1053af0d24da373a37391f5dd4df63/codex-rs/cloud-config/src/chatgpt.rs)),
   or for a `config_server` in `/etc/codex/requirements.toml` (already unaccounted for). So doctor
   reads the participant's `CODEX_HOME/auth.json` locally, only its sign-in mode and the plan claim
   of its ID token (no token is kept or shown), and rules the bundle out for an API-key sign-in or
   a ChatGPT plan of free, go, plus, pro, prolite or promax, with the sign-in kept in `auth.json`
   (`cli_auth_credentials_store` unset or `"file"` in every layer the turn could load, a project
-  layer included). It does so only for Codex builds whose source was read for this
+  layer included), and only while the turn's environment has no `CODEX_ACCESS_TOKEN` (Codex can sign
+  in with that ahead of `auth.json`; a turn that runs commands never gets it). Not modelled: a token refresh at Codex's startup that brings a
+  different plan claim than `auth.json` shows ([#337](https://github.com/fantashley/agent-bus/issues/337)).
+  It does so only for Codex builds whose source was read for this
   (`doctor.CODEX_CLOUD_VERIFIED`: 0.175.0 so far), so a Codex upgrade needs that reading, and an
   entry, before its turns can run. Any other plan or build, a missing or unreadable
   `auth.json`, or a keyring store leaves it unaccounted for. Anything unaccounted for makes the
