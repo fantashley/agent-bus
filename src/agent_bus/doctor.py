@@ -67,12 +67,43 @@ MACOS = sys.platform == "darwin"
 # the bundle out before its output is used.  By then the bundle's MCP servers may already have
 # started: the recheck limits the exposure to that one turn, it doesn't prevent it.  Only for the codex builds whose sign-in and cloud loading were read in
 # their source (codex-3 on #331): a new version is never assumed to behave the same, so it needs
-# its own reading of that source and an entry here.
+# its own reading of that source and an entry here.  docs/probes/codex_upgrade_check.py diffs
+# CODEX_CLOUD_SOURCES between a release and a verified build to start that reading, and the
+# README's "Upgrading Codex" lists the checks an entry needs; neither adds one by itself.
 CODEX_PLANS_WITHOUT_CLOUD_CONFIG = frozenset({"free", "go", "plus", "pro", "prolite", "promax"})
 CODEX_CLOUD_VERIFIED = {
     # `codex --version` line: the source read for it.
     "codex-cli 0.175.0": "openai/codex@e238de1bcd1053af0d24da373a37391f5dd4df63 (tag rust-v0.175.0)",
 }
+# The codex source the reasoning above rests on (paths under codex-rs/), each with what it decides
+# and the names in it the reasoning cites.  docs/probes/codex_upgrade_check.py compares these (and
+# every other source file under its WATCHED directories) between a new release's commit and a
+# verified one's, so a Codex upgrade starts from the diff instead of a fresh reading (#32).  A file
+# that moved upstream keeps its entry, with a tuple of paths, newest first, so a comparison with
+# any verified build finds it.  Change this list with the reasoning it supports.
+CODEX_CLOUD_SOURCES = (
+    ("cloud-config/src/chatgpt.rs", "which ChatGPT sign-ins fetch the bundle",
+     ("fn plan_requires_managed_config", "uses_codex_backend")),
+    ("cloud-config/src/bundle_loader.rs", "config_server (requirements.toml) or ChatGPT as the source",
+     ("pub async fn managed_config_bundle_loader_for_storage", "config_server")),
+    ("cloud-config/src/config_server.rs", "the config_server source", ()),
+    ("cloud-config/src/service.rs", "the bundle at startup: cached or fetched", ("fn load_startup_bundle",)),
+    ("cloud-config/src/cache.rs", "the cached bundle", ()),
+    ("login/src/auth/manager.rs", "login policy (environment tokens ahead of auth.json), refresh at startup, plan",
+     ("CODEX_ACCESS_TOKEN", "CODEX_API_KEY", "fn proactive_refresh_reason", "fn account_plan_type")),
+    ("login/src/auth/storage.rs", "auth.json and cli_auth_credentials_store", ("auth_mode",)),
+    ("login/src/token_data.rs", "the ID token's plan claim", ("https://api.openai.com/auth", "chatgpt_plan_type")),
+    ("protocol/src/account.rs", "the plan types and their names",
+     ("pub enum PlanType", "fn is_business_like", "fn is_education_like")),
+    ("exec/src/lib.rs", "how `codex exec` sets up the bundle loader and its auth",
+     ("managed_config_bundle_loader_for_storage", "bootstrap_auth_config")),
+    ("core/src/config/auth_keyring.rs", "the auth settings `codex exec` gives the loader (store, base URL)",
+     ("pub fn bootstrap_auth_config",)),
+    ("config/src/config_requirements.rs", "requirements.toml's config_server and credential store fields",
+     ("config_server", "cli_auth_credentials_store")),
+    ("config/src/loader/mod.rs", "config layers: requirements.toml and the cloud bundle's",
+     ("cloud_config_bundle", "requirements.toml")),
+)
 CODEX_CLOUD_CONFIG = ("workspace-managed cloud config (loaded for some ChatGPT sign-ins, possibly fetched at launch) "
                       "isn't ruled out")
 

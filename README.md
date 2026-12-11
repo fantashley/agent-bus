@@ -1542,7 +1542,7 @@ yet: run from `/` and not cached. For each agent it shows:
   the time the recheck sees the change.
   It does so only for Codex builds whose source was read for this
   (`doctor.CODEX_CLOUD_VERIFIED`: 0.175.0 so far), so a Codex upgrade needs that reading, and an
-  entry, before its turns can run. Any other plan or build, a missing or unreadable
+  entry, before its turns can run ([Upgrading Codex](#upgrading-codex) diffs that source for you). Any other plan or build, a missing or unreadable
   `auth.json`, or a keyring store leaves it unaccounted for. Anything unaccounted for makes the
   inventory **incomplete**, and the launch gate refuses Codex's turns while it is.
 
@@ -2173,6 +2173,55 @@ to `settings.json`, which is why the plugin lives at a fixed path whose link eac
 Installs from before that registered a store path; activation moves the record to the fixed
 path with `claude plugin marketplace add` (or tells you to, when `claude` isn't on PATH). If you
 registered `claudeMarketplace` in your own settings, switch that to `claudeMarketplacePath`.
+
+### Upgrading Codex
+
+A new Codex build needs more than `doctor --live`: the gate trusts a sign-in to rule out Codex's
+workspace-managed cloud config only for builds in `doctor.CODEX_CLOUD_VERIFIED`, each read in its
+source (see the Codex inventory in When a CLI changes). Until the new build has an entry there,
+its turns are refused even after `doctor --live`, which won't run its real turn for it either. The
+entry goes in through a PR, after these steps:
+
+1. **Compare the source.** From a checkout, with plain `python3` (no Nix):
+
+   ```sh
+   python3 docs/probes/codex_upgrade_check.py                    # the codex agent-bus runs
+   python3 docs/probes/codex_upgrade_check.py --version 0.177.3  # any release, installed or not
+   ```
+
+   It finds the release's commit on github.com/openai/codex (tag `rust-v<version>`; an annotated
+   tag at the commit it points at) and compares, by git blob id in the two commits' trees, the
+   files in `doctor.CODEX_CLOUD_SOURCES` (cloud-config loading and its ChatGPT eligibility, the
+   sign-in manager, auth.json storage, the ID token's plan claim, the plan types, `codex exec`'s
+   loader and auth setup, requirements.toml's fields and the config layers) and every other
+   non-test source file under `cloud-config/src/` and `login/src/auth/` with the newest verified
+   build's. A file that differs is fetched at both commits, checked against its blob id (a
+   truncated download is never compared) and diffed. The verdict: **unchanged** (exit 0: the
+   earlier reading carries over to every one of those files), **changed** (exit 1: each changed
+   file's diff, and any name the reasoning cites that is gone) or **couldn't check** (exit 2). It
+   also prints the release's GitHub compare link. `--stat` leaves out the diffs, and `--against`
+   picks the verified build to compare with. Without `--version` it asks the codex your codex
+   participant runs, unless where it's found depends on the directory (a relative command or
+   `PATH` entry). It uses `git ls-remote`, two anonymous GitHub API reads and anonymous fetches
+   from raw.githubusercontent.com. It never edits the allowlist.
+2. **Read a change against the reasoning** on `CODEX_CLOUD_VERIFIED` in `src/agent_bus/doctor.py`:
+   which plans fetch the bundle, what can sign in ahead of `auth.json`, when a token is refreshed,
+   where the sign-in is kept. Even after an unchanged verdict, skim the compare link's file list
+   for a new way into the cloud loader or the sign-in. If the reasoning no longer holds, the
+   gate's logic changes first, in its own PR. If a cited name moved, update the reasoning with it.
+   If a file moved, put its new path first in its `CODEX_CLOUD_SOURCES` entry and keep the old
+   one after it (`("new/path.rs", "old/path.rs")`), so comparisons with older verified builds
+   still find it. Then rerun the script.
+3. **Add the line the script prints** to `CODEX_CLOUD_VERIFIED`, in a PR with the script's output.
+4. **With the new codex installed**, run the release probe and the live check with that PR's
+   build, and keep both outputs in the PR:
+
+   ```sh
+   python3 docs/probes/codex_commands_probe.py      # paid: one real codex turn
+   nix run path:. -- doctor --live --agent codex    # needs the new entry, so the PR's build
+   ```
+
+   The entry is accepted only if the comparison was clean or read, and both of these pass.
 
 ### Which agents
 
