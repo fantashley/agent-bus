@@ -1473,11 +1473,15 @@ and says why.
 A launch configuration is: the executable (its resolved path and the SHA-256 of its bytes,
 hashed once per binary), its `--version`, agent-bus's adapter recipe and the live check's own
 revision, whether the turn is read-only or runs commands (`peer_commands`), web search and the
-commands' network, the commands' `PATH` (`review_path`) and the `bwrap` their sandbox
+commands' network, what the commands' `PATH` puts before the CLI's own (the pinned `bwrap`'s
+directory and `review_path`) and the `bwrap` their sandbox
 launcher finds on it (or Codex's bundled one; one that can't be read refuses), digests of the participant's configured
 `args` and `env`, its `CODEX_HOME`, the MCP servers its config defines outside a checkout, and how
 its cloud config is ruled out (sign-in mode and plan). The inventory is of the directory the turn
-runs in (a review's snapshot or writable copy), while the CLI is found from the checkout. Model and effort aren't part of it. Any
+runs in (a review's snapshot or writable copy), while the CLI is found from the checkout. Model and effort aren't part of it,
+and neither is the agent-bus build computing it (its wrapper's directories on the CLI's own `PATH`, #334): evidence from
+`doctor --live` under one build counts for turns another build launches, a self-hosted review's head build included, as long
+as the recipe and the check's revision are the same. Any
 change, a CLI upgrade included, leaves the launch without evidence until `doctor --live` runs
 again: a version bump or an inconclusive check never counts as a pass. The newest check of a
 configuration governs. MCP servers that can't all be accounted for (see the inventory above)

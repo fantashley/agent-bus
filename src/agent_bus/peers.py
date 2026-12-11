@@ -322,6 +322,14 @@ class Adapter:
         configured ``env`` (#36), on top of the worker's own."""
         return self.config.peer_env(self.participant)
 
+    def cli_path(self) -> list[str]:
+        """The CLI's own PATH (the worker's, or its configured ``env``'s), its absolute entries
+        only: a relative or empty one would resolve in the reviewed tree.  It is the worker
+        process's own, so it holds whatever that process was started with (an agent-bus build's
+        wrapper directories among them, #334)."""
+        env = {**os.environ, **self.child_env()}
+        return [e for e in (env.get("PATH") or os.defpath).split(os.pathsep) if os.path.isabs(e)]
+
     def executable(self) -> str:
         """The command a subprocess of this turn launches: a relative path to it resolved from
         ``launch_dir`` (a bare name is looked up on ``anchored``'s PATH)."""
@@ -2135,8 +2143,7 @@ class CodexAdapter(Adapter):
         passes it in ``commands["path"]`` (codex-4 of #320: the prompt and the turn agree)."""
         if not dirs:
             return None
-        env = {**os.environ, **self.child_env()}
-        base = [e for e in (env.get("PATH") or os.defpath).split(os.pathsep) if os.path.isabs(e)]
+        base = self.cli_path()
         guard = bwrap_guard(os.pathsep.join(base))
         if guard is None:
             return None

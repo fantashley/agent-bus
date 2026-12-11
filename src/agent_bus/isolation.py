@@ -5,10 +5,14 @@ MCP isolation enforced for exactly this launch configuration.
 A launch configuration is described by ``describe``: the executable (its resolved path and the
 SHA-256 of its bytes), its version, the adapter recipe and the live check's own revision, and the
 launch settings that change how the CLI is isolated (read-only turn or a turn that runs commands,
-web search and the commands' network, the commands' PATH, the participant's args and environment
+web search and the commands' network, what the commands' PATH puts before the CLI's own (the
+pinned bwrap and review_path) and the bwrap it finds, the participant's args and environment
 by digest, the MCP servers its config defines and how its cloud config is ruled out).  Model and
 effort don't change isolation and aren't part of it; neither are a turn's own copy, read slot or
-tag, whose boundaries the turn checks at launch.  The descriptor's hash is the fingerprint a
+tag, whose boundaries the turn checks at launch; nor is anything of the agent-bus process that
+computes it, its build's install directories included (#334), so evidence gathered by one build
+counts for a turn another build launches when the launch is the same: agent-bus's own launch
+code is covered by its adapter recipe and ``CHECK_RECIPE``.  The descriptor's hash is the fingerprint a
 check's result is stored under; any change to it leaves the launch without evidence until the
 check runs again.
 
@@ -35,9 +39,11 @@ from . import peers
 # Harnesses whose headless turns need live evidence.  Claude, Antigravity and Copilot get their
 # live checks, and the gate, in later slices of #32 (t-b8903b).
 GATED = frozenset({"codex"})
-# The live check's own revision: bump it when what doctor --live checks changes, so earlier
-# results stop counting.
-CHECK_RECIPE = "3"
+# The live check's own revision: bump it when what doctor --live checks changes, or how a launch
+# is described (``describe``), so earlier results stop counting.  4: the commands' PATH is
+# described without the CLI's own PATH, which held the computing agent-bus build's directories
+# (#334).
+CHECK_RECIPE = "4"
 CAPABILITIES = ("write", "mcp")
 MODES = ("read-only", "commands")
 PASS, FAIL, INCONCLUSIVE = "pass", "fail", "inconclusive"
@@ -104,7 +110,7 @@ def describe(bus, ad, mode: str, launch_dir: str, cwd: str, path: str | None = N
                   "version": peers.cli_version(bus, ad.agent, ad.command, cwd=launch_dir),
                   "web_search": bool(ad.web_search),
                   "network": bool(ad.web_search) if mode == "commands" else None,
-                  "commands_path": path if mode == "commands" else None,
+                  "commands_path": commands_path_key(ad, path) if mode == "commands" else None,
                   "sandbox_launcher": _launcher(bus, ad, launch_dir, path) if mode == "commands" else None,
                   # As configured: how the recipe filters them is the recipe's (and per-thread
                   # model settings, which drop a configured -m, don't change isolation).
@@ -124,6 +130,27 @@ def describe(bus, ad, mode: str, launch_dir: str, cwd: str, path: str | None = N
             for s in inv["servers"] if any(x != "project config" for x in s["sources"]))
         desc["cloud_config"] = inv["cloud"].get("basis") if inv["cloud"]["excluded"] else None
     return desc, problems
+
+
+def commands_path_key(ad, path: str | None) -> list[str] | str | None:
+    """How the commands' PATH (``CodexAdapter.commands_path``: ``<guard>:<review_path>:<the CLI's
+    PATH>``, deduplicated) counts in a launch's fingerprint: the shortest run of its first entries
+    that, followed by the CLI's own PATH (``Adapter.cli_path``), gives the whole PATH; so the pinned
+    bwrap's directory and the review_path directories, and nothing that came from the process
+    computing it (#334).  The CLI's PATH is the worker's own: an agent-bus build's wrapper puts its
+    own store directories, its Python's and its dependencies' there, and the caller's PATH after
+    them, so evidence from one build or caller never matched a turn of another.  It doesn't change
+    isolation: what the commands' PATH holds runs confined, and the one lookup on it before
+    confinement, the sandbox launcher's bwrap, finds the guard first (``_launcher`` pins what it
+    finds by digest).  A PATH not built on this process's CLI PATH counts whole."""
+    if path is None:
+        return None
+    entries = path.split(os.pathsep)
+    base = ad.cli_path()
+    for k in range(len(entries) + 1):
+        if list(dict.fromkeys(entries[:k] + base)) == entries:
+            return entries[:k]
+    return path
 
 
 def _launcher(bus, ad, launch_dir: str, path: str | None) -> dict:
