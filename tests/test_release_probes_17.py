@@ -12,7 +12,7 @@ PROBES = Path(__file__).resolve().parents[1] / "docs" / "probes"
 pytestmark = pytest.mark.skipif(not PROBES.is_dir(), reason="docs/probes isn't in this source tree")
 
 
-@pytest.mark.parametrize("name", ["codex_commands_probe.py", "agy_commands_probe.py"])
+@pytest.mark.parametrize("name", ["codex_commands_probe.py", "agy_commands_probe.py", "claude_commands_probe.py"])
 def test_probe_runs_with_a_plain_interpreter(name):
     out = subprocess.run([sys.executable, "-I", "-S", str(PROBES / name), "--help"], capture_output=True,
                          text=True, timeout=60)
@@ -22,7 +22,7 @@ def test_probe_runs_with_a_plain_interpreter(name):
 
 def test_probes_are_listed_with_how_to_run_them():
     readme = (PROBES / "README.md").read_text()
-    for name in ("codex_commands_probe.py", "agy_commands_probe.py"):
+    for name in ("codex_commands_probe.py", "agy_commands_probe.py", "claude_commands_probe.py"):
         assert f"python3 docs/probes/{name}" in readme
 
 

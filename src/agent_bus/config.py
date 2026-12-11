@@ -120,16 +120,21 @@ def check_peer_settings(harness: str, settings: dict | None, who: str | None = N
     return out
 
 
+# The harnesses whose reviewers' commands agent-bus runs itself (broker.py), when opted in (#17).
+OFFLINE_COMMANDS_HARNESSES = ("antigravity", "claude")
+
+
 def _check_launch(where: str, harness: str, entry: dict, who: str) -> None:
     """Reject a bad launch setting in a ``peers`` or ``participants`` entry when loading."""
     check_peer_settings(harness, {k: entry.get(k) for k in ("model", "effort")}, who)
     for key in ("web_search", "allow_mcp", "offline_commands"):
         if not isinstance(entry.get(key, True), bool):
             raise ValueError(f"{where}.{key} must be true or false")
-    # agent-bus runs an Antigravity reviewer's commands itself, with no network (#17, t-ea190e):
-    # the human's opt-in, accepting that, even where web search is on.
-    if "offline_commands" in entry and harness != "antigravity":
-        raise ValueError(f"{where}.offline_commands applies only to the antigravity harness")
+    # agent-bus runs an Antigravity or Claude reviewer's commands itself, with no network (#17,
+    # t-ea190e): the human's opt-in, accepting that, even where web search is on.
+    if "offline_commands" in entry and harness not in OFFLINE_COMMANDS_HARNESSES:
+        raise ValueError(f"{where}.offline_commands applies only to the "
+                         f"{' and '.join(OFFLINE_COMMANDS_HARNESSES)} harnesses")
     # The isolation gate's evidence for one capability or both, waived (#32, t-b8903b): unsafe,
     # and logged on every turn it lets through.
     waiver = entry.get("isolation_waiver", [])
@@ -636,16 +641,19 @@ class Config:
         return [os.path.expanduser(d) for d in best["review_path"]]
 
     def offline_commands(self, name: str) -> bool:
-        """Whether the human lets ``name`` (an Antigravity participant) run commands in a review's
-        writable copy through agent-bus, with no network (``offline_commands``, #17, t-ea190e)."""
+        """Whether the human lets ``name`` (an Antigravity or Claude participant) run commands in a
+        review's writable copy through agent-bus, with no network (``offline_commands``, #17,
+        t-ea190e)."""
         try:
             return self.launch(name).get("offline_commands") is True
         except (KeyError, ValueError):
             return False
 
-    def uses_offline_commands(self) -> bool:
-        """Whether any participant sets ``offline_commands``: a worker from before it ignores it."""
-        return any(self.offline_commands(n) for n in self.participant_map())
+    def uses_offline_commands(self, harness: str | None = None) -> bool:
+        """Whether any participant (on ``harness``, if given) sets ``offline_commands``: a worker
+        from before it ignores it, and one from before Claude's can't load it on a Claude one."""
+        return any(self.offline_commands(n) for n in self.participant_map()
+                   if harness is None or self.harness_of(n) == harness)
 
     def uses_review_path(self) -> bool:
         """Whether any ``repos`` entry sets ``review_path``: a worker from before #307 can't load
@@ -839,6 +847,17 @@ def self_command() -> list[str]:
     if found:
         return [found]
     return [sys.executable, "-m", "agent_bus"]
+
+
+def own_command() -> list[str]:
+    """How to start this very build, for a process that must read what this one wrote (a Claude
+    command turn's MCP server, which reads its grant: #17): the script this process started as,
+    else this interpreter running this package.  Never ``AGENT_BUS_BIN``, which a head build's
+    worker is given to start the *installed* build (``headbuild.child_env``).  The module launch
+    takes ``-P``: started in a reviewed copy, it must not import an ``agent_bus`` from there."""
+    if _LAUNCHED_FROM and os.access(_LAUNCHED_FROM, os.X_OK):
+        return [_LAUNCHED_FROM]
+    return [sys.executable, "-P", "-m", "agent_bus"]
 
 
 def stale_build(auto_restart: bool = False, shim_log: str | None = None) -> dict | None:

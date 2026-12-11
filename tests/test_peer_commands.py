@@ -350,7 +350,7 @@ def test_an_opted_in_review_runs_codex_in_a_writable_copy(env, no_spawn, monkeyp
     assert prompts.SNAPSHOT_CWD not in codex_call["prompt"]
     # The read-only snapshot is out of the commands' reach: the prompt names the copy instead.
     assert str(snapshot.root()) not in codex_call["prompt"] and codex_call["cwd"] in codex_call["prompt"]
-    # Claude can't confine commands yet: its turn is the read-only one, and its env as before.
+    # Claude without offline_commands: its turn is the read-only one, and its env as before.
     assert not claude["cwd"].startswith(work) and "that copy is a writable one" not in claude["prompt"]
     assert claude["env"]["GH_TOKEN"] == "secret"
 

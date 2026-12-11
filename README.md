@@ -969,9 +969,10 @@ pinned head (issue #17). It is off unless a `repos` entry covering the repo sets
 `config.json`, or the same attrset in `local.agentBus.repos`. A request can't turn it on.
 
 - **Who:** only review turns (a pass, its retry or repair) of a reviewer whose CLI can confine
-  them (Codex), or whose commands agent-bus runs itself (Antigravity, once you opt in: see
-  [Antigravity's commands](#antigravitys-commands)). Claude and Copilot reviewers in such a repo,
-  and every discussion and debrief, stay read-only as described under [Web search](#web-search).
+  them (Codex), or whose commands agent-bus runs itself (Antigravity and Claude, once you opt in:
+  see [Antigravity's commands](#antigravitys-commands) and [Claude's commands](#claudes-commands)).
+  Copilot reviewers in such a repo, Antigravity and Claude ones without the opt-in, and every
+  discussion and debrief, stay read-only as described under [Web search](#web-search).
 - **Read repos and upstream files** (design `t-a588ce`): their copies are made in agent-bus's
   state, which commands can't read (and codex 0.175.0 doesn't re-expose a directory inside one
   it masks). So a job of a review whose repo opts in, and whose reviewers include one that runs
@@ -1147,6 +1148,48 @@ tool of the agent-bus MCP server agy already loads, in a sandbox of its own:
 - **Self-hosted reviews:** a config that sets `offline_commands` runs a review on the head's
   build only if its `self-host-info` names `agy_commands`.
 
+### Claude's commands
+
+Claude Code's own Bash would run with the turn's model credentials and the host in reach, and
+its sandbox settings would be one more configuration to trust per release. So a Claude
+reviewer's commands go through the same broker as Antigravity's (issue #17, agreed in
+`t-2c5cba`), never Claude's own shell:
+
+- **Opt-in:** `offline_commands: true` on the participant (`"peers": {"claude":
+  {"offline_commands": true}}`, or a `participants` entry run by Claude Code), on top of the
+  repo's `peer_commands`. As for Antigravity, these commands have **no network**, even where web
+  search is on; Claude's own WebSearch and WebFetch stay as they were, and its model API traffic
+  is the CLI's own, outside the sandbox.
+- **Requirements:** Linux on x86_64 or aarch64 with `bwrap` and unprivileged user namespaces, as
+  above. No agent CLI config is involved: the turn names its MCP server itself. The participant's
+  configured `args` must not set `--mcp-config` (`--strict-mcp-config` keeps every server passed
+  that way), `--allowedTools`/`--allowed-tools`, `--permission-prompt-tool` or a
+  `--dangerously-skip-permissions` flag. Without all of this the reviewer stays read-only, with a
+  `commands` event saying why. Nothing depends on Nix.
+- **How a turn gets it:** the same grant beside the copy. The turn's argv keeps
+  `--strict-mcp-config`, `--permission-mode dontAsk`, `--setting-sources user` and the read-only
+  `--tools Read,Grep,Glob[,WebSearch,WebFetch]` (no Bash, Edit or Write is declared at all), adds
+  `--mcp-config` with one server, `agent-bus`, run by the worker's own build, the one that wrote
+  the grant (the script it started as, a head build's for a self-hosted review, never
+  `AGENT_BUS_BIN`; else `python -P -m agent_bus`, so the reviewed copy, the server's working
+  directory, can't shadow the package), as `agent-bus mcp --agent claude`, with the grant, the
+  turn's tag and only `PYTHONPATH`'s absolute entries in its `env`, and pre-approves only
+  `mcp__agent-bus__run_in_copy` in `--allowedTools`; dontAsk denies that server's other tools,
+  which refuse a peer anyway. Claude Code starts with the scrubbed environment Codex turns get,
+  keeping only its own model authentication (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`,
+  `CLAUDE_CODE_OAUTH_TOKEN`, and the `AWS_*` or Google variables when `CLAUDE_CODE_USE_BEDROCK`
+  or `CLAUDE_CODE_USE_VERTEX` is on in the environment, the participant's `env`, or the `env` of
+  Claude's user or managed settings); the commands get the broker's fixed environment, so none
+  of these. The turn runs in its writable copy, like Codex's and Antigravity's (Claude Code
+  2.1.345 resumes a session by id from another directory, so a follow-up pass's new copy keeps
+  the conversation); its other turns stay in the checkout. The prompt says to run commands with
+  `run_in_copy`, to read and search the copy with Read, Grep and Glob, and that there's no
+  network.
+- **Release probe:** `python3 docs/probes/claude_commands_probe.py` (see
+  [docs/probes](docs/probes/README.md)).
+- **Self-hosted reviews:** a config that sets `offline_commands` on a Claude participant runs a
+  review on the head's build only if its `self-host-info` names `claude_commands`.
+
 ### Test tools for reviewers
 
 A reviewer's commands get agent-bus's `PATH`, where the project's test runner is usually
@@ -1190,9 +1233,9 @@ beforehand in whatever way suits the project (issue #307, agreed on thread t-d5a
   (a credential store, agent-bus's state or copies), is left out, with a `review_path` event
   (`agent-bus tail`); with none left, the prompt says the test runner may be missing, as without
   the key. Each job checks them once.
-- **Who:** the reviewers that run commands (Codex, and Antigravity with `offline_commands`,
-  whose sandbox binds the directories read-only). Claude and Copilot reviewers stay read-only,
-  and their prompts don't mention it.
+- **Who:** the reviewers that run commands (Codex, and Antigravity or Claude with
+  `offline_commands`, whose sandbox binds the directories read-only). Copilot reviewers stay
+  read-only, and their prompts don't mention it.
 - **Self-hosted reviews:** a config that sets `review_path` anywhere runs a review on the head's
   build only if its `self-host-info` names the `review_path` feature.
 

@@ -521,12 +521,21 @@ PEER_COMMANDS_NO_NET_BRIEF = """
 # web search says: the sandbox has a network namespace of its own (a loopback of its own, nothing
 # outside) and refuses Unix sockets (seccomp).  Installed only.
 BROKER_COMMANDS = """
-- How: with agent-bus's run_in_copy tool (through call_mcp_tool), not the terminal
-  (denied). Each call runs
+- How: {how} Each call runs
   `sh -c <command>` in that copy for up to {limit} seconds, in a fresh shell: only files written in
-  the copy last between calls. Read files with read_file by their absolute paths in the copy.
+  the copy last between calls.
 - Network: none. Nothing outside the sandbox is reachable (a test may start its own server on
   127.0.0.1); Unix sockets are blocked."""
+# BROKER_COMMANDS's {how}, by harness: agy reaches the tool through call_mcp_tool and reads with
+# read_file; Claude Code has the tool as mcp__agent-bus__run_in_copy and no shell of its own
+# (ClaudeAdapter: --tools has no Bash), and reads with Read, Grep and Glob.
+BROKER_HOW = {
+    "antigravity": """with agent-bus's run_in_copy tool (through call_mcp_tool), not the terminal
+  (denied). Read files with read_file by their absolute paths in the copy.""",
+    "claude": """with agent-bus's run_in_copy tool (mcp__agent-bus__run_in_copy): you have no Bash
+  or other shell of your own, and no file edits. Read and search the copy with Read, Grep and
+  Glob.""",
+}
 BROKER_COMMANDS_BRIEF = """
 - How: agent-bus's run_in_copy tool (`sh -c` in the copy, up to {limit} s a call; no network, no
   Unix sockets)."""

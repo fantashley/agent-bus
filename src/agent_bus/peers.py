@@ -237,6 +237,9 @@ class Adapter:
     # The harness can't confine commands itself, so agent-bus runs them (broker.py, #17, t-ea190e):
     # through a tool of the agent-bus MCP server the CLI loads, named by the turn's spec file.
     brokered: bool = False
+    # A harness that otherwise runs review turns in the checkout (no ``snapshot_cwd``) runs one
+    # whose commands agent-bus may run in its copy of the head, as ``snapshot_cwd`` ones do (Claude's).
+    commands_in_snapshot: bool = False
 
     def commands_unavailable(self) -> str | None:
         """Why this participant's review turns can't run commands on this host and config, or
@@ -1439,7 +1442,11 @@ class ClaudeAdapter(Adapter):
     # 6: --setting-sources user: the checkout's own .claude/settings*.json don't load (#98).
     # 7: a review pass with check-ins takes its prompt as stream-json input, and its stdin stays
     # open for them until the result (#292).
-    recipe = "7"
+    # 8: a review turn in a repo with peer_commands, for a participant with offline_commands, may
+    # run commands through agent-bus's run_in_copy MCP tool (#17): an --mcp-config naming the
+    # worker's own agent-bus server, that one tool pre-approved, a scrubbed environment and the
+    # grant's name; no Bash, Edit or Write.
+    recipe = "8"
     # Claude Code 2.1.337 (live probe 2026-12-07, docs/mid-turn-check-ins.md): a user message
     # written to the stream-json stdin mid-turn reaches the model after its next tool call, in
     # the same turn, and it answered it there.
@@ -1450,6 +1457,101 @@ class ClaudeAdapter(Adapter):
     # --ext-diff) that run commands or write files, and reviews get the diff in the prompt.
     allowed_tools = ["Read", "Grep", "Glob", "WebSearch", "WebFetch"]
     web_tool_names = ("WebSearch", "WebFetch")
+    # Claude Code can't confine a command to a disposable copy without its own Bash, which would
+    # also see the turn's model credentials and the host: so, as for Antigravity (#17, t-2c5cba),
+    # agent-bus runs a reviewer's commands itself (broker.py), when the human opts in
+    # (offline_commands), through the run_in_copy tool of an agent-bus MCP server the turn loads
+    # (``broker_mcp_config``).  Its built-in tools stay the read-only list above.
+    runs_commands = True
+    brokered = True
+    # A command turn runs in its copy of the head, like Codex's and agy's: Claude Code 2.1.345
+    # resumes a session by its id from another directory (live probe, 2026-12-11), so each
+    # pass's new copy keeps the conversation.  Its other turns stay in the checkout (#249).
+    commands_in_snapshot = True
+    broker_server = "agent-bus"
+    broker_tool = f"mcp__{broker_server}__run_in_copy"
+    # The variables Claude Code's own model authentication reads: kept on a turn that runs
+    # commands (the commands themselves get the broker's fixed environment, never these).  With
+    # Bedrock or Vertex on, their AWS_ or Google variables too (``model_auth_keep``).
+    model_auth_env = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_BASE_URL",
+                      "ANTHROPIC_BEDROCK_BASE_URL", "ANTHROPIC_VERTEX_BASE_URL")
+
+    # Configured args that would widen a command turn past its one server and one MCP tool: a
+    # second --mcp-config (``--strict-mcp-config`` keeps every server passed that way), more
+    # pre-approved tools, or no permission checks.  With one, the turn stays read-only (codex-2).
+    broker_conflicts = ("--mcp-config", "--allowedTools", "--allowed-tools", "--dangerously-skip-permissions",
+                        "--allow-dangerously-skip-permissions", "--permission-prompt-tool")
+    # Where Claude Code reads settings a turn loads (``--setting-sources user``, and managed
+    # settings, which outrank everything): their ``env`` can switch Bedrock or Vertex on (codex-3).
+    managed_settings = "/etc/claude-code/managed-settings.json"
+
+    def cloud_providers(self) -> set[str]:
+        """Which of Bedrock and Vertex this participant's Claude Code is switched to, by its
+        environment, the configured env (also in our --settings), its user settings' and its
+        managed settings' ``env``."""
+        env = {**os.environ, **self.child_env()}
+        sources = [env]
+        home = env.get("CLAUDE_CONFIG_DIR") or os.path.join(env.get("HOME") or str(Path.home()), ".claude")
+        for path in (os.path.join(home, "settings.json"), self.managed_settings):
+            try:
+                found = json.loads(Path(path).read_text()).get("env")
+            except (OSError, UnicodeError, ValueError, AttributeError):
+                continue
+            if isinstance(found, dict):
+                sources.append({k: v for k, v in found.items() if isinstance(v, str)})
+        on = lambda k: any((src.get(k) or "").strip().lower() not in ("", "0", "false", "no")  # noqa: E731
+                           for src in sources)
+        return {p for p, k in (("bedrock", "CLAUDE_CODE_USE_BEDROCK"), ("vertex", "CLAUDE_CODE_USE_VERTEX")) if on(k)}
+
+    def model_auth_keep(self) -> tuple[str, ...]:
+        env = {**os.environ, **self.child_env()}
+        keep = list(self.model_auth_env)
+        clouds = self.cloud_providers()
+        if "bedrock" in clouds:
+            keep += [k for k in env if k.upper().startswith("AWS_")]
+        if "vertex" in clouds:
+            keep += [k for k in env if k.upper().startswith(("CLOUDSDK_", "GCLOUD_", "GOOGLE_"))]
+        return tuple(dict.fromkeys(keep))
+
+    def commands_unavailable(self) -> str | None:
+        """Why this participant's review turns can't run commands through agent-bus (#17): the
+        human hasn't opted in (``offline_commands``), its configured args would widen the turn
+        (``broker_conflicts``), or the host can't run the sandbox (``broker.unavailable``).  The
+        server is the worker's own build (``broker_command``)."""
+        if not self.config.offline_commands(self.participant):
+            return f"peers.{self.agent}.offline_commands is not set for {self.participant}"
+        given = sorted({f for a in self.extra for f in self.broker_conflicts if a == f or a.startswith(f + "=")})
+        if given:
+            return (f"its configured args set {', '.join(given)}, which would widen a command turn past agent-bus's "
+                    "one MCP tool")
+        return broker.unavailable()
+
+    def broker_command(self) -> list[str]:
+        """The agent-bus MCP server a command turn starts: this very build (``cfg.own_command``),
+        so the grant it reads is the format this worker wrote, a head build's included (codex-4)."""
+        return cfg.own_command()
+
+    def broker_mcp_config(self) -> str:
+        """The --mcp-config of a turn that may run commands: one agent-bus server
+        (``broker_command``).  Its environment names the grant and the turn's tag itself, whatever
+        Claude Code passes on to a server, and keeps only PYTHONPATH's absolute entries: the server
+        starts in the reviewed copy, where a relative one would import from (codex-1).  A module
+        launch gets this package's own directory first on it."""
+        cmd = self.broker_command()
+        env = {"AGENT_BUS_PEER": str(self.commands.get("tag") or ""), broker.SPEC_ENV: self.commands["spec"],
+               broker.WORK_ENV: self.commands.get("work") or broker.work_top()}
+        py = {**os.environ, **self.child_env()}.get("PYTHONPATH")
+        entries = [e for e in (py or "").split(os.pathsep) if os.path.isabs(e)]
+        if "-m" in cmd:
+            # A module launch finds the package this worker imported (codex-6): first, so the
+            # server is this build whatever the worker's own working directory gave it.
+            pkg = os.path.dirname(os.path.dirname(os.path.realpath(cfg.__file__)))
+            entries = [pkg, *(e for e in entries if e != pkg)]
+        if py is not None or entries:
+            env["PYTHONPATH"] = os.pathsep.join(entries)
+        return json.dumps({"mcpServers": {self.broker_server: {
+            "type": "stdio", "command": cmd[0], "args": [*cmd[1:], "mcp", "--agent", self.agent], "env": env}}},
+            sort_keys=True)
 
     def invocation(self, prompt, resume_id, cwd, add_dirs):
         # --strict-mcp-config with no --mcp-config loads no MCP servers at all.  --tools is
@@ -1465,9 +1567,14 @@ class ClaudeAdapter(Adapter):
         # their apiKeyHelper, and their env could point the CLI at another API endpoint;
         # disableAllHooks in our --settings stops the hooks but not those (Claude Code 2.1.331,
         # live probes 2026-11-24, #98).  A --add-dir's settings never loaded.
+        # A turn that may run commands (#17) loads one MCP server, agent-bus's, and pre-approves
+        # its run_in_copy alone; dontAsk denies its other tools (which refuse a peer anyway).
+        brokered = bool(self.commands and self.commands.get("spec"))
         argv = [self.command, "-p", "--output-format", "stream-json", "--verbose",
                 "--permission-mode", "dontAsk", "--strict-mcp-config", "--setting-sources", "user",
-                "--tools", tools, "--allowedTools", tools]
+                "--tools", tools, "--allowedTools", f"{tools},{self.broker_tool}" if brokered else tools]
+        if brokered:
+            argv += ["--mcp-config", self.broker_mcp_config()]
         if self.stream_input:
             argv += ["--input-format", "stream-json"]
         if not self.web_search:  # removed from the session, not just left unapproved
@@ -1506,6 +1613,10 @@ class ClaudeAdapter(Adapter):
 
     def isolation_request(self):
         tools = self.tool_list()
+        if self.commands and self.commands.get("spec"):
+            return {"write": ["--permission-mode dontAsk", f"--tools {tools}",
+                              f"--allowedTools {tools},{self.broker_tool}", "--setting-sources user"],
+                    "mcp": ["--strict-mcp-config", f"--mcp-config {self.broker_server} (agent-bus, run_in_copy only)"]}
         return {"write": ["--permission-mode dontAsk", f"--tools {tools}", f"--allowedTools {tools}",
                           "--setting-sources user"],
                 "mcp": ["--strict-mcp-config"]}

@@ -61,8 +61,10 @@ PROTOCOL = 2
 # command turns would read them.  "agy_commands": the MCP server has the run_in_copy tool and the
 # worker runs Antigravity's commands through it (#17, t-ea190e); an older build ignores
 # offline_commands, and an older MCP server lacks the tool (AntigravityAdapter.commands_unavailable).
+# "claude_commands": the worker runs a Claude reviewer's commands through that tool too (#17); an
+# older build refuses a config that sets offline_commands on a Claude participant.
 FEATURES = ("read_repos", "peer_commands", "evidence_amends", "root_base", "review_path", "upstream_sources",
-            "read_slots", "agy_commands")
+            "read_slots", "agy_commands", "claude_commands")
 ENV = "AGENT_BUS_HANDOFF"
 # What the head's schema adds to the installed build's (#217), for its worker's database guard
 # to refuse whatever another build may have created under those names since check_live.
