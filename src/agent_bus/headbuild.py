@@ -58,9 +58,11 @@ PROTOCOL = 2
 # worker would hand git the all-zero id.  "review_path": the repos key naming directories a
 # reviewer's commands may put on PATH (#307); a build without it refuses the config it is in.
 # "read_slots": a command turn masks the read slots of other jobs (#17); an older worker's
-# command turns would read them.
+# command turns would read them.  "agy_commands": the MCP server has the run_in_copy tool and the
+# worker runs Antigravity's commands through it (#17, t-ea190e); an older build ignores
+# offline_commands, and an older MCP server lacks the tool (AntigravityAdapter.commands_unavailable).
 FEATURES = ("read_repos", "peer_commands", "evidence_amends", "root_base", "review_path", "upstream_sources",
-            "read_slots")
+            "read_slots", "agy_commands")
 ENV = "AGENT_BUS_HANDOFF"
 # What the head's schema adds to the installed build's (#217), for its worker's database guard
 # to refuse whatever another build may have created under those names since check_live.

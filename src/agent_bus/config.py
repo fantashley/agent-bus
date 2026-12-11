@@ -45,7 +45,7 @@ RESERVED_NAMES = frozenset({"human", "system"})
 # What a participant entry may set.  Launch settings (everything but ``harness``) default
 # to the harness's own ``peers.<harness>`` entry.
 PARTICIPANT_KEYS = frozenset({"harness", "model", "effort", "command", "args", "web_search", "allow_mcp", "account",
-                              "codex_home", "env"})
+                              "codex_home", "env", "offline_commands"})
 # The account a participant's usage counts against, when it isn't the harness's default
 # one (a wrapper command or args that sign in elsewhere).  Scopes usage blocks (#26, #43).
 _ACCOUNT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@+-]{0,63}")
@@ -123,9 +123,13 @@ def check_peer_settings(harness: str, settings: dict | None, who: str | None = N
 def _check_launch(where: str, harness: str, entry: dict, who: str) -> None:
     """Reject a bad launch setting in a ``peers`` or ``participants`` entry when loading."""
     check_peer_settings(harness, {k: entry.get(k) for k in ("model", "effort")}, who)
-    for key in ("web_search", "allow_mcp"):
+    for key in ("web_search", "allow_mcp", "offline_commands"):
         if not isinstance(entry.get(key, True), bool):
             raise ValueError(f"{where}.{key} must be true or false")
+    # agent-bus runs an Antigravity reviewer's commands itself, with no network (#17, t-ea190e):
+    # the human's opt-in, accepting that, even where web search is on.
+    if "offline_commands" in entry and harness != "antigravity":
+        raise ValueError(f"{where}.offline_commands applies only to the antigravity harness")
     if "command" in entry and not (isinstance(entry["command"], str) and entry["command"]):
         raise ValueError(f"{where}.command must be a non-empty string")
     if "args" in entry and not (isinstance(entry["args"], list) and all(isinstance(a, str) for a in entry["args"])):
@@ -625,6 +629,18 @@ class Config:
             return []
         best = max(setting, key=lambda e: len(os.path.realpath(os.path.expanduser(e["path"]))))
         return [os.path.expanduser(d) for d in best["review_path"]]
+
+    def offline_commands(self, name: str) -> bool:
+        """Whether the human lets ``name`` (an Antigravity participant) run commands in a review's
+        writable copy through agent-bus, with no network (``offline_commands``, #17, t-ea190e)."""
+        try:
+            return self.launch(name).get("offline_commands") is True
+        except (KeyError, ValueError):
+            return False
+
+    def uses_offline_commands(self) -> bool:
+        """Whether any participant sets ``offline_commands``: a worker from before it ignores it."""
+        return any(self.offline_commands(n) for n in self.participant_map())
 
     def uses_review_path(self) -> bool:
         """Whether any ``repos`` entry sets ``review_path``: a worker from before #307 can't load

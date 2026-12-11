@@ -584,10 +584,12 @@ def slot_paths() -> list[str]:
 
 @dataclass
 class Slot:
-    """A read slot this job holds: ``path``, its number, and its lock's descriptor."""
+    """A read slot this job holds: ``path``, its number, its lock's descriptor, and the token
+    of this allocation (``take_slot``; a command grant names it: codex-3)."""
     path: str
     fd: int = field(repr=False)
     k: int = 0
+    owner: str = ""
 
 
 def _own_dir(path: str) -> bool:
@@ -607,6 +609,57 @@ def _pool_ok() -> bool:
 
 def _procs(k: int) -> Path:
     return cfg.state_dir() / "read-slots" / f"{k}.procs"
+
+
+def _registry(procs: str) -> tuple[str, str]:
+    """A slot's owner token file and its registration lock, beside its busy record ``procs``."""
+    base = procs[: -len(".procs")] if procs.endswith(".procs") else procs
+    return base + ".owner", base + ".reg"
+
+
+@contextmanager
+def _registering(procs: str):
+    fd = os.open(_registry(procs)[1], os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def register_process(procs: str, owner: str, pid: int, start: str) -> None:
+    """Record a process (a command sandbox, broker.py) on a slot's busy record ``procs``, if the
+    slot is still the allocation ``owner`` names (codex-3): under the slot's registration lock,
+    which ``take_slot`` holds while it checks the record and hands the slot to a new owner.  So
+    the process is either recorded before a new taker looks (which then passes the slot over), or
+    refused.  Raises OSError when it isn't recorded."""
+    with _registering(procs):
+        try:
+            current = Path(_registry(procs)[0]).read_text().strip()
+        except OSError as e:
+            raise OSError("the read slot's allocation can't be checked") from e
+        if not owner or current != owner:
+            raise OSError("the read slot has gone to another job")
+        fd = os.open(procs, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "a") as f:
+            f.write(f"{pid} {start}\n")
+
+
+def _new_owner(procs: str) -> str:
+    """A new allocation token for the slot whose busy record is ``procs`` (under its registration
+    lock): grants naming the old one can register nothing on it any more."""
+    owner = uuid.uuid4().hex
+    tmp = _registry(procs)[0] + ".tmp"
+    Path(tmp).unlink(missing_ok=True)
+    Path(tmp).write_text(owner)
+    os.replace(tmp, _registry(procs)[0])
+    return owner
+
+
+def procs_path(slot: Slot) -> str:
+    """Where ``slot``'s busy record is: named in a command grant (broker.py), whose MCP server may
+    run with another state directory than the worker (codex-5)."""
+    return str(_procs(slot.k))
 
 
 def note_process(slot: Slot, pid: int) -> None:
@@ -633,8 +686,10 @@ def _busy(k: int) -> bool:
             pid_n = int(pid)
         except ValueError:
             return True
-        if procinfo.alive(pid_n) and (start == "-" or procinfo.start_time(pid_n) == start):
-            return True
+        if procinfo.alive(pid_n):
+            now = procinfo.start_time(pid_n)
+            if start == "-" or now is None or now == start:  # unreadable: maybe the same (codex-2, t-80e0fb)
+                return True
     return False
 
 
@@ -694,11 +749,18 @@ def take_slot(usable: Callable[[str], bool] | None = None) -> Slot | None:
         except OSError:
             os.close(fd)
             continue
-        if _busy(k) or not _empty(path):  # a dead worker's CLI still reads it, or leftovers
+        procs = str(_procs(k))
+        try:
+            with _registering(procs):  # no command registers on it meanwhile (codex-3)
+                if _busy(k) or not _empty(path):  # a dead worker's CLI still reads it, or leftovers
+                    os.close(fd)
+                    continue
+                _procs(k).unlink(missing_ok=True)
+                owner = _new_owner(procs)
+        except OSError:
             os.close(fd)
             continue
-        _procs(k).unlink(missing_ok=True)
-        return Slot(path=path, fd=fd, k=k)
+        return Slot(path=path, fd=fd, k=k, owner=owner)
     return None
 
 
@@ -708,7 +770,14 @@ def give_slot(slot: Slot | None) -> None:
     if slot is None:
         return
     try:
-        _empty(slot.path)
+        # Under the registration lock, the allocation ended first: a command start still in flight
+        # for it is then refused, or registered before and keeps the slot (codex-3, t-80e0fb).
+        with _registering(str(_procs(slot.k))):
+            if not _busy(slot.k):  # a command sandbox still reading it keeps it, for a sweep
+                _new_owner(str(_procs(slot.k)))
+                _empty(slot.path)
+    except OSError:
+        pass
     finally:
         release(slot.fd)
 
@@ -742,8 +811,13 @@ def sweep_slots() -> None:
             continue
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            if not _busy(k):
-                _empty(path)
+            # The check and the emptying under the registration lock, with the old allocation
+            # ended first: a command start still in flight for a crashed worker's job then either
+            # registered before (the slot is busy and stays) or is refused (codex-3, t-6daba8).
+            with _registering(str(_procs(k))):
+                if not _busy(k):
+                    _new_owner(str(_procs(k)))
+                    _empty(path)
         except OSError:
             pass
         finally:
@@ -826,12 +900,28 @@ def sweep(bus, only: str | None = None) -> None:
                 os.close(fd)
                 continue  # a running job's turns read it
             try:
-                if stale(bus, p.name):
+                if stale(bus, p.name) and not _commands_left(p):
                     remove(p)
             finally:
                 os.close(fd)
     if only is None:
         sweep_slots()
+
+
+def _commands_left(thread_dir: Path) -> bool:
+    """End the command grants beside this thread's writable copies (broker.py, ``<copy>.cmd``) as
+    the worker would (``broker.reap``: revoked under the grant's lock, so no command starts after,
+    and every recorded sandbox killed), and say whether one may still run: then the copies stay,
+    for a later sweep (codex-3).  A grant that can't be ended, or a directory that can't be read,
+    counts as one running."""
+    from . import broker
+    if not thread_dir.is_dir():
+        return False
+    try:
+        grants = [e.path for e in os.scandir(thread_dir) if e.name.endswith(".cmd")]
+    except OSError:
+        return True
+    return not all(broker.reap(os.path.join(g, broker.SPEC_NAME), wait_s=5) for g in grants)
 
 
 # The most files a resumed follow-up lists as added to or removed from the copy (#126).

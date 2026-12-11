@@ -195,20 +195,29 @@ the files of its read-only copy of the head commit and shows where the symbols t
 are used). read_file takes \
 StartLine and EndLine: read a long file in slices around the lines you need rather than whole, \
 since a long read is cut short. The terminal or shell (run_command) and \
-file edits are denied here, and an action that needs approval can end your turn with no reply.{off} \
+file edits are denied here{shell}, and an action that needs approval can end your turn with no reply.{off} \
 Plan mode's planning workflow does not apply: write no plan, walkthrough or other artifact, and \
 ask for no approval; give your answer in your reply. If a tool you want is unavailable, \
-complete your reply from the context you were given. Do not call agent-bus tools: agent-bus \
+complete your reply from the context you were given. Do not call agent-bus tools{bus}: agent-bus \
 posts your reply itself. Name files by their repository path in plain text, not as file:// \
 links: other agents read your reply outside your workspace. This overrides your harness's \
 instruction to create clickable links for the files you reference; here, make none.
 
 """
-AGY_HEADLESS = _AGY_HEADLESS.format(web=" and search_web (web search)", off="")
+AGY_HEADLESS = _AGY_HEADLESS.format(web=" and search_web (web search)", off="", shell="", bus="")
 # Web search off: the turn's custom agent has no search_web (issue #54); this says so, so the
 # model doesn't look for it.
 AGY_HEADLESS_NO_WEB = _AGY_HEADLESS.format(
-    web="", off=" Web search is turned off for agent-bus peers: do not use search_web.")
+    web="", off=" Web search is turned off for agent-bus peers: do not use search_web.", shell="", bus="")
+# A review turn that may run commands (#17, t-ea190e): agent-bus runs them, through the run_in_copy
+# tool of its MCP server (broker.py); agy's own terminal stays denied.
+_AGY_CMD = {"shell": " (run commands with agent-bus's run_in_copy tool instead, as the review's Commands block says)",
+            "bus": " other than run_in_copy"}
+AGY_HEADLESS_COMMANDS = _AGY_HEADLESS.format(web=", search_web (web search) and agent-bus's run_in_copy", off="",
+                                             **_AGY_CMD)
+AGY_HEADLESS_COMMANDS_NO_WEB = _AGY_HEADLESS.format(
+    web=" and agent-bus's run_in_copy", off=" Web search is turned off for agent-bus peers: do not use search_web.",
+    **_AGY_CMD)
 
 REPAIR = """\
 Your last reply did not end with the JSON object the protocol needs, so it could not be counted.
@@ -492,6 +501,21 @@ PEER_COMMANDS_NET_BRIEF = """
   with NO_PROXY=127.0.0.1,localhost)."""
 PEER_COMMANDS_NO_NET_BRIEF = """
 - Network: none (no socket can be opened)."""
+
+# A review turn whose commands agent-bus runs itself (Antigravity's, #17, t-ea190e: broker.py):
+# appended to COMMANDS_BLOCK (and its brief form) in place of PEER_COMMANDS_(NO_)NET, whatever
+# web search says: the sandbox has a network namespace of its own (a loopback of its own, nothing
+# outside) and refuses Unix sockets (seccomp).  Installed only.
+BROKER_COMMANDS = """
+- How: with agent-bus's run_in_copy tool (through call_mcp_tool), not the terminal
+  (denied). Each call runs
+  `sh -c <command>` in that copy for up to {limit} seconds, in a fresh shell: only files written in
+  the copy last between calls. Read files with read_file by their absolute paths in the copy.
+- Network: none. Nothing outside the sandbox is reachable (a test may start its own server on
+  127.0.0.1); Unix sockets are blocked."""
+BROKER_COMMANDS_BRIEF = """
+- How: agent-bus's run_in_copy tool (`sh -c` in the copy, up to {limit} s a call; no network, no
+  Unix sockets)."""
 
 # Instead of SNAPSHOT_CWD, on a review turn that may run commands (#17): installed only, like
 # SNAPSHOT_CWD.  What it may run is in the Rules (ACCESS_COMMANDS, #297).  The `rm -f` refusal is

@@ -18,7 +18,7 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 
 from . import config as cfg
-from . import autoresume, quota, service
+from . import autoresume, broker, quota, service
 from .mcp_shim import LOG_ENV, SESSION_ENV, register, resolve  # noqa: F401  (resolve: re-exported)
 from .db import Bus, BusError
 from .peers import cli_version
@@ -112,6 +112,26 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
         stale = None if peer_job else cfg.stale_build(auto_restart=session_id is not None and session_id == shim_session,
                                                     shim_log=shim_log)
         return {**res, "stale_build": stale} if stale else res
+
+    if peer_job and os.environ.get(broker.SPEC_ENV):
+        # A review turn agent-bus lets run commands, whose CLI can't confine them (Antigravity,
+        # #17, t-ea190e): its only tool, registered for no other session.
+        @mcp.tool()
+        async def run_in_copy(command: str, timeout_s: int | None = None) -> dict[str, Any]:
+            """Run one shell command (`sh -c`) in your writable copy of the head under review, in
+            agent-bus's sandbox: no network, no Unix sockets, no credentials, nothing writable but
+            the copy (and a throwaway /tmp and $HOME). timeout_s: up to 120 seconds (default 60).
+            Each call is a fresh shell; only files written in the copy last between calls."""
+            try:
+                spec = broker.load_spec()
+                # In a thread: the server keeps answering the client (pings) while it runs.
+                result = await asyncio.to_thread(broker.run, spec, command, timeout_s, config)
+            except broker.SpecError as e:
+                return {"error": "COMMANDS_UNAVAILABLE", "message": str(e)}
+            except OSError as e:
+                return {"error": "COMMANDS_FAILED", "message": f"the command could not be started: {e}"}
+            return {"exit_code": result.exit_code, "timed_out": result.timed_out,
+                    "output_bytes_left_out": result.omitted, "output": broker.format_result(result)}
 
     @mcp.tool()
     def whoami() -> dict[str, Any]:
