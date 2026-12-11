@@ -970,7 +970,9 @@ class Worker:
         of the launch's fingerprint is withdrawn (marked inconclusive, and unwaivable:
         ``isolation.SIGN_IN_RECHECK``), so the next turn is refused until `doctor --live` runs
         again; the session the turn added to is unpinned; and the thread is told.  ``kw``: the
-        run's (its ``resume_id``)."""
+        run's (its ``resume_id``).  A Claude run is rechecked as ``recheck_claude`` says."""
+        if ad.agent == "claude":
+            return self.recheck_claude(ad, g, res, **kw)
         desc = g.get("descriptor") or {}
         basis = desc.get("cloud_config")
         if not res.launched or not g.get("fingerprint") or not basis or basis.get("auth") != "chatgpt":
@@ -1004,6 +1006,47 @@ class Worker:
             incomplete=False, config_error=False,
             error=f"ISOLATION_UNVERIFIED: {name}'s turn ran, but {why}, {exposure}; its output wasn't used. "
                   f"Run `{hint}`, then retry.")
+
+    def recheck_claude(self, ad, g: dict, res: TurnResult, **kw) -> TurnResult:
+        """#32 (t-3d0f71 P4): after a Claude run the gate let through on a fingerprint, either the
+        run's own startup check stopped it (``ClaudeAdapter.check_init``: its system/init showed
+        another permission mode, a tool or an MCP server its evidence rules out, or none at all),
+        or its sign-in is read again (``doctor.claude_sign_in_recheck``: Claude Code may refresh
+        it at startup, and another plan could bring an organization's managed settings).  Either
+        way the turn fails before its output is used, without a retry; the fingerprint's write and
+        MCP evidence is withdrawn (unwaivable: ``isolation.TURN_RECHECK``), so the next turn is
+        refused until `doctor --live` runs again; the session the turn added to is unpinned; and
+        the thread is told, as ``recheck_sign_in`` does for Codex."""
+        desc = g.get("descriptor") or {}
+        if not res.launched or not g.get("fingerprint") or not g.get("gated"):
+            return res
+        if res.refused and (res.error or "").startswith("ISOLATION_UNVERIFIED: "):
+            why = "its startup didn't match its evidence: " + res.error.removeprefix("ISOLATION_UNVERIFIED: ")
+        else:
+            why = doctor.claude_sign_in_recheck(ad, desc.get("claude_auth"))
+            if why is None:
+                return res
+        name = ad.participant
+        hint = isolation.HINT.format(name=name)
+        # Not fenced, and in one transaction with the unpinning, as for Codex (codex-2, codex-4
+        # on PR #340).
+        with self.bus.tx():
+            self.bus.withdraw_isolation(g["fingerprint"], name, desc["mode"], desc,
+                                        ["INCONCLUSIVE", isolation.TURN_RECHECK, why])
+            if self.bus.peer_session(self.thread_id, name) in {kw.get("resume_id"), res.external_id} - {None}:
+                self.bus.set_peer_session(self.thread_id, name, None)
+        self.event("error", f"{name}'s turn failed: {why}. Its isolation evidence is withdrawn until `{hint}` runs "
+                   "again", name)
+        try:
+            self.system(f"{name}'s turn was failed before its output was used: {why}. Its {desc['mode']} turns are "
+                        f"refused until `{hint}` runs again.")
+        except (Cancelled, LeaseLost):
+            pass  # the job's own check stops it next; the evidence is withdrawn either way
+        return dataclasses.replace(
+            res, ok=False, text="", refused=True, timed_out=False, quota=None, format_changed=False,
+            incomplete=False, config_error=False,
+            error=f"ISOLATION_UNVERIFIED: {name}'s turn ran, but {why}; its output wasn't used. Run `{hint}`, then "
+                  "retry.")
 
     def ran_before(self, agent: str, label: str) -> bool:
         """Whether ``agent`` already started a pass or retry turn labelled ``label`` (``round 1``)

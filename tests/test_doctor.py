@@ -64,7 +64,7 @@ def test_doctor_reports_each_agent_without_turns_or_listings(env, passive, capsy
     rc, out = run(capsys, "--repo", str(env["repo"]))
     assert rc == 0
     assert "passive: no agent turns, no network" in out
-    for agent, recipe in (("claude", "8"), ("codex", "7"), ("antigravity", "20"), ("copilot", "3")):
+    for agent, recipe in (("claude", "9"), ("codex", "7"), ("antigravity", "20"), ("copilot", "3")):
         assert f"fake-{agent} 0.0.0" in out and f"recipe       {agent}/{recipe}" in out
     assert 'INCONCLUSIVE: --ignore-rules, -c sandbox_mode="read-only"' in out
     assert "INCONCLUSIVE: --permission-mode dontAsk" in out

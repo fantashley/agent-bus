@@ -1565,13 +1565,19 @@ class Bus:
 
     def withdraw_isolation_mcp(self, fingerprint: str, participant: str, mode: str, descriptor: dict,
                                line: list) -> dict:
-        """Mark ``fingerprint``'s MCP evidence inconclusive (#337): a newer row with the newest
-        row's write result and check lines, read in the same transaction (codex-3 on PR #340), and
-        ``line`` added; inconclusive write evidence when there is none."""
+        """Mark ``fingerprint``'s MCP evidence inconclusive (#337): see ``withdraw_isolation``."""
+        return self.withdraw_isolation(fingerprint, participant, mode, descriptor, line, ("mcp",))
+
+    def withdraw_isolation(self, fingerprint: str, participant: str, mode: str, descriptor: dict, line: list,
+                           capabilities: tuple[str, ...] = ("write", "mcp")) -> dict:
+        """Mark ``fingerprint``'s evidence for ``capabilities`` inconclusive (#337, #32): a newer
+        row with the newest row's other results and check lines, read in the same transaction
+        (codex-3 on PR #340), and ``line`` added; inconclusive where there is no row."""
         with self.tx():
             latest = self.isolation_check(fingerprint)
-            return self.add_isolation_check(fingerprint, participant, mode,
-                                            latest["write_status"] if latest else "inconclusive", "inconclusive",
+            status = {c: "inconclusive" if c in capabilities or not latest else latest[f"{c}_status"]
+                      for c in ("write", "mcp")}
+            return self.add_isolation_check(fingerprint, participant, mode, status["write"], status["mcp"],
                                             descriptor, [*(latest["checks"] if latest else []), line])
 
     @staticmethod

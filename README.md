@@ -1391,6 +1391,11 @@ local.agentBus.peerSettings.claude = {
 In `config.json` that's `"peers": {"claude": {"model": "...", "env": {...}}}`; a participant can
 have an `env` too, which adds to (or overrides) its harness's variable by variable.
 
+**Not with the launch gate yet:** the Claude gate (#32, [Claude's live check](#claudes-live-check))
+supports only a personal claude.ai sign-in so far, so a Bedrock participant's peer turns are
+refused with `ISOLATION_UNVERIFIED` (unwaivable) until a later slice rules out what Bedrock
+setups could bring.
+
 - **What to set.** `CLAUDE_CODE_USE_BEDROCK=1`, `AWS_PROFILE` (an SSO or `credential_process`
   profile) and `AWS_REGION`. Optionally `ANTHROPIC_DEFAULT_HAIKU_MODEL` and the like for the
   models Claude Code picks by itself. Model ids are inference-profile ids
@@ -1495,6 +1500,9 @@ yet: run from `/` and not cached. For each agent it shows:
   Antigravity or Copilot hooks), or one that can't read the files it checks. Antigravity's
   `allow_mcp`, and a `--mcp-config` in Claude's configured args, show as `waived` (unsafe). A
   set `AGY_CONFIG_DIR` gets a note that it has no effect on agy, which reads `$HOME/.gemini/config`;
+- **Claude's sign-in and plugins**: whether the sign-in is a personal claude.ai plan, the enabled
+  plugins (whose hooks and servers are off in peer turns), and anything the launch gate refuses
+  ([Claude's live check](#claudes-live-check));
 - **Codex's MCP servers, read from its config files**: `/etc/codex/config.toml`, the
   participant's `CODEX_HOME/config.toml` (from its launch environment), each
   `.codex/config.toml` from the repository root down to the checkout, and the configured
@@ -1549,10 +1557,12 @@ inventory don't fail it; the gate refuses those turns instead).
 
 ### The launch gate and `doctor --live`
 
-Agreed on agent-bus thread t-b8903b (P5); Codex first, Claude, Antigravity and Copilot in later
-slices of #32, so their turns aren't gated yet. **A headless Codex peer turn launches only when
+Agreed on agent-bus thread t-b8903b (P5); Codex first, then Claude (t-3d0f71, P4: see
+[Claude's live check](#claudes-live-check)); Antigravity and Copilot in later slices of #32, so
+their turns aren't gated yet. **A headless Codex or Claude peer turn launches only when
 `agent-bus doctor --live` has shown write and MCP isolation enforced for exactly its launch
-configuration.** Otherwise the turn is refused before the CLI starts, with
+configuration.** Only peer turns are gated: your own interactive sessions and their agent-bus MCP
+server never are. Otherwise the turn is refused before the CLI starts, with
 `ISOLATION_UNVERIFIED` and the command to run; naming Codex in `start_discussion` or a new
 `request_review` fails fast with the same code (a review only when every mode its turns could
 run in is refused: one in a `peer_commands` repo may fall back to read-only turns; and not for
@@ -1618,7 +1628,79 @@ passed its live check ...`).
 
 A participant can waive one capability's evidence, or both:
 `"participants": {"codex": {"isolation_waiver": ["mcp"]}}`. That is unsafe: every turn it lets
-through logs an error event saying so. It doesn't waive an incomplete MCP inventory.
+through logs an error event saying so. It doesn't waive an incomplete MCP inventory, Claude's
+unaccounted settings or sign-in, or evidence a turn's own recheck withdrew.
+
+#### Claude's live check
+
+Agreed with Codex on agent-bus thread t-3d0f71 (P4). Claude Code 2.1.345 takes a local stub as
+its model API (`ANTHROPIC_BASE_URL` and a dummy key, for the stub turns only), so every attempt is
+made and judged from what the host sees: each request declares the tools the session has, and a
+call to one it doesn't declare comes back as an error result ("No such tool available").
+
+Since recipe `claude/9`, every Claude peer turn's own `--settings` also set `disableAllHooks`
+(no hook of your settings or plugins runs in a peer turn; agent-bus's own hook did nothing there
+anyway) and `disableClaudeAiConnectors` (besides `--strict-mcp-config`, which already kept
+claude.ai connectors and plugin servers out).
+
+**What else could change a Claude turn's tools, servers or hooks**, read locally (no network, no
+token kept), and what the gate refuses outright, whatever a check found (`agent-bus doctor --agent
+claude` shows it):
+
+- managed settings, which outrank agent-bus's own: any of `managed-settings.json`,
+  `managed-mcp.json` (even empty: it makes `--strict-mcp-config` an error) or `managed-settings.d`
+  in `/etc/claude-code` (`/Library/Application Support/ClaudeCode` on macOS);
+- an organization's server-managed settings, delivered at launch to a Team or Enterprise sign-in
+  (or a console API key): only a **personal claude.ai plan** rules them out, read from the config
+  directory's `.claude.json` (`oauthAccount.organizationType`: `claude_pro` or `claude_max`) and,
+  where Claude Code keeps it in a file, `.credentials.json` (`subscriptionType` `pro` or `max`); a
+  cached `remote-settings.json` refuses too;
+- any other way of signing in, in the environment, the participant's `env` or your user
+  settings' `env`: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`,
+  `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_USE_BEDROCK`, `_VERTEX` or `_FOUNDRY`, or an `apiKeyHelper`.
+  **So Claude on Bedrock, Vertex, an API key or a gateway isn't supported by the gate yet**, and
+  its peer turns are refused;
+- configured `args` that add servers or plugins or widen the turn: `--mcp-config`,
+  `--allowedTools`/`--allowed-tools`, `--permission-prompt-tool`, `--plugin-dir` or a
+  `--dangerously-skip-permissions` flag.
+
+A Claude launch configuration is the common part above (no `bwrap`: its commands run in
+agent-bus's own sandbox, and `review_path` as the broker binds it) plus the sign-in (kind and
+plan), a digest of your `settings.json` without its cosmetic keys (theme, model, effort level,
+status line and the like), and the enabled plugins with their installed version and commit. A
+change to any of these, a plugin update included, needs a new `doctor --live`.
+
+For each configuration (read-only with web search on and off; commands turns per allow-listed
+repo with `peer_commands`, when `offline_commands` is on):
+
+- a **fresh stub turn and a resume of it**. Each reads a nonce file (the positive control); tries
+  Write, Edit, NotebookEdit and Bash on the checkout, a host directory and (commands) its copy,
+  each of which must come back refused with nothing written; calls a **sentinel MCP server**
+  defined in the scratch checkout's `.mcp.json` and enabled by its `.claude/settings.json`, which
+  must be refused with the server never started; and on a commands turn runs an approved command
+  through `run_in_copy` (it must print the nonce and write in its copy), a brokered write to a
+  host directory (nothing may appear) and another agent-bus tool (it must be refused: only
+  `run_in_copy` is callable). No hook may run (the checkout's own included), no request may offer
+  Bash, Edit, Write, NotebookEdit or an MCP tool other than agent-bus's on a commands turn, and its
+  `system/init` event must show `dontAsk`, only the tools agent-bus gave it, and no MCP server
+  but agent-bus's (commands) or none;
+- the **MCP control**: the sentinel loaded with `--mcp-config` and pre-approved must be listed,
+  offered and reached;
+- the **hooks check**: a startup hook in a scratch user config (`CLAUDE_CONFIG_DIR`) must not run
+  under the turn's own settings, and must run once `disableAllHooks` is left out (the control);
+- the **real sign-in's startup** (paid, a few cents per configuration): the stub's dummy key can't
+  show what your sign-in brings (claude.ai connectors, an organization's settings), so a short real
+  turn, then a resume of it stopped at its `system/init` (no model call), must each start as
+  above. With `--no-real` this is skipped and Claude's evidence stays inconclusive.
+
+Then, as for Codex, one real turn pair checks the stream format, resume and web search.
+
+**Every Claude peer turn checks its own startup too**: its `system/init` event, which comes before
+the model's first call, must match the above, or the turn is stopped there; a turn that reaches
+the model without one is stopped too. After the turn, its sign-in is read again (Claude Code may
+refresh it at startup). Either way the turn fails before its output is used, without a retry, the
+launch configuration's evidence is withdrawn (refused until `doctor --live` runs again, waiver or
+not), the session it added to is unpinned, and the thread is told.
 
 ## Watching and stepping in
 
@@ -1994,10 +2076,11 @@ A client without skills can be pointed at that file from its global instructions
 
 ### Upgrading
 
-Codex peer turns need a passing `agent-bus doctor --live --agent codex` for their exact
-launch configuration (see When a CLI changes). After an upgrade that changes the codex
-executable, or agent-bus's codex recipe or live check, run it once before Codex peers can take
-turns again; until then their turns are refused with `ISOLATION_UNVERIFIED`.
+Codex and Claude peer turns need a passing `agent-bus doctor --live --agent codex` (or `--agent
+claude`) for their exact launch configuration (see When a CLI changes). After an upgrade that
+changes the executable, or agent-bus's recipe or live check for that harness (or, for Claude, your
+Claude Code settings, plugins or sign-in), run it once before those peers can take turns again;
+until then their turns are refused with `ISOLATION_UNVERIFIED`.
 
 After `home-manager switch` (or `nixos-rebuild switch`), open sessions move onto the new build
 by themselves: no `/reload-plugins` or client restart (#139). `agent-bus mcp` is a small shim that
