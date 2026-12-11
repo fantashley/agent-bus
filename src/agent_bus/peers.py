@@ -715,8 +715,9 @@ class Adapter:
 
 def cli_identity(command: str, cwd: str | None = None) -> tuple[str, str] | None:
     """(path to launch, identity) of the CLI a turn in ``cwd`` would run.  The identity
-    is the resolved real path plus its size and mtime, so a rebuilt or upgraded binary
-    is a new identity.  A
+    is the resolved real path plus its device, inode, size, mtime and ctime, so a rebuilt,
+    upgraded or replaced binary is a new identity, even one put in place with its old size and
+    timestamps (#32, codex-4 on #331: a rename or write changes the inode or ctime).  A
     relative command, or a relative PATH entry, is resolved against ``cwd`` as the
     turn's own launch would.  None if it can't be found."""
     base = cwd or os.getcwd()
@@ -738,7 +739,7 @@ def cli_identity(command: str, cwd: str | None = None) -> tuple[str, str] | None
         return None
     # Both paths are in the identity: aliases of one binary that dispatch on their
     # name are probed separately.
-    return found, f"{found}->{real}:{st.st_size}:{st.st_mtime_ns}"
+    return found, f"{found}->{real}:{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}"
 
 
 # A `--version` probe that runs longer than this is abandoned as "unknown" ...

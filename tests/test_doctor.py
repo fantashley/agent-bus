@@ -34,7 +34,7 @@ def passive(monkeypatch):
 def no_cloud(monkeypatch):
     """Model the config files alone: the sign-in rules the cloud bundle out."""
     monkeypatch.setattr(doctor, "codex_cloud_config",
-                        lambda home, store=None: {"excluded": True, "basis": {"auth": "apikey", "plan": None}})
+                        lambda *a, **k: {"excluded": True, "basis": {"auth": "apikey", "plan": None}})
 
 
 def set_config(env, **extra):

@@ -61,23 +61,30 @@ def ungated(monkeypatch):
     monkeypatch.setattr(isolation, "GATED", frozenset())
 
 
+# A codex build whose cloud-config loading was read in its source (doctor.CODEX_CLOUD_VERIFIED).
+VERIFIED_CODEX = "codex-cli 0.175.0"
+
+
 @pytest.fixture
 def gated(monkeypatch):
+    """The launch gate on for codex, whose fake CLI says it's a verified build."""
     from agent_bus import isolation
     monkeypatch.setattr(isolation, "GATED", frozenset({"codex"}))
+    monkeypatch.setenv("FAKE_CODEX_VERSION", VERIFIED_CODEX)
 
 
 def pass_isolation(env, participant="codex", mode="read-only", repo=None, path=None, write="pass", mcp="pass"):
     """Record a live check of ``participant``'s launch configuration as `doctor --live` would
-    (#32), with an API-key sign-in in its CODEX_HOME so its cloud config is ruled out; returns
-    the fingerprint.  Workers in other processes (a head build's) see it too."""
+    (#32), with an API-key sign-in in its CODEX_HOME so its cloud config is ruled out (the fake
+    CLI must say it's a verified build: ``gated``, or FAKE_CODEX_VERSION); returns the
+    fingerprint.  Workers in other processes (a head build's) see it too."""
     from agent_bus import isolation
     from agent_bus.peers import adapter
     home = Path(os.environ["CODEX_HOME"])
     home.mkdir(parents=True, exist_ok=True)
     (home / "auth.json").write_text('{"auth_mode": "apikey"}')
     ad = adapter(participant, cfg.Config.load(), repo=repo)
-    desc, problems = isolation.describe(env["bus"], ad, mode, repo or "/", repo, path)
+    desc, problems = isolation.describe(env["bus"], ad, mode, repo or "/", repo or "/", path)
     assert not problems, problems
     fp = isolation.fingerprint(desc)
     env["bus"].add_isolation_check(fp, participant, mode, write, mcp, desc, [["OK", "turn:fresh", ""]])

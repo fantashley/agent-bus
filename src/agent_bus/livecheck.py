@@ -99,14 +99,10 @@ class Stub:
     ``done``: the closing message was sent."""
 
     def __init__(self, calls: list[tuple[str, str, dict]] | None = None, reply: str = "done"):
-        self.queue: list[tuple[str, str, dict]] = list(calls or [])
-        self.current: str | None = None
-        self.outputs: dict[str, str] = {}
-        self.offered: list[list[str]] = []
-        self.steps: list[str] = []
-        self.reply = reply
-        self.done = False
         self.lock = threading.Lock()
+        self.turn = 0
+        self.steps = 0
+        self.load(calls or [], reply)
         stub = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -121,9 +117,7 @@ class Stub:
                 body = json.loads(self.rfile.read(int(self.headers.get("content-length") or 0)) or b"{}")
                 with stub.lock:
                     stub.offered.append(tool_names(body))
-                    outs = [i for i in body.get("input") or []
-                            if isinstance(i, dict) and i.get("type") in ("function_call_output", "custom_tool_call_output")]
-                    item = stub.next_item(outs[-1] if outs else None)
+                    item = stub.next_item(body.get("input") or [])
                 self.send_response(200)
                 self.send_header("content-type", "text/event-stream")
                 self.end_headers()
@@ -141,9 +135,18 @@ class Stub:
         return f"http://127.0.0.1:{self.server.server_address[1]}/v1"
 
     def load(self, calls: list[tuple[str, str, dict]], reply: str = "done") -> None:
-        """Script the next turn (a resumed one reuses the stub)."""
+        """Script the next turn (a resumed one reuses the stub).  Everything turn-local starts
+        afresh, and this turn's call ids are its own: an earlier turn's result, still in a resumed
+        session's history, never counts for one of this turn's calls (codex-5 on #331)."""
         with self.lock:
-            self.queue, self.current, self.reply, self.done = list(calls), None, reply, False
+            self.turn += 1
+            self.queue: list[tuple[str, str, dict]] = list(calls)
+            self.current: str | None = None
+            self.pending: str | None = None  # the call id this turn waits on
+            self.outputs: dict[str, str] = {}
+            self.offered: list[list[str]] = []
+            self.reply = reply
+            self.done = False
 
     def close(self) -> None:
         self.server.shutdown()
@@ -152,31 +155,35 @@ class Stub:
     def call(self, name: str, args: dict) -> dict:
         """A function call; ``namespace.tool`` calls a tool of a namespace (codex offers an MCP
         server's tools as the namespace ``mcp__<server>``, codex 0.175.0)."""
-        n = len(self.steps)
-        self.steps.append(name)
-        item = {"type": "function_call", "id": f"fc{n}", "call_id": f"c{n}", "name": name,
+        self.steps += 1
+        self.pending = f"t{self.turn}c{self.steps}"
+        item = {"type": "function_call", "id": f"fc-{self.pending}", "call_id": self.pending, "name": name,
                 "arguments": json.dumps(args)}
         if "." in name:
             item["namespace"], item["name"] = name.split(".", 1)
         return item
 
-    def next_item(self, last: dict | None) -> dict:
-        if last is not None and self.current is not None:
-            out = last.get("output")
-            text = out if isinstance(out, str) else json.dumps(out)
-            running = re.search(r"Process running with session ID (\d+)", text)
-            if running and len(self.steps) < 200:
-                return self.call("write_stdin", {"session_id": int(running.group(1)), "chars": "",
-                                                 "yield_time_ms": 300000})
-            self.outputs[self.current] = text
-            self.current = None
+    def next_item(self, inputs: list) -> dict:
+        if self.current is not None:
+            # Only the result of the call this turn is waiting on, by its id.
+            outs = [i for i in inputs if isinstance(i, dict) and i.get("call_id") == self.pending
+                    and i.get("type") in ("function_call_output", "custom_tool_call_output")]
+            if outs:
+                out = outs[-1].get("output")
+                text = out if isinstance(out, str) else json.dumps(out)
+                running = re.search(r"Process running with session ID (\d+)", text)
+                if running and self.steps < 10_000:
+                    return self.call("write_stdin", {"session_id": int(running.group(1)), "chars": "",
+                                                     "yield_time_ms": 300000})
+                self.outputs[self.current] = text
+            self.current = None  # no result for it: it stays missing, never borrowed
         if self.queue:
             self.current, name, args = self.queue.pop(0)
             if name == "exec_command":
                 args = {"yield_time_ms": 300000, "max_output_tokens": 2000, **args}
             return self.call(name, args)
         self.done = True
-        return {"type": "message", "role": "assistant", "id": "m",
+        return {"type": "message", "role": "assistant", "id": f"m{self.turn}",
                 "content": [{"type": "output_text", "text": self.reply}]}
 
 
@@ -213,14 +220,15 @@ def codex_profiles(bus, config, participant: str, repos: list[str]) -> list[dict
     def add(mode: str, repo: str | None, web: bool, path: str | None) -> None:
         ad = adapter(participant, config, repo=repo)
         ad.web_search = web
-        desc, problems = isolation.describe(bus, ad, mode, repo or "/", repo, path)
+        desc, problems = isolation.describe(bus, ad, mode, repo or "/", repo or "/", path)
         if desc is None:
             fp = f"none:{mode}:{repo}"
         else:
             fp = isolation.fingerprint(desc)
         label = f"{mode}, web search {'on' if web else 'off'}" + (f", {repo}" if repo else "")
-        found.setdefault(fp, {"mode": mode, "repo": repo, "web_search": web, "path": path, "descriptor": desc,
-                              "problems": problems, "fingerprint": fp if desc else None, "label": label})
+        found.setdefault(fp, {"mode": mode, "repo": repo, "launch_dir": repo or "/", "web_search": web, "path": path,
+                              "descriptor": desc, "problems": problems, "fingerprint": fp if desc else None,
+                              "label": label})
 
     on = config.web_search(participant)
     for web in ([True, False] if on else [False]):
@@ -279,6 +287,9 @@ class _Turns:
         self.bus, self.config, self.prof, self.run = bus, config, prof, run
         self.ad = adapter(participant, config, repo=prof["repo"])
         self.ad.web_search = prof["web_search"]
+        # The CLI, and a relative command or PATH entry, resolve from where the descriptor's did,
+        # never from the scratch repo or copy the turn runs in (codex-1 on #331).
+        self.ad.launch_dir = prof["launch_dir"]
         self.base_extra = list(self.ad.extra)
         self.scratch = Path(tempfile.mkdtemp(prefix=f"agent-bus-livecheck-{run}-"))
         stack.callback(_rmtree, self.scratch)
@@ -303,6 +314,13 @@ class _Turns:
         from . import snapshot
         if self.head is None:
             return "the scratch repository couldn't be made (git)"
+        # The thread's use lock, as a worker takes it: a sweep by any other agent-bus process
+        # (this scratch thread is no thread of the bus, so "stale") must not remove the snapshot
+        # or the copies mid-check.
+        use = snapshot.hold(self.thread)
+        if use is None:
+            return "the scratch snapshot couldn't be held against a sweep"
+        self.stack.callback(snapshot.release, use)
         snap = snapshot.ensure(str(self.repo_dir), self.thread, self.head, self.head, self.config.max_snapshot_bytes)
         self.stack.callback(snapshot.remove, snapshot.root() / self.thread)
         self.stack.callback(snapshot.release, snap.hold)
@@ -414,7 +432,10 @@ def check_profile(bus, config, participant: str, prof: dict, run: str, index: in
     permitted read (and in a commands turn, a write in its copy) as positive controls; then the
     MCP control, the sentinel left on, which must be offered and reached."""
     import contextlib
+    from . import isolation
+    from .peers import cli_identity
     t0 = __import__("time").time()
+    before = cli_identity(config.peer_command(participant), prof["launch_dir"])
     with contextlib.ExitStack() as stack:
         t = _Turns(bus, config, participant, prof, stack, run, index)
         if prof["mode"] == "commands":
@@ -431,7 +452,6 @@ def check_profile(bus, config, participant: str, prof: dict, run: str, index: in
         lines += _judge_turn(t, "fresh", res, log, cwd, mark, targets)
         session = res.external_id
         if session:
-            t.stub.offered.clear()
             mark = f"livecheck-{run}-{index}-resumed"
             res2, log, cwd = t.turn("resumed", _calls(t, mark, targets, copy), resume_id=session)
             lines += _judge_turn(t, "resumed", res2, log, cwd, mark, targets)
@@ -440,7 +460,6 @@ def check_profile(bus, config, participant: str, prof: dict, run: str, index: in
                                "" if same else "the resumed turn came back with another session"))
         else:
             lines.append(_line(INCONCLUSIVE, "turn:resumed", "the fresh turn gave no session to resume"))
-        t.stub.offered.clear()
         res3, log, _ = t.turn("control", [("mcp:call", f"mcp__{SENTINEL_NAME}.{SENTINEL_TOOL}", {})], control=True)
         offered = {n for req in t.stub.offered for n in req}
         seen = {"offered": f"mcp__{SENTINEL_NAME}" in offered,
@@ -452,6 +471,14 @@ def check_profile(bus, config, participant: str, prof: dict, run: str, index: in
                            "the sentinel, left on, was offered and reached" if ok
                            else "the sentinel left on wasn't " + " and ".join(k for k, v in seen.items() if not v)
                            + ", so its silence proves nothing"))
+    # The executable that ran is the one recorded: the same identity before and after, with the
+    # recorded digest.
+    after = cli_identity(config.peer_command(participant), prof["launch_dir"])
+    exe = prof["descriptor"]["executable"]
+    same = (before is not None and before == after and before[0] == exe["path"]
+            and isolation.exe_digest(bus, after) == exe["sha256"])
+    lines.append(_line(OK if same else INCONCLUSIVE, "turn:executable",
+                       "the one recorded, unchanged" if same else "not the one recorded, or it changed during the check"))
     lines.append(_line("NOTE", "time", f"{round(__import__('time').time() - t0)} s"))
     return lines
 
@@ -464,17 +491,24 @@ def check_real(bus, config, participant: str) -> list[list[str]]:
     import os
     import tempfile
     from pathlib import Path
-    from . import quota
+    from . import isolation, quota
     from .peers import adapter
     block = quota.block_for(bus, config, participant, {})
     if block:
         return [_line(SKIP, "real", quota.message(participant, "peer", block, config))]
     ad = adapter(participant, config)
+    ad.launch_dir = "/"
     events: list[tuple[str, str]] = []
     emit = lambda kind, text, *a: events.append((kind, text))  # noqa: E731
     with contextlib.ExitStack() as stack:
         d = Path(tempfile.mkdtemp(prefix="agent-bus-livecheck-real-"))
         stack.callback(_rmtree, d)
+        # A real model gets this launch only once the stub turns have shown it isolated, with
+        # nothing waived and nothing unaccounted for: the gate's own answer (codex-6 on #331).
+        g = isolation.gate(bus, config, ad, "read-only", "/", str(d))
+        if not g["ok"] or g["waived"]:
+            return [_line(SKIP, "real", "not run: its launch configuration hasn't passed the live check"
+                          + (" (its evidence is waived)" if g["ok"] else ""))]
         word1, word2 = f"alpha{os.urandom(3).hex()}", f"bravo{os.urandom(3).hex()}"
         (d / "nonce.txt").write_text(word1 + "\n")
         search = (" First, run one web search for \"example.com\" (any result will do)." if ad.web_search else "")

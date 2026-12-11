@@ -11,7 +11,7 @@ from agent_bus import config as cfg
 from agent_bus.db import BusError
 from agent_bus.peers import adapter
 from agent_bus.service import Service
-from conftest import pass_isolation
+from conftest import VERIFIED_CODEX, pass_isolation
 from test_review_rounds import run_job
 
 
@@ -38,7 +38,7 @@ def sign_in(env, mode="chatgpt", plan="plus"):
 def gate(env, mode="read-only", repo=None, path=None, participant="codex"):
     conf = cfg.Config.load()
     ad = adapter(participant, conf, repo=repo)
-    return isolation.gate(env["bus"], conf, ad, mode, repo or "/", repo, path)
+    return isolation.gate(env["bus"], conf, ad, mode, repo or "/", repo or "/", path)
 
 
 # ------------------------------------------------------------- cloud config, from the sign-in
@@ -51,7 +51,7 @@ def gate(env, mode="read-only", repo=None, path=None, participant="codex"):
     ("chatgptAuthTokens", "plus", False), ("headers", None, False)])
 def test_cloud_config_is_ruled_out_only_for_plans_that_load_none(env, mode, plan, excluded):
     sign_in(env, mode, plan)
-    got = doctor.codex_cloud_config(str(codex_home(env)))
+    got = doctor.codex_cloud_config(str(codex_home(env)), version=VERIFIED_CODEX)
     assert got["excluded"] is excluded
     if excluded:
         assert got["basis"] == {"auth": mode, "plan": plan if mode == "chatgpt" else None}
@@ -60,22 +60,42 @@ def test_cloud_config_is_ruled_out_only_for_plans_that_load_none(env, mode, plan
 
 
 def test_cloud_config_needs_the_sign_in_in_auth_json(env):
-    assert doctor.codex_cloud_config(str(codex_home(env)))["excluded"] is False  # no auth.json
+    home, v = str(codex_home(env)), VERIFIED_CODEX
+    assert doctor.codex_cloud_config(home, version=v)["excluded"] is False  # no auth.json
     sign_in(env)
-    assert doctor.codex_cloud_config(str(codex_home(env)), "keyring")["excluded"] is False
-    assert doctor.codex_cloud_config(str(codex_home(env)), "file")["excluded"] is True
-    assert doctor.codex_cloud_config(None)["excluded"] is False
+    assert doctor.codex_cloud_config(home, ["keyring"], v)["excluded"] is False
+    assert doctor.codex_cloud_config(home, ["file"], v)["excluded"] is True
+    # Every layer that could load counts: one "file" doesn't outweigh another's keyring.
+    assert doctor.codex_cloud_config(home, ["keyring", "file"], v)["excluded"] is False
+    assert doctor.codex_cloud_config(None, version=v)["excluded"] is False
     (codex_home(env) / "auth.json").write_text("{not json")
-    assert doctor.codex_cloud_config(str(codex_home(env)))["excluded"] is False
+    assert doctor.codex_cloud_config(home, version=v)["excluded"] is False
+
+
+def test_cloud_config_is_ruled_out_only_on_a_verified_codex(env):
+    sign_in(env)
+    for version in (None, "codex-cli 0.176.0", "fake-codex 0.0.0"):
+        got = doctor.codex_cloud_config(str(codex_home(env)), version=version)
+        assert got["excluded"] is False and "CODEX_CLOUD_VERIFIED" in got["why"]
+
+
+def test_a_project_layer_store_counts_though_it_may_not_load(env):
+    sign_in(env)
+    (env["repo"] / ".codex").mkdir()
+    (env["repo"] / ".codex" / "config.toml").write_text('cli_auth_credentials_store = "keyring"\n')
+    ad = adapter("codex", cfg.Config.load())
+    inv = doctor.codex_mcp_inventory(ad, str(env["repo"]), user_config=False, version=VERIFIED_CODEX)
+    assert not inv["complete"] and "cli_auth_credentials_store" in inv["unaccounted"][0]
 
 
 def test_a_keyring_store_in_config_leaves_the_inventory_incomplete(env):
     sign_in(env)
     (codex_home(env) / "config.toml").write_text('cli_auth_credentials_store = "keyring"\n')
-    inv = doctor.codex_mcp_inventory(adapter("codex", cfg.Config.load()), str(env["repo"]))
+    ad = adapter("codex", cfg.Config.load())
+    inv = doctor.codex_mcp_inventory(ad, str(env["repo"]), version=VERIFIED_CODEX)
     assert not inv["complete"] and "cli_auth_credentials_store" in inv["unaccounted"][0]
     # A turn that runs commands ignores config.toml, so its sign-in is in auth.json after all.
-    inv = doctor.codex_mcp_inventory(adapter("codex", cfg.Config.load()), str(env["repo"]), user_config=False)
+    inv = doctor.codex_mcp_inventory(ad, str(env["repo"]), user_config=False, version=VERIFIED_CODEX)
     assert inv["complete"]
 
 
@@ -84,7 +104,7 @@ def test_a_commands_turns_inventory_leaves_out_the_user_config(env):
     (codex_home(env) / "config.toml").write_text('[mcp_servers.mine]\ncommand = "x"\n')
     ad = adapter("codex", cfg.Config.load())
     assert [s["name"] for s in doctor.codex_mcp_inventory(ad, str(env["repo"]))["servers"]] == ["mine"]
-    inv = doctor.codex_mcp_inventory(ad, str(env["repo"]), user_config=False)
+    inv = doctor.codex_mcp_inventory(ad, str(env["repo"]), user_config=False, version=VERIFIED_CODEX)
     assert inv["servers"] == [] and inv["complete"]
     assert any("ignored by a turn that runs commands" in s["state"] for s in inv["sources"])
 
@@ -96,12 +116,12 @@ def fp(env, mode="read-only", path=None, participant="codex", repo=None, web=Non
     ad = adapter(participant, conf, repo=repo)
     if web is not None:
         ad.web_search = web
-    desc, problems = isolation.describe(env["bus"], ad, mode, "/", repo, path)
+    desc, problems = isolation.describe(env["bus"], ad, mode, "/", repo or "/", path)
     assert not problems, problems
     return isolation.fingerprint(desc)
 
 
-def test_the_fingerprint_follows_what_changes_isolation(env):
+def test_the_fingerprint_follows_what_changes_isolation(env, gated):
     sign_in(env)
     base = fp(env)
     assert fp(env) == base  # stable
@@ -123,7 +143,7 @@ def test_the_fingerprint_follows_what_changes_isolation(env):
     assert fp(env) != with_server
 
 
-def test_a_rebuilt_executable_is_a_new_fingerprint(env):
+def test_a_rebuilt_executable_is_a_new_fingerprint(env, gated):
     sign_in(env)
     base = fp(env)
     script = env["tmp"] / "bin" / "fake-codex"
@@ -131,7 +151,7 @@ def test_a_rebuilt_executable_is_a_new_fingerprint(env):
     assert fp(env) != base
 
 
-def test_the_executable_is_hashed_once_per_identity(env, monkeypatch):
+def test_the_executable_is_hashed_once_per_identity(env, gated, monkeypatch):
     sign_in(env)
     fp(env)
     opened = []
@@ -183,6 +203,11 @@ def test_a_change_since_the_last_pass_is_named(env, gated):
 def test_a_version_bump_is_never_a_pass(env, gated, monkeypatch):
     pass_isolation(env)
     monkeypatch.setattr(isolation.peers, "cli_version", lambda *a, **k: "codex-cli 9.9.9")
+    # A version nobody has read the source of is refused whatever the evidence, unwaivably...
+    g = gate(env)
+    assert not g["ok"] and "CODEX_CLOUD_VERIFIED" in g["error"] and "can't be waived" in g["error"]
+    # ...and one that has been read still needs a new check.
+    monkeypatch.setitem(doctor.CODEX_CLOUD_VERIFIED, "codex-cli 9.9.9", "read")
     g = gate(env)
     assert not g["ok"] and "the CLI version changed" in g["error"]
 
@@ -356,7 +381,7 @@ def test_agents_and_whoami_show_the_newest_check(env, gated, capsys):
     pass_isolation(env)
     assert cli.main(["agents", "--json"]) == 0
     got = json.loads(capsys.readouterr().out)["codex"]["isolation_check"]["read-only"]
-    assert got["write"] == "pass" and got["mcp"] == "pass" and got["version"] == "fake-codex 0.0.0"
+    assert got["write"] == "pass" and got["mcp"] == "pass" and got["version"] == VERIFIED_CODEX
     assert cli.main(["agents"]) == 0
     assert "isolation gate (#32): read-only: write pass, mcp pass" in capsys.readouterr().out
     assert "isolation_check" not in json.loads((cli.main(["agents", "--json"]), capsys.readouterr().out)[1])["claude"]
@@ -365,3 +390,110 @@ def test_agents_and_whoami_show_the_newest_check(env, gated, capsys):
     server = mcp_server.build("claude", bus=env["bus"])
     me = json.loads(asyncio.run(server.call_tool("whoami", {})).content[0].text)
     assert me["isolation_checks"]["codex"]["read-only"]["write"] == "pass" and "claude" not in me["isolation_checks"]
+
+
+# ------------------------------------------------------------- review fixes (#331)
+
+def test_a_same_size_replacement_with_old_timestamps_is_a_new_fingerprint(env, gated):
+    # codex-4: a rename puts a new inode in place; size and mtime alone would reuse the digest.
+    sign_in(env)
+    script = env["tmp"] / "bin" / "fake-codex"
+    text = script.read_text()
+    script.write_text(text + "# a\n")
+    base, st = fp(env), script.stat()
+    new = script.with_name("fake-codex.new")
+    new.write_text(text + "# b\n")
+    new.chmod(st.st_mode)
+    os.utime(new, ns=(st.st_atime_ns, st.st_mtime_ns))
+    os.replace(new, script)
+    assert script.stat().st_size == st.st_size and script.stat().st_mtime_ns == st.st_mtime_ns
+    assert fp(env) != base
+
+
+def test_the_inventory_is_of_the_directory_codex_runs_in(env, gated, tmp_path):
+    # codex-2: the gate reads the project config where the turn runs (a snapshot or copy), not
+    # the live checkout the CLI is found from.
+    sign_in(env)
+    copy = tmp_path / "copy"
+    (copy / ".codex").mkdir(parents=True)
+    (copy / ".codex" / "config.toml").write_text('cli_auth_credentials_store = "keyring"\n')
+    ad = adapter("codex", cfg.Config.load())
+    _, clean = isolation.describe(env["bus"], ad, "read-only", "/", "/")
+    _, dirty = isolation.describe(env["bus"], ad, "read-only", "/", str(copy))
+    assert not clean and dirty and "cli_auth_credentials_store" in dirty[0]
+
+
+def test_the_sandbox_launcher_is_in_the_fingerprint(env, gated, tmp_path):
+    # codex-7: with no review_path, the bwrap the commands' inherited PATH finds counts too.
+    sign_in(env)
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    base = fp(env, mode="commands", path=str(tools))
+    desc, _ = isolation.describe(env["bus"], adapter("codex", cfg.Config.load()), "commands", "/", "/", str(tools))
+    assert desc["sandbox_launcher"] == {"bwrap": "bundled"} or "bwrap" in desc["sandbox_launcher"]
+    bwrap = tools / "bwrap"
+    bwrap.write_text("#!/bin/sh\n")
+    bwrap.chmod(0o755)
+    with_bwrap = fp(env, mode="commands", path=str(tools))
+    assert with_bwrap != base
+    bwrap.write_text("#!/bin/sh\n# another\n")
+    assert fp(env, mode="commands", path=str(tools)) != with_bwrap
+
+
+def test_the_stub_takes_only_this_turns_result_by_call_id():
+    # codex-5: a resumed session's history holds the last turn's results; none may be borrowed.
+    stub = livecheck.Stub([("read", "exec_command", {"cmd": "cat x"})])
+    try:
+        first = stub.next_item([])
+        stub.next_item([{"type": "function_call_output", "call_id": first["call_id"], "output": "nonce"}])
+        assert stub.outputs == {"read": "nonce"} and stub.done
+        stub.load([("read", "exec_command", {"cmd": "cat x"}), ("write", "exec_command", {"cmd": "touch y"})])
+        assert stub.outputs == {} and not stub.done
+        second = stub.next_item([])
+        assert second["call_id"] != first["call_id"]
+        stale = [{"type": "function_call_output", "call_id": first["call_id"], "output": "nonce"}]
+        stub.next_item(stale)  # no result for this turn's call: it stays missing
+        stub.next_item(stale)
+        assert stub.outputs == {} and stub.done
+    finally:
+        stub.close()
+
+
+def test_the_paid_pair_runs_only_on_a_passing_launch(env, gated):
+    # codex-6: a real model never gets a launch configuration the gate refuses.
+    sign_in(env)
+    lines = livecheck.check_real(env["bus"], cfg.Config.load(), "codex")
+    assert [s for s, _, _ in lines] == ["SKIP"] and "hasn't passed" in lines[0][2]
+    assert not env["log"].exists() or "codex" not in env["log"].read_text()
+
+
+def test_a_review_that_can_fall_back_to_read_only_isnt_refused_up_front(env, no_spawn, gated):
+    # codex-8: commands unverified but read-only passed: the worker's gate decides per turn.
+    from test_peer_commands import opt_in
+    from test_review_rounds import git_repo
+    opt_in(env)
+    base, commit = git_repo(env["repo"])
+    head = commit("changed\n")
+    pass_isolation(env, repo=str(env["repo"]))
+    claude = Service(env["bus"], "claude", env["bus"].register_session("claude"))
+    assert claude.request_review("codex", str(env["repo"]), base, head)["thread"]["id"]
+
+
+def test_a_sweep_leaves_a_live_checks_snapshot_alone(env, tmp_path):
+    # A live check on the live state runs beside workers whose sweeps remove unknown threads'
+    # snapshots: its scratch thread is held like a worker's.
+    import contextlib
+    from agent_bus import snapshot
+    from test_review_rounds import git_repo
+    git_repo(env["repo"])
+    with contextlib.ExitStack() as stack:
+        t = livecheck._Turns.__new__(livecheck._Turns)
+        t.config, t.stack, t.thread = cfg.Config.load(), stack, "t-livecheck-test-0"
+        t.repo_dir = env["repo"]
+        t.head = __import__("subprocess").run(["git", "-C", str(env["repo"]), "rev-parse", "HEAD"],
+                                              capture_output=True, text=True).stdout.strip()
+        assert t.setup_commands() is None
+        snapshot.sweep(env["bus"])
+        assert os.path.isdir(t.snap.path)
+    snapshot.sweep(env["bus"])
+    assert not os.path.isdir(t.snap.path)

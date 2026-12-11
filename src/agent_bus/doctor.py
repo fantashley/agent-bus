@@ -55,8 +55,14 @@ MACOS = sys.platform == "darwin"
 # (t-b8903b) for an API-key sign-in, or a ChatGPT one whose plan claim is one of these, read
 # from CODEX_HOME/auth.json alone: no network, and no token or other field of it kept.  Team,
 # self-serve business, unknown or missing plans, and any other way of signing in, aren't ruled
-# out.  Re-read this against the source when codex's recipe changes.
+# out.  Only for the codex builds whose sign-in and cloud loading were read in their source
+# (codex-3 on #331): a new version is never assumed to behave the same, so it needs its own
+# reading of that source and an entry here.
 CODEX_PLANS_WITHOUT_CLOUD_CONFIG = frozenset({"free", "go", "plus", "pro", "prolite", "promax"})
+CODEX_CLOUD_VERIFIED = {
+    # `codex --version` line: the source read for it.
+    "codex-cli 0.175.0": "openai/codex@740b6bc27193e42ba1a741443760ab77a1bae243 (tag rust-v0.175.0)",
+}
 CODEX_CLOUD_CONFIG = ("workspace-managed cloud config (loaded for some ChatGPT sign-ins, possibly fetched at launch) "
                       "isn't ruled out")
 
@@ -102,16 +108,22 @@ def _name(value: object) -> str:
     return value if isinstance(value, str) else repr(value)
 
 
-def codex_cloud_config(home: str | None, store: object = None) -> dict:
+def codex_cloud_config(home: str | None, stores: list | tuple = (), version: str | None = None) -> dict:
     """Whether a Codex turn with ``home`` as CODEX_HOME can load a workspace-managed cloud config
     (see CODEX_PLANS_WITHOUT_CLOUD_CONFIG): {"excluded": bool, "basis": {"auth": ..., "plan": ...}
-    when excluded, "why": a reason when not}.  ``store``: the ``cli_auth_credentials_store`` the
-    turn's config sets, if any (only "file", the default, keeps the sign-in in auth.json)."""
+    when excluded, "why": a reason when not}.  ``stores``: every ``cli_auth_credentials_store``
+    any layer the turn could load sets (a project layer loads only if trusted, so each counts):
+    all must be "file", the default, which keeps the sign-in in auth.json.  ``version``: the CLI's
+    `--version` line, which must be in CODEX_CLOUD_VERIFIED."""
     import base64
     import json
-    if store not in (None, "file"):
-        return {"excluded": False, "why": f"cli_auth_credentials_store is {_name(store)!r}, so the sign-in isn't "
-                                          "read from auth.json"}
+    if version not in CODEX_CLOUD_VERIFIED:
+        return {"excluded": False, "why": f"how {_name(version or 'this codex')} loads it hasn't been checked "
+                                          "against its source (doctor.CODEX_CLOUD_VERIFIED)"}
+    other = [x for x in stores if x != "file"]
+    if other:
+        return {"excluded": False, "why": f"cli_auth_credentials_store is {_name(other[0])!r} in a layer the turn "
+                                          "could load, so its sign-in may not come from auth.json"}
     if home is None or not os.path.isabs(home):
         return {"excluded": False, "why": "the turn's CODEX_HOME isn't known as an absolute path"}
     f = Path(home) / "auth.json"
@@ -140,7 +152,8 @@ def codex_cloud_config(home: str | None, store: object = None) -> dict:
     return {"excluded": False, "why": f"its ChatGPT plan ({shown}) may load a workspace-managed config"}
 
 
-def codex_mcp_inventory(ad: peers.CodexAdapter, repo: str, user_config: bool = True) -> dict:
+def codex_mcp_inventory(ad: peers.CodexAdapter, repo: str, user_config: bool = True,
+                        version: str | None = None) -> dict:
     """The MCP servers a Codex turn in ``repo`` could load, from configuration files only.
 
     Read: the system config, the user config in CODEX_HOME, each project ``.codex/config.toml``
@@ -264,15 +277,12 @@ def codex_mcp_inventory(ad: peers.CodexAdapter, repo: str, user_config: bool = T
         if not ok:
             unaccounted.append(f"MCP server {_name(s['name'])!r} doesn't have exactly one of command or url "
                                "with every combination of trusted project files, so Codex could reject it")
-    # Where the sign-in is kept: the last layer or override that says (overrides win).
-    store = None
-    for _label, data in layers:
-        if "cli_auth_credentials_store" in data:
-            store = data["cli_auth_credentials_store"]
-    for o in overrides:
-        if _config_key(o) == "cli_auth_credentials_store":
-            store = _codex_value(o) if "=" in o else store
-    cloud = codex_cloud_config(home, store)
+    # Where the sign-in is kept: every layer or override that says (any of them may be the one
+    # that applies: a project layer loads only if trusted).
+    stores = [data["cli_auth_credentials_store"] for _label, data in layers if "cli_auth_credentials_store" in data]
+    stores += [_codex_value(o) if "=" in o else None for o in overrides
+               if _config_key(o) == "cli_auth_credentials_store"]
+    cloud = codex_cloud_config(home, stores, version)
     if not cloud["excluded"]:
         unaccounted.insert(0, f"{CODEX_CLOUD_CONFIG}: {cloud['why']}")
     else:
@@ -346,7 +356,7 @@ def inspect(bus, conf: Config, participant: str, repo: str) -> dict:
                                              "despite --strict-mcp-config (unsafe)")
     elif harness == "codex":
         _check(failed, "write", "checkout's Codex config", lambda: peers._codex_project_check(repo))
-        inv = codex_mcp_inventory(ad, repo)
+        inv = codex_mcp_inventory(ad, repo, version=out["version"])
         mcp["inventory"] = inv
     elif harness == "antigravity":
         if conf.effective_env(participant, "AGY_CONFIG_DIR"):
@@ -471,7 +481,7 @@ def gate_report(bus, conf: Config, participant: str, repo: str) -> list[dict]:
         modes.append(("commands", ad.commands_path(usable_review_dirs(conf, repo)[0])))
     out = []
     for mode, path in modes:
-        g = isolation.gate(bus, conf, ad, mode, repo, repo if allowed else None, path)
+        g = isolation.gate(bus, conf, ad, mode, repo, repo, path)
         out.append({"mode": mode, "ok": g["ok"], "error": g["error"], "waived": g["waived"],
                     "checked_at": g["check"]["checked_at"] if g["check"] else None})
     return out
@@ -527,7 +537,7 @@ def live(bus, conf: Config, participant: str, repos: list[str] | None = None, re
         for status, name, detail in lines:
             say(printable(f"  {status:<12} {name}" + (f" ({detail})" if detail else "")))
         say(f"  NOTE         time ({round(time.time() - t0)} s)")
-        ok &= all(s in ("OK", "NOTE") for s, _, _ in lines)
+        ok &= all(s in ("OK", "NOTE") for s, _, _ in lines)  # a skipped pair isn't a pass
     say("")
     say("result: every check passed" if ok else "result: NOT every check passed (see above)")
     return 0 if ok else 1

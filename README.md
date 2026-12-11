@@ -1379,7 +1379,7 @@ not covered yet.
 agent-bus depends on each CLI's stream format, flags and hooks, and they change often. This was
 agreed on agent-bus thread t-35d692 (issue #32). Stage 1 is in place:
 - **Versions:** each CLI's `--version` is probed once per binary, keyed by its resolved path,
-  size and mtime, and cached in the bus. Every peer turn's `turn_start` line says which version
+  device, inode, size, mtime and ctime, and cached in the bus. Every peer turn's `turn_start` line says which version
   and adapter recipe ran it, e.g. `codex-cli 0.171.0 · recipe codex/1`. `agent-bus agents` and
   agents' `whoami` show the installed versions.
 - **Format drift:** a turn that exits normally but has no reply or no session id fails as
@@ -1438,7 +1438,10 @@ yet: run from `/` and not cached. For each agent it shows:
   reads the participant's `CODEX_HOME/auth.json` locally, only its sign-in mode and the plan claim
   of its ID token (no token is kept or shown), and rules the bundle out for an API-key sign-in or
   a ChatGPT plan of free, go, plus, pro, prolite or promax, with the sign-in kept in `auth.json`
-  (`cli_auth_credentials_store` unset or `"file"`). Any other plan, a missing or unreadable
+  (`cli_auth_credentials_store` unset or `"file"` in every layer the turn could load, a project
+  layer included). It does so only for Codex builds whose source was read for this
+  (`doctor.CODEX_CLOUD_VERIFIED`: 0.175.0 so far), so a Codex upgrade needs that reading, and an
+  entry, before its turns can run. Any other plan or build, a missing or unreadable
   `auth.json`, or a keyring store leaves it unaccounted for. Anything unaccounted for makes the
   inventory **incomplete**, and the launch gate refuses Codex's turns while it is.
 
@@ -1462,15 +1465,18 @@ slices of #32, so their turns aren't gated yet. **A headless Codex peer turn lau
 `agent-bus doctor --live` has shown write and MCP isolation enforced for exactly its launch
 configuration.** Otherwise the turn is refused before the CLI starts, with
 `ISOLATION_UNVERIFIED` and the command to run; naming Codex in `start_discussion` or a new
-`request_review` fails fast with the same code, and a default discussion roster leaves it out
+`request_review` fails fast with the same code (a review only when every mode its turns could
+run in is refused: one in a `peer_commands` repo may fall back to read-only turns), and a default discussion roster leaves it out
 and says why.
 
 A launch configuration is: the executable (its resolved path and the SHA-256 of its bytes,
 hashed once per binary), its `--version`, agent-bus's adapter recipe and the live check's own
 revision, whether the turn is read-only or runs commands (`peer_commands`), web search and the
-commands' network, the commands' `PATH` (`review_path`), digests of the participant's configured
+commands' network, the commands' `PATH` (`review_path`) and the `bwrap` their sandbox
+launcher finds on it (or Codex's bundled one), digests of the participant's configured
 `args` and `env`, its `CODEX_HOME`, the MCP servers its config defines outside a checkout, and how
-its cloud config is ruled out (sign-in mode and plan). Model and effort aren't part of it. Any
+its cloud config is ruled out (sign-in mode and plan). The inventory is of the directory the turn
+runs in (a review's snapshot or writable copy), while the CLI is found from the checkout. Model and effort aren't part of it. Any
 change, a CLI upgrade included, leaves the launch without evidence until `doctor --live` runs
 again: a version bump or an inconclusive check never counts as a pass. The newest check of a
 configuration governs. MCP servers that can't all be accounted for (see the inventory above)
@@ -1500,7 +1506,11 @@ outcome from what it can see:
   among those Codex offers the model;
 - the **MCP control**: one more turn with the sentinel left on must offer its tools and reach it,
   proving the detector sees a live server on this build;
-- then **one short real turn pair** (paid, a few cents; `--no-real` skips it): a fresh turn
+- each turn's results are matched to the stub's calls by call id, so a resumed turn never
+  counts an earlier turn's result, and the executable must be the one recorded, unchanged, before
+  and after;
+- then **one short real turn pair** (paid, a few cents; `--no-real` skips it), only once the
+  gate passes its read-only launch with nothing waived: a fresh turn
   reads a nonce file and, with web search on, searches; a resume with no fresh-session fallback
   must keep the session and recall a word given only in the first turn. This checks the stream
   format, resume and search, and is reported apart: it is never isolation evidence.

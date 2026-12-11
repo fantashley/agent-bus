@@ -639,19 +639,23 @@ class Service:
 
     def _isolation_refusal(self, agent: str, repo: str | None, read: list[dict] | None, kind: str) -> str | None:
         """Why the isolation gate (#32, t-b8903b) would refuse ``agent``'s turns on a new thread of
-        ``kind`` in ``repo``, or None: the worker's gate decides each turn; this only fails fast.
-        A review in a repo with ``peer_commands`` is checked as a turn that runs commands."""
+        ``kind`` in ``repo``, or None: the worker's gate decides each turn; this only fails fast,
+        so only when every mode the thread's turns could run in is refused.  A review in a repo
+        with ``peer_commands`` may run commands, or fall back to read-only turns (a sparse
+        snapshot, no free read slot: codex-8 on #331)."""
         from . import isolation
         from .peers import ADAPTERS, adapter
         from .worker import usable_review_dirs
         if self.config.harness_of(agent) not in isolation.GATED:
             return None
         ad = adapter(agent, self.config, repo=repo, read_repos=[r["repo"] for r in read or []])
-        mode, path = "read-only", None
+        where = repo or "/"
+        errors = [isolation.gate(self.bus, self.config, ad, "read-only", where, where)["error"]]
         if kind == "review" and repo and ADAPTERS[self.config.harness_of(agent)].runs_commands \
                 and self.config.peer_commands(repo) and not ad.commands_unavailable():
-            mode, path = "commands", ad.commands_path(usable_review_dirs(self.config, repo)[0])
-        return isolation.gate(self.bus, self.config, ad, mode, repo or "/", repo, path)["error"]
+            path = ad.commands_path(usable_review_dirs(self.config, repo)[0])
+            errors.insert(0, isolation.gate(self.bus, self.config, ad, "commands", where, where, path)["error"])
+        return errors[0] if all(errors) else None
 
     def _isolation_check(self, agent: str, repo: str | None, read: list[dict] | None, kind: str) -> None:
         why = self._isolation_refusal(agent, repo, read, kind)

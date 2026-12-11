@@ -37,7 +37,7 @@ from . import peers
 GATED = frozenset({"codex"})
 # The live check's own revision: bump it when what doctor --live checks changes, so earlier
 # results stop counting.
-CHECK_RECIPE = "1"
+CHECK_RECIPE = "2"
 CAPABILITIES = ("write", "mcp")
 MODES = ("read-only", "commands")
 PASS, FAIL, INCONCLUSIVE = "pass", "fail", "inconclusive"
@@ -51,28 +51,41 @@ def _digest(value: object) -> str:
 def exe_digest(bus, ident: tuple[str, str]) -> str | None:
     """The SHA-256 of the executable ``ident`` (from ``peers.cli_identity``) resolves to, hashed
     once per binary identity (its real path, size and mtime) and cached in the bus."""
+    real = os.path.realpath(ident[0])
+    # The identity must still hold, before the cache is trusted and after the bytes are read:
+    # one replaced meanwhile has another identity, and isn't hashed or cached under this one.
+    if f"{ident[0]}->{_identity(real)}" != ident[1]:
+        return None
     cached = bus.exe_digest(ident[1])
     if cached:
         return cached
     h = hashlib.sha256()
     try:
-        with open(os.path.realpath(ident[0]), "rb") as f:
+        with open(real, "rb") as f:
             for block in iter(lambda: f.read(1 << 20), b""):
                 h.update(block)
     except OSError:
         return None
-    # A binary replaced while it was read has another identity now: don't cache under the old one.
-    now = peers.cli_identity(ident[0], "/")
-    if now is None or now[1] != ident[1]:
+    if f"{ident[0]}->{_identity(real)}" != ident[1]:
         return None
     bus.set_exe_digest(ident[1], h.hexdigest())
     return h.hexdigest()
 
 
-def describe(bus, ad, mode: str, launch_dir: str, repo: str | None, path: str | None = None
+def _identity(real: str) -> str | None:
+    """The file part of a ``cli_identity`` (real path, device, inode, size, mtime, ctime) now."""
+    try:
+        st = os.stat(real)
+    except OSError:
+        return None
+    return f"{real}:{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}"
+
+
+def describe(bus, ad, mode: str, launch_dir: str, cwd: str, path: str | None = None
              ) -> tuple[dict | None, list[str]]:
-    """(descriptor, problems) of a launch of ``ad`` in ``mode`` ("read-only" or "commands"),
-    the CLI found as from ``launch_dir``, in the allow-listed checkout ``repo`` (None: none),
+    """(descriptor, problems) of a launch of ``ad`` in ``mode`` ("read-only" or "commands"): the
+    CLI found as from ``launch_dir`` (the checkout, never the reviewed tree), running in ``cwd``
+    (where it looks for project config: a review's snapshot or writable copy, codex-2 on #331),
     with ``path`` as its commands' PATH.  ``problems`` are reasons the launch is refused whatever
     a check found (an executable that can't be found or read, MCP servers not all accounted
     for); the descriptor is None only when there is nothing to describe."""
@@ -92,13 +105,14 @@ def describe(bus, ad, mode: str, launch_dir: str, repo: str | None, path: str | 
                   "web_search": bool(ad.web_search),
                   "network": bool(ad.web_search) if mode == "commands" else None,
                   "commands_path": path if mode == "commands" else None,
+                  "sandbox_launcher": _launcher(bus, ad, launch_dir, path) if mode == "commands" else None,
                   # As configured: how the recipe filters them is the recipe's (and per-thread
                   # model settings, which drop a configured -m, don't change isolation).
                   "args": _digest(ad.extra),
                   "env": _digest(ad.config.peer_env(ad.participant))}
     if ad.agent == "codex":
         desc["codex_home"] = doctor.codex_home(ad)
-        inv = doctor.codex_mcp_inventory(ad, repo or launch_dir, user_config=mode != "commands")
+        inv = doctor.codex_mcp_inventory(ad, cwd, user_config=mode != "commands", version=desc["version"])
         problems += [f"its MCP servers can't all be accounted for: {why}" for why in inv["unaccounted"]]
         # The servers a turn switches off by name, from the layers that apply to every checkout:
         # a checkout's own project config is listed and switched off at each launch.
@@ -107,6 +121,21 @@ def describe(bus, ad, mode: str, launch_dir: str, repo: str | None, path: str | 
             for s in inv["servers"] if any(x != "project config" for x in s["sources"]))
         desc["cloud_config"] = inv["cloud"].get("basis") if inv["cloud"]["excluded"] else None
     return desc, problems
+
+
+def _launcher(bus, ad, launch_dir: str, path: str | None) -> dict:
+    """The bwrap a commands turn's sandbox launcher finds (codex looks it up on the commands'
+    PATH, else the CLI's own, before confinement: ``CodexAdapter.commands_path``), by identity
+    and digest; "bundled" when there's none, and codex uses its own (codex-7 on #331)."""
+    import shutil
+    search = path or {**os.environ, **ad.child_env()}.get("PATH") or os.defpath
+    search = os.pathsep.join(e if os.path.isabs(e) else os.path.join(launch_dir, e or ".")
+                             for e in search.split(os.pathsep))
+    found = shutil.which("bwrap", path=search)
+    ident = peers.cli_identity(found, launch_dir) if found else None
+    if ident is None:
+        return {"bwrap": "bundled"}
+    return {"bwrap": os.path.realpath(ident[0]), "sha256": exe_digest(bus, ident)}
 
 
 def fingerprint(desc: dict) -> str:
@@ -134,13 +163,14 @@ def _changed(old: dict, new: dict) -> list[str]:
     """Which parts of a launch configuration differ, by name."""
     names = {"executable": "the executable", "version": "the CLI version", "recipe": "agent-bus's adapter recipe",
              "check": "the live check", "web_search": "web search", "network": "the commands' network",
-             "commands_path": "the commands' PATH (review_path)", "args": "the configured args",
+             "commands_path": "the commands' PATH (review_path)", "sandbox_launcher": "the sandbox's bwrap",
+             "args": "the configured args",
              "env": "the configured env", "codex_home": "CODEX_HOME", "mcp_servers": "the configured MCP servers",
              "cloud_config": "the sign-in"}
     return [names.get(k, k) for k in sorted(set(old) | set(new)) if old.get(k) != new.get(k)]
 
 
-def gate(bus, config, ad, mode: str, launch_dir: str, repo: str | None, path: str | None = None) -> dict:
+def gate(bus, config, ad, mode: str, launch_dir: str, cwd: str, path: str | None = None) -> dict:
     """Whether a headless launch of ``ad`` may go ahead (see ``describe`` for the arguments):
     {"ok": bool, "gated": bool, "error": an ISOLATION_UNVERIFIED message or None,
     "waived": the capabilities let through on a waiver, "fingerprint", "descriptor", "check"}."""
@@ -150,7 +180,7 @@ def gate(bus, config, ad, mode: str, launch_dir: str, repo: str | None, path: st
         return out
     name = ad.participant
     hint = HINT.format(name=name)
-    desc, problems = describe(bus, ad, mode, launch_dir, repo, path)
+    desc, problems = describe(bus, ad, mode, launch_dir, cwd, path)
     what = f"{name}'s {mode} turns"
     if desc is not None:
         what += f" ({desc['version']}, recipe {desc['recipe']}, web search {'on' if desc['web_search'] else 'off'})"

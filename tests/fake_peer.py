@@ -51,7 +51,7 @@ behaviour = os.environ.get("FAKE_BEHAVIOUR", "consensus")
 argv = sys.argv[1:]
 
 if argv == ["--version"]:  # agent-bus probes this once per binary (issue #32); not a turn
-    print(os.environ.get("FAKE_VERSION", f"fake-{agent} 0.0.0"))
+    print(os.environ.get(f"FAKE_{agent.upper()}_VERSION") or os.environ.get("FAKE_VERSION", f"fake-{agent} 0.0.0"))
     sys.exit(0)
 
 if agent == "codex":

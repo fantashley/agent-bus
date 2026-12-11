@@ -21,7 +21,7 @@ from agent_bus.db import Bus
 from agent_bus.service import Service
 from agent_bus.snapshot import Snapshot
 
-from conftest import pass_isolation
+from conftest import VERIFIED_CODEX, pass_isolation
 from test_head_prompts import INSTALLED, NEW_LINE, changed, write_config
 from test_review_rounds import calls, git_repo, run_job
 
@@ -473,6 +473,7 @@ def test_an_opted_in_review_runs_on_the_heads_build(env, no_spawn, nix, monkeypa
     monkeypatch.setenv("FAKE_APPROVE", "codex,antigravity")
     write_config(env, self_hosted_reviews=[str(env["repo"])])
     # The head build's worker, in another process, gates codex's turns (#32): on a recorded check.
+    monkeypatch.setenv("FAKE_CODEX_VERSION", VERIFIED_CODEX)
     pass_isolation(env, repo=str(env["repo"]))
     job, events, head, tid = review(env, reviewers=("codex", "antigravity"))
     assert job["status"] == "done" and job["pid"] == os.getpid()  # the supervisor stays the job's process
@@ -709,6 +710,7 @@ def test_a_workers_posts_carry_its_job(env, no_spawn, nix, monkeypatch):
     says which job posted it."""
     monkeypatch.setenv("FAKE_APPROVE", "codex,antigravity")
     write_config(env, self_hosted_reviews=[str(env["repo"])])
+    monkeypatch.setenv("FAKE_CODEX_VERSION", VERIFIED_CODEX)
     pass_isolation(env, repo=str(env["repo"]))
     job, _, _, tid = review(env, reviewers=("codex", "antigravity"))
     bus = env["bus"]
