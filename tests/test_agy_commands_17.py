@@ -739,3 +739,63 @@ def test_a_sandbox_that_doesnt_end_fails_the_call_and_ends_the_grant(env, monkey
         broker.load_spec(spec_env(path))
     proc.wait()
     proc.stdout.close()
+
+
+def test_a_process_whose_identity_cant_be_read_counts_as_running(env, monkeypatch):
+    """codex-2, t-80e0fb: never signalled, never taken as gone; the copy and the slot stay."""
+    from agent_bus import procinfo
+    copy, path = grant()
+    d = os.path.dirname(path)
+    sleeper = subprocess.Popen(["sleep", "30"])
+    try:
+        start = procinfo.start_time(sleeper.pid)
+        Path(d, broker.PIDS_NAME).write_text(f"{sleeper.pid} {start}\n")
+        monkeypatch.setattr(procinfo, "start_time", lambda pid: None)
+        assert broker._state(sleeper.pid, start) == "unknown"
+        assert broker._end([(sleeper.pid, start)], wait_s=0.2) is False and sleeper.poll() is None  # not signalled
+        assert broker.reap(path, wait_s=0.2) is False and os.path.exists(d)
+        slot = snapshot.take_slot()
+        snapshot.note_process(slot, sleeper.pid)
+        assert snapshot._busy(slot.k)
+        snapshot.release(slot.fd)
+    finally:
+        sleeper.kill()
+        sleeper.wait()
+
+
+def test_the_gate_stays_shut_past_the_deadline(env, monkeypatch):
+    """codex-1, t-80e0fb: setup that runs past the grant's time opens no gate."""
+    copy, path = grant(deadline=time.time() + broker.DEADLINE_MARGIN_S + 3)
+    spec = broker.load_spec(spec_env(path))
+    real = broker._child_pid
+
+    def slow(fd, proc):
+        time.sleep(2.5)
+        return real(fd, proc)
+    monkeypatch.setattr(broker, "_child_pid", slow)
+    marker = Path(copy, "ran")
+    with pytest.raises(broker.SpecError, match="time for commands is up"):
+        broker._start(spec, fake_bwrap(), f"touch {marker}", {"PATH": os.environ["PATH"]})
+    time.sleep(0.3)
+    assert not marker.exists()
+
+
+def test_a_grant_this_server_ended_stays_ended(env, monkeypatch):
+    """codex-3, t-80e0fb: the revocation is under the grant's lock, and a grant ended in memory
+    starts nothing even if its mark on disk is gone."""
+    copy, path = grant()
+    spec = broker.load_spec(spec_env(path))
+    assert broker.revoke(spec.dir) and os.path.exists(os.path.join(spec.dir, broker.REVOKED_NAME))
+    os.unlink(os.path.join(spec.dir, broker.REVOKED_NAME))
+    monkeypatch.setattr(broker, "_REVOKED", {spec.dir})
+    with pytest.raises(broker.SpecError):
+        broker._start(spec, fake_bwrap(), "true", {"PATH": os.environ["PATH"]})
+
+
+def test_giving_a_slot_back_ends_its_allocation(env):
+    """codex-3, t-80e0fb: a late registration for a slot its job gave back is refused."""
+    slot = snapshot.take_slot()
+    procs = snapshot.procs_path(slot)
+    snapshot.give_slot(slot)
+    with pytest.raises(OSError, match="another job"):
+        snapshot.register_process(procs, slot.owner, os.getpid(), "x")

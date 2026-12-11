@@ -181,7 +181,7 @@ def main() -> int:
         findings = _read_output(os.path.join(copy, "probe-out.txt"))
         snapshot.give_slot(other_slot)
         snapshot.give_slot(slot)
-        if not args.keep:
+        if not args.keep and reaped:  # a sandbox that may still run keeps its copy, as the worker does
             snapshot.remove(Path(copy))
             shutil.rmtree(home, ignore_errors=True)
     print(f"agy turn: ok={res.ok} error={res.error!r}")

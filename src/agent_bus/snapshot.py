@@ -686,8 +686,10 @@ def _busy(k: int) -> bool:
             pid_n = int(pid)
         except ValueError:
             return True
-        if procinfo.alive(pid_n) and (start == "-" or procinfo.start_time(pid_n) == start):
-            return True
+        if procinfo.alive(pid_n):
+            now = procinfo.start_time(pid_n)
+            if start == "-" or now is None or now == start:  # unreadable: maybe the same (codex-2, t-80e0fb)
+                return True
     return False
 
 
@@ -768,8 +770,14 @@ def give_slot(slot: Slot | None) -> None:
     if slot is None:
         return
     try:
-        if not _busy(slot.k):  # a command sandbox still reading it keeps it, for a sweep (codex-3)
-            _empty(slot.path)
+        # Under the registration lock, the allocation ended first: a command start still in flight
+        # for it is then refused, or registered before and keeps the slot (codex-3, t-80e0fb).
+        with _registering(str(_procs(slot.k))):
+            if not _busy(slot.k):  # a command sandbox still reading it keeps it, for a sweep
+                _new_owner(str(_procs(slot.k)))
+                _empty(slot.path)
+    except OSError:
+        pass
     finally:
         release(slot.fd)
 

@@ -447,10 +447,10 @@ def run(spec: Spec, command: str, timeout_s: float | None = None, config: cfg.Co
     why = unavailable()
     if why:
         raise SpecError(why)
-    left = spec.deadline - DEADLINE_MARGIN_S - time.time()
+    if spec.dir in _REVOKED:
+        raise SpecError("a command's sandbox didn't end: no more commands this turn")
     asked = DEFAULT_TIMEOUT_S if timeout_s is None else max(1.0, float(timeout_s))
-    limit = min(asked, MAX_TIMEOUT_S, left)
-    if limit < 1:
+    if min(asked, MAX_TIMEOUT_S, spec.deadline - DEADLINE_MARGIN_S - time.time()) < 1:
         raise SpecError("this turn's time for commands is up")
     home = os.path.expanduser("~")
     if not os.path.isabs(home) or home == "/":
@@ -459,6 +459,8 @@ def run(spec: Spec, command: str, timeout_s: float | None = None, config: cfg.Co
     path, _ = sandbox_path(os.environ.get("PATH", "/usr/bin:/bin"), spec.path_dirs, masked)
     proc, recs = _start(spec, bwrap_argv(spec, os.environ.get("PATH", "/usr/bin:/bin"), home, masked, -1),
                         command, command_env(spec, path, home))
+    # The time left counted from when the gate opened (codex-1, t-80e0fb: setup takes time too).
+    limit = max(0.0, min(asked, MAX_TIMEOUT_S, spec.deadline - DEADLINE_MARGIN_S - time.time()))
     out = _Capped(OUTPUT_CAP)
     reader = threading.Thread(target=out.drain, args=(proc.stdout,), daemon=True)
     reader.start()
@@ -474,10 +476,8 @@ def run(spec: Spec, command: str, timeout_s: float | None = None, config: cfg.Co
     if not gone:
         # A sandbox that didn't end (codex-2, t-6daba8): no command starts in this copy any more,
         # and the worker's reap, which finds it recorded, keeps the copy and the slot.
-        try:
-            Path(spec.dir, REVOKED_NAME).touch()
-        except OSError:
-            pass
+        _REVOKED.add(spec.dir)  # this server starts nothing more for the grant, even if the mark fails
+        revoke(spec.dir)
         raise SpecError("a command's sandbox didn't end: no more commands this turn")
     reader.join(timeout=5)
     return Result(exit_code=None if timed_out else proc.returncode, output=out.text(), timed_out=timed_out,
@@ -514,7 +514,7 @@ def _start(spec: Spec, argv: list[str], command: str, env: dict[str, str]) -> tu
             os.lstat(os.path.join(spec.dir, SPEC_NAME))
         except OSError:
             same = False
-        if not same or os.path.lexists(os.path.join(spec.dir, REVOKED_NAME)):
+        if not same or os.path.lexists(os.path.join(spec.dir, REVOKED_NAME)) or spec.dir in _REVOKED:
             raise SpecError("this turn's time for commands is up")
         fds: list[int] = []  # every pipe end this call still holds, closed on every path (codex-6)
         try:
@@ -537,6 +537,9 @@ def _start(spec: Spec, argv: list[str], command: str, env: dict[str, str]) -> tu
             try:
                 recs.append(_record(spec, proc.pid))
                 recs.append(_record(spec, _child_pid(ir, proc)))
+                # Still in time, and not ended meanwhile, as the gate opens (codex-1, t-80e0fb).
+                if time.time() >= spec.deadline - DEADLINE_MARGIN_S - 1 or spec.dir in _REVOKED:
+                    raise SpecError("this turn's time for commands is up")
                 proc.stdin.write(b"go\n")
                 proc.stdin.close()
             except BaseException:
@@ -590,25 +593,38 @@ def _record(spec: Spec, pid: int) -> tuple[int, str]:
     return pid, start
 
 
-def _same(pid: int, start: str | None) -> bool:
-    return procinfo.alive(pid) and (start is None or procinfo.start_time(pid) == start)
+def _state(pid: int, start: str | None) -> str:
+    """A recorded process now: "gone" (not running, or its pid reused by another process),
+    "same" (running, the start time matches, or ``start`` is None: one this process started),
+    or "unknown" (running, its start time unreadable: counted as running, never signalled;
+    codex-2, t-80e0fb)."""
+    if not procinfo.alive(pid):
+        return "gone"
+    if start is None:
+        return "same"
+    now = procinfo.start_time(pid)
+    if now is None:
+        return "unknown"
+    return "same" if now == start else "gone"
 
 
 def _end(recs: list[tuple[int, str | None]], wait_s: float) -> bool:
     """Kill the recorded sandbox processes still running (the monitor's process group, the
     namespace's init and with it the whole namespace) and wait until they are gone; whether they
-    are.  A record whose start time is None is a process this one started itself."""
-    left = [(p, st) for p, st in recs if _same(p, st)]
-    for pid, _ in left:
-        _kill_group(pid)
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except OSError:
-            pass
+    are.  A record whose start time is None is a process this one started itself; one whose
+    identity can't be checked is never signalled, and counts as not gone."""
+    left = [(p, st) for p, st in recs if _state(p, st) != "gone"]
+    for pid, st in left:
+        if _state(pid, st) == "same":
+            _kill_group(pid)
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
     end = time.time() + wait_s
     while left and time.time() < end:
         time.sleep(0.05)
-        left = [(p, st) for p, st in left if _same(p, st)]
+        left = [(p, st) for p, st in left if _state(p, st) != "gone"]
     return not left
 
 
@@ -644,12 +660,33 @@ def _parse(line: str) -> tuple[int, str] | None:
 
 
 def _alive(lines: list[str]) -> list[tuple[int, str]]:
-    out = []
-    for line in lines:
-        rec = _parse(line)
-        if rec and procinfo.alive(rec[0]) and procinfo.start_time(rec[0]) == rec[1]:
-            out.append(rec)
-    return out
+    """The records whose process may still run (its identity unknown included)."""
+    recs = [r for r in (_parse(line) for line in lines) if r]
+    return [r for r in recs if _state(*r) != "gone"]
+
+
+# Grants this server has ended itself (a sandbox that didn't end): refused even if the mark on
+# disk couldn't be written (codex-3, t-80e0fb).
+_REVOKED: set[str] = set()
+
+
+def revoke(spec_dir: str) -> bool:
+    """Mark a grant revoked under its lock, taken exclusively: a start in progress (which holds it
+    shared until its gate opens) is recorded first, and none starts after.  Whether the mark is
+    there."""
+    import fcntl
+    try:
+        lock = os.open(os.path.join(spec_dir, LOCK_NAME), os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        Path(spec_dir, REVOKED_NAME).touch()
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(lock)
 
 
 def reap(spec_path: str, wait_s: float = 10) -> bool:
@@ -658,21 +695,11 @@ def reap(spec_path: str, wait_s: float = 10) -> bool:
     they are gone; then remove the grant's directory.  The worker calls it after the turn's CLI
     has ended, before it removes the copy or lets the slot go.  Returns whether none is left: a
     record that can't be read counts as one left (codex-2)."""
-    import fcntl
     d = os.path.dirname(spec_path)
     if not os.path.isdir(d):
         return True
-    try:
-        lock = os.open(os.path.join(d, LOCK_NAME), os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    except OSError:
+    if not revoke(d):  # waits for a start in progress to be recorded
         return False
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX)  # waits for a start in progress to be recorded
-        Path(d, REVOKED_NAME).touch()
-    except OSError:
-        return False
-    finally:
-        os.close(lock)
     try:
         lines = Path(d, PIDS_NAME).read_text().splitlines()
     except FileNotFoundError:
