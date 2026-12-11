@@ -176,7 +176,14 @@ review_only?)`
 - **`change_id`** is a short label: a jj change id, a branch name or `PR #12` (letters, digits,
   space and `._/#:+-`, up to 100 characters, no parentheses).
 - **`focus`**: what the change must do (the acceptance criteria, in one to three lines) and
-  anything the reviewer should know that it can't read itself.
+  anything the reviewer should know that it can't read itself. On a follow-up, pass `focus` only
+  when the criteria change: one the review already has isn't posted again (your note covers the
+  fixes).
+- **Your change's context in `evidence`:** an item titled `Change description` (the PR body: why,
+  and what a reviewer would otherwise query, such as a version bump), and, when the diff relies on
+  something reviewers can't fetch (a private repo, CI action or build module), one titled
+  `References reviewers may not be able to access`: each exact ref or URL, with a short excerpt
+  where it matters. Amend either by title on a follow-up.
 - **`testing`**: a short note on how you tested this head (commands and results). Reviewers
   can't run tests, so they see it as your unchecked claim.
 - **Several required reviewers:** `reviewers=["codex", "antigravity"]` instead of `reviewer`.
@@ -282,7 +289,8 @@ turn there), call
 answers in its own resumed session, so it remembers the thread: don't paste context back in.
 The default question asks what got in its way (prompts, tool access and denials, the sandbox,
 diffs, the verdict or vote format); `question` replaces it. Replies never change the thread's
-status or verdicts. One debrief per peer per thread. A review that asked for changes stays
+status or verdicts. One debrief per peer per thread; a reply that is only a refusal comes back
+as a notice, not a debrief, and that peer may be asked again. A review that asked for changes stays
 `open` while it waits for your fix: debrief it once it is approved (or `needs_human`), or end
 it first with `finish_review`.
 

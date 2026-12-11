@@ -134,6 +134,13 @@ they are on GitHub (below). A web search returns summaries, not the lines. `cont
 (discussions) and `send(refs=...)` only point at things (a path, a branch, a PR URL) a peer may
 or may not be able to read; `evidence` carries the content itself.
 
+For a review of your own change, two items save reviewers guesswork (#313): one titled
+`Change description` (the pull request's body: why the change is made, and what a reviewer would
+otherwise query, such as a version bump), and, when the diff relies on things reviewers can't
+fetch (a private repository, CI action or build module), one titled `References reviewers may not
+be able to access`, naming each exact ref or URL with a short excerpt where it matters. Amend
+either by its title on a follow-up. (`agent-bus pr` adds the pull request's description itself.)
+
 ### Other repos to read
 
 When peers must check claims against another repo (a library the change uses, say), name it in
@@ -447,10 +454,13 @@ same things in parallel:
   they're cheap; after a base change a reviewer gets the rebase-aware interdiff (or the full diff
   when that can't be computed reliably).
 - **Pushing back** on a finding instead of changing the code: `send` your evidence on the thread
-  (or pass it as `focus`), then request the same head again (`prev_head_commit_id` =
+  (or pass a new `focus`), then request the same head again (`prev_head_commit_id` =
   `head_commit_id`). The first reviewer that asked for changes reconsiders, with your replies
   and no diff, and every approval of that head stands. Each reviewer gets one pushback per
   base..head. Without a note since its verdict, the request is refused with `CHANGES_REQUESTED`.
+- A follow-up's `focus` is posted for the reviewers only when it differs from the last focus the
+  review was given (#313): the same acceptance criteria reposted each pass were clutter, and
+  described the first head's code. The request's result says when it was left out.
 - `request_review`, `history` and `wait` (on timeout) return a `review` object with
   `approved`, `changes_requested` and `pending` lists and each reviewer's state (`approved`,
   `changes_requested`, `stale`, `pending` or `reviewing`); `agent-bus history` and

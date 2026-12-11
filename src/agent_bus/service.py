@@ -778,6 +778,7 @@ class Service:
         starts a review takes them."""
         if review_only is not None and not isinstance(review_only, bool):
             raise ValueError("review_only must be true or false")
+        self._focus_note = None  # set by _post_focus when a follow-up's focus is a repeat (#313)
         if testing is not None and (not isinstance(testing, str) or len(testing) > MAX_TESTING_NOTE):
             raise ValueError(f"testing must be a note of at most {MAX_TESTING_NOTE} characters")
         testing = (testing.strip() or None) if testing is not None else None
@@ -822,8 +823,8 @@ class Service:
         request = [base_commit_id, prev_head_commit_id, head_commit_id]
         refs = {"reviewer": reviewer, "repo": repo_path, "change_id": change_id,
                 "base_commit_id": base_commit_id, "head_commit_id": head_commit_id,
-                "prev_head_commit_id": prev_head_commit_id, "focus": focus, "testing": testing,
-                "heads": [head_commit_id],  # every head this thread has been asked to review
+                "prev_head_commit_id": prev_head_commit_id, "focus": focus, "last_focus": focus,
+                "testing": testing, "heads": [head_commit_id],  # every head this thread has been asked to review
                 **self._budget_refs()}
         if evidence:
             refs["evidence"] = evidence
@@ -877,7 +878,7 @@ class Service:
                     fresh = (old.get("pushbacks") or {}).get(reviewer) != current
                     if self._single_pushback(t, mine, base_commit_id, head_commit_id) and (
                             self._note_since(t, mine["id"]) is not None
-                            or (fresh and self._new_focus(focus, old.get("focus")))):
+                            or (fresh and self._new_focus(focus, self._last_focus(old)))):
                         repeat, same = False, None
                 if repeat and amended is not None:
                     self._repeat_evidence(t)
@@ -929,8 +930,7 @@ class Service:
                     kept = (old.get("peer_settings") or {}).get(reviewer, {})
                     # The follow-up runs with the thread's settings plus any new ones.
                     self._quota_check(reviewer, "reviewer", {**kept, **override})
-                    if focus:
-                        self.bus.post(t["id"], self.agent, focus, session_id=self.session_id, recipient=reviewer)
+                    self._post_focus(t, old, refs, focus, recipient=reviewer)
                     refs["heads"] = [*self._heads(t), head_commit_id]
                     if amended is not None:
                         if (old.get("base_commit_id"), current) == (base_commit_id, head_commit_id):
@@ -960,7 +960,12 @@ class Service:
         t = self.bus.thread(t["id"])
         return self._build_note({"thread": thread_summary(t), "job": job,
                                  "review": self.bus.review_standings(t["id"]),
-                                 "next": f"Call wait(\"{t['id']}\") for the verdict, or check inbox later."}, t)
+                                 "next": f"Call wait(\"{t['id']}\") for the verdict, or check inbox later.",
+                                 **self._focus_result()}, t)
+
+    def _focus_result(self) -> dict:
+        note = getattr(self, "_focus_note", None)
+        return {"focus": note} if note else {}
 
     def _build_note(self, res: dict, t: dict) -> dict:
         """``res`` with a ``build`` note, for a pass in a ``self_hosted_reviews`` repo (#188):
@@ -1186,7 +1191,7 @@ class Service:
         # Evidence must postdate the latest pass: a note that started an earlier pushback (to
         # another reviewer, #148) isn't evidence for this one.
         return (self._note_since(t, self._latest_verdict_id(t, verdict["id"])) is not None
-                or bool(fresh and self._new_focus(focus, (t["refs"] or {}).get("focus"))))
+                or bool(fresh and self._new_focus(focus, self._last_focus(t["refs"] or {}))))
 
     @staticmethod
     def _pushback_target(t: dict, standing: dict) -> str:
@@ -1203,6 +1208,36 @@ class Service:
         request that pinned the pass being repeated (#146)."""
         return bool(focus and focus.strip()) and focus.strip() != (pinned or "").strip()
 
+    @staticmethod
+    def _last_focus(refs: dict) -> str | None:
+        """The last non-blank focus this review was given (#313), whatever requests since left
+        it out: a follow-up's focus is posted for the reviewers only when it differs, since the
+        same acceptance criteria reposted each pass were clutter that described round 1's code.
+        A review from before #313 has no ``last_focus``: the pinned request's, as before."""
+        return refs["last_focus"] if "last_focus" in refs else refs.get("focus")
+
+    def _fresh_focus(self, refs: dict, focus: str | None) -> bool:
+        """Whether ``focus`` is new to the review's reviewers.  On a review from before #313,
+        whose last focus isn't known (codex-2), any focus is, as it was then."""
+        if "last_focus" not in refs:
+            return bool(focus and focus.strip())
+        return self._new_focus(focus, refs["last_focus"])
+
+    def _post_focus(self, t: dict, old: dict, refs: dict, focus: str | None, **kw) -> None:
+        """Post a follow-up's ``focus`` as the author's note when it is new (``_fresh_focus``),
+        and remember it in ``refs``; a repeat is left out, and the result says so.  A review
+        from before #313 starts tracking it at its first focus."""
+        given = bool(focus and focus.strip())
+        if given or "last_focus" in old:
+            refs["last_focus"] = focus if given else old["last_focus"]
+        else:
+            refs.pop("last_focus", None)
+        if self._fresh_focus(old, focus):
+            self.bus.post(t["id"], self.agent, focus, session_id=self.session_id, **kw)
+        elif focus and focus.strip():
+            self._focus_note = ("focus not posted again: it is the same as the focus this review already has. "
+                                "Pass focus only when the acceptance criteria change; a note covers the fixes.")
+
     def _latest_verdict_id(self, t: dict, at_least: int) -> int:
         row = self.bus._one("SELECT MAX(id) AS id FROM messages WHERE thread_id=? AND kind='review_verdict'", t["id"])
         return max(at_least, (row["id"] if row and row["id"] else 0))
@@ -1218,7 +1253,7 @@ class Service:
             raise BusError("CHANGES_REQUESTED", f"{reviewer} already reconsidered its findings at head {head} "
                            "after a pushback and still asks for changes; push a fix, or ask the human user")
         after = self._latest_verdict_id(t, verdict["id"]) if latest else verdict["id"]
-        if not (focus and focus.strip()) and self._note_since(t, after) is None:
+        if not self._fresh_focus(t["refs"] or {}, focus) and self._note_since(t, after) is None:
             raise BusError("CHANGES_REQUESTED", f"{reviewer} asked for changes at head {head}; push a fix and "
                            "request review of the new head, or, to push back on a finding, `send` a note "
                            "here with your evidence and request the same head again")
@@ -1398,7 +1433,8 @@ class Service:
             nxt = (f"Call wait(\"{t['id']}\"): {t['refs']['reviewer']} reviews first; each approval hands the "
                    "head to the next reviewer, and a request for changes waits for "
                    + ("the author's next head (or finish_review)." if t["refs"].get("review_only") else "your fix."))
-        return self._build_note({"thread": thread_summary(t), "job": job, "review": st, "next": nxt}, t)
+        return self._build_note({"thread": thread_summary(t), "job": job, "review": st, "next": nxt,
+                                 **self._focus_result()}, t)
 
     def _fresh_reviews(self, order: list[str], repo_path: str, request: list, settings: dict,
                        focus: str | None, goal: str, change_id: str | None,
@@ -1432,7 +1468,8 @@ class Service:
         self._quota_check(first, "reviewer", settings.get(first))
         refs: dict[str, Any] = {"reviewers": order, "reviewer": first, "repo": repo_path, "change_id": change_id,
                                 "base_commit_id": base, "head_commit_id": head, "prev_head_commit_id": None,
-                                "focus": focus, "opening_focus": focus, "testing": testing, "heads": [head],
+                                "focus": focus, "opening_focus": focus, "last_focus": focus, "testing": testing,
+                                "heads": [head],
                                 "revision": 0,
                                 "request": request, **self._budget_refs()}
         if settings:
@@ -1549,8 +1586,7 @@ class Service:
             self.bus.set_thread(t["id"], refs=json.dumps(old))
             return self._finish_complete(t, head), False
         self._quota_check(nxt, "reviewer", merged.get(nxt))
-        if focus:
-            self.bus.post(t["id"], self.agent, focus, session_id=self.session_id)
+        self._post_focus(t, old, refs, focus)
         # Its own last head, for the interdiff (rebase-aware if that verdict was on another
         # base, #75); the worker falls back to the full diff when it can't send one.
         last = self.bus.review_standings(t["id"])["reviewers"][nxt]

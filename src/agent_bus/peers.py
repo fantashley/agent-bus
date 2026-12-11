@@ -221,6 +221,9 @@ class Adapter:
     # copy of its own, and debriefs run in the checkout (but see keeps_workspaces).  Claude Code
     # keeps sessions per project directory; Copilot's resume from another directory is untested.
     snapshot_cwd: bool = False
+    # The harness's file reads come back with line numbers.  Copilot's don't (#313: copilot ran
+    # a separate search to cite lines), so its first pass gets prompts.SEARCH_LINES.
+    numbered_reads: bool = True
     # A resumed turn's harness header lists every directory the conversation's turns ran in or
     # added, not only this turn's (#294): so a review's debrief, which needs no copy of the
     # head, resumes in the thread's scratch directory rather than adding the live checkout.
@@ -2812,6 +2815,7 @@ class CopilotAdapter(Adapter):
         "tool.execution_start", "tool.execution_complete", "prompt_cache_break", "result"})
     web_tools = "fetch pages (no search tool)"
     web_note = " and fetch web pages"
+    numbered_reads = False
     # session.usage_checkpoint counts the whole session: a resumed probe's turn reported
     # requests 4 / cost 2 after a first turn's 2 / 1.
     session_usage = True

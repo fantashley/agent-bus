@@ -351,6 +351,12 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
         `focus` says what to check; `evidence` holds the facts to check it against. Host facts
         a reviewer can't check without a shell (what a built binary defaults to, a unit's
         effective hardening, kernel config) belong in `evidence` as the command plus its output.
+        For your own change, add an item titled "Change description" (the PR body: why, and what
+        a reviewer would otherwise query) and, when the diff relies on things reviewers can't
+        fetch (a private repo, CI action or build module), one titled "References reviewers may
+        not be able to access": each exact ref or URL, with a short excerpt where it matters.
+        On a follow-up, pass `focus` only when the acceptance criteria change: a focus the
+        review already has isn't posted to the reviewers again.
 
         `review_only=true` is for a change you didn't write and won't fix (a colleague's pull
         request): a request for changes then waits for the author's next head (`next_action`
