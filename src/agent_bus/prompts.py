@@ -540,13 +540,14 @@ here (Codex's own command policy does); there is no need to clean up."""
 # follows the diff as COMMANDS_FOR_PASS.  Installed only.
 COMMANDS_TOP = """
 Your working directory has moved to this pass's writable copy of the new head (the same relative
-paths; your earlier pass's are gone; what may run there is below the diff):
+paths; your earlier pass's are gone):
 {path}
+Only targeted checks there, never the whole test suite or `nix flake check`; nothing written there
+is kept. Its PATH and network are below the diff.
 """
+# Since #325 the limits are in COMMANDS_TOP, next to the path (codex in t-156d70).
 COMMANDS_FOR_PASS = """
-Commands for this pass, in that copy:
-- Only targeted checks there, never the whole test suite or `nix flake check`; nothing written
-  there is kept.{tools}{network}"""
+Commands for this pass, in that copy:{tools}{network}"""
 
 # COMMANDS_BLOCK on a resumed pass, whose prompt has no Rules list (#297): the copy's path, the
 # permission in short, its PATH and this pass's network setting (codex-1: web search may have been
@@ -775,6 +776,14 @@ CHECKIN_PAUSED = """ agent-bus paused your turn for this check-in, between tool 
 it: if the result of your last tool call is missing, run it again."""
 CHECKIN_LATE = """ Leave yourself time to write the verdict: start wrapping up now."""
 
+# After the lead's entries (#325: codex in t-e353de and t-156d70 wanted a compact example next to
+# the open findings): the verdict that closes them all, valid JSON with every open id
+# (worker.verdict_skeleton).  The full format stays once, at the end, where CONFIRM_LEAD's last
+# line points.  Installed only, and CONFIRM_LEAD (which a head may supply) doesn't name it, so an
+# installed worker without it never points at a missing example (codex-1 of t-2089e7).
+LEAD_VERDICT = """Your verdict settles each in "earlier" (a "status" is "fixed", "withdrawn" or "still_blocking"), e.g.:
+{example}"""
+
 # The order (#159): where the head's copy is (#186), then the open findings to settle (together
 # at the top: #212), the interdiff, then the author's notes and testing, then the setup the
 # session already has (#321: the rest of the Commands block, how to read the head) and the rules.
@@ -869,7 +878,10 @@ In short:
 - Time: about {limit}; near the limit, give your verdict from what you have.
 - Progress: before your first tool call, and when a check-in asks, one line of its own,
   "Progress: <what is done>; <what is left>". agent-bus shows the latest one to the requester.{output}
-- Answer: the JSON verdict, in the format at the end."""
+- Answer: end your reply with one JSON object, e.g.
+  {example}
+  Each finding has "file", "line", "severity" and "comment".{earlier} The full format and its
+  rules are at the end."""
 SHORT_CWD = "in the copy of the head, your working directory"
 # The same on a turn that may run commands (#297), as the Rules say.
 SHORT_COMMANDS = "in the copy of the head, your working directory, where you may run targeted checks"
@@ -877,6 +889,17 @@ SHORT_PATHS = "in the copy of the head, by absolute path"
 SHORT_HEAD = "at the head commit, as the reading notes below say"
 SHORT_OUTPUT = """
 - Output: keep each command's output small (long output is cut short)."""
+# On a turn that may run commands (#325: codex in t-156d70 wanted the command limits near the top):
+# the limits in short, the Rules and the Commands block under the head having them in full.
+SHORT_LIMITS = """
+- Commands: targeted checks only (one test file or test, a small repro, rg), never the whole
+  test suite or `nix flake check`."""
+SHORT_LIMITS_OUTPUT = """
+- Commands: targeted checks only (one test file or test, a small repro, rg), never the whole
+  test suite or `nix flake check`; keep each one's output small (long output is cut short)."""
+# The Answer line's addition on a pass with blocking findings of the reviewer's own to settle.
+SHORT_EARLIER = """ "earlier" settles each of your open blocking findings: its
+  "status" is "fixed", "withdrawn" or "still_blocking"."""
 
 # Since #313 the checklist (severity, then the first-pass or converge rules) comes right after the
 # short block, ahead of the overview, the thread's history and the diff (copilot found it buried

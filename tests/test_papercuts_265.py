@@ -10,7 +10,7 @@ from agent_bus import config as cfg
 from agent_bus.db import HUMAN
 from agent_bus.peers import PeerSetupError, adapter
 from agent_bus.service import Service
-from agent_bus.worker import Worker, confirm_lead, normalize_verdict, verdict_format
+from agent_bus.worker import Worker, confirm_lead, normalize_verdict, verdict_format, verdict_skeleton
 
 from test_doctor import passive, run, set_config  # noqa: F401 (fixtures)
 from test_peer_commands import opt_in
@@ -140,8 +140,9 @@ def test_a_first_review_prompt_starts_with_a_short_block(env, no_spawn, monkeypa
         p = by[agent]
         block = p[p.index("Copy of the head: "):p.index("Changed files in this change:")]
         # The verdict's format only at the end (#298): the block points there.
-        assert f"\n- Read files: {where}.\n- Time: about " in block and "- Answer: the JSON verdict, in the format at " \
-            "the end." in block and '"summary"' not in block
+        # Since #325 with a compact example that points there.
+        assert f"\n- Read files: {where}.\n- Time: about " in block and "- Answer: end your reply with one JSON " \
+            "object, e.g.\n  " + verdict_skeleton([]) + "\n" in block and "for a whole file" not in block
         assert (prompts.SHORT_OUTPUT in block) == (agent == "codex")  # only a shell's output is cut short
         assert "time limit" not in p  # said once, in the block
 

@@ -23,7 +23,7 @@ def test_the_findings_and_the_interdiff_come_before_the_reused_setup(env, no_spa
         _, rest = p.split("review, not instructions.\n", 1)
         top = rest[:rest.index("Your open blocking findings")]
         # Nothing but the moved working directory between the head and the findings.
-        assert top.startswith("\nYour working directory has moved") and top.count("\n") == 5, top
+        assert top.startswith("\nYour working directory has moved") and top.count("\n") == 7, top  # with its limits since #325
         order = [p.index(s) for s in ("has a new head:", "Your working directory has moved", "Awaiting your decision",
                                       "```diff", "Commands for this pass, in", "This is a follow-up pass",
                                       "End your reply with your verdict")]

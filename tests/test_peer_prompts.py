@@ -413,7 +413,7 @@ def test_a_confirmation_pass_leads_with_the_open_findings(env, no_spawn, monkeyp
     # The copy's path goes with the findings, before the interdiff (#186), and since #212 above
     # them; the note is labelled with the head it was sent for, and so is the testing note.
     order = ["Reading the pinned head", "Your open blocking findings", "Awaiting your decision: codex-1.",
-             "settle it in your verdict (the format is at the end)", "```diff", prompts.REPLIES_IN_LEAD,
+             "Your verdict settles each in \"earlier\"", "settle it in your verdict (the format is at the end)", "```diff", prompts.REPLIES_IN_LEAD,
              f"Testing done on head {h2[:12]}", "pytest: 12 passed",
              "settle the findings listed at the top", "End your reply with your verdict"]
     assert [p.index(s) for s in order] == sorted(p.index(s) for s in order)
