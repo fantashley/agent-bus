@@ -750,12 +750,13 @@ def test_a_process_whose_identity_cant_be_read_counts_as_running(env, monkeypatc
     try:
         start = procinfo.start_time(sleeper.pid)
         Path(d, broker.PIDS_NAME).write_text(f"{sleeper.pid} {start}\n")
+        slot = snapshot.take_slot()
+        snapshot.note_process(slot, sleeper.pid)  # with its real start time, before it turns unreadable
+        assert f"{sleeper.pid} {start}" in Path(snapshot.procs_path(slot)).read_text()
         monkeypatch.setattr(procinfo, "start_time", lambda pid: None)
         assert broker._state(sleeper.pid, start) == "unknown"
         assert broker._end([(sleeper.pid, start)], wait_s=0.2) is False and sleeper.poll() is None  # not signalled
         assert broker.reap(path, wait_s=0.2) is False and os.path.exists(d)
-        slot = snapshot.take_slot()
-        snapshot.note_process(slot, sleeper.pid)
         assert snapshot._busy(slot.k)
         snapshot.release(slot.fd)
     finally:
