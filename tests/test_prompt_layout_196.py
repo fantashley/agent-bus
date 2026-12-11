@@ -14,11 +14,15 @@ from test_usage_defs import change
 
 
 def _discussion(env):
+    """Antigravity's round-1 prompt, the one with the file list: not its last, a resumed round-2
+    one when codex finishes round 1 first (#317)."""
     bus, repo = env["bus"], env["repo"]
+    before = len(calls(env))
     tid = Service(bus, HUMAN).start_discussion("Which file?", peers=["codex", "antigravity"],
                                                repo=str(repo))["thread"]["id"]
     run_job(bus, tid)
-    return [c["prompt"] for c in calls(env) if c["agent"] == "antigravity"][-1]
+    return next(c["prompt"] for c in calls(env)[before:]
+                if c["agent"] == "antigravity" and "round 1, which is blind" in c["prompt"])
 
 
 def test_a_file_list_explains_an_escaped_name_only_when_it_shows_one(env, no_spawn):

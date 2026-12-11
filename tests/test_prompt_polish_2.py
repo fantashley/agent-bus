@@ -71,11 +71,15 @@ def test_builtin_type_methods_are_generic():
 
 
 def _discussion(env, question, evidence=None):
+    """Antigravity's and codex's round-1 prompts in a new discussion: the ones with its file
+    list and usages.  Not each one's last: when codex finishes round 1 first, antigravity also
+    gets a round-2 turn, whose resumed prompt has neither (#317)."""
     bus = env["bus"]
+    before = len(calls(env))
     tid = Service(bus, HUMAN).start_discussion(question, peers=["codex", "antigravity"], repo=str(env["repo"]),
                                                evidence=evidence)["thread"]["id"]
     run_job(bus, tid)
-    by = {c["agent"]: c["prompt"] for c in calls(env)}
+    by = {c["agent"]: c["prompt"] for c in calls(env)[before:] if "round 1, which is blind" in c["prompt"]}
     return by["antigravity"], by["codex"]
 
 
@@ -105,6 +109,30 @@ def test_a_discussion_shows_where_its_backticked_names_appear(env, no_spawn):
     # Nothing in backticks: none.
     agy, _ = _discussion(env, "Which file?")
     assert "agent-bus searched commit" not in agy
+
+
+def test_the_usages_reach_antigravity_whichever_peer_finishes_round_one_first(env, no_spawn, monkeypatch):
+    """#317: with codex's proposal first, antigravity gets a round-2 turn as well; its round-1
+    prompt still has the usages."""
+    import threading
+
+    from agent_bus.worker import Worker
+    _repo_with_a_name(env)
+    posted, real = threading.Event(), Worker.contribute
+
+    def contribute(self, agent, prompt, *a, blind=False, **k):
+        # Antigravity's blind turn starts only once codex's proposal is posted: P1 is codex's.
+        if blind and agent == "antigravity":
+            assert posted.wait(60)
+        try:
+            return real(self, agent, prompt, *a, blind=blind, **k)
+        finally:
+            if blind and agent == "codex":
+                posted.set()
+    monkeypatch.setattr(Worker, "contribute", contribute)
+    agy, _ = _discussion(env, "Should `drop_usage()` go?")
+    assert "agent-bus searched commit" in agy and "drop_usage (1 hit in 1 file)" in agy
+    assert len([c for c in calls(env) if c["agent"] == "antigravity"]) == 2  # the round-2 turn happened
 
 
 def _repo_with_a_name(env):
