@@ -166,6 +166,9 @@ def codex_mcp_inventory(ad: peers.CodexAdapter, repo: str, user_config: bool = T
     that runs commands, which ignores CODEX_HOME's config.toml (``--ignore-user-config``)."""
     import tomllib
     home = codex_home(ad)
+    # A participant whose own args skip the user config (codex-9 on #331).
+    explicit = "--ignore-user-config" in (ad.extra or [])
+    user_config = user_config and not explicit
     sources: list[dict] = []
     unaccounted: list[str] = []
     if MACOS:
@@ -180,7 +183,8 @@ def codex_mcp_inventory(ad: peers.CodexAdapter, repo: str, user_config: bool = T
         files.append(("user config", Path(home) / "config.toml"))
     else:
         sources.append({"source": "user config", "path": str(Path(home) / "config.toml"),
-                        "state": "ignored by a turn that runs commands (--ignore-user-config)"})
+                        "state": "ignored: the participant's args say --ignore-user-config" if explicit
+                        else "ignored by a turn that runs commands (--ignore-user-config)"})
     try:
         files += [("project config", d / ".codex" / "config.toml") for d in reversed(_repo_dirs(repo))]
     except OSError as e:

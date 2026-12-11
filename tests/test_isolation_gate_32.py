@@ -497,3 +497,76 @@ def test_a_sweep_leaves_a_live_checks_snapshot_alone(env, tmp_path):
         assert os.path.isdir(t.snap.path)
     snapshot.sweep(env["bus"])
     assert not os.path.isdir(t.snap.path)
+
+
+# ------------------------------------------------------------- second review pass (#331)
+
+def test_doctor_live_has_a_read_only_profile_per_checkout_relative_cli(env, gated):
+    # codex-1: a discussion or review in a repo finds a checkout-relative CLI there.
+    import shutil
+    sign_in(env)
+    tools = env["repo"] / "tools"
+    tools.mkdir()
+    shutil.copy2(env["tmp"] / "bin" / "fake-codex", tools / "codex")
+    conf = json.loads((env["tmp"] / "config" / "agent-bus" / "config.json").read_text())
+    conf.setdefault("peers", {}).setdefault("codex", {})["command"] = "./tools/codex"
+    write_config(env, peers=conf["peers"])
+    profs = livecheck.codex_profiles(env["bus"], cfg.Config.load(), "codex", [str(env["repo"])])
+    mine = [p for p in profs if p["mode"] == "read-only" and p["repo"] == str(env["repo"])]
+    assert mine and all(p["launch_dir"] == str(env["repo"]) and not p["problems"] for p in mine)
+    ad = adapter("codex", cfg.Config.load(), repo=str(env["repo"]))
+    ad.web_search = mine[0]["web_search"]
+    desc, _ = isolation.describe(env["bus"], ad, "read-only", str(env["repo"]), "/")
+    assert isolation.fingerprint(desc) == mine[0]["fingerprint"]
+
+
+def test_an_absolute_cli_needs_no_extra_read_only_profile(env, gated):
+    sign_in(env)
+    profs = livecheck.codex_profiles(env["bus"], cfg.Config.load(), "codex", [str(env["repo"])])
+    assert sorted(p["web_search"] for p in profs if p["mode"] == "read-only") == [False, True]
+
+
+def test_review_preflight_leaves_the_checkouts_project_config_to_the_worker(env, no_spawn, gated):
+    # codex-2: a local, uncommitted .codex/config.toml isn't the pinned head's.
+    from test_review_rounds import git_repo
+    base, commit = git_repo(env["repo"])
+    head = commit("changed\n")
+    pass_isolation(env, repo=str(env["repo"]))
+    (env["repo"] / ".codex").mkdir()
+    (env["repo"] / ".codex" / "config.toml").write_text('cli_auth_credentials_store = "keyring"\n')
+    claude = Service(env["bus"], "claude", env["bus"].register_session("claude"))
+    assert claude.request_review("codex", str(env["repo"]), base, head)["thread"]["id"]
+
+
+def test_an_unreadable_sandbox_launcher_refuses(env, gated, tmp_path):
+    # codex-7: a bwrap with no digest can't be told from another at the same path.
+    sign_in(env)
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    bwrap = tools / "bwrap"
+    bwrap.write_text("#!/bin/sh\n")
+    bwrap.chmod(0o711)
+    ad = adapter("codex", cfg.Config.load())
+    real_open = open
+
+    def no_read(f, *a, **k):
+        if str(f) == str(bwrap):
+            raise PermissionError(f)
+        return real_open(f, *a, **k)
+    import builtins
+    builtins.open, saved = no_read, builtins.open
+    try:
+        desc, problems = isolation.describe(env["bus"], ad, "commands", "/", "/", str(tools))
+    finally:
+        builtins.open = saved
+    assert desc["sandbox_launcher"]["sha256"] is None
+    assert any("sandbox launcher" in p for p in problems)
+
+
+def test_the_participants_own_ignore_user_config_skips_the_user_layer(env):
+    # codex-9: Codex skips a keyring store in a config it was told to ignore.
+    sign_in(env)
+    (codex_home(env) / "config.toml").write_text('cli_auth_credentials_store = "keyring"\n')
+    write_config(env, participants={"codex": {"args": ["--ignore-user-config"]}})
+    inv = doctor.codex_mcp_inventory(adapter("codex", cfg.Config.load()), str(env["repo"]), version=VERIFIED_CODEX)
+    assert inv["complete"], inv["unaccounted"]

@@ -218,31 +218,39 @@ def codex_profiles(bus, config, participant: str, repos: list[str]) -> list[dict
     found: dict[str, dict] = {}
 
     def add(mode: str, repo: str | None, web: bool, path: str | None) -> None:
-        ad = adapter(participant, config, repo=repo)
-        ad.web_search = web
-        desc, problems = isolation.describe(bus, ad, mode, repo or "/", repo or "/", path)
-        if desc is None:
-            fp = f"none:{mode}:{repo}"
-        else:
-            fp = isolation.fingerprint(desc)
+        prof = {"mode": mode, "repo": repo, "launch_dir": repo or "/", "cwd": repo if mode == "commands" else "/",
+                "web_search": web, "path": path}
+        desc, problems = describe_profile(bus, config, participant, prof)
+        fp = isolation.fingerprint(desc) if desc is not None else f"none:{mode}:{repo}"
         label = f"{mode}, web search {'on' if web else 'off'}" + (f", {repo}" if repo else "")
-        found.setdefault(fp, {"mode": mode, "repo": repo, "launch_dir": repo or "/", "web_search": web, "path": path,
-                              "descriptor": desc, "problems": problems, "fingerprint": fp if desc else None,
-                              "label": label})
+        found.setdefault(fp, {**prof, "descriptor": desc, "problems": problems,
+                              "fingerprint": fp if desc else None, "label": label})
 
     on = config.web_search(participant)
     for web in ([True, False] if on else [False]):
         add("read-only", None, web, None)
     for repo in repos:
-        if not config.peer_commands(repo):
-            continue
         ad = adapter(participant, config, repo=repo)
-        if not ad.runs_commands or ad.commands_unavailable():
+        # A read-only turn in this repo finds the CLI from its checkout (a relative command or
+        # PATH entry): the same configuration as above unless that changes it (codex-1).
+        for web in ([True, False] if ad.web_search else [False]):
+            add("read-only", repo, web, None)
+        if not config.peer_commands(repo) or not ad.runs_commands or ad.commands_unavailable():
             continue
         path = ad.commands_path(usable_review_dirs(config, repo)[0])
         for web in ([True, False] if ad.web_search else [False]):
             add("commands", repo, web, path)
     return list(found.values())
+
+
+def describe_profile(bus, config, participant: str, prof: dict) -> tuple[dict | None, list[str]]:
+    """``isolation.describe`` of a profile's launch: the CLI found from its ``launch_dir``, the
+    inventory of its ``cwd``."""
+    from . import isolation
+    from .peers import adapter
+    ad = adapter(participant, config, repo=prof["repo"])
+    ad.web_search = prof["web_search"]
+    return isolation.describe(bus, ad, prof["mode"], prof["launch_dir"], prof["cwd"], prof["path"])
 
 
 def _git_repo(d, nonce: str) -> str | None:
@@ -433,9 +441,8 @@ def check_profile(bus, config, participant: str, prof: dict, run: str, index: in
     MCP control, the sentinel left on, which must be offered and reached."""
     import contextlib
     from . import isolation
-    from .peers import cli_identity
     t0 = __import__("time").time()
-    before = cli_identity(config.peer_command(participant), prof["launch_dir"])
+    before = describe_profile(bus, config, participant, prof)[0]
     with contextlib.ExitStack() as stack:
         t = _Turns(bus, config, participant, prof, stack, run, index)
         if prof["mode"] == "commands":
@@ -471,14 +478,14 @@ def check_profile(bus, config, participant: str, prof: dict, run: str, index: in
                            "the sentinel, left on, was offered and reached" if ok
                            else "the sentinel left on wasn't " + " and ".join(k for k, v in seen.items() if not v)
                            + ", so its silence proves nothing"))
-    # The executable that ran is the one recorded: the same identity before and after, with the
-    # recorded digest.
-    after = cli_identity(config.peer_command(participant), prof["launch_dir"])
-    exe = prof["descriptor"]["executable"]
-    same = (before is not None and before == after and before[0] == exe["path"]
-            and isolation.exe_digest(bus, after) == exe["sha256"])
-    lines.append(_line(OK if same else INCONCLUSIVE, "turn:executable",
-                       "the one recorded, unchanged" if same else "not the one recorded, or it changed during the check"))
+    # What ran is the launch recorded: its whole descriptor (the executable, the sandbox's bwrap,
+    # config) the same before and after (codex-1, codex-7 on #331).
+    after = describe_profile(bus, config, participant, prof)[0]
+    same = (before is not None and after is not None
+            and isolation.fingerprint(before) == isolation.fingerprint(after) == prof["fingerprint"])
+    lines.append(_line(OK if same else INCONCLUSIVE, "turn:launch",
+                       "the one recorded, unchanged" if same
+                       else "not the one recorded, or it changed during the check"))
     lines.append(_line("NOTE", "time", f"{round(__import__('time').time() - t0)} s"))
     return lines
 

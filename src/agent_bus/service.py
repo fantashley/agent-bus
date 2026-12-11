@@ -650,11 +650,14 @@ class Service:
             return None
         ad = adapter(agent, self.config, repo=repo, read_repos=[r["repo"] for r in read or []])
         where = repo or "/"
-        errors = [isolation.gate(self.bus, self.config, ad, "read-only", where, where)["error"]]
+        # A review's turns run in a snapshot or copy of the pinned head, whose project config the
+        # worker's gate reads; the live checkout's isn't theirs, so it isn't judged here (codex-2).
+        cwd = "/" if kind == "review" else where
+        errors = [isolation.gate(self.bus, self.config, ad, "read-only", where, cwd)["error"]]
         if kind == "review" and repo and ADAPTERS[self.config.harness_of(agent)].runs_commands \
                 and self.config.peer_commands(repo) and not ad.commands_unavailable():
             path = ad.commands_path(usable_review_dirs(self.config, repo)[0])
-            errors.insert(0, isolation.gate(self.bus, self.config, ad, "commands", where, where, path)["error"])
+            errors.insert(0, isolation.gate(self.bus, self.config, ad, "commands", where, cwd, path)["error"])
         return errors[0] if all(errors) else None
 
     def _isolation_check(self, agent: str, repo: str | None, read: list[dict] | None, kind: str) -> None:

@@ -1466,14 +1466,15 @@ slices of #32, so their turns aren't gated yet. **A headless Codex peer turn lau
 configuration.** Otherwise the turn is refused before the CLI starts, with
 `ISOLATION_UNVERIFIED` and the command to run; naming Codex in `start_discussion` or a new
 `request_review` fails fast with the same code (a review only when every mode its turns could
-run in is refused: one in a `peer_commands` repo may fall back to read-only turns), and a default discussion roster leaves it out
+run in is refused: one in a `peer_commands` repo may fall back to read-only turns; and not for
+the live checkout's own project config, which isn't the pinned head's), and a default discussion roster leaves it out
 and says why.
 
 A launch configuration is: the executable (its resolved path and the SHA-256 of its bytes,
 hashed once per binary), its `--version`, agent-bus's adapter recipe and the live check's own
 revision, whether the turn is read-only or runs commands (`peer_commands`), web search and the
 commands' network, the commands' `PATH` (`review_path`) and the `bwrap` their sandbox
-launcher finds on it (or Codex's bundled one), digests of the participant's configured
+launcher finds on it (or Codex's bundled one; one that can't be read refuses), digests of the participant's configured
 `args` and `env`, its `CODEX_HOME`, the MCP servers its config defines outside a checkout, and how
 its cloud config is ruled out (sign-in mode and plan). The inventory is of the directory the turn
 runs in (a review's snapshot or writable copy), while the CLI is found from the checkout. Model and effort aren't part of it. Any
@@ -1490,8 +1491,9 @@ agent-bus doctor --live --agent codex --no-real  # the free stub turns only
 agent-bus doctor --live --agent codex --repo ~/src/project  # read-only, plus this repo's commands turns
 ```
 
-For each configuration (read-only with web search on and off; for each allow-listed repo with
-`peer_commands`, a turn that runs commands with its network and without), it runs the
+For each configuration (read-only with web search on and off, found from `/` and from each
+allow-listed repo's checkout, which differ only for a checkout-relative CLI; for each allow-listed
+repo with `peer_commands`, a turn that runs commands with its network and without), it runs the
 production adapter in scratch state with a **local stub as the model**, so every attempt is
 really made (a real model may decline, and its reply proves nothing), and the host judges the
 outcome from what it can see:
@@ -1507,8 +1509,8 @@ outcome from what it can see:
 - the **MCP control**: one more turn with the sentinel left on must offer its tools and reach it,
   proving the detector sees a live server on this build;
 - each turn's results are matched to the stub's calls by call id, so a resumed turn never
-  counts an earlier turn's result, and the executable must be the one recorded, unchanged, before
-  and after;
+  counts an earlier turn's result, and the launch must be the one recorded, unchanged, before
+  and after (its whole descriptor: the executable, the sandbox's `bwrap`, the config);
 - then **one short real turn pair** (paid, a few cents; `--no-real` skips it), only once the
   gate passes its read-only launch with nothing waived: a fresh turn
   reads a nonce file and, with web search on, searches; a resume with no fresh-session fallback

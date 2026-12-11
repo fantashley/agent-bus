@@ -37,7 +37,7 @@ from . import peers
 GATED = frozenset({"codex"})
 # The live check's own revision: bump it when what doctor --live checks changes, so earlier
 # results stop counting.
-CHECK_RECIPE = "2"
+CHECK_RECIPE = "3"
 CAPABILITIES = ("write", "mcp")
 MODES = ("read-only", "commands")
 PASS, FAIL, INCONCLUSIVE = "pass", "fail", "inconclusive"
@@ -110,6 +110,9 @@ def describe(bus, ad, mode: str, launch_dir: str, cwd: str, path: str | None = N
                   # model settings, which drop a configured -m, don't change isolation).
                   "args": _digest(ad.extra),
                   "env": _digest(ad.config.peer_env(ad.participant))}
+    launcher = desc["sandbox_launcher"]
+    if launcher and launcher.get("bwrap") != "bundled" and not launcher.get("sha256"):
+        problems.append(f"its sandbox launcher {launcher['bwrap']} can't be read to fingerprint it")
     if ad.agent == "codex":
         desc["codex_home"] = doctor.codex_home(ad)
         inv = doctor.codex_mcp_inventory(ad, cwd, user_config=mode != "commands", version=desc["version"])
