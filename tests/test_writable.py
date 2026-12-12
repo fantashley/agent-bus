@@ -839,7 +839,13 @@ def test_scope_names_and_targets_are_checked():
         writable.scope_command("evil; rm -rf /", ["true"])
     with pytest.raises(ValueError):
         writable.quiesce("/sys/fs/cgroup/user.slice")
-    assert writable.scope_command("agent-bus-j-1", ["true"])[:4] == ["systemd-run", "--user", "--scope", "--quiet"]
+    if writable.systemd_run() is None:
+        with pytest.raises(BusError):  # never a bare name the turn's PATH would resolve (codex-6 on #375)
+            writable.scope_command("agent-bus-j-1", ["true"])
+        return
+    argv = writable.scope_command("agent-bus-j-1", ["true"])
+    assert argv[0] == writable.systemd_run() and os.path.isabs(argv[0])
+    assert argv[1:4] == ["--user", "--scope", "--quiet"]
 
 
 def _scopes_work() -> bool:

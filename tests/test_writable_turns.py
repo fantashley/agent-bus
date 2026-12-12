@@ -179,7 +179,7 @@ def test_the_job_checks_the_opt_in_again(wc, env):
     set_conf(env, repos=[{"path": str(wc["repo"]), "peer_commands": True}])
     run_job(bus, t["id"], code=1)
     assert bus.thread(t["id"])["status"] == "needs_human" and not proposals(bus, t["id"])
-    assert bus.jobs(t["id"])[-1]["error"].startswith("PEER_WRITES_OFF")
+    assert bus.jobs(t["id"])[-1]["error"].startswith("not run: PEER_WRITES_OFF")
     assert not env["log"].exists() and bus.workspace(t["id"]) is None
 
 
@@ -331,9 +331,13 @@ def test_codex_config_changes_are_read_without_following_links(wc):
     (ws / ".codex" / "keep.txt").unlink()
     (ws / ".codex" / "keep.txt").symlink_to("/etc/passwd")
     os.chmod(ws / ".codex", 0o700)
-    assert writable.codex_config_changes(rec) == [".codex/keep.txt: changed"]
+    assert writable.codex_config_changes(rec) == [".codex/keep.txt: a link (Codex would read where it leads)"]
     shutil.rmtree(ws / ".codex")
     assert writable.codex_config_changes(rec) == [".codex/keep.txt: removed"]
+    (ws / "elsewhere").mkdir()
+    (ws / "elsewhere" / "keep.txt").write_text("base\n")
+    (ws / ".codex").symlink_to("elsewhere")  # the same content, by a link: refused all the same
+    assert writable.codex_config_changes(rec)[0] == ".codex: a link (Codex would read where it leads)"
 
 
 def test_a_gone_workspace_is_rebuilt_from_the_last_proposal_with_a_notice(wc, monkeypatch):
@@ -501,3 +505,228 @@ def test_a_contained_process_is_in_its_own_scope_and_cgroup_namespace_and_quiesc
         if proc.poll() is None:
             os.killpg(proc.pid, 9)
             proc.wait()
+
+
+# ---------------------------------------------------------------- review t-42a795 (#375)
+
+class Crash(Exception):
+    pass
+
+
+def test_a_scope_a_dead_worker_left_is_emptied_before_the_workspace_is_used(wc, monkeypatch):
+    """codex-2: a scope is recorded before its launch and forgotten only once seen empty."""
+    bus = wc["bus"]
+    monkeypatch.setenv("FAKE_CODEX_EDIT", EDIT)
+    t, job = changes.start(bus, wc["conf"], str(wc["repo"]), wc["base"], "codex", "x")
+    run_job(bus, t["id"])
+    assert bus.scopes(t["id"]) == []  # seen empty: forgotten
+    bus.add_scope("agent-bus-j-dead-0001", t["id"], job["id"])  # a worker that died mid-turn
+    bus.set_scope_cgroup("agent-bus-j-dead-0001", "/sys/fs/cgroup/fake/agent-bus-j-dead-0001.scope")
+    wc["scopes"].quiet = False
+    changes.revise(bus, wc["conf"], t["id"], "again")
+    n = len(codex_calls(wc["env"]))
+    run_job(bus, t["id"], code=1)
+    assert len(codex_calls(wc["env"])) == n and bus.thread(t["id"])["status"] == "needs_human"
+    assert "processes of an earlier turn still run" in bus.history(t["id"])["messages"][-1]["body"]
+    assert bus.jobs(t["id"])[-1]["error"].startswith("not run: WORKSPACE_REFUSED")
+    # Nor is it removed meanwhile, cancelled or not.
+    from agent_bus.service import Service
+    assert not writable.remove_workspace(bus, t["id"], wait=0) and bus.workspace(t["id"]) is not None
+    wc["scopes"].quiet = True
+    changes.revise(bus, wc["conf"], t["id"], "again")
+    run_job(bus, t["id"])
+    assert bus.scopes(t["id"]) == [] and len(proposals(bus, t["id"])) == 2
+    Service(bus, HUMAN).cancel(t["id"])
+    assert writable.remove_workspace(bus, t["id"], wait=0) and bus.workspace(t["id"]) is None
+
+
+def test_a_scope_that_wont_empty_keeps_its_record_and_blocks_the_next_revision(wc, monkeypatch):
+    bus = wc["bus"]
+    wc["scopes"].quiet = False
+    t, _ = changes.start(bus, wc["conf"], str(wc["repo"]), wc["base"], "codex", "x")
+    run_job(bus, t["id"])
+    assert bus.thread(t["id"])["status"] == "needs_human" and len(bus.scopes(t["id"])) == 1
+    changes.revise(bus, wc["conf"], t["id"], "again")  # accepted, but nothing runs while it is populated
+    n = len(codex_calls(wc["env"]))
+    run_job(bus, t["id"], code=1)
+    assert len(codex_calls(wc["env"])) == n and not bus.publications(t["id"])
+
+
+def test_no_run_starts_after_one_whose_scope_didnt_empty(wc):
+    """codex-2: the resume fallback can't launch a second CLI once a scope didn't empty."""
+    ad = adapter("codex", wc["conf"], repo=str(wc["repo"]))
+    res = changes.contained_run(ad, str(wc["root"]), "p", 30, lambda *a: None, tag="j-1", path=None,
+                                unquiet=["/sys/fs/cgroup/fake/agent-bus-j-1-x.scope"])
+    assert res.refused and not res.launched and not res.ok
+    res = changes.contained_run(ad, str(wc["root"]), "p", 30, lambda *a: None, tag="j-1", path=None, unquiet=[],
+                                precheck=lambda: "WORKSPACE_REFUSED: .codex/config.toml: added")
+    assert res.refused and not res.launched and res.error.startswith("WORKSPACE_REFUSED")
+    assert not wc["env"]["log"].exists()  # codex-7: the CLI never ran
+
+
+@pytest.mark.parametrize("at", ["capture", "inputs", "ref", "ref_written"])
+def test_a_publication_a_dead_worker_left_is_finished_before_the_next_turn(wc, monkeypatch, at):
+    """codex-3: recovered by its own job, before any turn may change the workspace."""
+    bus, repo = wc["bus"], wc["repo"]
+    monkeypatch.setenv("FAKE_CODEX_EDIT", EDIT)
+    real_build = writable.build_commit
+    if at == "capture":
+        monkeypatch.setattr(writable, "build_commit", lambda *a, **k: (_ for _ in ()).throw(Crash()))
+    else:
+        monkeypatch.setattr(writable, "_checkpoint", lambda stage: (_ for _ in ()).throw(Crash()) if stage == at else 0)
+    t, job = changes.start(bus, wc["conf"], str(repo), wc["base"], "codex", "x")
+    with pytest.raises(Crash):
+        Worker(bus, job["id"]).run()
+    monkeypatch.setattr(writable, "_checkpoint", lambda stage: None)
+    monkeypatch.setattr(writable, "build_commit", real_build)
+    assert bus.jobs(t["id"])[-1]["status"] == "failed" and not proposals(bus, t["id"])
+    changes.revise(bus, wc["conf"], t["id"], "again")
+    run_job(bus, t["id"])
+    p1, p2 = [p["data"] for p in proposals(bus, t["id"])]
+    assert (p1["n"], p1["job_id"], p2["n"]) == (1, job["id"], 2)
+    assert show(repo, p1["commit"], "notes.txt") == "first"  # the first turn's work, not the second's
+    assert show(repo, p2["commit"], "notes.txt") == "first\nsecond"
+    assert p1["partial"] is (at == "capture")  # a capture made after the turn's job died lost its reply
+    assert len(codex_calls(wc["env"])) == 2
+
+
+def test_a_reclaimed_job_finishes_its_publication_and_runs_no_second_turn(wc, monkeypatch):
+    bus = wc["bus"]
+    monkeypatch.setenv("FAKE_CODEX_EDIT", EDIT)
+    monkeypatch.setattr(writable, "_checkpoint", lambda stage: (_ for _ in ()).throw(Crash()) if stage == "ref" else 0)
+    t, job = changes.start(bus, wc["conf"], str(wc["repo"]), wc["base"], "codex", "x")
+    with pytest.raises(Crash):
+        Worker(bus, job["id"]).run()
+    monkeypatch.setattr(writable, "_checkpoint", lambda stage: None)
+    with bus.tx():
+        bus.conn.execute("UPDATE jobs SET status='queued', lease_owner=NULL, lease_expires=NULL, error=NULL WHERE id=?",
+                         (job["id"],))
+    run_job(bus, t["id"])
+    assert len(codex_calls(wc["env"])) == 1 and len(proposals(bus, t["id"])) == 1
+    assert bus.jobs(t["id"])[-1]["status"] == "done"
+
+
+def test_a_cancel_after_the_intent_still_publishes_when_the_worker_died(wc, monkeypatch):
+    bus = wc["bus"]
+    monkeypatch.setenv("FAKE_CODEX_EDIT", EDIT)
+    monkeypatch.setattr(writable, "_checkpoint", lambda stage: (_ for _ in ()).throw(Crash()) if stage == "inputs" else 0)
+    t, job = changes.start(bus, wc["conf"], str(wc["repo"]), wc["base"], "codex", "x")
+    with pytest.raises(Crash):
+        Worker(bus, job["id"]).run()
+    monkeypatch.setattr(writable, "_checkpoint", lambda stage: None)
+    from agent_bus.service import Service
+    Service(bus, HUMAN).cancel(t["id"])
+    writable.sweep_workspaces(bus)  # the closed thread's workspace goes, its publication first
+    [p] = proposals(bus, t["id"])
+    assert p["data"]["n"] == 1 and bus.workspace(t["id"]) is None
+    assert show(wc["repo"], p["data"]["commit"], "notes.txt") == "first"
+
+
+def test_a_workspace_under_an_earlier_root_stays_masked_and_isnt_reused(wc, env, tmp_path, monkeypatch):
+    """codex-4."""
+    bus = wc["bus"]
+    t, _ = changes.start(bus, wc["conf"], str(wc["repo"]), wc["base"], "codex", "x")
+    run_job(bus, t["id"])
+    tdir = bus.workspace(t["id"])["tdir"]
+    new_root = tmp_path / "newroot"
+    new_root.mkdir()
+    conf = set_conf(env, writable_root=str(new_root))
+    monkeypatch.setattr(writable, "check_root", lambda conf, checkout=None: os.path.realpath(new_root))
+    masked = credential_paths()
+    assert os.path.realpath(new_root) in masked and os.path.realpath(tdir) in masked
+    conf = set_conf(env, writable_root=None)
+    assert os.path.realpath(tdir) in credential_paths()  # cleared: still masked while it exists
+    conf = set_conf(env, writable_root=str(new_root))
+    changes.revise(bus, conf, t["id"], "again")
+    n = len(codex_calls(wc["env"]))
+    run_job(bus, t["id"], code=1)
+    assert len(codex_calls(wc["env"])) == n
+    assert "isn't under writable_root as configured now" in bus.history(t["id"])["messages"][-1]["body"]
+
+
+def test_a_waiver_never_admits_a_writable_launch(wc, env, gated, monkeypatch):
+    """codex-5."""
+    from conftest import pass_isolation
+    monkeypatch.setattr(isolation, "_containment", lambda bus: {"contained": True, "file_cap": 1})
+    set_conf(env, participants={"codex": {"isolation_waiver": ["write", "mcp"]}})
+    conf = cfg.Config.load()
+    bus, repo = wc["bus"], str(wc["repo"])
+    pass_isolation(wc["env"], mode="read-only", repo=repo)  # its sign-in, ruling out a cloud config
+    ad = adapter("codex", conf, repo=repo)
+    gc = isolation.gate(bus, conf, ad, "commands", repo, repo); assert gc["ok"], gc  # waived, as before
+    g = isolation.gate(bus, conf, ad, "writable", repo, repo)
+    assert not g["ok"] and g["waived"] == [] and g["error"].startswith("ISOLATION_UNVERIFIED")
+    pass_isolation(wc["env"], mode="writable", repo=repo, mcp="inconclusive")
+    g = isolation.gate(bus, conf, ad, "writable", repo, repo)
+    assert not g["ok"] and "inconclusive" in g["error"]
+
+
+def test_the_gate_fingerprints_the_launcher_the_turn_is_started_with():
+    """codex-6."""
+    if writable.systemd_run() is None or writable._unshare() is None or writable.cgroup_problems():
+        pytest.skip("no scopes here")
+    from agent_bus.db import Bus
+    desc = isolation._containment(Bus())
+    argv = writable.contained_command("agent-bus-j-1", ["true"])
+    assert desc["systemd-run"]["real"] == argv[0] and desc["unshare"]["real"] == argv[argv.index("--") + 1]
+
+
+def test_a_revision_racing_a_cancel_leaves_no_job(wc, monkeypatch):
+    """codex-8."""
+    bus = wc["bus"]
+    t, _ = changes.start(bus, wc["conf"], str(wc["repo"]), wc["base"], "codex", "x")
+    run_job(bus, t["id"])
+    jobs = len(bus.jobs(t["id"]))
+    monkeypatch.setattr(bus, "transition", lambda *a, **k: False)  # a cancel won in between
+    with pytest.raises(BusError) as e:
+        changes.revise(bus, wc["conf"], t["id"], "again")
+    assert e.value.code == "THREAD_CLOSED" and len(bus.jobs(t["id"])) == jobs
+
+
+def test_a_busy_workspace_lock_refuses_without_using_a_revision(wc, monkeypatch):
+    """codex-9."""
+    from contextlib import contextmanager
+    bus = wc["bus"]
+    t, _ = changes.start(bus, wc["conf"], str(wc["repo"]), wc["base"], "codex", "x")
+    run_job(bus, t["id"])
+
+    @contextmanager
+    def busy(tid, wait=0):
+        yield False
+    real = writable.ws_lock
+    monkeypatch.setattr(writable, "ws_lock", busy)
+    changes.revise(bus, wc["conf"], t["id"], "again")
+    run_job(bus, t["id"], code=1)
+    assert "ask for the revision again" in bus.history(t["id"])["messages"][-1]["body"]
+    assert "agent-bus resume" not in bus.history(t["id"])["messages"][-1]["body"]
+    assert changes.counted_jobs(bus, t["id"]) == 1
+    monkeypatch.setattr(writable, "ws_lock", real)
+    changes.revise(bus, wc["conf"], t["id"], "again")
+    run_job(bus, t["id"])
+    assert len(proposals(bus, t["id"])) == 2
+
+
+@pytest.mark.skipif(not _scopes_here(), reason="no systemd user scopes on this host")
+def test_a_detached_process_holding_the_clis_stdout_is_ended_with_the_scope(wc, monkeypatch):
+    """codex-1, with real scopes: the CLI exits, a process it started in a session of its own keeps
+    its stdout open; the scope is emptied as the turn ends, so the read sees EOF."""
+    for name in ("cgroup_problems", "contained_command", "scope_dir", "contained", "populated", "quiesce"):
+        monkeypatch.setattr(writable, name, REAL[name])  # the real ones, not FakeScopes'
+    bus = wc["bus"]
+    marker = f"sleep 300.{os.getpid()}{time.time_ns() % 100000}"
+    monkeypatch.setenv("FAKE_CODEX_EDIT", f"echo first > notes.txt; setsid {marker} &")
+    t, _ = changes.start(bus, wc["conf"], str(wc["repo"]), wc["base"], "codex", "x", timeout_s=120)
+    started = time.time()
+    done = threading.Event()
+    threading.Thread(target=lambda: (run_job(bus, t["id"]), done.set()), daemon=True).start()
+    try:
+        assert done.wait(90), "the turn's read never ended"
+    finally:
+        subprocess.run(["pkill", "-f", marker], check=False)
+    assert time.time() - started < 90 and len(proposals(bus, t["id"])) == 1
+    assert bus.scopes(t["id"]) == []
+    assert subprocess.run(["pgrep", "-f", marker], capture_output=True).returncode == 1
+
+
+REAL = {name: getattr(writable, name) for name in
+        ("cgroup_problems", "contained_command", "scope_dir", "contained", "populated", "quiesce")}

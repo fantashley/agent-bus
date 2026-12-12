@@ -532,6 +532,9 @@ class Adapter:
             try:
                 unit = writable.scope_unit(str(self.commands.get("tag") or "turn"))
                 argv = writable.contained_command(unit, argv)
+                record = self.commands.get("record_scope")
+                if record is not None:
+                    record(unit)  # before the launch: a worker that dies mid-turn leaves it to settle
             except (BusError, ValueError) as e:
                 return TurnResult(ok=False, error=f"PEER_SETUP: the turn can't be contained: {e}", refused=True,
                                   launched=False)
@@ -541,6 +544,18 @@ class Adapter:
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True, env=env)
         except OSError as e:
             return TurnResult(ok=False, error=f"could not start {inv.argv[0]}: {e}", launched=False)
+        stop_scope = (self.commands or {}).get("stop_scope")
+
+        def end_turn() -> None:
+            # The process group, and for a writable turn its whole scope (codex-1 on #375): a
+            # descendant that left the group may hold the CLI's stdout open, and the read below
+            # only ends at EOF.
+            _killpg(proc)
+            if stop_scope is not None:
+                try:
+                    stop_scope()
+                except Exception:  # noqa: BLE001 - judged again once the run returns (contained_run)
+                    pass
         if contain is not None:
             try:
                 ok = contain(proc.pid, unit)
@@ -597,12 +612,13 @@ class Adapter:
             while not killer_done.wait(0.5):
                 if time.time() > end or cancelled():
                     timed_out = time.time() > end
-                    _killpg(proc)
+                    end_turn()
                     return
                 if self.commands and proc.poll() is not None:
                     # The CLI is gone, but a command it left in the background may hold its
-                    # stdout open (and keep writing in the copy): end the group (#17).
-                    _killpg(proc)
+                    # stdout open (and keep writing in the copy): end the group (#17), and a
+                    # writable turn's scope.
+                    end_turn()
                     return
                 if plan is not None and not st.done and plan.paused is None:
                     plan.tick(time.time(), send)
@@ -1476,7 +1492,28 @@ def writable_root_mask() -> list[str]:
     it).  Read from the config as it is now; a config that can't be loaded fails the turn rather
     than leaving the root readable."""
     root = cfg.Config.load().writable_root
-    return [root] if root else []
+    return ([root] if root else []) + recorded_workspaces()
+
+
+def recorded_workspaces() -> list[str]:
+    """The thread directories of every recorded change workspace (#17 stage 2), wherever the
+    writable root was when each was made: one made under an earlier root stays masked until it is
+    removed (codex-4 on #375).  Read from the database read-only; one that exists but can't be
+    read fails the turn (PeerSetupError) rather than leaving a workspace readable."""
+    import sqlite3
+    db = cfg.db_path()
+    if not db.exists():
+        return []
+    try:
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
+        try:
+            return [r[0] for r in conn.execute("SELECT tdir FROM workspaces")]
+        finally:
+            conn.close()
+    except sqlite3.OperationalError as e:
+        if "no such table" in str(e):
+            return []
+        raise PeerSetupError(f"PEER_SETUP: agent-bus's database can't be read to mask change workspaces: {e}") from None
 
 
 def _linked_targets(paths: list[str], depth: int = 3, limit: int = 2000) -> list[str]:

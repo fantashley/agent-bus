@@ -573,6 +573,26 @@ check, and `tests/test_writable_turns.py`.
   revision 5 re-require every Codex launch's evidence. `doctor --live` checks a writable profile
   for each repo whose own entry lets the participant write. It runs a fresh turn and a resume in
   a real change workspace (see the README).
+- **Crash safety (review t-42a795):**
+  - Each scope is recorded (`change_scopes`) before its CLI is launched, and forgotten only once
+    seen empty. Every job, and every workspace removal, first empties what is recorded
+    (`writable.settle_scopes`). A scope still running refuses the job (it doesn't use a
+    revision) and keeps the workspace.
+  - Once one run's scope didn't empty, no other run starts in that job, the fresh-session
+    fallback included.
+  - The watchdog empties the scope as soon as it ends a turn (time limit, cancel, the CLI gone),
+    so a detached process holding the CLI's stdout can't keep the read open.
+  - A publication a dead worker left unfinished is finished by its own job's row
+    (`writable.recover_publications`) before any further turn, and by the sweep before a closed
+    thread's workspace goes. A reclaimed job only finishes its publication. An `intent` captured
+    then has lost the turn's reply and is marked partial; one whose workspace is gone is refused.
+  - `.codex/` is checked before every run of the CLI, not only before a resume, and any link
+    there is refused.
+  - A recorded workspace stays masked from command turns until it is removed, wherever the root
+    was. One outside the root as configured now isn't reused.
+  - Waivers never admit a writable launch.
+  - The gate fingerprints the absolute `systemd-run` and `unshare` the turn is launched with.
+  - A job refused before its turn doesn't count toward the revision limit.
 - **Live, 2026-12-12 (codex-cli 0.175.0, this host):**
   - Every check of every profile passed, the writable one included.
   - A real start and revision on a scratch repo published `refs/agent-bus/<t>/1` and `/2`, both on

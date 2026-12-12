@@ -333,6 +333,13 @@ CREATE TABLE IF NOT EXISTS change_publications (  -- one change job's proposal, 
     UNIQUE (thread_id, n)
 );
 CREATE INDEX IF NOT EXISTS change_publications_commit ON change_publications(commit_id);
+CREATE TABLE IF NOT EXISTS change_scopes (  -- a writable turn's systemd scope until it is seen empty (#17 stage 2)
+    unit TEXT PRIMARY KEY,              -- agent-bus-<job>-<nonce>, recorded before the CLI is launched in it
+    thread_id TEXT NOT NULL,
+    job_id TEXT NOT NULL,
+    cgroup TEXT,                        -- its cgroup directory, once seen
+    created_at REAL NOT NULL
+);
 """
 
 # Created by Bus._migrate, not SCHEMA: its absence marks a database from before #41,
@@ -949,6 +956,27 @@ class Bus:
             cur = self.conn.execute("DELETE FROM workspaces WHERE thread_id=? AND tdir_dev IS ? AND tdir_ino IS ?",
                                     (thread_id, tdir_dev, tdir_ino))
         return cur.rowcount == 1
+
+    # A writable turn's scope is recorded before its CLI is launched and forgotten only once it is
+    # seen empty (writable.settle_scopes), so a worker that dies mid-turn leaves it to be emptied
+    # before the workspace is used or removed again (codex-2 on #375).
+
+    def add_scope(self, unit: str, thread_id: str, job_id: str) -> None:
+        with self.tx():
+            self.conn.execute("INSERT INTO change_scopes (unit, thread_id, job_id, created_at) VALUES (?,?,?,?)",
+                              (unit, thread_id, job_id, _now()))
+
+    def set_scope_cgroup(self, unit: str, cgroup: str) -> None:
+        with self.tx():
+            self.conn.execute("UPDATE change_scopes SET cgroup=? WHERE unit=?", (cgroup, unit))
+
+    def scopes(self, thread_id: str) -> list[dict]:
+        return [dict(r) for r in self._all("SELECT * FROM change_scopes WHERE thread_id=? ORDER BY created_at",
+                                           thread_id)]
+
+    def forget_scope(self, unit: str) -> None:
+        with self.tx():
+            self.conn.execute("DELETE FROM change_scopes WHERE unit=?", (unit,))
 
     # A publication row moves intent -> ref_written -> posted (or intent -> refused); each step is
     # conditional on the state it leaves, so a replay racing the original can't redo one.

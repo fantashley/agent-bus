@@ -222,15 +222,14 @@ def _containment(bus) -> dict:
     """How a writable turn is contained (``writable.contained_command``): systemd-run and unshare
     by identity and digest, and the per-file cap its commands get; {"contained": False, "why"}
     when a scope can't be used here (``writable.cgroup_problems``)."""
-    import shutil
     from . import writable
     why = writable.cgroup_problems()
     if why:
         return {"contained": False, "why": "; ".join(why)}
     out: dict = {"contained": True, "file_cap": writable.MAX_FILE_BYTES}
-    for name in ("systemd-run", "unshare"):
-        found = shutil.which(name)
-        ident = peers.cli_identity(found, "/") if found and os.path.isabs(found) else None
+    for name, found in (("systemd-run", writable.systemd_run()), ("unshare", writable._unshare())):
+        # The very files a writable turn is launched with (codex-6 on #375).
+        ident = peers.cli_identity(found, "/") if found else None
         sha = exe_digest(bus, ident) if ident else None
         if sha is None:
             return {"contained": False, "why": f"{name} can't be found or read"}
@@ -472,7 +471,8 @@ def gate(bus, config, ad, mode: str, launch_dir: str, cwd: str, path: str | None
                                    f"`{hint}`, then retry.")
         return out
     statuses = {c: (found[f"{c}_status"] if found else None) for c in CAPABILITIES}
-    waived = [c for c in CAPABILITIES if statuses[c] != PASS and c in waivers(config, name)]
+    # A waiver never admits a writable launch (codex-5 on #375): it needs passing evidence of both.
+    waived = [c for c in CAPABILITIES if statuses[c] != PASS and c in waivers(config, name) and mode != "writable"]
     short = [c for c in CAPABILITIES if statuses[c] != PASS and c not in waived]
     out["waived"] = waived
     if not short:

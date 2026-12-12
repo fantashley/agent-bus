@@ -299,6 +299,7 @@ class Worker:
         # directory, written in a contained run (``run_writable``); and the scopes of its runs that
         # didn't empty (nothing is captured then).
         self.change_ws: str | None = None
+        self.change_rec: dict | None = None
         self.unquiet: list[str] = []
 
     # ------------------------------------------------------------------ plumbing
@@ -1024,9 +1025,12 @@ class Worker:
         if refused:
             return refused
         before = len(self.unquiet)
+        rec = self.change_rec
         res = changes.contained_run(ad, self.change_ws, prompt, timeout, emit, tag=kw.pop("peer_tag", None),
                                     path=self.tools_plan(ad.participant)[2], unquiet=self.unquiet,
-                                    note=lambda text: self.event("scope", text, ad.participant), **kw)
+                                    note=lambda text: self.event("scope", text, ad.participant),
+                                    ledger=(self.bus, self.thread_id, self.job["id"]),
+                                    precheck=(lambda: changes._codex_config_refusal(rec)) if rec else None, **kw)
         for d in self.unquiet[before:]:
             self.event("error", f"the turn's scope {d} didn't empty after cgroup.kill", ad.participant)
         return self.recheck_sign_in(ad, g, res, **kw)
