@@ -2957,7 +2957,12 @@ class Worker:
         for a resumed session, the outlines it was given (see outlined_baseline).  ``moved``: a
         resumed follow-up whose earlier pass's copy is gone (copy_gone).  ``pointer``: a resumed
         follow-up's, whose history commands are one pointer line (HISTORY_POINTER, #339)."""
-        out = self._reading_note(refs, snap, listing, since, brief, path_note, moved, pointer)
+        # Whether the prompt's diff or commit log was cut short (codex-1 of t-1d7712): then a full
+        # copy's first pass keeps the whole set of history commands.
+        cut = not brief and diff is not None and (
+            "\n[... diff truncated" in diff or (isinstance(diff, Diff) and diff.raw is not None and diff.raw != str(diff))
+            or "\n[... " in self.commit_log(refs))
+        out = self._reading_note(refs, snap, listing, since, brief, path_note, moved, pointer, cut)
         try:
             ad = ADAPTERS[self.config.harness_of(refs["reviewer"])]
         except (KeyError, ValueError):
@@ -3121,7 +3126,7 @@ class Worker:
 
     def _reading_note(self, refs: dict, snap: snapshot.Snapshot | None, listing: bool,
                       since: str | None = None, brief: bool = False, path_note: bool = True,
-                      moved: bool = False, pointer: bool = False) -> str:
+                      moved: bool = False, pointer: bool = False, cut: bool = False) -> str:
         try:
             ad = ADAPTERS[self.config.harness_of(refs["reviewer"])]
         except (KeyError, ValueError):
@@ -3159,8 +3164,14 @@ class Worker:
             out = ""
         if not shell and ad and lists and not ad.numbered_reads and not brief:
             out += prompts.SEARCH_LINES
+        lookup = lambda commit: "".join(  # noqa: E731
+            c.format(repo=ids["repo"], commit=commit)
+            for c, ok in ((prompts.FIRST_HISTORY_GIT, git_readable(refs["repo"], kind)),
+                          (prompts.FIRST_HISTORY_JJ, kind == "jj")) if ok)
         if snap.mode == "sparse":
             out += prompts.SNAPSHOT_SPARSE.format(n=len(snap.files), total=snap.tree_files)
+            if brief and shell and commands:
+                out += prompts.SPARSE_HEAD_LOOKUP.format(commands=lookup(ids["head"]))
         if listing and not lists:
             # Only against a baseline this reviewer's session was given whole: its latest
             # "listing" record (written after each delivered pass) names that head (codex-2).
@@ -3184,13 +3195,11 @@ class Worker:
                     if ids["base"] == snapshot.ROOT_COMMIT and git_readable(refs["repo"], kind) else ids["base"])
             out += (prompts.HISTORY_POINTER if pointer else prompts.HISTORY_BRIEF).format(
                 tools=tools, base=base, head=ids["head"])
-        elif shell and commands and snap.mode == "full":
+        elif shell and commands and snap.mode == "full" and not cut:
             # The head's files, its diff and its commit messages are all in the prompt: only a file
             # at another commit is left (#353), one lookup per tool, for HISTORY_BRIEF to point at.
-            out += prompts.FIRST_HISTORY.format(commands="".join(
-                c.format(repo=ids["repo"]) for c, ok in ((prompts.FIRST_HISTORY_GIT, git_readable(refs["repo"], kind)),
-                                                        (prompts.FIRST_HISTORY_JJ, kind == "jj")) if ok))
-        elif shell and commands:  # a partial copy: files outside it are read at the head
+            out += prompts.FIRST_HISTORY.format(commands=lookup("<commit>"))
+        elif shell and commands:  # a partial copy, or a diff or log cut short: the whole set
             out += prompts.SNAPSHOT_HISTORY.format(commands=commands.format(**ids))
         return out
 
@@ -3313,7 +3322,16 @@ class Worker:
 
     def commit_log(self, refs: dict) -> str:
         """The commit messages of base..head, newest first, or "" if they can't be read.
-        Best effort: the diff is what a review can't do without."""
+        Best effort: the diff is what a review can't do without.  Read once a job for each
+        range, so the prompt's log and reading_note's check of whether it was cut agree
+        (codex-3 of t-1d7712)."""
+        key = (refs["repo"], refs["base_commit_id"], refs["head_commit_id"])
+        cache = self.__dict__.setdefault("_commit_logs", {})
+        if key not in cache:
+            cache[key] = self._commit_log(refs)
+        return cache[key]
+
+    def _commit_log(self, refs: dict) -> str:
         repo, base, head = refs["repo"], refs["base_commit_id"], refs["head_commit_id"]
         attempts = []
         kind = cfg.vcs(repo)

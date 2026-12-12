@@ -510,6 +510,13 @@ PEER_COMMANDS_NET = """
 PEER_COMMANDS_NO_NET = """
 - Network: none. No socket can be opened, so a test that starts its own server can't run here."""
 
+# On a resumed pass whose copy is partial (codex-2 of t-1d7712): its first pass may have had a full
+# copy, and so only FIRST_HISTORY's lookup of other commits, so a file outside this copy gets the
+# same lookup at the pinned head, after SNAPSHOT_SPARSE.  {commands}: FIRST_HISTORY_GIT/_JJ.
+# Installed only.
+SPARSE_HEAD_LOOKUP = """
+With your shell, read such a file at the head instead (read-only):{commands}"""
+
 # The same on a resumed pass (#304), which had them in full on its first: COMMANDS_BLOCK_BRIEF's.
 PEER_COMMANDS_NET_BRIEF = """
 - Network: public hosts only, not local or private ones; a test's own server on 127.0.0.1 only
@@ -996,14 +1003,15 @@ FIRST_OUTPUT = """
 # one lookup the copy, the diff and the commit messages don't cover, and named as the exception
 # to reading in the copy (codex in t-854c17).  It keeps HISTORY_BRIEF and HISTORY_POINTER (a
 # resumed pass's "the read-only git/jj commands from your first pass") true.  {commands}: one
-# FIRST_HISTORY_GIT and/or FIRST_HISTORY_JJ.
+# FIRST_HISTORY_GIT and/or FIRST_HISTORY_JJ, with {commit} "<commit>".  Not when the prompt's diff or
+# commit log was cut short (codex-1 of t-1d7712): then SNAPSHOT_HISTORY's whole set.
 FIRST_HISTORY = """
 Other commits, only if you need a file as it was there (at the base, say): a read-only lookup in
 the repository, the one read outside the copy (read and check the head itself in the copy).{commands}"""
 FIRST_HISTORY_GIT = """
-  git -C {repo} --no-replace-objects show <commit>:<path> | nl -ba"""
+  git -C {repo} --no-replace-objects show {commit}:<path> | nl -ba"""
 FIRST_HISTORY_JJ = """
-  jj -R {repo} --ignore-working-copy file show -r 'commit_id("<commit>")' 'root:"<path>"' | nl -ba
+  jj -R {repo} --ignore-working-copy file show -r 'commit_id("{commit}")' 'root:"<path>"' | nl -ba
 In jj, --ignore-working-copy is required (without it jj takes write locks and fails with
 "Read-only file system"); name commits by id, never @ (the workspace's own commit)."""
 # The Verdict line's addition on a pass with blocking findings of the reviewer's own to settle.
