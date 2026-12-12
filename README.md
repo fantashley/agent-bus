@@ -1720,8 +1720,10 @@ modules (`hooks/`; `disableAllHooks` turns both off), MCP servers (`.mcp.json`;
 with `/`), metadata (version, description, README, LICENSE) and Claude Code's `.in_use`
 bookkeeping. Everything else stays in: a plugin's `settings.json` still sets the turn's agent
 (its prompt and tools applied in the probe), its output styles still apply, and its agents,
-themes, workflows, LSP servers, monitors, `bin/` and other files count by content; a plugin with
-LSP servers, monitors or `bin/` keeps every file in, since those could run any of them. So a
+themes, workflows, LSP servers, monitors, `bin/` and other files count by content (a link by
+the file it leads to inside the plugin's folder; any other link, or a folder that can't be read,
+refuses the launch); a plugin with LSP servers, monitors or `bin/` keeps every file in, since
+those could run any of them. So a
 plugin update that changes only its version, skills, commands, hooks or MCP servers (an
 auto-update of agent-bus's own plugin, say) keeps the evidence; one that changes a part that
 counts needs a new `doctor --live`, as does a Claude Code upgrade. Each turn's system/init must
@@ -1739,7 +1741,7 @@ check, then the command to run:
 
 ```
   gate         read-only turns REFUSED: claude's read-only turns (...) have no live isolation check for this launch configuration; changed since the last passing check (2026-12-11 22:54):
-               - plugin gopls-lsp@claude-plugins-official 1.0.0 -> 1.0.1: marketplace entry changed
+               - plugin gopls-lsp@claude-plugins-official 1.0.0 -> 1.0.1: marketplace entry, ./README.md changed
                - Claude Code's user settings: permissions
                run `agent-bus doctor --live --agent claude`, then retry
 ```

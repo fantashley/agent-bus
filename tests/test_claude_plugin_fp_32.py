@@ -74,6 +74,66 @@ def test_a_part_declared_inside_a_left_out_folder_keeps_it_in(claude_gated):
     assert fingerprint(claude_gated)[0] != fp
 
 
+@pytest.mark.parametrize("name", ["manifest", "marketplace entry"])
+def test_a_file_named_like_a_manifest_part_cant_stand_in_for_it(claude_gated, name):
+    """codex-1 on PR #362"""
+    root = install(claude_gated, files={name: "same"})
+    man = root / ".claude-plugin" / "plugin.json"
+    fp = fingerprint(claude_gated)[0]
+    man.write_text(json.dumps({**json.loads(man.read_text()), "lspServers": {"x": {"command": "x"}}}))
+    assert fingerprint(claude_gated)[0] != fp
+
+
+def test_a_link_counts_by_its_targets_content(claude_gated):
+    """codex-2 on PR #362: an executable a plugin links to, inside its folder."""
+    root = install(claude_gated, files={"scripts/impl": "one"})
+    (root / "bin").mkdir()
+    (root / "bin" / "tool").symlink_to("../scripts/impl")
+    fp = fingerprint(claude_gated)[0]
+    assert policy()["unaccounted"] == []
+    (root / "scripts" / "impl").write_text("two")
+    assert fingerprint(claude_gated)[0] != fp
+
+
+@pytest.mark.parametrize("target", ["outside", "folder", "missing"])
+def test_a_link_whose_content_cant_be_taken_in_is_refused(claude_gated, tmp_path, target):
+    root = install(claude_gated, files={"agents/a.md": "x"})
+    (tmp_path / "outside").write_text("x")
+    to = {"outside": tmp_path / "outside", "folder": root / "agents", "missing": root / "nothing"}[target]
+    (root / "agents" / "link").symlink_to(to)
+    assert any("has a link (agents/link)" in w for w in policy()["unaccounted"])
+
+
+def test_a_folder_that_cant_be_listed_is_refused(claude_gated):
+    """codex-3 on PR #362: os.walk would skip it without a word."""
+    root = install(claude_gated, files={"agents/deep/a.md": "x"})
+    (root / "agents" / "deep").chmod(0)
+    try:
+        assert any("p@m's files can't all be read (PermissionError)" in w for w in policy()["unaccounted"])
+    finally:
+        (root / "agents" / "deep").chmod(0o755)
+
+
+def test_each_installation_is_named_with_its_own_version(claude_gated):
+    """codex-5 on PR #362"""
+    plugins = config_dir(claude_gated) / "plugins"
+    user = install(claude_gated, version="1.0", files={"agents/a.md": "one"})
+    project = install(claude_gated, version="5.0", scope="project", record={"projectPath": "/r"})
+    listing = json.loads((plugins / "installed_plugins.json").read_text())
+    listing["plugins"]["p@m"] = [{"scope": "user", "installPath": str(user), "version": "1.0"},
+                                 {"scope": "project", "projectPath": "/r", "installPath": str(project),
+                                  "version": "5.0"}]
+    (plugins / "installed_plugins.json").write_text(json.dumps(listing))
+    pass_isolation(claude_gated, participant="claude")
+    (user / "agents" / "a.md").write_text("two")
+    man = user / ".claude-plugin" / "plugin.json"
+    man.write_text(json.dumps({**json.loads(man.read_text()), "version": "1.1"}))
+    assert gate(claude_gated)["changed"] == ["plugin p@m 1.0 -> 1.1: ./agents changed"]
+    (project / "agents").mkdir()
+    (project / "agents" / "b.md").write_text("x")
+    assert "plugin p@m (project scope, /r): ./agents changed" in gate(claude_gated)["changed"]
+
+
 def test_a_plugin_naming_files_outside_its_folder_is_refused(claude_gated):
     root = install(claude_gated)
     man = root / ".claude-plugin" / "plugin.json"
@@ -145,11 +205,11 @@ def test_a_plugin_only_change_names_the_plugin_its_parts_and_versions(claude_gat
     install(claude_gated, version="1.1", files={"agents/a.md": "two", "settings.json": "{}"})
     g = gate(claude_gated)
     assert not g["ok"]
-    assert g["changed"] == ["plugin p@m 1.0 -> 1.1: agents, settings.json changed"]
-    assert "plugin p@m 1.0 -> 1.1: agents, settings.json changed" in g["error"]
+    assert g["changed"] == ["plugin p@m 1.0 -> 1.1: ./agents, ./settings.json changed"]
+    assert "plugin p@m 1.0 -> 1.1: ./agents, ./settings.json changed" in g["error"]
     assert "Run `agent-bus doctor --live --agent claude`" in g["error"]
     report = lines(claude_gated)
-    assert "               - plugin p@m 1.0 -> 1.1: agents, settings.json changed" in report
+    assert "               - plugin p@m 1.0 -> 1.1: ./agents, ./settings.json changed" in report
     assert "               run `agent-bus doctor --live --agent claude`, then retry" in report
 
 

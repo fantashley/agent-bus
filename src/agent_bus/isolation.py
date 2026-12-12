@@ -321,23 +321,26 @@ def _plugin_changes(old: dict, new: dict) -> list[str]:
     a, b = old.get("plugins"), new.get("plugins")
     if not (isinstance(a, list) and isinstance(b, list) and all(isinstance(x, dict) for x in a + b)):
         return [f"{_NAMES['plugins']} (recorded differently by the earlier check)"]
-    vers = {side: {x.get("id"): x.get("version") for x in (d.get(ABOUT) or {}).get("plugins") or ()
-                   if isinstance(x, dict)} for side, d in (("old", old), ("new", new))}
     key = lambda x: (x.get("id"), x.get("scope"), x.get("project"))  # noqa: E731
+    # Each installation's own version (codex-5 on PR #362): a plugin can be installed at user and
+    # project scope at once.
+    vers = {side: {key(x): x.get("version") for x in (d.get(ABOUT) or {}).get("plugins") or ()
+                   if isinstance(x, dict)} for side, d in (("old", old), ("new", new))}
     was, now = {key(x): x for x in a}, {key(x): x for x in b}
     out = []
     for k in sorted(set(was) | set(now), key=lambda k: json.dumps(k)):
         pid = _short(k[0])
-        where = f" ({_short(k[1])} scope)" if k[1] not in (None, "user") else ""
+        where = (f" ({_short(k[1])} scope" + (f", {_short(k[2])}" if k[2] else "") + ")"
+                 if k[1] not in (None, "user") or k[2] else "")
         if k not in now:
             out.append(f"plugin {pid}{where} removed")
         elif k not in was:
-            v = vers["new"].get(k[0])
+            v = vers["new"].get(k)
             out.append(f"plugin {pid}{where} added" + (f" ({_short(v)})" if v else ""))
         elif was[k] != now[k]:
             pa, pb = was[k].get("parts") or {}, now[k].get("parts") or {}
             parts = sorted(p for p in set(pa) | set(pb) if pa.get(p) != pb.get(p))
-            va, vb = vers["old"].get(k[0]), vers["new"].get(k[0])
+            va, vb = vers["old"].get(k), vers["new"].get(k)
             out.append(f"plugin {pid}{where}" + (f" {_was(va, vb)}" if va != vb else "")
                        + f": {', '.join(_short(p, 40) for p in parts[:6]) or 'its record'}"
                        + (f" and {len(parts) - 6} more" if len(parts) > 6 else "") + " changed")

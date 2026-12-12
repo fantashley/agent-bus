@@ -445,8 +445,8 @@ _FILE_DIGESTS: dict = {}
 def claude_plugin_parts(pid: str, root: str | None, entry: dict | None, unaccounted: list[str]) -> dict:
     """The parts of plugin ``pid`` (installed at ``root``, with its marketplace ``entry``) that
     count in a launch's fingerprint, each by digest: "manifest" and "marketplace entry" (as
-    ``_kept`` leaves them) and each top-level file or folder of ``root`` but the inert ones (see
-    CLAUDE_PLUGIN_INERT_KEYS).  What can't be read is unaccounted for, never left out."""
+    ``_kept`` leaves them) and each top-level file or folder of ``root`` but the inert ones, as
+    "./<name>" (see CLAUDE_PLUGIN_INERT_KEYS).  What can't be read is unaccounted for, never left out."""
     label = f"enabled plugin {_name(pid)}"
     if not root or not os.path.isabs(root) or not os.path.isdir(root) or os.path.islink(root):
         unaccounted.append(f"{label}'s folder can't be found ({_name(root) if root else 'none recorded'})")
@@ -468,13 +468,19 @@ def claude_plugin_parts(pid: str, root: str | None, entry: dict | None, unaccoun
         parts["marketplace entry"] = _json_digest(_kept(entry))
     files: dict[str, list] = {}
     count = 0
+    real_root = os.path.realpath(root)
+    unreadable: list[str] = []
+
+    def scan_error(e: OSError) -> None:  # codex-3 on PR #362: os.walk would skip it silently
+        unreadable.append(type(e).__name__)
+
     try:
-        for top, dirs, names in os.walk(root):
+        for top, dirs, names in os.walk(root, onerror=scan_error):
             rel_top = os.path.relpath(top, root)
             if rel_top == ".":
                 dirs[:] = [d for d in dirs if d not in inert and d != ".in_use"]
                 names = [n for n in names if n not in inert]
-            for d in list(dirs):  # a link to a folder is recorded, never followed
+            for d in list(dirs):  # a link to a folder is never followed: it is refused below
                 if os.path.islink(os.path.join(top, d)):
                     names.append(d)
                     dirs.remove(d)
@@ -489,16 +495,28 @@ def claude_plugin_parts(pid: str, root: str | None, entry: dict | None, unaccoun
                     unaccounted.append(f"{label} has over {CLAUDE_PLUGIN_MAX_FILES} files to fingerprint")
                     return parts
                 if os.path.islink(full):
-                    item = [rel, "link", os.readlink(full)]
+                    # Counted by what it leads to (codex-2 on PR #362): a file inside the plugin's
+                    # folder, by content; anything else (a folder, outside, missing) can't be.
+                    target = os.path.realpath(full)
+                    if os.path.commonpath([target, real_root]) != real_root or not os.path.isfile(target):
+                        unaccounted.append(f"{label} has a link ({_name(rel)}) to something outside its folder or "
+                                           "not a file, whose content can't be taken in")
+                        continue
+                    tst = os.stat(target)
+                    item = [rel, "link", os.readlink(full), _file_digest(target, tst), bool(tst.st_mode & 0o111)]
                 elif os.path.isfile(full):
                     item = [rel, "file", _file_digest(full, st), bool(st.st_mode & 0o111)]
                 else:
                     item = [rel, "other", st.st_mode]
                 files.setdefault(rel.split(os.sep)[0], []).append(item)
     except OSError as e:
-        unaccounted.append(f"{label}'s files can't all be read ({type(e).__name__})")
+        unreadable.append(type(e).__name__)
+    if unreadable:
+        unaccounted.append(f"{label}'s files can't all be read ({', '.join(sorted(set(unreadable)))})")
+    # Each top-level file or folder as "./<name>": apart from the manifest's and the marketplace
+    # entry's own parts, which a file named like them can't stand in for (codex-1 on PR #362).
     for top, items in files.items():
-        parts[top] = _json_digest(sorted(items))
+        parts[f"./{top}"] = _json_digest(sorted(items))
     return parts
 
 
@@ -511,7 +529,7 @@ def claude_plugins(config_dir: str | None, enabled: dict, unaccounted: list[str]
     installation (user, project or local scope), each {"id": as Claude Code's system/init names
     it, "scope", "project", "parts":
     ``claude_plugin_parts``}; and, in the same order, where each loads from and its version
-    ({"id", "root", "version"}), which don't count: the content does, and a turn checks the
+    ({"id", "scope", "project", "root", "version"}), which don't count: the content does, and a turn checks the
     folder (``ClaudeAdapter.init_problem``)."""
     plugins: list[dict] = []
     about: list[dict] = []
@@ -533,8 +551,8 @@ def claude_plugins(config_dir: str | None, enabled: dict, unaccounted: list[str]
             root = local or e.get("installPath")
             parts = claude_plugin_parts(pid, root if isinstance(root, str) else None, entry, unaccounted)
             plugins.append({"id": pid, "scope": e.get("scope"), "project": e.get("projectPath"), "parts": parts})
-            about.append({"id": pid, "root": root if isinstance(root, str) else None,
-                          "version": _plugin_version(root, e)})
+            about.append({"id": pid, "scope": e.get("scope"), "project": e.get("projectPath"),
+                          "root": root if isinstance(root, str) else None, "version": _plugin_version(root, e)})
     return plugins, about
 
 

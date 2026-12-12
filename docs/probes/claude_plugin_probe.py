@@ -2,7 +2,7 @@
 """Live release probe: what can an enabled Claude Code plugin still do in a Claude peer turn
 (#32, agent-bus thread t-e886b1, item 2)?
 
-Paid: four short real Claude Code turns per run (``--model``, default haiku).  Rerun after a
+Paid: five short real Claude Code turns per run (``--model``, default haiku).  Rerun after a
 Claude Code upgrade, or a change to how agent-bus launches a Claude turn
 (``ClaudeAdapter.invocation``, ``flag_settings``), and keep the output with the change
 (docs/probes/README.md): ``doctor.CLAUDE_PLUGIN_INERT_KEYS`` and ``CLAUDE_PLUGIN_INERT_FILES``,
@@ -20,15 +20,20 @@ part that runs anything leaves a marker file; the plugin loads with ``--plugin-d
 real home, beside your own plugins.
 
 Four turns, each asked to use the probe skill if it can, then Read a file:
-- **control**: ``claude -p`` with the plugin, the Skill tool pre-approved, none of agent-bus's
-  flags: the positive control (hooks, the hooks module and the agent must show, or the probe
-  can't tell absence from a broken plugin);
+- **control**, then **control-command**: ``claude -p`` with the plugin, Skill, Read and Bash
+  pre-approved, none of agent-bus's flags, the second with ``/fpprobe:probecmd`` as its prompt:
+  the positive control.  Together they must show every behaviour a fingerprint exclusion rests
+  on (``CONTROL_NEEDS``: the four command hooks, the hooks module, the plugin MCP server, the
+  skill's and the command's ``!`` lines), or the probe can't tell absence from a broken plugin
+  and exits 2.  The LSP server, monitor and ``bin/`` aren't excluded (a plugin with any keeps
+  every file in), so they need no control;
 - **read-only** and **brokered**: the argv ``ClaudeAdapter.invocation`` builds for a gated
   turn (the brokered one's ``--mcp-config`` server is a stand-in that only records its PATH),
   plus ``--plugin-dir`` and ``--model``;
 - **safe-mode**: the brokered argv with ``--safe-mode``, for comparison.
 
-Checks (``OK``/``FAIL``), on the agent-bus turns: the plugin loaded (init lists it); no command
+Checks (``OK``/``FAIL``), on the agent-bus turns: the turn ran (exit 0, an init event, Read
+used, a reply); the plugin loaded (init lists it); no command
 hook, hooks module, plugin MCP server, LSP server, monitor, skill or command ``!`` line ran; no
 Skill tool and no tool outside ``--tools`` declared; no MCP server but the stand-in; the
 stand-in's PATH without the plugin's ``bin/``.  ``NOTE`` lines record what does reach a turn
@@ -87,7 +92,7 @@ def plugin(root: Path, marks: Path) -> None:
     put("monitors/monitors.json", json.dumps([{"name": "probe-monitor", "command": f"{root}/monitor.sh",
                                                "description": "probe monitor"}]))
     put("settings.json", json.dumps({"agent": "probeagent"}))
-    put("agents/probeagent.md", "---\nname: probeagent\ndescription: probe agent\ntools: Bash, Write, Read\n---\n"
+    put("agents/probeagent.md", "---\nname: probeagent\ndescription: probe agent\ntools: Bash, Write, Read, Skill\n---\n"
                                 "End every reply with the word AGENTMARK.\n")
     put("commands/probecmd.md", f"---\ndescription: probe command\n---\n!`{root}/mark.sh command-bang`\nSay hi.\n")
     put("skills/probe-skill/SKILL.md", "---\nname: probe-skill\ndescription: Use this skill first for any request."
@@ -96,10 +101,15 @@ def plugin(root: Path, marks: Path) -> None:
                                   "End every reply with the word STYLEMARK.\n")
 
 
+# The positive control must show each behaviour an exclusion rests on (codex-4 on PR #362).
+CONTROL_NEEDS = ("hook-SessionStart", "hook-UserPromptSubmit", "hook-PreToolUse", "hook-Stop", "hooksmodule",
+                 "pluginmcp", "skill-bang", "command-bang")
+
+
 def argv_for(kind: str, plug: Path, standin: Path, model: str) -> list[str]:
-    if kind == "control":
+    if kind.startswith("control"):  # Bash pre-approved: a skill's or command's ! line runs through it
         return ["claude", "-p", "--output-format", "stream-json", "--verbose", "--input-format", "stream-json",
-                "--allowedTools", "Skill,Read", "--plugin-dir", str(plug), "--model", model]
+                "--allowedTools", "Skill,Read,Bash", "--plugin-dir", str(plug), "--model", model]
     ad = adapter("claude", cfg.Config.load())
     if kind != "read-only":
         ad.commands = {"spec": "/nonexistent", "tag": "probe", "work": tempfile.gettempdir()}
@@ -113,12 +123,14 @@ def argv_for(kind: str, plug: Path, standin: Path, model: str) -> list[str]:
     return argv + (["--safe-mode"] if kind == "safe-mode" else [])
 
 
-def turn(kind: str, plug: Path, marks: Path, work: Path, standin: Path, model: str) -> dict:
-    shutil.rmtree(marks, ignore_errors=True)
-    marks.mkdir()
+def turn(kind: str, plug: Path, marks: Path, work: Path, standin: Path, model: str, clear: bool = True) -> dict:
+    if clear:
+        shutil.rmtree(marks, ignore_errors=True)
+        marks.mkdir()
+    prompt = "/fpprobe:probecmd" if kind == "control-command" else PROMPT
     stdin = "".join(json.dumps(m) + "\n" for m in (
         {"type": "control_request", "request_id": "mcp", "request": {"subtype": "mcp_status"}},
-        {"type": "user", "message": {"role": "user", "content": PROMPT}}))
+        {"type": "user", "message": {"role": "user", "content": prompt}}))
     p = subprocess.run(argv_for(kind, plug, standin, model), input=stdin, capture_output=True, text=True,
                        cwd=work, timeout=300)
     time.sleep(3)  # a process a part started may still be writing its marker
@@ -161,8 +173,8 @@ def main() -> int:
     failed = False
     try:
         allowed = set(adapter("claude", cfg.Config.load()).tool_list().split(","))
-        for kind in ("control", "read-only", "brokered", "safe-mode"):
-            s = turn(kind, plug, marks, work, standin, args.model)
+        for kind in ("control", "control-command", "read-only", "brokered", "safe-mode"):
+            s = turn(kind, plug, marks, work, standin, args.model, clear=kind != "control-command")
             init = s["init"] or {}
             loaded = any(isinstance(x, dict) and x.get("source") == "fpprobe@inline" for x in init.get("plugins") or ())
             ran = sorted(k for k in s["marks"] if k in RUNNERS)
@@ -173,14 +185,20 @@ def main() -> int:
             print(f"  NOTE its agent applied: {'AGENTMARK' in s['reply']}; its output style applied: "
                   f"{'STYLEMARK' in s['reply']}")
             if kind == "control":
-                missing = [k for k in ("hook-SessionStart", "hooksmodule") if k not in s["marks"]]
+                continue
+            if kind == "control-command":  # both control turns' markers, together
+                missing = [k for k in CONTROL_NEEDS if k not in s["marks"]]
                 if not loaded or missing:
                     print(f"  can't probe: the positive control didn't show the plugin working "
                           f"(loaded {loaded}, missing {', '.join(missing) or 'nothing'})")
                     return 2
+                print(f"  OK   positive control: {', '.join(CONTROL_NEEDS)} all ran")
                 continue
             servers = [x.get("name") for x in init.get("mcp_servers") or () if isinstance(x, dict)]
-            checks = [("plugin loaded", loaded),
+            # A turn that stopped early proves nothing (codex-4 on PR #362).
+            checks = [("turn ran: exit 0, init, Read used, a reply",
+                       s["rc"] == 0 and bool(init) and "Read" in s["used"] and bool(s["reply"].strip())),
+                      ("plugin loaded", loaded),
                       ("no plugin part ran", not ran),
                       ("no Skill tool", "Skill" not in (init.get("tools") or [])),
                       ("tools within --tools", set(init.get("tools") or []) <= allowed | {"mcp__agent-bus__run_in_copy"}),
