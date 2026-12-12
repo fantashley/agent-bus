@@ -1417,9 +1417,11 @@ a turn they fail is discarded and its session unpinned here.
 **macOS.** Remote turns are read-only on every platform, so nothing here needs `bwrap` or
 systemd, and a Mac can be the other machine. Two limits, stated plainly:
 
-- **Codex on macOS is refused.** agent-bus doesn't read macOS managed preferences (MDM) for
-  Codex, so it can't account for every MCP server a Codex turn might load there, and the gate
-  refuses the launch (`ISOLATION_UNVERIFIED`), locally and remotely. Use Claude Code on a Mac.
+- **Codex on macOS** works once `agent-bus doctor --live --agent codex` passes there, unless a
+  `com.openai.codex` configuration profile is in `/Library/Managed Preferences` (machine-wide or
+  per user). Codex takes a managed config and requirements only from such forced preferences, and
+  agent-bus doesn't interpret them, so with one the gate refuses the launch
+  (`ISOLATION_UNVERIFIED`), locally and remotely.
 - **Claude Code on macOS** works once `agent-bus doctor --live --agent claude` passes there. If it
   doesn't pass, turns from that Mac are refused; nothing is weakened to let them through.
 
@@ -1817,7 +1819,7 @@ yet: run from `/` and not cached. For each agent it shows:
   selected profile, `project_root_markers`, an override of `profile`, `profiles`, `features` or
   another `mcp_servers` form, an override key that isn't a plain dotted path,
   `/etc/codex/managed_config.toml` or `requirements.toml` (which outrank agent-bus's overrides),
-  macOS managed preferences, and Codex's workspace-managed cloud config unless the sign-in rules
+  a `com.openai.codex` profile in macOS managed preferences, and Codex's workspace-managed cloud config unless the sign-in rules
   it out. Codex 0.175.0 fetches that bundle only for a ChatGPT plan that needs managed config
   (business, education, enterprise; [codex source](https://github.com/openai/codex/blob/e238de1bcd1053af0d24da373a37391f5dd4df63/codex-rs/cloud-config/src/chatgpt.rs)),
   or for a `config_server` in `/etc/codex/requirements.toml` (already unaccounted for). So doctor
