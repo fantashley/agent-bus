@@ -67,12 +67,15 @@ def test_the_lead_shows_a_still_blocking_entry_with_its_text_and_line(env, no_sp
     _, c, _, _ = two_passes(env, monkeypatch)
     p = c["prompt"]
     lead = p[p.index("Awaiting your decision"):p.index("```diff")]
-    line = lead.split("on this head (and no \"findings\" entry):\n", 1)[1].split("\n", 1)[0]
-    entry = json.loads(line)
-    assert entry["id"] == "codex-1" and entry["status"] == "still_blocking"
+    # One example (#361): the first fixed, the last still blocking with its text and line.
+    line = lead.split("the verdict is \"approve\"):\n", 1)[1].split("\n", 1)[0]
+    example = json.loads(line)
+    assert example["verdict"] == "request_changes" and example["findings"] == []
+    fixed, entry = example["earlier"]
+    assert fixed == {"id": "codex-1", "status": "fixed", "note": "How it was fixed."}
+    assert entry["id"] == "codex-2" and entry["status"] == "still_blocking"
     assert {"note", "comment", "line"} <= set(entry) and "severity" not in entry
-    # After the approving example that closes every open id.
-    assert lead.index('"earlier": [{"id": "codex-1", "status": "fixed"') < lead.index(line)
+    assert "e.g. with codex-2 still blocking" in lead
 
 
 def test_with_no_open_findings_the_verdict_line_leaves_out_earlier(env, no_spawn, monkeypatch):

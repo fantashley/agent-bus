@@ -232,16 +232,17 @@ def test_a_discussion_without_a_repo_keeps_scratch_first_and_debrief_is_reminded
     assert a[a.index(scratch) - 1] == "--add-dir" and a.index(scratch) < a.index(path)
     assert f"- {lib} at commit {first} (HEAD~1): read it at {path}" in c["prompt"]
     assert "[read repo file list]" in c["prompt"]
-    # A resumed round, and a debrief's resumed session, are told again where the copy is, with
-    # its files for agy (codex-3): an earlier job may have had no copy.
+    # A resumed round, and a debrief's resumed session, are told again where the copy is: in
+    # short when their session had the same note (#361), else with its files for agy (codex-3:
+    # an earlier job may have had no copy).
     assert "(resumed)" in [e for e in bus.events(tid) if e["kind"] == "turn_start"][-1]["text"]
     bus.set_thread(tid, status="resolved")
     bus.conn.execute("UPDATE jobs SET status='done' WHERE thread_id=?", (tid,))
     claude.debrief(tid, peers=["antigravity"])
     Worker(bus, bus.jobs(tid)[-1]["id"]).run()
     for c in calls(env)[1:]:
-        assert f"read it at {path}" in c["prompt"]
-        assert "[read repo file list]" in c["prompt"]
+        assert f"- {lib} at commit {first[:12]}: {path}\n" in c["prompt"]
+        assert "Other repositories: unchanged" in c["prompt"] and "[read repo file list]" not in c["prompt"]
     assert len(calls(env)) == 3
 
 
