@@ -76,6 +76,28 @@ def wc(env, tmp_path, monkeypatch, no_spawn):
     return {"bus": bus, "repo": repo, "base": base, "root": root, "conf": conf, "scopes": scopes, "env": env}
 
 
+def matching(pattern: str) -> list[int]:
+    """Pids whose command line contains ``pattern`` (pgrep -f, which the Nix build sandbox lacks)."""
+    pids = []
+    for d in Path("/proc").iterdir():
+        if d.name.isdigit() and int(d.name) != os.getpid():
+            try:
+                cmd = (d / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+            except OSError:
+                continue
+            if pattern in cmd:
+                pids.append(int(d.name))
+    return pids
+
+
+def kill_matching(pattern: str) -> None:
+    for pid in matching(pattern):
+        try:
+            os.kill(pid, 9)
+        except OSError:
+            pass
+
+
 def run_job(bus, tid, code=0):
     rc = Worker(bus, bus.jobs(tid)[-1]["id"]).run()
     assert rc == code, (bus.jobs(tid)[-1]["error"], bus.history(tid)["messages"][-1]["body"])
@@ -724,10 +746,10 @@ def test_a_detached_process_holding_the_clis_stdout_is_ended_with_the_scope(wc, 
     try:
         assert done.wait(90), "the turn's read never ended"
     finally:
-        subprocess.run(["pkill", "-f", marker], check=False)
+        kill_matching(marker)
     assert time.time() - started < 90 and len(proposals(bus, t["id"])) == 1
     assert bus.scopes(t["id"]) == []
-    assert subprocess.run(["pgrep", "-f", marker], capture_output=True).returncode == 1
+    assert not matching(marker)
 
 
 REAL = {name: getattr(writable, name) for name in
@@ -763,7 +785,7 @@ def test_a_scope_that_wont_empty_doesnt_hold_the_read_open(wc, monkeypatch):
     try:
         assert done.wait(60), "the turn's read never ended"
     finally:
-        subprocess.run(["pkill", "-f", marker], check=False)
+        kill_matching(marker)
     assert bus.thread(t["id"])["status"] == "needs_human" and not bus.publications(t["id"])
     assert len(bus.scopes(t["id"])) == 1
 
@@ -836,7 +858,7 @@ def test_a_cli_that_outlives_its_kill_doesnt_hold_the_worker(wc, monkeypatch):
     try:
         assert done.wait(75), "the worker waited for a CLI that never exits"
     finally:
-        subprocess.run(["pkill", "-f", os.path.realpath(wc["root"])], check=False)
+        kill_matching(os.path.realpath(wc["root"]))
     assert bus.thread(t["id"])["status"] == "needs_human" and not bus.publications(t["id"])
     assert len(bus.scopes(t["id"])) == 1
 
