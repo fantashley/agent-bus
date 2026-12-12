@@ -3296,6 +3296,8 @@ class Worker:
                 output=prompts.FIRST_OUTPUT.format(file=f"{remotetree.NAME}/<path>") if shell else "")
         elif inside and self.commands_on(reviewer, snap, refs["repo"]):
             copy = prompts.FIRST_COPY_COMMANDS.format(path=snap.path,
+                                                      adhoc=prompts.FIRST_ADHOC.format(
+                                                          rm=prompts.ADHOC_NO_RM if shell else ""),
                                                       output=prompts.FIRST_OUTPUT.format(file="<path>") if shell else "",
                                                       tools=self.commands_tools(reviewer),
                                                       network=self.commands_network(reviewer))

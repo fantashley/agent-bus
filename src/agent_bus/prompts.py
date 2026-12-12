@@ -1045,7 +1045,8 @@ This pass, in short:
   {example}
   Each finding has "file", "line", "severity" and "comment".{earlier} The full format and its
   rules are at the end."""
-# {copy} on a turn that may run commands (#17).  {output}: FIRST_OUTPUT for a peer with a shell;
+# {copy} on a turn that may run commands (#17).  {adhoc}: FIRST_ADHOC (#374); {output}: FIRST_OUTPUT
+# for a peer with a shell;
 # {tools}: COMMANDS_TOOLS(_NONE, _PREFIX); {network}: PEER_COMMANDS_(NO_)NET or, brokered,
 # BROKER_COMMANDS (its How and Network lines).  Since #353 (codex in t-236a55, t-a634de and
 # t-a5672c) it also says what the copy holds and that nothing needs cleaning up (#289: Codex's
@@ -1058,7 +1059,18 @@ FIRST_COPY_COMMANDS = """
 - Commands: only targeted checks there that confirm or rule out a specific finding (one test file
   or test, a small repro script, rg/grep, a quick build of one target), never the whole test suite
   or `nix flake check`: the author and CI already run them. Nothing written there is kept, so
-  there is nothing to clean up.{output}{tools}{network}"""
+  there is nothing to clean up.{adhoc}{output}{tools}{network}"""
+# FIRST_COPY_COMMANDS's {adhoc} (#374: codex in t-6e9285 wanted an example of an ad hoc Python
+# check, which needed PYTHONPATH; in t-2837e6 its cleanup of a temp test file was refused; and in
+# t-5d6e6a and t-42ecc3 a test's subprocess found no usable temporary directory).  The commands'
+# TMPDIR, TMP and TEMP are a directory in the copy (snapshot.copy_tmp).  {rm}: ADHOC_NO_RM for a
+# peer with a shell (Codex, whose own policy refuses rm: #289); the broker's sh runs it.
+FIRST_ADHOC = """
+- Ad hoc check: write a script in the copy or in $TMPDIR (set, with TMP and TEMP, to a folder in
+  the copy, so tempfile and mktemp work) and run it, e.g.
+  printf 'import pkg\\nassert pkg.f(2) == 4\\n' > "$TMPDIR/c.py" && PYTHONPATH=src python3 "$TMPDIR/c.py"{rm}"""
+ADHOC_NO_RM = """
+  Leave the file there: `rm` is refused."""
 # {copy} on a read-only turn with a copy of the head; {partial}: FIRST_PARTIAL for a sparse copy
 # (codex in t-c5ddf2); {where}: FIRST_WHERE_CWD when the turn runs in it, else FIRST_WHERE_PATHS.
 FIRST_COPY_READ = """

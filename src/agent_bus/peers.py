@@ -2276,6 +2276,9 @@ CODEX_PROFILE = "agent_bus_review"
 # loopback names only, so a test's own server is reached directly and nothing else skips codex's
 # proxy.
 LOOPBACK_NO_PROXY = "localhost,127.0.0.1,::1"
+# The copy's temporary directory (``snapshot.copy_tmp``), as a codex command turn's environment
+# names it: PEER_SHELL_STARTUP exports it as TMPDIR, TMP and TEMP (#374).
+PEER_TMP_ENV = "AGENT_BUS_TMPDIR"
 # Package data (pyproject.toml): read-only where agent-bus is installed, outside any copy.
 PEER_SHELL_STARTUP = Path(__file__).resolve().parent / "peer_shell" / ".zshenv"
 # A writable turn's commands' startup file (PR 2 of #17 stage 2): the same NO_PROXY, and the
@@ -2296,13 +2299,14 @@ def writable_shell_startup() -> tuple[str, str]:
 
 
 def peer_shell_startup() -> tuple[str, str]:
-    """BASH_ENV and ZDOTDIR for a codex command turn with network on (#356): PEER_SHELL_STARTUP,
-    which only sets NO_PROXY to the loopback names.  A turn is refused if it is missing (a
-    broken install): its prompt says loopback works directly."""
+    """BASH_ENV and ZDOTDIR for a codex review turn's commands: PEER_SHELL_STARTUP, which sets
+    NO_PROXY to the loopback names (#356, for a turn with network on) and the temporary directory
+    to the copy's (#374), and nothing else.  A turn is refused if it is missing (a broken
+    install): its prompt says loopback works directly, and names $TMPDIR."""
     path = PEER_SHELL_STARTUP
     if not path.is_file():
         raise PeerSetupError(f"PEER_SETUP: agent-bus's startup file for Codex reviewers' commands is missing "
-                             f"({path}): reinstall agent-bus, or turn web search off for this reviewer.")
+                             f"({path}): reinstall agent-bus.")
     return str(path), str(path.parent)
 _CODEX_COMMAND_FLAGS = {"-P", "--permission-profile", "--add-dir", "-p", "--profile"}
 _CODEX_COMMAND_KEYS = {"default_permissions", "permission_profile", "permissions", "permissions.", "sandbox_mode",
@@ -2422,7 +2426,9 @@ class CodexAdapter(Adapter):
     # 8: a writable turn (#17 stage 2, PR 2) runs in a change workspace under writable_root, in a
     # systemd scope and a cgroup namespace of its own, its commands' files capped in size; every
     # command turn masks writable_root.
-    recipe = "8"
+    # 9: a review turn's commands get TMPDIR, TMP and TEMP set to a directory in their copy, by
+    # agent-bus's startup file, which a turn with network off now reads too (#374).
+    recipe = "9"
     known_events = frozenset({"thread.started", "turn.started", "item.started", "item.updated", "item.completed",
                               "turn.completed", "turn.failed", "error"})
     default_command = cfg.AGENT_INFO["codex"]["cli"]
@@ -2733,6 +2739,20 @@ class CodexAdapter(Adapter):
             # its proxy also lets a request reach the host's own 127.0.0.1 (a listener there
             # answered through it).
             guard["BASH_ENV"], guard["ZDOTDIR"] = peer_shell_startup()
+        # A review copy's own temporary directory (#374): /tmp and the CLI's $TMPDIR aren't
+        # writable for the commands, and a test's subprocess then finds no temporary directory.
+        # In the copy (``snapshot.work_copy`` makes it), so the profile's one write grant covers
+        # it.  Named here as PEER_TMP_ENV, and exported as TMPDIR, TMP and TEMP by the same
+        # startup file, in the confined shell.  Never TMPDIR in this table: codex's sandbox
+        # launcher takes its own TMPDIR from it and keeps its registry of mount targets there
+        # (codex-cli 0.177.3, live 2026-12-13: with TMPDIR set here it made
+        # codex-bwrap-synthetic-mount-targets-<uid> in the copy, where the commands can write;
+        # it is otherwise in /tmp, where they can't).  Not a change workspace, whose every file
+        # is the change.
+        tmp = None if c.get("writable") else snapshot.copy_tmp(os.path.realpath(c["copy"]), make=False)
+        if tmp:
+            guard["BASH_ENV"], guard["ZDOTDIR"] = peer_shell_startup()
+            guard[PEER_TMP_ENV] = tmp
         if c.get("writable"):
             guard["BASH_ENV"], guard["ZDOTDIR"] = writable_shell_startup()
         return args + ["-c", "allow_login_shell=false", "-c", "features.shell_snapshot=false",

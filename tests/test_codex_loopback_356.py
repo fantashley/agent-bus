@@ -24,7 +24,10 @@ def guard(env, network):
 def test_the_startup_file_sets_only_the_loopback_no_proxy():
     text = PEER_SHELL_STARTUP.read_text()
     code = [ln for ln in text.splitlines() if ln.strip() and not ln.startswith("#")]
-    assert code == [f"export NO_PROXY={LOOPBACK_NO_PROXY} no_proxy={LOOPBACK_NO_PROXY}"]
+    # And, since #374, the copy's temporary directory (tests/test_papercuts_374.py), in one block.
+    assert code[0] == f"export NO_PROXY={LOOPBACK_NO_PROXY} no_proxy={LOOPBACK_NO_PROXY}"
+    assert code[1] == 'if [ -n "${AGENT_BUS_TMPDIR-}" ]; then' and code[-1] == "fi" and len(code) == 7
+    assert [ln.split("=")[0].split()[-1] for ln in code if "export " in ln] == ["NO_PROXY", "TMPDIR"]
     assert LOOPBACK_NO_PROXY.split(",") == ["localhost", "127.0.0.1", "::1"]  # no private ranges
     # It is what bash -c and zsh -c read, and it sets exactly that.
     for shell, env in (("bash", {"BASH_ENV": str(PEER_SHELL_STARTUP)}), ("zsh", {"ZDOTDIR": str(PEER_SHELL_STARTUP.parent)})):

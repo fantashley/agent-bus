@@ -420,9 +420,13 @@ def bwrap_argv(spec: Spec, path: str, home: str, masked: list[str], seccomp_fd: 
 
 def command_env(spec: Spec, path: str, home: str) -> dict[str, str]:
     """The whole environment a command gets: no credential, no shell startup file.  ``path``: the
-    sandbox's own (``sandbox_path``)."""
-    env = {"PATH": path, "HOME": home, "TMPDIR": "/tmp", "TERM": "dumb", "AGENT_BUS_PEER": spec.tag,
-           "GIT_TERMINAL_PROMPT": "0", "ZDOTDIR": "/nonexistent-agent-bus", "BASH_ENV": "", "ENV": "",
+    sandbox's own (``sandbox_path``).  TMPDIR, TMP and TEMP are the copy's own temporary directory
+    (``snapshot.copy_tmp``, #374: as a Codex turn's commands get it, and its files last between
+    calls), made again if a command removed it; the sandbox's /tmp if it can't be."""
+    tmp = snapshot.copy_tmp(spec.copy) or "/tmp"
+    env = {"PATH": path, "HOME": home, "TMPDIR": tmp, "TMP": tmp, "TEMP": tmp, "TERM": "dumb",
+           "AGENT_BUS_PEER": spec.tag, "GIT_TERMINAL_PROMPT": "0", "ZDOTDIR": "/nonexistent-agent-bus",
+           "BASH_ENV": "", "ENV": "",
            "PAGER": "cat", "GIT_PAGER": "cat"}
     for k in ("LANG", "LC_ALL", "USER", "LOGNAME", "TZ"):
         if os.environ.get(k):
