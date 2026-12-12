@@ -21,8 +21,9 @@ INTERNAL = {"LEASE_LOST", "NO_SUCH_JOB", "COMMANDS_UNAVAILABLE", "COMMANDS_FAILE
             # each to the skill's table when a tool can return it (agent-started changes).
             "COMMIT_FAILED", "REF_CONFLICT", "SNAPSHOT_INCOMPLETE", "UNSUPPORTED_VCS", "WORKSPACE_GONE",
             "WORKSPACE_REFUSED",
-            # Codex writable turns (#17 stage 2, PR 2): only the internal changes.start/revise and the
-            # change job return these, until PR 3's human CLI (and later agent-started changes).
+            # Codex writable turns (#17 stage 2): only the human's `agent-bus change` commands and the
+            # change job return these (agents can't start or revise a change until agent-started
+            # changes come).
             "CANCELLED", "CGROUP_UNAVAILABLE", "PEER_WRITES_OFF", "PEER_WRITE_UNSUPPORTED"}
 
 

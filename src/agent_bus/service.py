@@ -15,7 +15,7 @@ import time
 from typing import Any, Callable
 
 from . import config as cfg
-from . import autoresume, evidence as ev, headbuild, provenance, quota, snapshot
+from . import autoresume, changes, evidence as ev, headbuild, provenance, quota, snapshot
 from . import rex, unvotable, upstream, worker
 from .peers import ADAPTERS
 from .db import (HUMAN, PR_ACTORS, PR_AGENT, PR_RELAY, SYSTEM, Bus, BusError, deadline_message, head_build_attempt, is_quiet,
@@ -841,7 +841,8 @@ class Service:
                        reviewers: list[str] | None = None, peer_settings: dict | None = None,
                        thread: str | None = None, testing: str | None = None,
                        evidence: list | None = None, review_only: bool | None = None,
-                       read_repos: list | None = None, upstream_sources: list | None = None) -> dict:
+                       read_repos: list | None = None, upstream_sources: list | None = None,
+                       change_thread: str | None = None) -> dict:
         """``model``/``effort`` override the config for this reviewer on this thread; a
         follow-up pass keeps the thread's settings unless it gives new ones.
 
@@ -863,7 +864,12 @@ class Service:
 
         ``upstream_sources``: third-party files at a pinned commit that agent-bus fetches for
         the reviewers to read (#300; see _upstream).  Like ``read_repos``, only the request that
-        starts a review takes them."""
+        starts a review takes them.
+
+        A head that is a published change proposal (#17 stage 2) is found by its commit, whether or
+        not ``change_thread`` names it (which must then agree): the review records which proposal
+        it is (``refs["change"]``), its prompt says so, and the proposal's participant can't be its
+        only required reviewer (SELF_REVIEW)."""
         if review_only is not None and not isinstance(review_only, bool):
             raise ValueError("review_only must be true or false")
         self._focus_note = None  # set by _post_focus when a follow-up's focus is a repeat (#313)
@@ -890,7 +896,7 @@ class Service:
             else:
                 return self._request_reviews(reviewers, repo, base_commit_id, head_commit_id, change_id,
                                              prev_head_commit_id, focus, peer_settings, thread, testing,
-                                             evidence, review_only, read_repos, upstream_sources)
+                                             evidence, review_only, read_repos, upstream_sources, change_thread)
         elif peer_settings:
             raise ValueError("peer_settings goes with `reviewers`; use model/effort with a single `reviewer`")
         if not self.config.is_participant(reviewer) or reviewer == self.agent:
@@ -899,7 +905,7 @@ class Service:
             # With one reviewer, `thread` only names a parked review to retry (#154); a single
             # reviewer's review is otherwise found by its heads.
             return self._single_retry(thread, reviewer, repo, base_commit_id, head_commit_id, prev_head_commit_id,
-                                      evidence, review_only, read_repos, upstream_sources)
+                                      evidence, review_only, read_repos, upstream_sources, change_thread)
         override = self.config.check_settings(reviewer, {"model": model, "effort": effort})
         self.config.require_available(reviewer, "reviewer")
         self._check_review_ids(base_commit_id, head_commit_id, prev_head_commit_id, change_id)
@@ -931,6 +937,11 @@ class Service:
         # The lineage lookup and every busy/stale decision and write happen in one IMMEDIATE
         # transaction, so concurrent follow-ups serialize and a loser changes nothing.
         with self.bus.tx():
+            # The head's provenance (#17 stage 2), read in the transaction that pins the review
+            # (codex-2 on #376).  A follow-up's refs are built anew, so another head drops it.
+            prov = changes.review_provenance(self.bus, head_commit_id, change_thread, [reviewer])
+            if prov:
+                refs["change"] = prov
             previous = (self._previous_review(reviewer, repo_path, prev_head_commit_id, request, review_only)
                         if prev_head_commit_id else None)
             if previous:
@@ -1053,6 +1064,19 @@ class Service:
                                  "review": self.bus.review_standings(t["id"]),
                                  "next": f"Call wait(\"{t['id']}\") for the verdict, or check inbox later.",
                                  **self._focus_result()}, t)
+
+    def _stamp_change(self, tid: str, head: str, prov: dict | None) -> None:
+        """Record on a review of several reviewers which change proposal its current head is
+        (``refs["change"]``, #17 stage 2), or that it is none: their follow-ups keep the old refs."""
+        t = self.bus.thread(tid)
+        refs = dict(t["refs"] or {})
+        if refs.get("head_commit_id") != head or refs.get("change") == prov:
+            return
+        if prov:
+            refs["change"] = prov
+        else:
+            refs.pop("change", None)
+        self.bus.set_thread(tid, refs=json.dumps(refs))
 
     def _focus_result(self) -> dict:
         note = getattr(self, "_focus_note", None)
@@ -1459,7 +1483,7 @@ class Service:
                          peer_settings: dict | None, thread: str | None = None,
                          testing: str | None = None, evidence: list | None = None,
                          review_only: bool | None = None, read_repos: list | None = None,
-                         upstream_sources: list | None = None) -> dict:
+                         upstream_sources: list | None = None, change_thread: str | None = None) -> dict:
         """Several required reviewers on one thread, one per round (#47).
 
         The first request starts the first reviewer in the list.  Each approval hands the
@@ -1501,6 +1525,8 @@ class Service:
         request = [base_commit_id, prev_head_commit_id, head_commit_id]
         self.bus.reap()
         with self.bus.tx():
+            # In the transaction that pins the review (codex-2 on #376); stamped once it is decided.
+            prov = changes.review_provenance(self.bus, head_commit_id, change_thread, order)
             if prev_head_commit_id:
                 t = self._previous_review_set(order, repo_path, prev_head_commit_id, base_commit_id, head_commit_id,
                                               change_id, thread, review_only)
@@ -1518,6 +1544,7 @@ class Service:
                 t, job_row, created = self._fresh_reviews(order, repo_path, request, settings, focus, goal,
                                                           change_id, testing, evidence, review_only, read,
                                                               upstream_files)
+            self._stamp_change(t["id"], head_commit_id, prov)
             t = self.bus.thread(t["id"])
             st = self.bus.review_standings(t["id"])
         if created:
@@ -1707,7 +1734,7 @@ class Service:
 
     def _single_retry(self, thread: str, reviewer: str, repo: str, base: str, head: str, prev: str | None,
                       evidence: list | None, review_only: bool | None, read_repos: list | None = None,
-                      upstream_sources: list | None = None) -> dict:
+                      upstream_sources: list | None = None, change_thread: str | None = None) -> dict:
         """The retry call (#154): ``reviewer`` with ``thread``, which names the parked review,
         so the retry never lands on another review of the same head, and ``reviewer`` the one
         whose pass failed, so it never spends another reviewer's offer (on a review with
@@ -1729,6 +1756,9 @@ class Service:
             self._no_followup_evidence(t, evidence)
             self._no_followup_read(t, read_repos, upstream_sources)
             self._same_review_only(t, review_only)
+            # Before the retry is spent: a change_thread must match this head's proposal, and the
+            # writer may still not be the review's only required reviewer (codex-4 on #376).
+            changes.review_provenance(self.bus, head, change_thread, refs.get("reviewers") or [refs.get("reviewer")])
             active = self.bus._one("SELECT * FROM jobs WHERE thread_id=? AND status IN ('queued','running')", t["id"])
             retry = self._initiator_retry(t, reviewer, [base, prev, head], active)
             if retry is None and active is not None:
@@ -2137,6 +2167,7 @@ class Service:
 
     def _resume(self, thread: str, extra_rounds: int) -> dict:
         t = self.bus.thread(thread)
+        self._no_change_reopen(t)
         if t["status"] in ("resolved",):
             raise BusError("THREAD_CLOSED", "thread is already resolved")
         if (t["refs"] or {}).get("finished"):
@@ -2214,8 +2245,23 @@ class Service:
             self.config.require_available(p, "peer" if t["kind"] == "discussion" else "reviewer")
         return peers
 
+    @staticmethod
+    def _no_change_reopen(t: dict) -> None:
+        """A change thread (#17 stage 2) is never reopened by a resume (codex-3 on #376): a cancel
+        is final (its workspace is gone, its refs may be pruned, and the open-change limit counted
+        it closed), and one parked for the human goes on with `agent-bus change revise`, which
+        takes a parked thread and checks the change's own limits."""
+        if t["kind"] != "change":
+            return
+        if t["status"] in ("cancelled", "resolved"):
+            raise BusError("THREAD_CLOSED", f"{t['id']} is a {t['status']} change thread, which stays closed: start a "
+                                            "new change (`agent-bus change start`)")
+        raise BusError("BAD_REQUEST", f"{t['id']} is a change thread: go on with `agent-bus change revise {t['id']}` "
+                                      "(instructions on stdin), which also takes a thread that waits for you")
+
     def _reopen(self, t: dict, extra_rounds: int, note: str, auto_resumes: int, key: str) -> dict:
         thread = t["id"]
+        self._no_change_reopen(t)  # the automatic resume too
         fields: dict[str, Any] = {"status": "open"}
         count = self.bus.agent_messages(thread)
         fields["max_messages"] = max(t["max_messages"], count + self.config.max_messages)

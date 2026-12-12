@@ -670,7 +670,7 @@ def test_prune_deletes_closed_threads_refs_but_not_one_an_open_review_uses(ws_ed
     end_jobs(bus, tid)
     assert writable.prune(bus) == {"deleted_refs": [], "kept_refs": [], "skipped_refs": [],
                                    "removed_workspaces": []}  # still open
-    review = Service(bus, HUMAN).request_review("codex", str(repo), c["base"], pub["commit_id"])["thread"]["id"]
+    review = Service(bus, HUMAN).request_review("claude", str(repo), c["base"], pub["commit_id"])["thread"]["id"]
     bus.transition(tid, "resolved")
     out = writable.prune(bus)
     assert out["kept_refs"] == [pub["ref"]] and out["removed_workspaces"] == [tid]
@@ -681,7 +681,7 @@ def test_prune_deletes_closed_threads_refs_but_not_one_an_open_review_uses(ws_ed
     assert bus.publication(pub["job_id"])["state"] == "posted"  # provenance stays
     # codex-6: once pruned, no review may pin that commit (checked where its refs are written)
     with pytest.raises(BusError) as e:
-        Service(bus, HUMAN).request_review("codex", str(repo), c["base"], pub["commit_id"])
+        Service(bus, HUMAN).request_review("claude", str(repo), c["base"], pub["commit_id"])
     assert e.value.code == "CHANGE_PRUNED"
 
 
@@ -720,7 +720,7 @@ def test_a_crash_between_marking_and_deleting_still_refuses_reviews_and_is_finis
         writable.prune(bus)
     assert writable.ref_target(pub["gitdir"], pub["ref"]) == pub["commit_id"]  # not deleted yet ...
     with pytest.raises(BusError) as e:  # ... but no review may pin it now
-        Service(bus, HUMAN).request_review("codex", str(repo), c["base"], pub["commit_id"])
+        Service(bus, HUMAN).request_review("claude", str(repo), c["base"], pub["commit_id"])
     assert e.value.code == "CHANGE_PRUNED"
     monkeypatch.undo()
     assert writable.prune(bus)["deleted_refs"] == [pub["ref"]]
@@ -739,7 +739,7 @@ def test_an_imported_proposal_commit_stays_reviewable_after_prune(ws_edit, no_sp
         bus._refuse_pruned(review)
     git(repo, "branch", "imported", pub["commit_id"])  # imported (or fetched) after the prune
     bus._refuse_pruned(review)
-    assert Service(bus, HUMAN).request_review("codex", str(repo), c["base"], pub["commit_id"])["thread"]
+    assert Service(bus, HUMAN).request_review("claude", str(repo), c["base"], pub["commit_id"])["thread"]
     git(repo, "branch", "-D", "imported")
     with pytest.raises(BusError):
         bus._refuse_pruned(review)

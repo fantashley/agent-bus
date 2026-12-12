@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_bus import broker, changes, isolation, livecheck, peers, snapshot, writable
+from agent_bus import broker, changes, isolation, livecheck, peers, provenance, snapshot, writable
 from agent_bus import config as cfg
 from agent_bus.db import HUMAN, BusError
 from agent_bus.peers import adapter, credential_paths
@@ -77,6 +77,8 @@ def wc(env, tmp_path, monkeypatch, no_spawn):
     conf = set_conf(env, writable_root=str(root), writable_root_bytes=1 << 30,
                     repos=[{"path": str(repo), "peer_commands": True, "peer_writes": ["codex"]}])
     scopes = FakeScopes(monkeypatch)
+    # Starting and revising a change are the human's (PR 3): what `agent-bus change` sets.
+    bus.human_provenance = provenance.collect("change start")
     return {"bus": bus, "repo": repo, "base": base, "root": root, "conf": conf, "scopes": scopes, "env": env}
 
 

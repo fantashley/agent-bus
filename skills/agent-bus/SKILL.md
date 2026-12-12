@@ -177,13 +177,20 @@ discussion.
 
 `request_review(repo, base_commit_id, head_commit_id, reviewer= | reviewers=[...], change_id?,
 prev_head_commit_id?, focus?, evidence?, read_repos?, upstream_sources?, testing?, thread?, model?, effort?, peer_settings?,
-review_only?)`
+review_only?, change_thread?)`
 
 - **Pin commit ids.** Use full ids: `git rev-parse HEAD`, or `jj log --no-graph -r @ -T
   commit_id` in a jj repo. An unambiguous prefix of at least 7 hex digits is resolved, but never
   extend a short id by hand. The base must be an ancestor of the head. The checks run before any
   thread exists. For a repository's first commit, pass `base_commit_id="root"`: the diff is from
   the empty tree, so every file shows as added.
+- **A change an agent wrote through agent-bus** (a `change_proposal` on a change thread, under
+  `refs/agent-bus/<thread>/<n>`; only the human starts one, with `agent-bus change`) is
+  reviewed like any other: base = the proposal's base, head = its commit. agent-bus finds the
+  proposal by its commit, records it on the review and tells the reviewers who wrote it and
+  from which instructions; `change_thread` may name its thread and must then match. The agent
+  that wrote it can't be its only reviewer (`SELF_REVIEW`): pick another, or require another
+  reviewer too.
 - **`change_id`** is a short label: a jj change id, a branch name or `PR #12` (letters, digits,
   space and `._/#:+-`, up to 100 characters, no parentheses).
 - **Don't restate the commit messages.** Reviewers get them (the newest 20, up to 6,000
@@ -321,6 +328,7 @@ Errors come back as `{"error": CODE, "message": ...}`. The message usually says 
 | `BAD_REQUEST` | an argument is wrong (empty question, bad name, bad setting); fix it and retry |
 | `BAD_VOTE` | `stance` must be `agree` or `object`, `on` an existing proposal id, and `caveats` only on an agree vote |
 | `CHANGES_REQUESTED` | the reviewer still wants changes on this head: push a fix, or `send` evidence first to push back (once per head) |
+| `CHANGE_UNPUBLISHED` | that commit is an agent-bus change still being published: wait for its `change_proposal`, then request again |
 | `CHANGE_PRUNED` | that commit was an agent-bus change proposal whose ref the user pruned, so it may be gone: tell the user |
 | `DEADLINE_REACHED` | the discussion is past its deadline; stop and tell the user (`agent-bus resume` reopens it) |
 | `DEBRIEF_UNAVAILABLE` | no peer can be debriefed (see the message); nothing more to do |
@@ -345,6 +353,7 @@ Errors come back as `{"error": CODE, "message": ...}`. The message usually says 
 | `REVISION_AMBIGUOUS` | the commit prefix matches several commits: pass the full id |
 | `REVISION_NOT_ANCESTOR` | the base isn't an ancestor of the head: pick the right base (e.g. the merge base) |
 | `REVISION_NOT_FOUND` | the repo doesn't have that commit: get the full id from the repo; never extend a short id by hand |
+| `SELF_REVIEW` | the head is a change that reviewer wrote through agent-bus: pick another reviewer, or require another one too |
 | `THREAD_BUSY` | a job is running on the thread; `wait` for it to finish |
 | `THREAD_CANCELLED` | the human cancelled the thread; stop |
 | `THREAD_CLOSED` | the thread is finished (resolved, or a review ended with `finish_review`); read `history`, don't post more |

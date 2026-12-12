@@ -333,6 +333,13 @@ CREATE TABLE IF NOT EXISTS change_publications (  -- one change job's proposal, 
     UNIQUE (thread_id, n)
 );
 CREATE INDEX IF NOT EXISTS change_publications_commit ON change_publications(commit_id);
+CREATE TABLE IF NOT EXISTS change_captures (  -- every commit build_commit made, recorded before it exists (#376)
+    commit_id TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL,               -- the change job whose publication captured it
+    thread_id TEXT NOT NULL,
+    n INTEGER NOT NULL,
+    created_at REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS change_scopes (  -- a writable turn's systemd scope until it is seen empty (#17 stage 2)
     unit TEXT PRIMARY KEY,              -- agent-bus-<job>-<nonce>, recorded before the CLI is launched in it
     thread_id TEXT NOT NULL,
@@ -1033,15 +1040,52 @@ class Bus:
         if not commits or not isinstance(repo, str):
             return
         try:
-            rows = self._all("SELECT * FROM change_publications WHERE pruned_at IS NOT NULL AND repo=?"
-                             " AND commit_id IN (SELECT value FROM json_each(?))", repo, json.dumps(commits))
+            rows = self._all("SELECT * FROM change_publications WHERE pruned_at IS NOT NULL"
+                             " AND commit_id IN (SELECT value FROM json_each(?))", json.dumps(commits))
         except sqlite3.DatabaseError:  # a head build's worker that can't read the table: no publications
             return
-        from .writable import held_elsewhere  # git, asked now: a later import or fetch counts (codex-11)
+        if not rows:
+            return
+        # The review's repository by its git common directory, whatever path names it (the checkout,
+        # its .git, a linked worktree: codex-1 on #376); git is asked only when a pruned commit matches.
+        from .writable import git_common_dir, held_elsewhere  # held_elsewhere: asked now (codex-11 on #373)
+        ident = git_common_dir(repo)
         for row in rows:
-            if not held_elsewhere(dict(row)):
+            same = row["repo"] == repo or (ident is not None and (
+                row["gitdir"] == ident[0] or (row["gitdir_dev"], row["gitdir_ino"]) == ident[1:]))
+            if same and not held_elsewhere(dict(row)):
                 raise BusError("CHANGE_PRUNED", f"that commit was change proposal {row['ref']}, whose ref was "
                                                 "pruned, and no other ref holds it: it may be gone. Ask the user")
+
+    def record_capture(self, commit: str, job_id: str, thread_id: str, n: int) -> None:
+        """Record a commit ``build_commit`` is about to write, before it exists (codex-2 on #376):
+        a review can then tell it is a change's capture from the moment it can be named."""
+        with self.tx():
+            self.conn.execute("INSERT OR IGNORE INTO change_captures (commit_id, job_id, thread_id, n, created_at)"
+                              " VALUES (?,?,?,?,?)", (commit, job_id, thread_id, n, _now()))
+
+    def capture(self, commit: str) -> dict | None:
+        """The capture record of ``commit``, if build_commit made it; None otherwise, and for a
+        database without the table (a head build's worker)."""
+        try:
+            row = self._one("SELECT * FROM change_captures WHERE commit_id=?", commit)
+        except sqlite3.DatabaseError:
+            return None
+        return dict(row) if row else None
+
+    def publication_by_commit(self, commit: str) -> dict | None:
+        """The change publication whose commit is ``commit``, in any repository and any state but
+        ``refused`` (the newest if several): a review's provenance by commit (#17 stage 2, PR 3).
+        By commit id alone, never by path: a proposal's commit names its thread and n in its
+        message, so no other commit has its id, and no other path to the repository, worktree or
+        clone can hide it (codex-1 on #376).  None for any other commit, and for a database without
+        the table (a head build's worker).  Read it in the transaction that pins the review."""
+        try:
+            row = self._one("SELECT * FROM change_publications WHERE commit_id=? AND state!='refused'"
+                            " ORDER BY created_at DESC LIMIT 1", commit)
+        except sqlite3.DatabaseError:
+            return None
+        return dict(row) if row else None
 
     def open_review_commits(self) -> set[str]:
         """The heads and bases of every review still open or waiting for the human."""
