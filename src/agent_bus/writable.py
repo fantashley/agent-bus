@@ -556,6 +556,26 @@ def repo_identity(repo: str) -> dict:
             "gitdir_ino": gp[1]}
 
 
+def git_common_dir(path: str) -> tuple[str, int, int] | None:
+    """The git common directory of whatever ``path`` is in (a checkout, a linked worktree, the git
+    directory itself): (real path, device, inode), or None when git doesn't find one.  How a
+    review's repo is matched to a publication's pinned git directory (codex-1 on #376): every path
+    into one repository gives the same answer."""
+    try:
+        out = subprocess.run([trusted_git(), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                             cwd=os.path.realpath(path), env=_git_env(), capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0 or not out.stdout.strip():
+        return None
+    gitdir = os.path.realpath(out.stdout.strip())
+    try:
+        st = os.stat(gitdir)
+    except OSError:
+        return None
+    return gitdir, st.st_dev, st.st_ino
+
+
 # ---------------------------------------------------------------- workspaces
 
 def parent_dir(real_root: str) -> Path:
@@ -1097,13 +1117,18 @@ def _read_nofollow(top: str, rel: str) -> bytes | None:
 
 
 def build_commit(gitdir: str, base: str, ws: str, thread_id: str, n: int, participant: str,
-                 max_total: int) -> str:
+                 max_total: int, before_write: Callable[[str], None] | None = None) -> str:
     """Commit the workspace's tree on ``base`` in the repository at ``gitdir`` (no ref): the
     commit id, or CaptureRefused (WORKSPACE_REFUSED naming every problem, WORKSPACE_TOO_LARGE
     naming the caps it is past).  Ignored files (the base's and the workspace's .gitignore, the
     user's excludes) are left out of new files; tracked files are always taken, and missing ones
     are deletions.  Nothing in the workspace is run or read as configuration: no git command has
-    its cwd there or treats it as a repository, and the blobs are its bytes, unfiltered."""
+    its cwd there or treats it as a repository, and the blobs are its bytes, unfiltered.
+
+    ``before_write`` is called with the commit's id before the commit object is written (its id is
+    hashed first, then the same bytes are written): ``publish`` records it there as a capture, so
+    from the moment the commit exists a review can tell it is one, whatever path it reaches the
+    repository by (codex-2 on #376)."""
     if not (SHA1.fullmatch(base) and snapshot._ID.fullmatch(thread_id) and PARTICIPANT.fullmatch(participant)):
         raise BusError("BAD_REQUEST", "bad base, thread or participant")
     entries, problems, big = scan_workspace(ws, max_total)
@@ -1146,11 +1171,23 @@ def build_commit(gitdir: str, base: str, ws: str, thread_id: str, n: int, partic
         new_env = {**env, "GIT_INDEX_FILE": os.path.join(scratch, "new.index")}
         _git(gitdir, ["update-index", "--add", "-z", "--index-info"], scratch, new_env, stdin=info)
         tree = _git(gitdir, ["write-tree"], scratch, new_env).stdout.decode().strip()
-        who = {"GIT_AUTHOR_NAME": f"{participant} via agent-bus", "GIT_AUTHOR_EMAIL": "agent-bus@localhost",
-               "GIT_COMMITTER_NAME": "agent-bus", "GIT_COMMITTER_EMAIL": "agent-bus@localhost"}
-        # A fixed message: the instructions stay out of git metadata.  Never signed.
-        return _git(gitdir, ["commit-tree", "--no-gpg-sign", "-p", base, "-m", f"agent-bus change {thread_id}/{n}",
-                             tree], scratch, {**env, **who}).stdout.decode().strip()
+        # The commit-tree object written by hand, so its id is known before it exists: author
+        # "<participant> via agent-bus", committer agent-bus, a fixed message (the instructions stay
+        # out of git metadata), never signed.
+        when = f"{int(time.time())} +0000"
+        body = (f"tree {tree}\nparent {base}\n"
+                f"author {participant} via agent-bus <agent-bus@localhost> {when}\n"
+                f"committer agent-bus <agent-bus@localhost> {when}\n\n"
+                f"agent-bus change {thread_id}/{n}\n").encode()
+        commit = _git(gitdir, ["hash-object", "-t", "commit", "--stdin"], scratch, env,
+                      stdin=body).stdout.decode().strip()
+        if before_write is not None:
+            before_write(commit)
+        written = _git(gitdir, ["hash-object", "-t", "commit", "-w", "--stdin"], scratch, env,
+                       stdin=body).stdout.decode().strip()
+        if written != commit:
+            raise BusError("COMMIT_FAILED", f"git wrote {written}, not the commit {commit} it hashed")
+        return commit
 
 
 def ref_state(gitdir: str, ref: str) -> tuple[str | None, bool]:
@@ -1178,6 +1215,22 @@ def create_ref(gitdir: str, ref: str, commit: str) -> str:
     acts on the literal name and refuses one that exists, a dangling symref included."""
     if not ref.startswith(REF_PREFIX) or not SHA1.fullmatch(commit):
         raise BusError("BAD_REQUEST", f"{ref}: not an agent-bus ref")
+    return _create(gitdir, ref, commit)
+
+
+IMPORT_PREFIX = "refs/heads/agent-bus/"
+
+
+def create_branch(gitdir: str, ref: str, commit: str) -> str:
+    """`agent-bus change import`'s branch, ``refs/heads/agent-bus/<thread>-<n>``, created as
+    ``create_ref`` creates a proposal's ref: never moved, an existing one (or a symref) a
+    "conflict"."""
+    if not ref.startswith(IMPORT_PREFIX) or not SHA1.fullmatch(commit):
+        raise BusError("BAD_REQUEST", f"{ref}: not an agent-bus import branch")
+    return _create(gitdir, ref, commit)
+
+
+def _create(gitdir: str, ref: str, commit: str) -> str:
     oid, sym = ref_state(gitdir, ref)
     if sym or (oid and oid != commit):
         return "conflict"
@@ -1382,7 +1435,8 @@ def publish(bus: Bus, job_id: str, thread_id: str, participant: str, outcome: Tu
                 verify_workspace(rec)
                 try:
                     commit = build_commit(gitdir, pub["base"], rec["path"], thread_id, pub["n"], participant,
-                                          max_total)
+                                          max_total, before_write=lambda cid: bus.record_capture(
+                                              cid, job_id, thread_id, pub["n"]))
                 except CaptureRefused as e:
                     bus.advance_publication(job_id, "intent", "refused", refusal=f"{e.code}: {e.message}")
                     raise

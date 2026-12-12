@@ -6,9 +6,11 @@ scope is emptied (``writable.quiesce``) and only then is the workspace committed
 ``refs/agent-bus/<thread>/<n>`` (``writable.publish``).  A revision resumes the same session in
 the same workspace and publishes n + 1, again on the base.
 
-- ``start`` and ``revise`` are internal entry points: no CLI command or MCP tool calls them in
-  this PR.  PR 3's `agent-bus change start` / `revise` (human-only, with provenance) will; until
-  then they serve the tests and the owner's live check.
+- ``start``, ``revise``, ``import_change`` and ``prune`` are the human-only `agent-bus change`
+  commands (PR 3): each needs the human's provenance (HUMAN_ONLY otherwise), which only the CLI
+  sets, and records it.  No MCP tool starts or revises a change.
+- ``provenance`` and ``check_self_review`` serve ``request_review``: a review of a proposal's
+  commit records which proposal it is, and its participant can't be its only reviewer.
 - ``run`` is the change job (``Worker._run`` dispatches a "change" job here).
 
 The thread's workspace lock (``writable.ws_lock``) is held from the checks before the turn through
@@ -64,11 +66,19 @@ def _timeout(timeout_s: float | None) -> float:
     return t
 
 
+def _human(bus: Bus, what: str) -> None:
+    """Starting and revising a change need the human's provenance (design "Interface"): only the
+    human CLI sets it (``cli.main``, after its guard), and no MCP tool calls these."""
+    if bus.human_provenance is None:
+        raise BusError("HUMAN_ONLY", f"only the human user can {what} a change (`agent-bus change {what}`)")
+
+
 def start(bus: Bus, conf: cfg.Config, repo: str, base: str, participant: str, instructions: str,
           timeout_s: float | None = None) -> tuple[dict, dict]:
-    """INTERNAL (PR 2): open a change thread on ``base`` in ``repo`` and queue its first job.
-    Nothing user-facing calls this yet: PR 3's human-only `agent-bus change start` will, recording
-    the human's provenance.  Returns (thread, job); the caller runs or launches the job."""
+    """Open a change thread on ``base`` in ``repo`` and queue its first job: `agent-bus change
+    start`, human-only (HUMAN_ONLY without the human's provenance, which is recorded with the
+    thread).  Returns (thread, job); the caller runs or launches the job."""
+    _human(bus, "start")
     if not isinstance(instructions, str) or not instructions.strip():
         raise BusError("BAD_REQUEST", "a change needs instructions")
     real = os.path.realpath(os.path.expanduser(repo))
@@ -88,13 +98,15 @@ def start(bus: Bus, conf: cfg.Config, repo: str, base: str, participant: str, in
         t = bus.create_thread("change", instructions, [participant], HUMAN, repo=real,
                               refs={"base": base, "participant": participant})
         job, _ = bus.create_job(t["id"], "change", {"instructions": instructions, "timeout_s": timeout}, None)
+        bus.record_human_action(t["id"], detail={"change": "start", "job": job["id"]})
     return bus.thread(t["id"]), job
 
 
 def revise(bus: Bus, conf: cfg.Config, thread_id: str, instructions: str,
            timeout_s: float | None = None) -> dict:
-    """INTERNAL (PR 2): queue a revision of change thread ``thread_id`` (PR 3's `agent-bus change
-    revise`).  At most MAX_REVISIONS per thread (THREAD_LIMIT_REACHED after).  Returns the job."""
+    """Queue a revision of change thread ``thread_id``: `agent-bus change revise`, human-only like
+    ``start``.  At most MAX_REVISIONS per thread (THREAD_LIMIT_REACHED after).  Returns the job."""
+    _human(bus, "revise")
     if not isinstance(instructions, str) or not instructions.strip():
         raise BusError("BAD_REQUEST", "a revision needs instructions")
     t = bus.thread(thread_id)
@@ -117,6 +129,7 @@ def revise(bus: Bus, conf: cfg.Config, thread_id: str, instructions: str,
             raise BusError("THREAD_CLOSED", f"{thread_id} is no longer open")
         job, _ = bus.create_job(thread_id, "change", {"instructions": instructions, "timeout_s": timeout,
                                                        "revision": True}, None)
+        bus.record_human_action(thread_id, detail={"change": "revise", "job": job["id"]})
     return job
 
 
@@ -381,3 +394,171 @@ def _turn_locked(w, conf, tid, repo, base, participant, params, timeout, refuse)
             w.check()
             return
         raise
+
+
+# ------------------------------------------------------------------ handing it back (PR 3)
+
+def _change_thread(bus: Bus, thread_id: str) -> dict:
+    t = bus.thread(thread_id)
+    if t["kind"] != "change":
+        raise BusError("BAD_REQUEST", f"{thread_id} isn't a change thread")
+    return t
+
+
+def import_change(bus: Bus, thread_id: str, n: int | None = None) -> dict:
+    """`agent-bus change import <thread> [n]` (human-only): a local branch ``agent-bus/<thread>-<n>``
+    at proposal ``n``'s commit (the last published one by default), created only: an existing
+    branch of that name is refused, never moved.  In a colocated jj repo, jj imports it as a
+    bookmark at its next command.  Nothing else changes.  Returns {"branch", "commit", "n",
+    "created"} (``created`` False: the branch already held that commit)."""
+    _human(bus, "import")
+    _change_thread(bus, thread_id)
+    posted = _posted(bus, thread_id)
+    if not posted:
+        raise BusError("BAD_REQUEST", f"{thread_id} has no published change to import")
+    if n is None:
+        pub = posted[-1]
+    else:
+        pub = next((p for p in posted if p["n"] == n), None)
+        if pub is None:
+            raise BusError("BAD_REQUEST", f"{thread_id} has no published change {n} (published: "
+                                          f"{', '.join(str(p['n']) for p in posted)})")
+    writable._verify_gitdir(pub)
+    if not writable.commit_exists(pub["gitdir"], pub["commit_id"]):
+        raise BusError("CHANGE_PRUNED", f"{pub['ref']} was pruned and its commit {pub['commit_id']} is gone")
+    branch = f"agent-bus/{thread_id}-{pub['n']}"
+    how = writable.create_branch(pub["gitdir"], "refs/heads/" + branch, pub["commit_id"])
+    if how == "conflict":
+        raise BusError("BAD_REQUEST", f"a branch {branch} already exists at another commit (or can't be made); "
+                                      "it is never moved. Delete or rename it, or use the commit id: "
+                                      f"git switch -c <name> {pub['commit_id']}")
+    bus.record_human_action(thread_id, detail={"change": "import", "n": pub["n"], "branch": branch,
+                                               "commit": pub["commit_id"]})
+    return {"branch": branch, "commit": pub["commit_id"], "n": pub["n"], "created": how == "created"}
+
+
+def prune(bus: Bus, older_than_s: float = 0.0) -> dict:
+    """`agent-bus change prune [--older-than]` (human-only): ``writable.prune``, which deletes the
+    refs of closed change threads but never one an open review uses, and keeps the records."""
+    _human(bus, "prune")
+    if older_than_s < 0:
+        raise BusError("BAD_REQUEST", "--older-than can't be negative")
+    out = writable.prune(bus, older_than_s)
+    bus.record_human_action(None, detail={"change": "prune", "older_than_s": older_than_s,
+                                          "deleted_refs": out["deleted_refs"]})
+    return out
+
+
+def listing(bus: Bus) -> list[dict]:
+    """Every change thread, newest first: its state, published proposals and workspace."""
+    out = []
+    for row in bus._all("SELECT id FROM threads WHERE kind='change' ORDER BY created_at DESC"):
+        t = bus.thread(row["id"])
+        rec = bus.workspace(t["id"])
+        out.append({"thread": t["id"], "status": t["status"], "repo": t["repo"],
+                    "participant": (t["refs"] or {}).get("participant"), "base": (t["refs"] or {}).get("base"),
+                    "workspace": rec["path"] if rec else None,
+                    "proposals": [{"n": p["n"], "ref": p["ref"], "commit": p["commit_id"], "state": p["state"],
+                                   "partial": bool(p["partial"]), "pruned": p["pruned_at"] is not None}
+                                  for p in bus.publications(t["id"])]})
+    return out
+
+
+# ------------------------------------------------------------------ reviewing it (PR 3)
+
+def provenance(bus: Bus, commit: str, change_thread: str | None = None) -> dict | None:
+    """A review's provenance by commit (design "Reviewing it"): the change proposal whose commit is
+    ``commit``, looked up whether or not the request names it, as {"thread", "n", "ref",
+    "participant", "base", "job_id"}; None for any other commit.  By commit id alone, in any
+    repository (``Bus.publication_by_commit``, codex-1 on #376).  An explicit ``change_thread``
+    must be that proposal's thread (BAD_REQUEST otherwise).
+
+    A commit whose publication isn't settled (its ref may already exist, its change_proposal not
+    yet posted, maybe never if its worker died) is refused (CHANGE_UNPUBLISHED) rather than
+    reviewed without its provenance (codex-2 on #376).  Call it inside the transaction that pins
+    the review: the publication's ``posted`` and its message commit in one transaction of their own.
+
+    Any other commit ``build_commit`` made (``Bus.capture``: its id is recorded before the commit
+    object is written) that isn't a posted proposal is refused too: the publication records its
+    id only later, and no lookup of the repository is needed to know it (codex-2, second and third
+    passes)."""
+    if change_thread is not None and (not isinstance(change_thread, str) or not change_thread.strip()):
+        raise BusError("BAD_REQUEST", "change_thread must be a change thread's id")
+    pub = bus.publication_by_commit(commit)
+    if pub is not None and pub["state"] != "posted":
+        raise BusError("CHANGE_UNPUBLISHED", f"head {commit[:12]} is change {pub['n']} of {pub['thread_id']}, which "
+                                             "agent-bus hasn't finished publishing: wait for its change_proposal on "
+                                             "that thread, then request the review again")
+    cap = bus.capture(commit) if pub is None else None
+    if cap is not None:
+        raise BusError("CHANGE_UNPUBLISHED", f"head {commit[:12]} is a commit agent-bus made for change {cap['n']} "
+                                             f"of {cap['thread_id']}, which isn't a published change proposal (yet): "
+                                             "wait for its change_proposal on that thread, then request the review "
+                                             "again")
+    if change_thread is not None:
+        if pub is None:
+            raise BusError("BAD_REQUEST", f"head {commit[:12]} isn't a published change proposal, so it can't be "
+                                          f"one of {change_thread}'s; leave change_thread out")
+        if pub["thread_id"] != change_thread:
+            raise BusError("BAD_REQUEST", f"head {commit[:12]} is change proposal {pub['n']} of {pub['thread_id']}, "
+                                          f"not of {change_thread}")
+    if pub is None:
+        return None
+    return {"thread": pub["thread_id"], "n": pub["n"], "ref": pub["ref"], "participant": pub["participant"],
+            "base": pub["base"], "job_id": pub["job_id"]}
+
+
+def review_provenance(bus: Bus, commit: str, change_thread: str | None, reviewers: list[str]) -> dict | None:
+    """``provenance`` and ``check_self_review`` for a review of ``commit`` by the required
+    ``reviewers`` (all of them, on a review of several), in the caller's transaction."""
+    prov = provenance(bus, commit, change_thread)
+    check_self_review(prov, reviewers)
+    return prov
+
+
+def check_self_review(prov: dict | None, reviewers: list[str]) -> None:
+    """SELF_REVIEW when the change's participant would be its only required reviewer: a review of
+    its own commit counts only with a distinct reviewer's approval also required for that head."""
+    if prov is None or prov["participant"] not in reviewers:
+        return
+    if any(r != prov["participant"] for r in reviewers):
+        return
+    raise BusError("SELF_REVIEW", f"head {prov['ref']} was written by {prov['participant']}, which can't be its "
+                                  "only reviewer: pick another reviewer, or require another one's approval too "
+                                  f"(reviewers=[\"{prov['participant']}\", ...])")
+
+
+# What the review prompt quotes of a proposal's instructions (each, and in all).
+NOTE_EACH = 4000
+NOTE_TOTAL = 12000
+
+
+def review_note(bus: Bus, prov: dict) -> str:
+    """prompts.REVIEW_CHANGE for a review whose head is proposal ``prov``: the instructions of
+    every change job on its thread up to the one that published it, oldest first, those refused
+    before their turn ran left out, each fenced as data from the human user."""
+    try:
+        jobs = bus.jobs(prov["thread"])
+    except BusError:
+        jobs = []
+    texts: list[str] = []
+    for j in jobs:
+        if j["kind"] != "change" or (j["status"] == "failed" and (j["error"] or "").startswith(NOT_RUN)):
+            continue
+        texts.append(str((j["params"] or {}).get("instructions") or "").strip())
+        if j["id"] == prov["job_id"]:
+            break
+    out, used, cut = [], 0, 0
+    for text in texts:
+        if used >= NOTE_TOTAL:
+            cut += 1
+            continue
+        piece = text[:min(NOTE_EACH, NOTE_TOTAL - used)]
+        if len(piece) < len(text):
+            piece += f"\n[... cut: {len(text) - len(piece)} more characters]"
+        used += len(piece)
+        out.append(prompts.wrap_peer(HUMAN, piece))
+    shown = f"the first {len(out)} of {len(texts)}" if cut else f"{len(out)} in all"
+    return prompts.REVIEW_CHANGE.format(n=prov["n"], thread=prov["thread"], ref=prov["ref"],
+                                        participant=prov["participant"], base=prov["base"], shown=shown,
+                                        instructions="\n".join(out) or "(none recorded)")

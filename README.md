@@ -1289,17 +1289,49 @@ Linux with `bwrap`, no Nix; each costs one model turn. Rerun the CLI's probe aft
 or changing how a command turn is built, and record the result in
 [docs/probes/README.md](docs/probes/README.md).
 
-### Writable participants (in progress)
+### Writable participants: `agent-bus change`
 
-A participant that writes a change in a workspace of its own, committed by agent-bus under
-`refs/agent-bus/<thread>/<n>` and never pushed, is being built in steps
-([docs/design/writable-participants.md](docs/design/writable-participants.md), #17). Codex
-writable turns are built (PR 2 of 3), but no command or tool starts one yet: `agent-bus change`
-comes with PR 3. A repo opts in with its own entry (never a parent's), on top of
-`peer_commands`: `{"path": "~/src/app", "peer_commands": true, "peer_writes": ["codex"]}`.
-`agent-bus doctor --live` then also checks that repo's writable launch (below), which the launch
-gate requires, and every command turn hides `writable_root` from its commands. It needs two
-things from the host:
+Codex can write a change for you in a workspace of its own
+([docs/design/writable-participants.md](docs/design/writable-participants.md), #17). agent-bus
+commits it under `refs/agent-bus/<thread>/<n>`, on the base you gave, and posts it on the thread
+as a `change_proposal`: the participant's summary, `git diff --stat` and the diff (cut to 32 KiB;
+the ref holds all of it). Nothing is pushed or merged, and no branch or bookmark moves until you
+import it. Only you start, revise, import and prune changes (they refuse in an agent's shell, see
+"Commands only you can run"); agents read change threads and review their commits.
+
+```sh
+agent-bus change start ~/src/app HEAD --participant codex < instructions.md   # or a commit id
+agent-bus tail t-1a2b3c                       # the change_proposal: ref, commit, diff
+agent-bus change revise t-1a2b3c < findings.md   # same session and workspace: change n+1
+agent-bus change import t-1a2b3c [N]          # branch agent-bus/t-1a2b3c-N at change N
+agent-bus cancel t-1a2b3c                     # done with it (final): its workspace goes
+agent-bus change prune [--older-than 30d]     # delete closed threads' refs
+agent-bus change list [--json]                # change threads, their changes and workspaces
+```
+
+- **Each revision is a whole change from the base**, not a patch on the last one, so a review
+  follow-up sees the interdiff with `prev_head_commit_id`. At most 2 open change threads per repo,
+  5 revisions per thread, and a turn of 20 minutes (`--timeout MINUTES`, at most 60). A turn that
+  hits its limit is published as partial; a cancelled one publishes nothing.
+- **Import** creates the branch only if it doesn't exist (it is never moved). In a colocated jj
+  repo it shows up as a bookmark. Without it, `git switch -c NAME <commit>` works by id.
+- **Review it** like any change, by commit: an agent's `request_review` with base = the
+  proposal's base and head = its commit (an imported branch works too). agent-bus finds the
+  proposal by its commit, records it on the review (`change` in the thread's refs) and tells the
+  reviewers who wrote it and the instructions it was given. The agent that wrote it can't be its
+  only reviewer (`SELF_REVIEW`): name another, or require another one's approval too. A commit
+  whose proposal agent-bus is still publishing can't be reviewed yet (`CHANGE_UNPUBLISHED`). agent-bus
+  doesn't feed findings back by itself: relay them with `change revise`.
+- **Prune** deletes the refs of cancelled or resolved change threads, never one that an open review
+  has as its head or base, and removes their workspaces. The records stay; the commits go at
+  git's next `gc` unless a branch holds them. A review can't pin a pruned proposal's commit
+  (`CHANGE_PRUNED`) unless another ref holds it.
+
+A repo opts in with its own entry (never a parent's), on top of `peer_commands`: `{"path":
+"~/src/app", "peer_commands": true, "peer_writes": ["codex"]}`. The repo must be git or colocated
+jj, with SHA-1 ids. `agent-bus doctor --live` then also checks that repo's writable launch
+(below), which the launch gate requires, and every command turn hides `writable_root` from its
+commands. It needs two things from the host:
 
 - **`writable_root`**: storage of its own with a hard size bound, which you provision: a tmpfs
   mounted with `size=`, or a dedicated filesystem (partition, logical volume or fully
@@ -1867,7 +1899,8 @@ failure as each arrives.
 
 ### Commands only you can run
 
-`ask`, `reply`, `resume`, `cancel`, `finish` and `agents --clear-quota` act as you:
+`ask`, `reply`, `resume`, `cancel`, `finish`, `change` (all but `change list`) and
+`agents --clear-quota` act as you:
 what `reply` posts carries `trust: "human"`. So they refuse to run (`HUMAN_ONLY`, exit 2) in what
 looks like an agent's shell: one of `AI_AGENT`, `CLAUDECODE`, `CLAUDE_CODE_ENTRYPOINT`,
 `CODEX_THREAD_ID`, `CODEX_SANDBOX` or `CODEX_CI` is set, or a parent process is `claude`,
@@ -2491,5 +2524,4 @@ Raw captures are never committed.
 
 Interactive peer panes and automatic wake-ups, until a client or Rex can deliver input
 atomically only when it's ready (see above). Still to come in v1.5: writable
-participants in separate workspaces (`jj workspace` or git worktrees), and
-cross-host discussions.
+participants other than Codex, changes that agents start, and cross-host discussions.

@@ -323,7 +323,8 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
                        peer_settings: dict | None = None, thread: str | None = None,
                        testing: str | None = None, evidence: list[dict] | None = None,
                        review_only: bool | None = None, read_repos: list[str] | None = None,
-                       upstream_sources: list[str] | None = None) -> dict[str, Any]:
+                       upstream_sources: list[str] | None = None,
+                       change_thread: str | None = None) -> dict[str, Any]:
         """Ask other agents for a read-only review of a pinned change in an allow-listed repo.
 
         Pin full commit ids (`git rev-parse HEAD`, or `jj log --no-graph -r @ -T commit_id` in a jj
@@ -409,13 +410,22 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
         why, and so are you, in a notice your `wait` returns. Refused when the repo's config
         turns web search off. Only the request that starts a review takes them; follow-ups keep
         them.
+
+        A head that is an agent-bus change proposal (a commit under refs/agent-bus/, posted as a
+        change_proposal) is recognised by its commit id: the review records which proposal it is,
+        and the reviewers are told who wrote it and from which instructions. `change_thread`
+        optionally names that proposal's change thread, and must match. The participant that
+        wrote the change can't be its only reviewer (SELF_REVIEW): pick another, or require
+        another reviewer's approval too. A commit whose proposal agent-bus is still publishing is
+        refused (CHANGE_UNPUBLISHED): wait for its change_proposal, then request again.
         """
         return flag_stale(call(svc.request_review, reviewer=reviewer, repo=repo, change_id=change_id,
                                base_commit_id=base_commit_id, head_commit_id=head_commit_id,
                                prev_head_commit_id=prev_head_commit_id, focus=focus, model=model, effort=effort,
                                reviewers=reviewers, peer_settings=peer_settings, thread=thread,
                                testing=testing, evidence=evidence, review_only=review_only,
-                               read_repos=read_repos, upstream_sources=upstream_sources))
+                               read_repos=read_repos, upstream_sources=upstream_sources,
+                               change_thread=change_thread))
 
     @mcp.tool()
     def finish_review(thread: str, reason: str) -> dict[str, Any]:

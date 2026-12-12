@@ -1,7 +1,7 @@
 # Writable participants: the first production slice (#17 stage 2)
 
-Status: the substrate (PR 1 of 3) and Codex writable turns (PR 2) are built (see "Built so far" at
-the end); no command or tool starts a change yet (PR 3). Claude and codex agreed it in discussion `t-51de65`
+Status: built, in three PRs: the substrate (PR 1), Codex writable turns (PR 2), and the human
+CLI with the review handoff (PR 3). See "Built so far" at the end. Claude and codex agreed it in discussion `t-51de65`
 (codex's P2, which tightened Claude's draft; see "Agreed changes to the draft" at the end). The
 evidence is [`docs/probes/codex_writable_probe.py`](../probes/codex_writable_probe.py) and its
 results in [`docs/probes/README.md`](../probes/README.md#results). The probe's
@@ -518,9 +518,8 @@ in the client's cgroup under `user@1000.service`, with `XDG_RUNTIME_DIR` and
 `src/agent_bus/changes.py`, the worker's `change` job, the `writable` launch gate and its live
 check, and `tests/test_writable_turns.py`.
 
-- **Entry points:** a `change` thread and job kind. `changes.start` and `changes.revise` are
-  internal: no CLI command or MCP tool calls them yet (PR 3's human-only `agent-bus change`
-  will, with provenance). They check the opt-in and the limits (2 open change threads per repo,
+- **Entry points:** a `change` thread and job kind. `changes.start` and `changes.revise` were
+  internal in this PR; PR 3's human-only `agent-bus change` calls them, with provenance. They check the opt-in and the limits (2 open change threads per repo,
   5 revisions, a turn of 30 s to 60 minutes, 20 by default).
 - **Opt-in:** `peer_writes` on the repo's own entry, with `peer_commands`; Codex only
   (`PEER_WRITE_UNSUPPORTED` otherwise); usable scopes (`CGROUP_UNAVAILABLE`). Each job checks all
@@ -610,3 +609,53 @@ check, and `tests/test_writable_turns.py`.
   - In the live turns, the detached writer was already gone when the CLI's run ended (Codex's
     sandbox ends it), so `cgroup.kill` is shown stopping one by
     `test_a_contained_process_is_in_its_own_scope_and_cgroup_namespace_and_quiesced`.
+
+### PR 3: the human CLI and the review handoff
+
+`agent-bus change` in `src/agent_bus/cli.py`, the rest of `src/agent_bus/changes.py`, the review's
+provenance in `Service.request_review` and `tests/test_change_cli_17.py`.
+
+- **Commands** (human-only, like `reply`: `HUMAN_ONLY` in an agent's shell):
+  - `agent-bus change start <repo> <base> --participant codex [--timeout MINUTES]`, instructions
+    on stdin. The base is a full id, a prefix resolved as a review's is, or `HEAD`.
+  - `agent-bus change revise <thread> [--timeout MINUTES]`, instructions on stdin.
+  - `agent-bus change import <thread> [n]`: the branch `agent-bus/<thread>-<n>`, created only
+    (`create_branch`, the same create-only update as a proposal's ref), at the last published
+    change by default.
+  - `agent-bus change prune [--older-than 30d]`: `writable.prune` (PR 1), which already spares
+    the refs an open review has as its head or base; the CLI prints what was kept and why.
+  - `agent-bus change list [--json]` (anyone may read it).
+- **Provenance:** `changes.start`, `revise`, `import_change` and `prune` refuse without the
+  human's provenance (`HUMAN_ONLY`), which only the CLI sets after its guard, and record a human
+  action with it. No MCP tool calls them, and none is named for changes (a test checks both).
+- **Reviewing it:** `request_review` looks the head up among the published proposals by its
+  commit id alone, in any repository (`Bus.publication_by_commit`), whether or not
+  `change_thread` names one (it must then match: `BAD_REQUEST`, on a retry too). A proposal's
+  commit names its thread and n in its message, so no other commit has its id, and no other path
+  (the checkout's `.git`, a linked worktree, a clone) hides it (codex-1 on #376). It is read in the
+  transaction that pins the review, and a commit whose publication isn't settled (`intent` with
+  its commit, or `ref_written`: its ref may already be visible) is refused with
+  `CHANGE_UNPUBLISHED` rather than reviewed without its provenance (codex-2). So is any other
+  commit `build_commit` made: it hashes the commit object first, records its id
+  (`change_captures`, a table of its own), and only then writes it, so from the moment the commit
+  exists a review knows it is a capture, whatever path or VCS it reaches the repository by (a
+  non-colocated jj workspace on the same git store included), with no lookup of the repository.
+  The commit object is written by hand (`hash-object -t commit`), as `commit-tree` would write it. The pruned check
+  (`CHANGE_PRUNED`) matches the review's repository by its git common directory, whatever path
+  names it. The review records it as `refs["change"]` (thread, n, ref, participant, base,
+  job). A single reviewer's follow-up builds its refs anew, and several reviewers' are stamped
+  (`_stamp_change`), so a follow-up to a head that isn't a proposal drops it. The review prompt
+  says so before the testing note (`prompts.REVIEW_CHANGE`), with the human's instructions to
+  the participant up to that proposal, each fenced as data and capped (4,000 characters each,
+  12,000 in all).
+- **`SELF_REVIEW`:** when the proposal's participant is the only required reviewer. "The
+  participant" is the configured participant name: another participant on the same harness counts
+  as distinct.
+- **Differs from the design:**
+  - `agent-bus workspaces [--prune]` is `agent-bus change list` (which shows each thread's
+    workspace) and `change prune` (which removes closed threads' workspaces). A cancel from the
+    CLI also removes the change thread's workspace when no worker holds it.
+  - A change thread is closed with `agent-bus cancel`: nothing resolves one, and its published
+    refs stay until a prune either way. `agent-bus resume` (and an automatic resume) never
+    reopens a change thread (codex-3 on #376): a cancel is final, and a parked one goes on with
+    `change revise`.

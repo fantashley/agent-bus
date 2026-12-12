@@ -431,6 +431,94 @@ def cmd_ask(bus: Bus, args: argparse.Namespace) -> int:
     return 0
 
 
+def _instructions() -> str:
+    if sys.stdin is None or sys.stdin.isatty():
+        raise ValueError("give the instructions on stdin, e.g. `agent-bus change start . HEAD --participant codex "
+                         "< instructions.md`")
+    return sys.stdin.read()
+
+
+def _age(text: str) -> float:
+    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([smhd]?)\s*", text or "")
+    if not m:
+        raise ValueError(f"--older-than takes an age such as 30d, 12h, 90m or a number of seconds (got {text!r})")
+    return float(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+
+
+def cmd_change(bus: Bus, args: argparse.Namespace) -> int:
+    """`agent-bus change` (#17 stage 2, PR 3; docs/design/writable-participants.md)."""
+    from . import changes, worker
+    if args.change_cmd == "list":
+        rows = changes.listing(bus)
+        if args.json:
+            print(json.dumps(rows, indent=2))
+            return 0
+        for r in rows:
+            print(f"{r['thread']}  {r['status']}  {r['participant']}  {r['repo']}  base {str(r['base'])[:12]}")
+            for p in r["proposals"]:
+                flags = [f for f, on in (("partial", p["partial"]), ("pruned", p["pruned"])) if on]
+                print(f"  {p['n']}: {p['ref']} {p['commit'] or '-'} {p['state']}"
+                      + (f" ({', '.join(flags)})" if flags else ""))
+            if r["workspace"]:
+                print(f"  workspace: {r['workspace']}")
+        if not rows:
+            print("no change threads")
+        return 0
+    if args.change_cmd == "prune":
+        out = changes.prune(bus, _age(args.older_than))
+        for ref in out["deleted_refs"]:
+            print(f"deleted {ref}")
+        for ref in out["kept_refs"]:
+            print(f"kept {ref}: an open review uses it")
+        for why in out["skipped_refs"]:
+            print(f"skipped {why}")
+        for tid in out["removed_workspaces"]:
+            print(f"removed {tid}'s workspace")
+        if not any(out.values()):
+            print("nothing to prune")
+        return 0
+    if args.change_cmd == "import":
+        out = changes.import_change(bus, args.thread, args.n)
+        print(f"{'created' if out['created'] else 'already there:'} branch {out['branch']} at {out['commit']} "
+              f"(change {out['n']} of {args.thread})")
+        return 0
+    conf = cfg.Config.load()
+    timeout = None if args.timeout is None else args.timeout * 60
+    if args.change_cmd == "start":
+        from .service import Service
+        if not os.path.isdir(os.path.expanduser(args.repo)):
+            raise ValueError(f"{args.repo} is not a directory")
+        repo = cfg.repo_root(os.path.expanduser(args.repo))
+        if args.base == "HEAD":
+            base = _head_commit(repo)
+        elif re.fullmatch(r"[0-9a-fA-F]{7,40}", args.base):
+            base, _, _ = Service._resolve_review_ids(repo, args.base, args.base, None)
+        else:
+            raise ValueError(f"the base must be a commit id (or an unambiguous prefix of at least 7 hex digits) or "
+                             f"HEAD, got {args.base!r}")
+        t, job = changes.start(bus, conf, repo, base, args.participant, _instructions(), timeout)
+        worker.launch(bus, job["id"])
+        print(f"started {t['id']}: {args.participant} writes a change on {base} (job {job['id']})")
+        print(f"follow with: agent-bus tail {t['id']}")
+        return 0
+    job = changes.revise(bus, conf, args.thread, _instructions(), timeout)
+    worker.launch(bus, job["id"])
+    print(f"asked for a revision of {args.thread} (job {job['id']})")
+    print(f"follow with: agent-bus tail {args.thread}")
+    return 0
+
+
+def _head_commit(repo: str) -> str:
+    """The checked-out commit, git's HEAD (in a colocated jj repo, jj's @-)."""
+    from . import writable
+    out = subprocess.run([writable.trusted_git(), "-C", repo, "--no-replace-objects", "rev-parse", "--verify",
+                          "HEAD^{commit}"], capture_output=True, text=True, timeout=60)
+    head = out.stdout.strip()
+    if out.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40}", head):
+        raise ValueError(f"can't tell {repo}'s checked-out commit; give the base's commit id")
+    return head
+
+
 def needs_you(bus: Bus, ts: list[dict]) -> dict[str, str]:
     """Why each of ``ts`` waits for the human, and what they can do, by thread id (#84).
 
@@ -468,13 +556,17 @@ def needs_you(bus: Bus, ts: list[dict]) -> dict[str, str]:
                         for j in bus.jobs(tid) if j["kind"] == "debrief"]
             why = next((m["body"] for m in notices if not is_quiet(m) and not m["data"].get("debrief")
                         and not any(a <= m["created_at"] <= b for a, b in debriefs)), "")
+            retry = (f"`agent-bus change revise {tid}` to go on" if t["kind"] == "change"
+                     else f"`agent-bus resume {tid}` to retry")
             out[tid] = (f"{_one_line(why) or 'parked for the human user'} "
-                        f"(`agent-bus resume {tid}` to retry, `agent-bus cancel {tid}` to dismiss)")
+                        f"({retry}, `agent-bus cancel {tid}` to dismiss)")
         elif t["status"] == "open" and tid not in active:
             jobs = [j for j in bus.jobs(tid) if j["kind"] != "debrief"]
             if jobs and jobs[-1]["status"] == "failed":
+                retry = (f"`agent-bus change revise {tid}` to go on" if t["kind"] == "change"
+                         else f"`agent-bus resume {tid}` to retry")
                 out[tid] = (f"its last job failed: {_one_line(jobs[-1]['error'] or 'no reason recorded')} "
-                            f"(`agent-bus resume {tid}` to retry, `agent-bus cancel {tid}` to dismiss)")
+                            f"({retry}, `agent-bus cancel {tid}` to dismiss)")
     idle = [t["id"] for t in ts if t["status"] == "open" and t["id"] not in active]
     if idle:
         for w in hooks.mail_waiting(bus, set(idle)):
@@ -582,6 +674,8 @@ common tasks:
   agent-bus doctor                 check each agent's CLI and peer isolation
   agent-bus doctor --live --agent codex
                                    live isolation check, which Codex turns need
+  agent-bus change start . HEAD --participant codex < instructions.md
+                                   have Codex write a change for review
 
 Commands for wiring up clients (mcp, hook, setup-codex, setup-copilot, run-job,
 self-host-info, auto-resume, stream, rex-check) are left out of this list: see
@@ -595,6 +689,9 @@ INTERNAL = ("mcp", "hook", "run-job", "self-host-info")
 # or an agent's state on their behalf (also `agents --clear-quota`, see human_only).  Not
 # `debrief`: it changes no status or verdict, so an agent may run it, as `pr:agent` (#261).
 HUMAN_ONLY = ("ask", "reply", "resume", "cancel", "finish")
+# `agent-bus change` (#17 stage 2): starting, revising, importing and pruning a change are the
+# human's; `change list` only reads.
+CHANGE_HUMAN_ONLY = ("start", "revise", "import", "prune")
 # Set in the shells agent harnesses run commands in (see provenance.HARNESS_ENV).
 HARNESS_ENV = provenance.HARNESS_ENV
 
@@ -612,7 +709,8 @@ def human_only(args: argparse.Namespace) -> bool:
     """Whether the command acts as the human user, so the guard keeps agents off it.  Not the
     `agent-bus pr` commands: an agent may run them for the human (#151, the owner's decision of
     2026-12-02), as `pr:agent`, and posts only a draft the human approved by its digest."""
-    return args.cmd in HUMAN_ONLY or (args.cmd == "agents" and bool(args.clear_quota))
+    return (args.cmd in HUMAN_ONLY or (args.cmd == "agents" and bool(args.clear_quota))
+            or (args.cmd == "change" and args.change_cmd in CHANGE_HUMAN_ONLY))
 
 
 def agent_shell() -> str | None:
@@ -735,6 +833,41 @@ def main(argv: list[str] | None = None) -> int:
 
     from . import prbridge
     prbridge.add_parser(sub)
+
+    s = sub.add_parser("change", help="have an agent write a change, never pushed, for review",
+                       description="An agent (Codex) writes a change in a workspace of its own; agent-bus "
+                                   "commits it under refs/agent-bus/<thread>/<n>, on the base, and posts it on "
+                                   "the thread. Nothing is pushed, merged or put on a branch until you import "
+                                   "it. The repo's own entry must allow it (peer_writes, peer_commands), with "
+                                   "writable_root set: see the README.")
+    csub = s.add_subparsers(dest="change_cmd", required=True, metavar="ACTION")
+    c = csub.add_parser("start", help="start a change (instructions on stdin)",
+                        description="Start a change thread: the participant writes the change described on "
+                                    "stdin, in a copy of BASE.")
+    c.add_argument("repo", help="an allow-listed repo whose own entry has peer_writes")
+    c.add_argument("base", help="the commit to start from: a full commit id, an unambiguous prefix, or HEAD")
+    c.add_argument("--participant", required=True, help="the agent that writes it (Codex only, for now)")
+    c.add_argument("--timeout", type=float, metavar="MINUTES", help="the turn's time limit (default 20, at most 60)")
+    c = csub.add_parser("revise", help="ask for a revision (instructions on stdin)",
+                        description="Resume the participant's session in the same workspace with the "
+                                    "instructions on stdin (a review's findings, say); it publishes the next "
+                                    "change, again on the base.")
+    c.add_argument("thread")
+    c.add_argument("--timeout", type=float, metavar="MINUTES", help="the turn's time limit (default 20, at most 60)")
+    c = csub.add_parser("import", help="put a published change on a local branch",
+                        description="Create the local branch agent-bus/<thread>-<n> at change N's commit (the "
+                                    "last one by default). An existing branch is never moved. In a colocated "
+                                    "jj repo it shows up as a bookmark.")
+    c.add_argument("thread")
+    c.add_argument("n", nargs="?", type=int, help="which change (default: the last published)")
+    c = csub.add_parser("prune", help="delete the refs of closed change threads",
+                        description="Delete refs/agent-bus/<thread>/<n> of cancelled or resolved change threads "
+                                    "(never one an open review uses) and remove their workspaces. The records "
+                                    "stay; the commits go at git's next gc unless a branch holds them.")
+    c.add_argument("--older-than", default="0", metavar="AGE",
+                   help="only threads closed at least this long ago: 30d, 12h, 90m or seconds (default: all)")
+    c = csub.add_parser("list", help="list change threads, their changes and workspaces")
+    c.add_argument("--json", action="store_true")
 
     s = sub.add_parser("agents", help="which agents you have, and whether they're out of usage")
     s.add_argument("--json", action="store_true")
@@ -904,7 +1037,8 @@ def main(argv: list[str] | None = None) -> int:
         # Where this action came from, recorded with it (#108): after the guard, so an
         # override is visible in history.
         bus.human_provenance = provenance.collect("agents --clear-quota" if args.cmd == "agents" else
-                                                  f"pr {args.pr_cmd}" if args.cmd == "pr" else args.cmd)
+                                                  f"pr {args.pr_cmd}" if args.cmd == "pr" else
+                                                  f"change {args.change_cmd}" if args.cmd == "change" else args.cmd)
     done = False
     try:
         rc = _dispatch(bus, args)
@@ -982,6 +1116,8 @@ def _dispatch(bus: Bus, args: argparse.Namespace) -> int:
     color = rex.stdout_is_tty()
     if args.cmd == "ask":
         return cmd_ask(bus, args)
+    if args.cmd == "change":
+        return cmd_change(bus, args)
     if args.cmd == "tail":
         return cmd_tail(bus, args)
     if args.cmd == "stream":
@@ -1158,6 +1294,12 @@ def _dispatch(bus: Bus, args: argparse.Namespace) -> int:
         for tid in targets:
             res = svc.cancel(tid)
             print(f"cancelled {tid}" + (f"; signalled worker {res['signalled']}" if res["signalled"] else ""))
+            if bus.thread(tid)["kind"] == "change" and not res["signalled"]:
+                # Its workspace goes now (a running worker's own sweep removes it as it exits); its
+                # published refs stay until `agent-bus change prune`.
+                from . import writable
+                if bus.workspace(tid) and writable.remove_workspace(bus, tid, wait=0):
+                    print(f"removed {tid}'s workspace; its published changes stay until `agent-bus change prune`")
         return 0
     if args.cmd == "finish":
         res = svc.finish_review(args.thread, args.reason)
