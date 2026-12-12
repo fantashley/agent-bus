@@ -231,6 +231,8 @@ DEFAULTS = {
     "self_hosted_reviews": [],
     "self_hosted_prompts": [],
     "self_hosted_build_timeout_s": 600,
+    "writable_root": None,
+    "writable_root_bytes": 0,
     "peers": {},
     "participants": {},
     "agents": None,
@@ -296,6 +298,12 @@ class Config:
     self_hosted_prompts: list = field(default_factory=list)
     # How long building a head may take (#181); 0 turns the builds off (prompts only, #138).
     self_hosted_build_timeout_s: int = 600
+    # Writable participants (#17 stage 2): where change workspaces live, which must be storage of
+    # its own with a hard size bound the operator provisions (docs/design/writable-participants.md):
+    # a tmpfs with size=, or a dedicated filesystem, mounted there.  ``writable_root_bytes`` is the
+    # most that storage may hold; the launch check refuses a bigger one.  Unset: no writable turns.
+    writable_root: str | None = None
+    writable_root_bytes: int = 0
     # Per-agent overrides: {"claude": {"command": "/path/claude", "args": [...]}}
     peers: dict = field(default_factory=dict)
     # Named participants (#43): {"codex-mini": {"harness": "codex", "model": "...", ...}}.
@@ -337,6 +345,7 @@ class Config:
         if isinstance(t, bool) or not isinstance(t, int) or t < 0:
             raise ValueError("self_hosted_build_timeout_s must be a whole number of seconds, 0 or more "
                              "(0 turns the head builds off)")
+        conf._check_writable_root()
         if not isinstance(conf.peers, dict):
             raise ValueError("config `peers` must be an object keyed by harness")
         for agent, entry in conf.peers.items():  # reject a bad model/effort when loading
@@ -350,6 +359,17 @@ class Config:
                 raise ValueError(f"peers.{key}: `peers` is keyed by harness; set {key}'s launch settings "
                                  f"under participants.{key}")
         return conf
+
+    def _check_writable_root(self) -> None:
+        """Reject a malformed writable root when loading; whether its storage is bounded is checked
+        at every launch (writable.check_root), as a mount can change while agent-bus runs."""
+        root, size = self.writable_root, self.writable_root_bytes
+        if root is not None and (not isinstance(root, str) or not os.path.isabs(root)):
+            raise ValueError("writable_root must be an absolute path, or null")
+        if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+            raise ValueError("writable_root_bytes must be a whole number of bytes, 0 or more")
+        if root is not None and size == 0:
+            raise ValueError("writable_root needs writable_root_bytes: the most its storage may hold")
 
     def _resolve_participants(self) -> dict[str, Participant]:
         """Every participant: the built-in one per harness, then the configured ones

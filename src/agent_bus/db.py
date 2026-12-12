@@ -297,6 +297,42 @@ CREATE TABLE IF NOT EXISTS human_actions (  -- what the human's CLI did, and fro
 CREATE INDEX IF NOT EXISTS human_actions_message ON human_actions(message_id);
 CREATE INDEX IF NOT EXISTS human_actions_thread ON human_actions(thread_id, id);
 CREATE INDEX IF NOT EXISTS jobs_dedupe ON jobs(dedupe_key);
+CREATE TABLE IF NOT EXISTS workspaces (  -- a change thread's writable workspace (#17 stage 2)
+    thread_id TEXT PRIMARY KEY,
+    tdir TEXT NOT NULL,                 -- its thread directory, <writable_root>/<bus>/<thread>-<nonce>, named
+    tdir_dev INTEGER, tdir_ino INTEGER, -- here before an exclusive mkdir makes it, then pinned, all in it is the thread's
+    path TEXT NOT NULL,                 -- the workspace, <tdir>/ws (a real path)
+    dev INTEGER, ino INTEGER,           -- pinned once made (NULL: being made, or a crash while it was)
+    repo TEXT NOT NULL,                 -- the checkout (real path), pinned the same way
+    repo_dev INTEGER NOT NULL, repo_ino INTEGER NOT NULL,
+    gitdir TEXT NOT NULL,               -- its git common directory (real path), pinned too
+    gitdir_dev INTEGER NOT NULL, gitdir_ino INTEGER NOT NULL,
+    base TEXT NOT NULL,                 -- the pinned base commit (SHA-1)
+    created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS change_publications (  -- one change job's proposal, replayable (#17 stage 2)
+    job_id TEXT PRIMARY KEY,            -- one publication per change job, retries included
+    thread_id TEXT NOT NULL,
+    n INTEGER NOT NULL,                 -- allocated with the row: refs/agent-bus/<thread>/<n>
+    ref TEXT NOT NULL,
+    base TEXT NOT NULL,
+    participant TEXT NOT NULL,
+    repo TEXT NOT NULL,                 -- the checkout (real path): CHANGE_PRUNED is per repo
+    gitdir TEXT NOT NULL,               -- the repository's git common directory (real path),
+    gitdir_dev INTEGER NOT NULL, gitdir_ino INTEGER NOT NULL,  -- pinned: checked before any ref change
+    ws_dev INTEGER NOT NULL, ws_ino INTEGER NOT NULL,  -- the workspace the job's turn wrote
+    state TEXT NOT NULL,                -- intent | ref_written | posted | refused
+    commit_id TEXT,                     -- set once commit-tree has run, before update-ref
+    reply TEXT, partial INTEGER, partial_reason TEXT, usage TEXT, session_id TEXT,
+    diff_stat TEXT, diff_excerpt TEXT, files_changed INTEGER, insertions INTEGER, deletions INTEGER,
+    refusal TEXT,                       -- why a refused capture was refused
+    message_id INTEGER,                 -- the change_proposal message, posted with state 'posted'
+    pruned_at REAL,                     -- when `prune` decided to delete its ref, committed before deleting it
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    UNIQUE (thread_id, n)
+);
+CREATE INDEX IF NOT EXISTS change_publications_commit ON change_publications(commit_id);
 """
 
 # Created by Bus._migrate, not SCHEMA: its absence marks a database from before #41,
@@ -717,6 +753,8 @@ class Bus:
                       initiator_session: str | None = None, max_rounds: int = 4,
                       max_messages: int = 60, deadline: float | None = None,
                       repo: str | None = None, refs: dict | None = None) -> dict:
+        if kind == "review":
+            self._refuse_pruned(refs)
         now = _now()
         seen: list[str] = []
         for p in participants:
@@ -872,9 +910,159 @@ class Bus:
         return cur.rowcount == 1
 
     def set_thread(self, tid: str, **fields: Any) -> None:
+        if isinstance(fields.get("refs"), str):
+            row = self._one("SELECT kind FROM threads WHERE id=?", tid)
+            if row and row["kind"] == "review":
+                self._refuse_pruned(_loads(fields["refs"]))
         fields["updated_at"] = _now()
         cols = ", ".join(f"{k}=?" for k in fields)
         self.conn.execute(f"UPDATE threads SET {cols} WHERE id=?", (*fields.values(), tid))
+
+    # ------------------------------------------------------------------ change workspaces (#17)
+
+    def record_workspace(self, ws: dict) -> None:
+        """Record a workspace before anything is made for it, so every directory agent-bus makes
+        under the writable root has a record from the start (``dev``/``ino`` come once it is made)."""
+        with self.tx():
+            self.conn.execute(
+                "INSERT INTO workspaces (thread_id, tdir, path, repo, repo_dev, repo_ino, gitdir, gitdir_dev,"
+                " gitdir_ino, base, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (ws["thread_id"], ws["tdir"], ws["path"], ws["repo"], ws["repo_dev"], ws["repo_ino"],
+                 ws["gitdir"], ws["gitdir_dev"], ws["gitdir_ino"], ws["base"], _now()))
+
+    def pin_workspace(self, thread_id: str, **pins: int) -> None:
+        """Set the thread directory's (tdir_dev, tdir_ino) or the workspace's (dev, ino) pin."""
+        cols = ", ".join(f"{k}=?" for k in pins if k in ("tdir_dev", "tdir_ino", "dev", "ino"))
+        with self.tx():
+            self.conn.execute(f"UPDATE workspaces SET {cols} WHERE thread_id=?", (*pins.values(), thread_id))
+
+    def workspace(self, thread_id: str) -> dict | None:
+        row = self._one("SELECT * FROM workspaces WHERE thread_id=?", thread_id)
+        return dict(row) if row else None
+
+    def workspaces(self) -> list[dict]:
+        return [dict(r) for r in self._all("SELECT * FROM workspaces ORDER BY created_at")]
+
+    def forget_workspace(self, thread_id: str, tdir_dev: int | None, tdir_ino: int | None) -> bool:
+        """Drop the record of the workspace whose thread directory is pinned at (dev, ino)."""
+        with self.tx():
+            cur = self.conn.execute("DELETE FROM workspaces WHERE thread_id=? AND tdir_dev IS ? AND tdir_ino IS ?",
+                                    (thread_id, tdir_dev, tdir_ino))
+        return cur.rowcount == 1
+
+    # A publication row moves intent -> ref_written -> posted (or intent -> refused); each step is
+    # conditional on the state it leaves, so a replay racing the original can't redo one.
+
+    def publication(self, job_id: str) -> dict | None:
+        row = self._one("SELECT * FROM change_publications WHERE job_id=?", job_id)
+        return dict(row) if row else None
+
+    def publications(self, thread_id: str | None = None) -> list[dict]:
+        if thread_id is None:
+            return [dict(r) for r in self._all("SELECT * FROM change_publications ORDER BY created_at")]
+        return [dict(r) for r in self._all("SELECT * FROM change_publications WHERE thread_id=? ORDER BY n",
+                                           thread_id)]
+
+    def begin_publication(self, job_id: str, thread_id: str, participant: str, base: str,
+                          ws_dev: int, ws_ino: int, repo: str, gitdir: str, gitdir_dev: int, gitdir_ino: int) -> dict:
+        """The job's publication row: the one it already has (a replay never allocates n + 1), or
+        a new ``intent`` row with the thread's next n, allocated in the same transaction."""
+        with self.tx():
+            row = self.publication(job_id)
+            if row:
+                return row
+            n = self._one("SELECT COALESCE(MAX(n), 0) + 1 AS n FROM change_publications WHERE thread_id=?",
+                          thread_id)["n"]
+            now = _now()
+            self.conn.execute(
+                "INSERT INTO change_publications (job_id, thread_id, n, ref, base, participant, repo, gitdir,"
+                " gitdir_dev, gitdir_ino, ws_dev, ws_ino, state, created_at, updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'intent',?,?)",
+                (job_id, thread_id, n, f"refs/agent-bus/{thread_id}/{n}", base, participant, repo, gitdir,
+                 gitdir_dev, gitdir_ino, ws_dev, ws_ino, now, now))
+            return self.publication(job_id)
+
+    def mark_pruned(self, job_id: str) -> None:
+        """Record prune's decision, durably, before the ref is deleted (codex-6 on #373)."""
+        with self.tx():
+            self.conn.execute("UPDATE change_publications SET pruned_at=?, updated_at=?"
+                              " WHERE job_id=? AND pruned_at IS NULL", (_now(), _now(), job_id))
+
+    def _refuse_pruned(self, refs: dict | None) -> None:
+        """A review may not pin a change proposal's commit once `prune` deleted its ref (#17): the
+        commit is unreachable and may be collected.  Checked in the transaction that writes the
+        review's refs, and prune marks and deletes in one transaction, so the two serialize: a review
+        registered first keeps its proposal's ref, and one registered after is refused."""
+        commits = [v for k in ("head_commit_id", "base_commit_id") if isinstance(v := (refs or {}).get(k), str)]
+        repo = (refs or {}).get("repo")
+        if not commits or not isinstance(repo, str):
+            return
+        try:
+            rows = self._all("SELECT * FROM change_publications WHERE pruned_at IS NOT NULL AND repo=?"
+                             " AND commit_id IN (SELECT value FROM json_each(?))", repo, json.dumps(commits))
+        except sqlite3.DatabaseError:  # a head build's worker that can't read the table: no publications
+            return
+        from .writable import held_elsewhere  # git, asked now: a later import or fetch counts (codex-11)
+        for row in rows:
+            if not held_elsewhere(dict(row)):
+                raise BusError("CHANGE_PRUNED", f"that commit was change proposal {row['ref']}, whose ref was "
+                                                "pruned, and no other ref holds it: it may be gone. Ask the user")
+
+    def open_review_commits(self) -> set[str]:
+        """The heads and bases of every review still open or waiting for the human."""
+        out: set[str] = set()
+        for row in self._all("SELECT refs FROM threads WHERE kind='review' AND status IN ('open','needs_human')"):
+            refs = _loads(row["refs"]) or {}
+            out.update(v for k in ("head_commit_id", "base_commit_id") if isinstance(v := refs.get(k), str))
+        return out
+
+    _INPUTS = ("commit_id", "reply", "partial", "partial_reason", "usage", "session_id", "diff_stat",
+               "diff_excerpt", "files_changed", "insertions", "deletions")
+
+    def set_publication_inputs(self, job_id: str, inputs: dict) -> bool:
+        """Record the proposal's inputs (the commit id among them) on an ``intent`` row that has
+        none yet: everything change_proposal posts, so a replay reconstructs nothing."""
+        vals = [json.dumps(inputs[k]) if k == "usage" else inputs[k] for k in self._INPUTS]
+        with self.tx():
+            cur = self.conn.execute(
+                f"UPDATE change_publications SET {', '.join(f'{k}=?' for k in self._INPUTS)}, updated_at=?"
+                " WHERE job_id=? AND state='intent' AND commit_id IS NULL", (*vals, _now(), job_id))
+        return cur.rowcount == 1
+
+    def clear_publication_commit(self, job_id: str, commit_id: str) -> bool:
+        """Forget an ``intent`` row's recorded commit (its object is gone: capture again)."""
+        with self.tx():
+            cur = self.conn.execute(
+                f"UPDATE change_publications SET {', '.join(f'{k}=NULL' for k in self._INPUTS)}, updated_at=?"
+                " WHERE job_id=? AND state='intent' AND commit_id=?", (_now(), job_id, commit_id))
+        return cur.rowcount == 1
+
+    def advance_publication(self, job_id: str, frm: str, to: str, refusal: str | None = None) -> bool:
+        with self.tx():
+            cur = self.conn.execute(
+                "UPDATE change_publications SET state=?, refusal=COALESCE(?, refusal), updated_at=?"
+                " WHERE job_id=? AND state=?", (to, refusal, _now(), job_id, frm))
+        return cur.rowcount == 1
+
+    def post_change_proposal(self, job_id: str, body: str, data: dict) -> dict | None:
+        """Post a ``ref_written`` publication's change_proposal and mark it ``posted``, in one
+        transaction: the message exists exactly when the row says posted.  Posted by the bus, as
+        peer data (the content is the participant's).  None if the row isn't at ref_written."""
+        with self.tx():
+            row = self.publication(job_id)
+            if not row or row["state"] != "ref_written" or row["pruned_at"] is not None:
+                return None
+            t = self.thread(row["thread_id"])
+            cur = self.conn.execute(
+                "INSERT INTO messages (thread_id, sender, session_id, recipient, kind, trust, round, body,"
+                " data, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (row["thread_id"], SYSTEM, None, None, "change_proposal", "peer_data", t["round"] or None, body,
+                 json.dumps(data), _now()))
+            mid = cur.lastrowid
+            self.conn.execute("UPDATE change_publications SET state='posted', message_id=?, updated_at=?"
+                              " WHERE job_id=? AND state='ref_written'", (mid, _now(), job_id))
+            self.set_thread(row["thread_id"])
+        return self.message(mid)
 
     # ------------------------------------------------------------------ messages
 

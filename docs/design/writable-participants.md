@@ -1,6 +1,6 @@
 # Writable participants: the first production slice (#17 stage 2)
 
-Status: design only, nothing built yet. Claude and codex agreed it in discussion `t-51de65`
+Status: the substrate is built (PR 1 of 3, see "Built so far" at the end); no participant turn runs yet. Claude and codex agreed it in discussion `t-51de65`
 (codex's P2, which tightened Claude's draft; see "Agreed changes to the draft" at the end). The
 evidence is [`docs/probes/codex_writable_probe.py`](../probes/codex_writable_probe.py) and its
 results in [`docs/probes/README.md`](../probes/README.md#results). The probe's
@@ -403,3 +403,111 @@ Then codex's review of PR #366 (t-d89da8) required three design changes, made ab
   happens to an over-limit workspace.
 - **codex-7:** a publication row keyed by the job id, holding every input of the proposal before
   the ref is written, with recovery defined at each state.
+
+## Built so far
+
+The queue agreed in `t-aa710c` splits the slice into three PRs:
+1. the substrate;
+2. Codex writable turns;
+3. the human CLI and review handoff.
+
+PR 1, the substrate, is `src/agent_bus/writable.py`, the `workspaces` and `change_publications`
+tables, and `tests/test_writable.py`. It has no peer turn and no `change` command.
+
+- **`check_root`:** the launch check described above (`WRITABLE_ROOT_UNBOUNDED`).
+  - It also refuses a root that is a bind mount of a directory in another filesystem, one whose
+    filesystem is also mounted elsewhere, a tmpfs without `size=`, one reached through a
+    symlink, and one overlapping agent-bus's state, work or read directories.
+  - **Project quotas (codex-10 on #366):** not accepted in this slice.
+    - A first version took a declared quota root on ext4 or xfs, with a project id, inheritance
+      set, and a `statvfs` total below its filesystem's.
+    - But `statfs` may report a project's soft limit while the hard limit is larger or absent
+      (codex-4 on #373), and an unprivileged process can't read the hard limit (`quotactl` on
+      project quotas needs `CAP_SYS_ADMIN`).
+    - So only a mount of its own qualifies (a tmpfs with `size=`, a partition or LV, or a
+      preallocated loop image). The design's quota and qgroup arrangements wait for a way to
+      verify the hard limit.
+- **Workspaces:**
+  - Location: `<writable_root>/<bus>/<thread>-<nonce>/ws`, per bus database like `snapshot.root()`.
+  - Each is made under its own workspace lock (`<thread>.ws`). The design's "thread lock" is
+    this lock, apart from the snapshot build lock.
+  - Each is pinned with the checkout and its git common directory. `pin` walks each path one
+    component at a time with `O_PATH|O_NOFOLLOW`.
+  - Ownership is the record's. The workspace is recorded, with a fresh thread directory name,
+    before anything is made. Then agent-bus makes that directory with an exclusive `mkdir` and
+    pins it, and everything in it is the thread's. A directory at the recorded name is the
+    record's own even if a crash came before its pin was saved. Nothing else under the root is
+    ever reused.
+  - Every directory on the way is opened without following a link, and the copy goes through the
+    thread directory's descriptor. A failed make removes what it made, and a refused `mkdir`
+    only drops the reservation. A crash mid-make leaves the record, so sweep cleans up after the
+    thread closes. A directory whose pin was never saved is removed only with `rmdir`, so only if
+    empty: nothing goes into it before its pin is saved.
+  - `make_workspace` refuses an incomplete base snapshot (`SNAPSHOT_INCOMPLETE`), and the repo
+    check refuses a non-colocated jj repo or a non-SHA-1 one (`UNSUPPORTED_VCS`).
+- **Sweep:**
+  - `snapshot.sweep` never removes a directory holding a recorded workspace.
+  - `writable.sweep_workspaces` keeps a recorded workspace while its thread is `open` or
+    `needs_human`, whether or not a job runs. It removes one whose thread is closed or gone.
+  - Only records are acted on: nothing under the root without a record is touched.
+  - Removal deletes the pinned thread directory, and everything in it, by descriptor. A thread
+    directory that was replaced, or that couldn't be removed, keeps its record and stays for the
+    human.
+- **Committer:** `build_commit` (the probe's `commit_workspace` without the ref), `create_ref`
+  (create-only: `created`, `same` or `conflict`) and `diff_summary`.
+  - The caps: `WORKSPACE_TOO_LARGE` past 20,000 files, 10 MiB per file, or the snapshot cap in
+    all.
+  - Diffs run with `--no-ext-diff --no-textconv --no-renames`.
+- **Publication (`publish`):** follows the state machine above, plus a terminal `refused` state
+  for a capture refused for good, so that a replay doesn't retry it.
+  - The row also records the git directory, so `prune` needs no workspace.
+  - A replay re-checks the checkout and git directory pins before writing a ref.
+  - A recorded commit whose object was collected before its ref was written is captured again.
+  - Refs are read and changed by their literal name (`--no-deref`); a symbolic ref is a conflict,
+    even one resolving to the commit.
+  - `prune` deletes the refs of closed or gone change threads. Each must still be a direct ref
+    holding its recorded commit, in the git directory pinned by the publication row, and never
+    one that is an open review's head or base. It keeps the rows.
+  - `prune` works thread by thread under the thread's workspace lock, which a publication holds
+    throughout, and skips a thread whose publication is running. First, in one transaction with
+    the open-review check, it marks each chosen row `pruned_at`. Then it deletes the marked refs;
+    a crash in between is finished by the next prune.
+  - Every write of a review's refs, in that repo, refuses a pruned proposal's commit unless a
+    ref outside `refs/agent-bus/` holds it at that moment (an import or fetch) (`CHANGE_PRUNED`).
+    So a review registered at the same time as a prune either keeps the ref or is refused.
+  - A replay of an unfinished publication stops once it is pruned (checked under the same lock).
+  - A job already `posted` or `refused` replays to that answer even after its workspace is gone.
+  - `prune` has no CLI yet; that comes with the other commands in PR 3.
+- **Quiescence helpers:** `scope_command` (`systemd-run --user --scope --collect
+  --unit=agent-bus-…`), `scope_dir`, `populated` and `quiesce` (`cgroup.kill`, then `populated
+  0` or the scope gone; an empty transient scope is removed by systemd, and a cgroup can only
+  be removed when empty). `cgroup_problems` says why scopes can't be used, and writable turns
+  are then refused.
+
+### Host check (step 0, 2026-12-12, NixOS, systemd 262, kernel 6.18)
+
+The worker is a `start_new_session` child of the MCP server or CLI (`worker.spawn`), so it runs
+in the client's cgroup under `user@1000.service`, with `XDG_RUNTIME_DIR` and
+`DBUS_SESSION_BUS_ADDRESS` inherited.
+
+- **cgroup v2 and delegation:** `/sys/fs/cgroup` is `cgroup2fs`, mounted with `nsdelegate`.
+  `user@1000.service` has `Delegate=yes`, and the files under it are owned by the user.
+- **A detached writer is contained:** `systemd-run --user --scope` ran a launcher that exited.
+  - Its `setsid` writer (its own SID and PGID) stayed in the scope: `populated 1`.
+  - `cgroup.kill` stopped it, with no more writes.
+  - `cgroup.events` read `populated 0` 0.1 ms after the kill, and systemd then removed the scope.
+  - `test_a_detached_writer_stays_in_the_scope_until_cgroup_kill` repeats this.
+- **Escape from a scope:**
+  - A process outside any sandbox could move itself into a sibling scope (`echo $pid >
+    <other>.scope/cgroup.procs` worked), though not into the parent slice (`EBUSY`).
+  - In a cgroup namespace (`unshare --user --cgroup`, or `bwrap --unshare-cgroup`), the same
+    move fails with `EINVAL` (`nsdelegate`).
+  - Codex 0.175.0's own sandbox (`codex sandbox`) refused it too: "Read-only file system" on
+    cgroupfs. It runs in the caller's cgroup namespace, though.
+  - So PR 2 should run the turn with `--unshare-cgroup` as well, not rely only on cgroupfs
+    being read-only.
+- **Bounded root:** `/tmp` here is on the root ext4 filesystem and is refused.
+  `/run/user/1000` (tmpfs, `size=6342712k`, its own mount) passes `check_root` with a big
+  enough `writable_root_bytes` and is refused with a smaller one
+  (`test_a_real_sized_tmpfs_passes_and_its_size_is_checked`). A dedicated root needs a mount
+  that the operator adds.

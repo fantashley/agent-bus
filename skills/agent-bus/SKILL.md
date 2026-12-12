@@ -321,6 +321,7 @@ Errors come back as `{"error": CODE, "message": ...}`. The message usually says 
 | `BAD_REQUEST` | an argument is wrong (empty question, bad name, bad setting); fix it and retry |
 | `BAD_VOTE` | `stance` must be `agree` or `object`, `on` an existing proposal id, and `caveats` only on an agree vote |
 | `CHANGES_REQUESTED` | the reviewer still wants changes on this head: push a fix, or `send` evidence first to push back (once per head) |
+| `CHANGE_PRUNED` | that commit was an agent-bus change proposal whose ref the user pruned, so it may be gone: tell the user |
 | `DEADLINE_REACHED` | the discussion is past its deadline; stop and tell the user (`agent-bus resume` reopens it) |
 | `DEBRIEF_UNAVAILABLE` | no peer can be debriefed (see the message); nothing more to do |
 | `DEBRIEF_USED` | that peer already gave its debrief on this thread |

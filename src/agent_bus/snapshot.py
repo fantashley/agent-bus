@@ -527,8 +527,17 @@ def work_copy(snap: Snapshot, thread_id: str) -> str:
     work = work_root() / thread_id
     work.mkdir(parents=True, exist_ok=True, mode=0o700)
     dest = work / uuid.uuid4().hex
+    copy_writable(snap.path, dest)
+    # Its real location: the turn's masks are by real location too (#17).
+    return os.path.realpath(dest)
+
+
+def copy_writable(src: str | os.PathLike, dest: str | os.PathLike) -> None:
+    """Copy a snapshot to ``dest`` (which must not exist) as plain owner-only files: directories
+    0700, files 0600 or 0700 by their executable bit, its symlinks kept as links.  Removes what it
+    made and raises OSError if it can't be made (``work_copy``, and a change workspace, #17)."""
     try:
-        shutil.copytree(snap.path, dest, symlinks=True)
+        shutil.copytree(src, dest, symlinks=True)
         for d, dirs, files in os.walk(dest):
             os.chmod(d, 0o700)
             for f in files:
@@ -536,10 +545,8 @@ def work_copy(snap: Snapshot, thread_id: str) -> str:
                 if not os.path.islink(p):
                     os.chmod(p, 0o700 if os.stat(p).st_mode & 0o100 else 0o600)
     except (OSError, shutil.Error) as e:
-        remove(dest)
+        remove(Path(dest))
         raise OSError(f"the writable copy could not be made: {e}") from e
-    # Its real location: the turn's masks are by real location too (#17).
-    return os.path.realpath(dest)
 
 
 # ------------------------------------------------------------- read slots (#17, t-a588ce)
@@ -882,10 +889,17 @@ def release(fd: int | None) -> None:
 def sweep(bus, only: str | None = None) -> None:
     """Remove the snapshots and writable copies of every thread that no longer needs them (or of
     ``only``), except one a worker holds; and, sweeping every thread, empty the read slots no job
-    holds."""
+    holds.  A change thread's recorded workspace (#17 stage 2) lives between jobs, so it is never
+    removed here as an idle copy: it goes only once its thread is closed or gone
+    (writable.sweep_workspaces), and no directory holding one is removed with a thread's copies."""
+    from . import writable
+    keep = [os.path.realpath(w) for w in writable.recorded_paths(bus)]
     dirs = [p for top in (root(), work_root()) if top.is_dir() for p in top.iterdir()]
     for p in dirs:
         if p.name.startswith(".") or (only is not None and p.name != only):
+            continue
+        real = os.path.realpath(p)
+        if any(w == real or w.startswith(real + os.sep) for w in keep):
             continue
         with _locked(p.name, wait=0) as mine:  # the decision and the removal, together
             if not mine:  # a held lock: being built for a live job
@@ -904,6 +918,7 @@ def sweep(bus, only: str | None = None) -> None:
                     remove(p)
             finally:
                 os.close(fd)
+    writable.sweep_workspaces(bus, only=only)
     if only is None:
         sweep_slots()
 

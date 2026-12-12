@@ -1289,6 +1289,30 @@ Linux with `bwrap`, no Nix; each costs one model turn. Rerun the CLI's probe aft
 or changing how a command turn is built, and record the result in
 [docs/probes/README.md](docs/probes/README.md).
 
+### Writable participants (in progress)
+
+A participant that writes a change in a workspace of its own, committed by agent-bus under
+`refs/agent-bus/<thread>/<n>` and never pushed, is being built in steps
+([docs/design/writable-participants.md](docs/design/writable-participants.md), #17). Nothing
+starts one yet. When it ships, it needs two things from the host:
+
+- **`writable_root`**: storage of its own with a hard size bound, which you provision: a tmpfs
+  mounted with `size=`, or a dedicated filesystem (partition, logical volume or fully
+  preallocated loop image) mounted at that path. Set `writable_root_bytes` to the most it may
+  hold. agent-bus refuses to start a writable turn with `WRITABLE_ROOT_UNBOUNDED` and names each
+  problem. The checks: the root must be a mount point of a whole filesystem mounted nowhere else,
+  on a device other than the state directory's, `HOME`'s, `/tmp`'s and the checkout's, with a
+  qualifying type and no larger than `writable_root_bytes`. A directory under a project quota
+  doesn't qualify, because its hard limit can't be read without privileges. These are sanity
+  checks: bounding the storage is up to you.
+
+  ```json
+  {"writable_root": "/run/agent-bus-writable", "writable_root_bytes": 4294967296}
+  ```
+- **cgroup v2 with a systemd user manager**: each writable turn runs in a transient scope of its
+  own (`systemd-run --user --scope`). Capture waits for the scope to empty after `cgroup.kill`,
+  however the turn's processes detach. Without that, writable turns are refused.
+
 ## Out of usage
 
 When a peer's turn fails because its agent ran out of usage, agent-bus notices, stops spending
