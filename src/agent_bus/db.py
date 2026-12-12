@@ -42,6 +42,9 @@ KINDS = ("message", "proposal", "vote", "final", "status", "review_verdict", "de
 UNCOUNTED = ("debrief",)
 THREAD_STATUSES = ("open", "resolved", "needs_human", "cancelled")
 ACTIVE_JOB = ("queued", "running")
+# Draws of a new random session, thread or job id before giving up: each one hits an id in use
+# only with that table's share of the id space (#352).
+ID_DRAWS = 20
 # Token counters agent-bus records per turn, in its own names (see peers.usage_from).
 USAGE_KEYS = ("input", "output", "cache_read", "cache_write", "thinking")
 # A session counts as present if it made an MCP call this recently.
@@ -616,6 +619,23 @@ class Bus:
                 raise BusError("LEASE_LOST", f"job {job_id} is no longer held by this worker")
             yield
 
+    def _insert_new_id(self, prefix: str, nbytes: int, table: str, sql: str, rest: tuple) -> str:
+        """Run ``sql`` (an INSERT whose first parameter is the row's id) under a new random id,
+        ``prefix`` and ``nbytes`` random bytes in hex, and return it.  Ids are short enough to
+        type, so a draw can hit one already in ``table``: that draw is dropped and another made
+        (#352), up to ID_DRAWS in all.  A failed INSERT undoes only itself, not an enclosing
+        transaction."""
+        taken = f"UNIQUE constraint failed: {table}.id"
+        for draw in range(1, ID_DRAWS + 1):
+            new = prefix + secrets.token_hex(nbytes)
+            try:
+                self.conn.execute(sql, (new, *rest))
+                return new
+            except sqlite3.IntegrityError as e:
+                if str(e) != taken or draw == ID_DRAWS:
+                    raise
+        raise AssertionError("unreachable")
+
     def _one(self, sql: str, *args: Any) -> sqlite3.Row | None:
         with self.conn.lock:
             return self.conn.execute(sql, args).fetchone()
@@ -650,12 +670,12 @@ class Bus:
                     (cwd, repo, role, loc.get("REX_SESSION"), loc.get("REX_BLOCK"), loc.get("REX_SERVER"),
                      os.getpid(), now, sid))
                 return sid
-            sid = "s-" + secrets.token_hex(4)
-            self.conn.execute(
+            sid = self._insert_new_id(
+                "s-", 4, "sessions",
                 "INSERT INTO sessions (id, agent_type, harness, cwd, repo, role, rex_session, rex_block, rex_server,"
                 " rex_reason, client_pid, client_start, pid, started_at, last_seen)"
                 " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (sid, agent_type, harness, cwd, repo, role, loc.get("REX_SESSION"), loc.get("REX_BLOCK"),
+                (agent_type, harness, cwd, repo, role, loc.get("REX_SESSION"), loc.get("REX_BLOCK"),
                  loc.get("REX_SERVER"), rex_reason, client_pid, client_start, os.getpid(), now, now),
             )
         return sid
@@ -697,17 +717,17 @@ class Bus:
                       initiator_session: str | None = None, max_rounds: int = 4,
                       max_messages: int = 60, deadline: float | None = None,
                       repo: str | None = None, refs: dict | None = None) -> dict:
-        tid = "t-" + secrets.token_hex(3)
         now = _now()
         seen: list[str] = []
         for p in participants:
             if p not in seen:
                 seen.append(p)
-        self.conn.execute(
+        tid = self._insert_new_id(
+            "t-", 3, "threads",
             "INSERT INTO threads (id, kind, goal, participants, initiator, initiator_session, status,"
             " round, max_rounds, max_messages, deadline, repo, refs, blind, created_at, updated_at)"
             " VALUES (?,?,?,?,?,?,'open',?,?,?,?,?,?,?,?,?)",
-            (tid, kind, goal, json.dumps(seen), initiator, initiator_session,
+            (kind, goal, json.dumps(seen), initiator, initiator_session,
              1 if kind == "discussion" else 0, max_rounds, max_messages, deadline, repo,
              json.dumps(refs) if refs else None, 1 if kind == "discussion" else 0, now, now),
         )
@@ -1435,12 +1455,12 @@ class Bus:
             row = self._one("SELECT * FROM jobs WHERE thread_id=? AND status IN ('queued','running')", thread_id)
             if row:
                 return self._job(row), False
-            jid = "j-" + secrets.token_hex(4)
             now = _now()
-            self.conn.execute(
+            jid = self._insert_new_id(
+                "j-", 4, "jobs",
                 "INSERT INTO jobs (id, thread_id, kind, params, dedupe_key, status, created_at, updated_at)"
                 " VALUES (?,?,?,?,?,'queued',?,?)",
-                (jid, thread_id, kind, json.dumps(params), dedupe_key, now, now))
+                (thread_id, kind, json.dumps(params), dedupe_key, now, now))
         return self.job(jid), True
 
     def release_dedupe(self, jid: str) -> None:

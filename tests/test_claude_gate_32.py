@@ -19,9 +19,10 @@ NOTICE = "turn was failed before its output was used"
 
 
 @pytest.fixture
-def claude_gated(env, monkeypatch, tmp_path):
+def claude_gated(env, no_spawn, monkeypatch, tmp_path):
     """The gate on for claude (and codex), with a personal claude.ai sign-in in the scratch HOME,
-    no managed settings and no other way of signing in."""
+    no managed settings and no other way of signing in.  The tests run each job in-process
+    (run_job), so no detached worker may race them for it (#352)."""
     monkeypatch.setattr(isolation, "GATED", frozenset({"codex", "claude"}))
     monkeypatch.setattr(doctor, "CLAUDE_MANAGED_DIR", tmp_path / "managed")
     for k in (*doctor.CLAUDE_AUTH_ENV, "CLAUDE_CONFIG_DIR"):
