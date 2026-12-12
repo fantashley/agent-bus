@@ -4212,16 +4212,17 @@ def location(f: dict) -> str:
 
 def entry_update(e: dict) -> dict:
     """What a still_blocking "earlier" entry updates of its finding on this head (#151, verdict
-    format v4): its "comment", its location ("file" and "line", as in a finding; a "line" alone
-    keeps the file) and its second location ("also"; null drops it).  Only what it gives."""
+    format v4): its "comment", its location ("file" and "line", as in a finding) and its second
+    location ("also"; null drops it).  Only what it gives.  A "line" without its "file" is no
+    location update (#367: codex moved codex-5 of t-d89da8 to another file's line 752 and gave
+    only the line, which was then shown in the finding's old file): the finding keeps its old
+    location, marked carried, rather than a new line in a file the reviewer didn't name."""
     up: dict = {}
     if isinstance(e.get("comment"), str) and e["comment"].strip():
         up["comment"] = e["comment"][:4000]
     if isinstance(e.get("file"), str) and e["file"].strip():
         up["file"] = e["file"][:300]
         up["line"] = valid_line(e.get("line"))
-    elif "line" in e and (e["line"] is None or valid_line(e["line"]) is not None):
-        up["line"] = e["line"]
     also = e.get("also")
     # Only null or a location with a file (#219): anything else is ignored, like a malformed
     # "file", rather than dropping the finding's earlier second location.
@@ -4795,7 +4796,7 @@ def lead_example(ids: list[str]) -> str:
     and line updated (#361: codex asked for one example of both, not an approval and a separate
     still_blocking entry); with a single id, the approval, and the entry that would keep it."""
     kept = {"id": ids[-1], "status": "still_blocking", "note": "Why it still blocks.",
-            "comment": "What is still wrong.", "line": 48}
+            "comment": "What is still wrong.", "file": "src/app.py", "line": 48}
     if len(ids) == 1:
         return prompts.LEAD_VERDICT.format(case=prompts.LEAD_CASE_ONE.format(kept=json.dumps(kept)),
                                            example=verdict_skeleton(ids))
@@ -4842,9 +4843,10 @@ def verdict_format(prior: dict[str, dict], review_only: bool = False, brief: boo
     if brief and settled:
         return base + prompts.VERDICT_FOLLOWUP_BRIEF.format(ids=", ".join(ids), template=template,
                                                             regraded=regraded) + tail
-    # Just the entry of one whose text and line change (codex in #272, #276, #282: when "note" alone is enough).
+    # Just the entry of one whose text and location change (codex in #272, #276, #282: when "note"
+    # alone is enough); its "file" with its "line", always (#367).
     kept = json.dumps({"id": first, "status": "still_blocking", "note": "Half fixed: why it still blocks.",
-                       "comment": "What is still wrong.", "line": 48})
+                       "comment": "What is still wrong.", "file": "src/app.py", "line": 48})
     return base + prompts.VERDICT_FOLLOWUP.format(ids=", ".join(ids), closed=json.dumps(closed),
                                                   template=template, kept=kept, regraded=regraded) + tail
 

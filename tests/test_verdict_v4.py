@@ -44,8 +44,11 @@ def test_a_still_blocking_entry_updates_its_carried_finding():
     # Only a new comment: still carried (its location isn't confirmed on this head).
     assert settle(earlier=[entry(comment="worse now")])["codex-1"]["comment"] == "worse now"
     assert settle(earlier=[entry(comment="worse now")])["codex-1"]["carried"] is True
-    # A line alone keeps the file; a location given is this head's, so not carried.
+    # A line without its file is no location update (#367): carried at its old location. A
+    # location given is this head's, so not carried.
     f = settle(earlier=[entry(line=5)])["codex-1"]
+    assert (f["file"], f["line"], f["also"], f.get("carried")) == ("a.txt", 1, {"file": "b.txt", "line": 4}, True)
+    f = settle(earlier=[entry(file="a.txt", line=5)])["codex-1"]
     assert (f["file"], f["line"], f["also"], "carried" in f) == ("a.txt", 5, {"file": "b.txt", "line": 4}, False)
     f = settle(earlier=[entry("codex-2", file="d.txt")])["codex-2"]
     assert (f["file"], f["line"], "carried" in f) == ("d.txt", None, False)
@@ -64,8 +67,34 @@ def test_a_still_blocking_entry_updates_its_carried_finding():
     assert v["findings"] == [] and settlement_problem(v, PRIOR) is None
 
 
+def test_a_finding_moved_to_another_file_never_pairs_the_new_line_with_the_old_file():
+    # #367 (codex-5 of t-d89da8): first raised at the design doc's line 141; on the follow-up the
+    # reviewer kept it blocking at the probe's line 752.  The location shown is one the reviewer
+    # gave whole: the probe's line with the probe's path, or, from a bare line, the old one.
+    prior = {"codex-5": {"id": "codex-5", "file": "docs/design.md", "line": 141, "severity": "high",
+                         "comment": "old"},
+             "codex-6": {"id": "codex-6", "file": "docs/design.md", "line": 136, "severity": "medium",
+                         "comment": "other"}}
+
+    def carried(**kw):
+        v = settle_earlier(normalize_verdict({"verdict": "request_changes", "findings": [], "earlier": [
+            {"id": "codex-5", "status": "still_blocking", "note": "n", "comment": "new", **kw},
+            {"id": "codex-6", "status": "still_blocking", "note": "n", "file": "docs/design.md", "line": 121}]}),
+            prior)
+        return {f["id"]: (f["file"], f["line"], bool(f.get("carried"))) for f in v["findings"]}
+
+    assert carried(file="docs/probe.py", line=752) == {
+        "codex-5": ("docs/probe.py", 752, False), "codex-6": ("docs/design.md", 121, False)}
+    assert carried(line=752) == {"codex-5": ("docs/design.md", 141, True), "codex-6": ("docs/design.md", 121, False)}
+    # The examples a reviewer copies name the file with the line.
+    from agent_bus.worker import lead_example, verdict_format
+    for text in (lead_example(["codex-5"]), lead_example(["codex-5", "codex-6"]), verdict_format(prior)):
+        assert '"file": "src/app.py", "line": 48' in text
+    assert "a \"line\" without its \"file\" is ignored" in prompts.VERDICT_FOLLOWUP
+
+
 def test_the_follow_up_format_asks_for_updates_on_the_entry():
-    assert prompts.VERDICT_FORMAT_VERSION == 9  # v9: #313, prior low findings need no entry
+    assert prompts.VERDICT_FORMAT_VERSION == 10  # v10: #367, a moved location gives "file" with "line"
     assert '"also": {"file": "src/other.py", "line": 40}' in prompts.VERDICT_FORMAT
     assert 'with no "findings" entry' in prompts.VERDICT_FOLLOWUP
     assert 'in "findings" with its "id"\n  and the new "severity" instead of an "earlier" entry: "findings": [{regraded}]' \
@@ -91,7 +120,7 @@ def test_the_worker_records_updates_in_the_finding_and_shows_both_locations(env,
     # so the first reply's entry, update included, still settles codex-1.
     h2 = commit("two\n")
     monkeypatch.setenv("FAKE_REPLY_CODEX", verdict("approve", earlier=[
-        {"id": "codex-1", "status": "still_blocking", "note": "moved", "line": 2, "comment": "still a typo",
+        {"id": "codex-1", "status": "still_blocking", "note": "moved", "file": "a.txt", "line": 2, "comment": "still a typo",
          "also": None}]))
     monkeypatch.setenv("FAKE_REPAIR_CODEX", verdict("request_changes", prose=""))
     claude.request_review("codex", str(repo), base, h2, prev_head_commit_id=h1)

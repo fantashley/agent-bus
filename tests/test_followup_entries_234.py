@@ -258,7 +258,7 @@ def test_a_location_confirmed_unchanged_is_mapped_unless_the_verdict_predates_th
     h2 = commit("zero\none\ntwo\nthree\n")
     monkeypatch.setenv("FAKE_REPLY_CODEX", json.dumps({"verdict": "request_changes", "summary": "s", "findings": [],
                                                        "earlier": [{"id": "codex-1", "status": "still_blocking",
-                                                                    "note": "n", "line": 3}]}))
+                                                                    "note": "n", "file": "a.txt", "line": 3}]}))
     claude.request_review("codex", str(repo), base, h2, prev_head_commit_id=h1)
     run_job(bus, tid)
     v = bus.last_verdict(tid, "codex")
