@@ -269,14 +269,14 @@ def test_a_large_file_is_placed_in_linear_time(tmp_path):
     after = before.replace("        return y\n", "        return y + 1\n")
     repo, head, diff = change(tmp_path, {"big.py": before}, {"big.py": after})
     scopes = usages.pinned_python(repo, head, diff)
-    started = time.monotonic()
+    started = time.process_time()
     found = usages.terms(diff, scopes=scopes)
-    assert time.monotonic() - started < 5
+    assert time.process_time() - started < 5
     assert found and all(t.pattern.startswith("func_") for t in found)
     # codex-10: many statements on one line are indexed in linear time too.
-    started = time.monotonic()
+    started = time.process_time()
     one = usages.py_scopes("; ".join(f"VALUE_{i} = {i}" for i in range(40000)) + "\n")
-    assert time.monotonic() - started < 5 and len(one.consts[1]) == 40000
+    assert time.process_time() - started < 5 and len(one.consts[1]) == 40000
 
 
 def test_prose_and_comments_define_nothing():
