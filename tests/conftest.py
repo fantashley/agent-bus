@@ -78,6 +78,15 @@ def roomy_discussion_search(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def not_this_machines_platform(monkeypatch):
+    """The gate's inventory is of a Linux host unless a test says otherwise: on a Mac a Codex
+    launch is refused outright (its managed preferences aren't read), which is what the tests
+    that set ``doctor.MACOS`` are for."""
+    from agent_bus import doctor
+    monkeypatch.setattr(doctor, "MACOS", False)
+
+
+@pytest.fixture(autouse=True)
 def ungated(monkeypatch):
     """The fake CLIs have no live isolation check (#32): the launch gate is off unless a test
     turns it on (``gated``)."""

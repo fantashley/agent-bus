@@ -1405,6 +1405,11 @@ def _strip_flags(args: list[str], flags: set[str], config_keys: set[str] = froze
     return out
 
 
+# statvfs's "mounted noexec" flag, which Python has a name for only on Linux.  Elsewhere it is
+# Linux's value: macOS's statvfs reports only read-only and nosuid (1 and 2), so the bit is never
+# set there, where no bwrap (a Linux ELF binary) is found to copy anyway.
+ST_NOEXEC = getattr(os, "ST_NOEXEC", 8)
+
 # Credentials a turn that runs commands must not hand to them (#17): with a shell and network a
 # peer holding one could act as the user (push, comment, call a cloud API).  Removed from the
 # CLI's own environment, before the participant's configured ``env`` goes on top; any other
@@ -1467,7 +1472,7 @@ def bwrap_guard(path: str) -> str | None:
             # Executable where it is (codex-7 of #320): codex's lookup skips one it can't run (a
             # noexec mount) and goes on down the PATH.
             return (stat.S_ISREG(st.st_mode) and st.st_mode & 0o7777 == 0o500
-                    and os.access(b, os.X_OK) and not os.statvfs(b).f_flag & os.ST_NOEXEC
+                    and os.access(b, os.X_OK) and not os.statvfs(b).f_flag & ST_NOEXEC
                     and hashlib.sha256(b.read_bytes()).hexdigest() == digest)
         except OSError:
             return False

@@ -174,7 +174,7 @@ def test_a_copy_that_cant_run_where_it_is_is_no_guard(env, host_bwrap, monkeypat
 
     class NoExec:
         def __init__(self, p):
-            self.f_flag = real_statvfs(p).f_flag | os.ST_NOEXEC
+            self.f_flag = real_statvfs(p).f_flag | peers.ST_NOEXEC
 
     monkeypatch.setattr(peers.os, "statvfs", NoExec)
     assert bwrap_guard(path) is None
