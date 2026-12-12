@@ -37,7 +37,7 @@ from . import (autoresume, broker, doctor, headbuild, headprompts, isolation, pr
 from .headprompts import view as prompts  # the head's review prompt text, when opted in (#138)
 from .db import HUMAN, PR_ACTORS, PR_RELAY, SYSTEM, Bus, BusError, format_dissent, over_followup_limit, review_progress
 from .peers import (ADAPTERS, Adapter, CheckIns, TurnResult, adapter, cli_version, credential_paths, extract_reply,
-                    fenced_body, format_usage, participant_envs)
+                    fenced_body, format_cost, format_usage, participant_envs)
 
 LEASE_S = 120
 # What the thread's notices on its upstream source files (#332) start with.
@@ -1313,7 +1313,7 @@ class Worker:
         if total is not None:
             res.session_usage, res.usage = total, None
         try:
-            if res.usage is None and total is None:
+            if res.usage is None and total is None and res.cost is None:
                 # Nothing reported (e.g. a cancelled turn): the started row stays as a gap.
                 if row is not None:
                     self.bus.close_usage(row)
@@ -1321,7 +1321,7 @@ class Worker:
             res.usage = self.bus.record_usage(
                 self.thread_id, ad.participant, res.usage, ok=res.ok, job_id=self.job["id"], model=model,
                 session=res.external_id, session_total=total, resumed=resumed, row=row,
-                partial=res.partial_usage)
+                partial=res.partial_usage, cost=res.cost)
         except Exception as e:  # noqa: BLE001 - history must never fail a turn
             self.event("error", f"could not record token usage: {e!r}", ad.participant)
             if row is not None:
@@ -3951,9 +3951,11 @@ def repair_reason(raw: object, problem: str | None, text: str | None = None) -> 
 
 
 def tokens(res: TurnResult) -> str:
-    """The turn_end note on tokens: this turn's, else the session's running total."""
+    """The turn_end note on tokens: this turn's, else the session's running total; then the
+    CLI's own estimate of the turn's cost, where it reports one (#82)."""
     label = "tokens (partial: the turn stopped before its final report)" if res.partial_usage else "tokens"
-    return format_usage(res.usage, label) or format_usage(res.session_usage, "session tokens so far")
+    return ((format_usage(res.usage, label) or format_usage(res.session_usage, "session tokens so far"))
+            + format_cost(res.cost))
 
 
 def normalize_verdict(v: object) -> dict | None:

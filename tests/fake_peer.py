@@ -247,7 +247,7 @@ def claude_init():
             servers.append({"name": name, "status": "connected"})
             tools.append(f"mcp__{name}__run_in_copy" if name == "agent-bus" else f"mcp__{name}__tool")
     init = {"type": "system", "subtype": "init", "session_id": sid, "permissionMode": value("--permission-mode"),
-            "tools": tools, "mcp_servers": servers}
+            "tools": tools, "mcp_servers": servers, "apiKeySource": "none"}
     init.update(json.loads(os.environ.get("FAKE_CLAUDE_INIT") or "{}"))
     out(init)
 
@@ -389,7 +389,10 @@ if agent == "claude":
         "session_id": sid})
     out({"type": "result", "subtype": "success", "is_error": False, "result": reply, "session_id": sid,
          "usage": {"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 100,
-                   "output_tokens_details": {"thinking_tokens": 3}}})
+                   "output_tokens_details": {"thinking_tokens": 3}},
+         # The CLI's own cost estimate (#82), as Claude Code 2.1.345 reports it.
+         "total_cost_usd": 0.0125, "modelUsage": {"claude-fake": {"costUSD": 0.0125, "provider": "firstParty",
+                                                                  "costBasis": "list"}}})
 elif agent == "codex":
     out({"type": "thread.started", "thread_id": sid})
     tool_steps()

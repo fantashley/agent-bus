@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -72,6 +73,10 @@ class TurnResult:
     limits: list[dict] | None = None
     # ``usage`` counts only the steps reported before the turn stopped without its final report.
     partial_usage: bool = False
+    # What the CLI itself estimated the turn cost (#82), where it reports one (Claude Code's
+    # ``total_cost_usd``; see claude_cost): {"usd": float, "basis", "provider", "key_source"}.
+    # Never worked out from token prices: None for a CLI that reports no cost.
+    cost: dict | None = None
     # The provider refused the model or region (a wrong model id or inference profile, a
     # region without it, no access to it; #36): retrying or repairing can't help.
     config_error: bool = False
@@ -167,6 +172,8 @@ class StreamState:
     rollout: tuple | None = None  # Codex: (rollout file, its size) before a resumed turn ran
     rate_limit: dict | None = None  # Claude's latest rate_limit_event info
     rate_limit_at: float | None = None  # when it arrived
+    cost: dict | None = None  # Claude: the CLI's own cost estimate for this run (claude_cost, #82)
+    key_source: str | None = None  # Claude: its system/init event's apiKeySource
     unknown: dict = field(default_factory=dict)  # event type -> count, for types the adapter doesn't know
     stray: int = 0  # non-JSON stdout lines (diagnostics), counted only
     pending: dict = field(default_factory=dict)  # step index -> tool name, for tool steps with no end state
@@ -737,10 +744,10 @@ class Adapter:
         # The refusal first: the deadline can pass while _killpg waits on an aborted turn, and a
         # timeout would let the worker retry it or pin the aborted attempt's session (#120).
         if st.abort:
-            return TurnResult(ok=False, text="", external_id=st.external_id, error=st.abort, usage=st.usage,
+            return TurnResult(cost=st.cost, ok=False, text="", external_id=st.external_id, error=st.abort, usage=st.usage,
                               partial_usage=partial, limits=limits, refused=True)
         if timed_out:
-            return TurnResult(ok=False, text=text, external_id=st.external_id, error="turn timed out",
+            return TurnResult(cost=st.cost, ok=False, text=text, external_id=st.external_id, error="turn timed out",
                               timed_out=True, usage=st.usage, partial_usage=partial, limits=limits)
         if rc != 0 or st.error:
             err = st.error or f"exit {rc}: {''.join(stderr_tail)[-800:]}"
@@ -754,7 +761,7 @@ class Adapter:
                 config_error = not quota and self.misconfigured(st, full)
             except Exception:  # noqa: BLE001
                 config_error = False
-            return TurnResult(ok=False, text=text, external_id=st.external_id, error=err, usage=st.usage,
+            return TurnResult(cost=st.cost, ok=False, text=text, external_id=st.external_id, error=err, usage=st.usage,
                               partial_usage=partial, limits=limits, quota=quota, config_error=config_error)
         # Exited normally: the reply and a session id to resume are both required.
         missing = [what for what, ok in (("a reply", text.strip()), ("a session id", st.external_id)) if not ok]
@@ -763,13 +770,13 @@ class Adapter:
         why = self.incomplete(st) if missing == ["a reply"] else None
         if why:
             # No reply text at all: a whitespace-only response must not reach JSON repair.
-            return TurnResult(ok=False, text="", external_id=st.external_id, usage=st.usage,
+            return TurnResult(cost=st.cost, ok=False, text="", external_id=st.external_id, usage=st.usage,
                               partial_usage=partial, limits=limits, incomplete=True, error=f"PEER_TURN_INCOMPLETE: {self.participant} {why}")
         if missing:
-            return TurnResult(ok=False, text=text, external_id=st.external_id, usage=st.usage,
+            return TurnResult(cost=st.cost, ok=False, text=text, external_id=st.external_id, usage=st.usage,
                               partial_usage=partial, limits=limits, format_changed=True, error=f"PEER_FORMAT_CHANGED: {self.participant} exited normally without "
                                     + " or ".join(missing))
-        return TurnResult(ok=True, text=text, external_id=st.external_id, usage=st.usage, partial_usage=partial, limits=limits)
+        return TurnResult(cost=st.cost, ok=True, text=text, external_id=st.external_id, usage=st.usage, partial_usage=partial, limits=limits)
 
 
 def path_dirs(path: str, base: str) -> list[str]:
@@ -973,6 +980,33 @@ def usage_from(raw: object, keys: dict[str, str]) -> dict | None:
     out = {ours: _num(raw.get(theirs)) for ours, theirs in keys.items()}
     out = {k: v for k, v in out.items() if v is not None}
     return out or None
+
+
+def claude_cost(result: dict, key_source: str | None = None) -> dict | None:
+    """Claude Code's own estimate of what a run cost (#82): its result event's
+    ``total_cost_usd`` (the whole process's, so every check-in sent into the run is in it), with
+    how it priced it (``modelUsage[*].costBasis``, "list" so far: list prices, whatever the
+    account is billed), the provider (``modelUsage[*].provider``: "firstParty", "bedrock") and the
+    run's ``apiKeySource`` ("none" for a claude.ai sign-in, whose subscription isn't billed per
+    token).  None unless the cost is a finite non-negative number.  Live: Claude Code 2.1.330 and
+    2.1.345."""
+    usd = result.get("total_cost_usd")
+    if type(usd) not in (int, float) or not math.isfinite(usd) or usd < 0:
+        return None
+    models = [m for m in (result.get("modelUsage") or {}).values() if isinstance(m, dict)] \
+        if isinstance(result.get("modelUsage"), dict) else []
+
+    def one(key: str) -> str | None:
+        found = {_safe_name(m[key]) for m in models if isinstance(m.get(key), str)}
+        return found.pop() if len(found) == 1 else "mixed" if found else None
+    return {"usd": float(usd), "basis": one("costBasis"), "provider": one("provider"), "key_source": key_source}
+
+
+def format_cost(cost: dict | None) -> str:
+    """`` · est. cost $0.1267 (the CLI's estimate)``, or "" for a turn whose CLI reported none."""
+    if not cost:
+        return ""
+    return f" · est. cost ${cost['usd']:.4f} (the CLI's estimate)"
 
 
 def uncached_input(u: dict) -> int | None:
@@ -1847,6 +1881,8 @@ class ClaudeAdapter(Adapter):
         typ = obj.get("type")
         if obj.get("session_id"):
             st.external_id = obj["session_id"]
+        if typ == "system" and obj.get("subtype") == "init" and isinstance(obj.get("apiKeySource"), str):
+            st.key_source = _safe_name(obj["apiKeySource"])
         if typ == "control_response":
             self.check_handshake(obj, st)
             return
@@ -1893,6 +1929,7 @@ class ClaudeAdapter(Adapter):
             if obj.get("is_error") and _num(obj.get("api_error_status")) is not None:
                 st.api_status = obj["api_error_status"]
             st.usage = usage_from(obj.get("usage"), CLAUDE_USAGE)
+            st.cost = claude_cost(obj, st.key_source) or st.cost
             thinking = (obj.get("usage") or {}).get("output_tokens_details") if isinstance(obj.get("usage"), dict) else None
             if isinstance(thinking, dict) and _num(thinking.get("thinking_tokens")) is not None:
                 st.usage = {**(st.usage or {}), "thinking": thinking["thinking_tokens"]}
