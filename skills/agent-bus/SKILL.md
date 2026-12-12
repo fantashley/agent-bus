@@ -87,10 +87,12 @@ Peers start cold: they know only what you give them and what they find in the re
 - **Paste evidence they can't reach.** Peers start in the allow-listed repo with read-only tools
   (and maybe the web); don't count on them finding anything else. Command output, metrics,
   another repo's code, logs, or a private issue's text go in `evidence`:
-  `[{"title": "pytest output", "text": "..."}]` (at most 8 items, 20,000 characters each, 60,000
-  in all; over that is refused, never cut). Every peer gets it in full, fenced as data from
-  you, before round 1 or its first review pass, and it stays on the thread (a resumed session
-  is told it's unchanged). Don't just link a GitHub issue: a peer may not be able to fetch it.
+  `[{"title": "pytest output", "text": "2410 passed, 2 skipped in 68s"}]` (at most 8 items, 20,000
+  characters each, 60,000 in all; over that is refused, never cut). Every peer gets it in full,
+  fenced as data from you, before round 1 or its first review pass, and it stays on the thread (a
+  resumed session is told it's unchanged). Don't just link a GitHub issue: a peer may not be able to fetch it.
+  Paste the real output, never a stand-in: an item that is only a placeholder (`TBD`, `...`,
+  `<output>`, `(paste here)`) is refused with `BAD_REQUEST` naming it.
 - **Host facts go in `evidence` too, as command plus output.** A reviewer without a shell can't
   check what a built binary defaults to, a unit's effective hardening or the kernel config, and
   web searches about it can contradict each other. If the change relies on such a fact, run the

@@ -434,3 +434,57 @@ def test_failed_single_review_is_not_retried_with_other_evidence(env, no_spawn, 
     assert len(bus.threads(True)) == 1
     retry = claude.request_review("codex", str(repo), base, h1, evidence=ITEMS)
     assert retry["job"]["status"] == "queued"
+
+
+# ------------------------------------------------------------------ placeholders (#368)
+
+PLACEHOLDERS = ["RUN7PLACEHOLDER", "<placeholder>", "TBD", "  todo\n", "...", "…", "<output>", "(paste here)",
+                "[paste the pytest output here]", "Placeholder: run 7 output", "placeholder for run 7",
+                "run 7 placeholder", "<<transcript goes here>>", "pytest results TBD", "output to follow",
+                "`<insert log here>`", "<>", "FIXME", "Lorem ipsum", "output"]
+REAL = ["3 passed", "exit 0", "ok", "x", "None", "0", "N/A: the unit has no ExecStart",
+        "grep found no placeholder", "Replaced the placeholder", "placeholder values are rejected by parse()",
+        "TODO: in src/a.py:3 is the only match", "paste(1) here joins the columns",
+        "(Replaces the placeholder. This is run 5, at head 1e6ac206; exit 0.)\n\nNOTE real:keyrings absent\n" * 2,
+        "RUN7PLACEHOLDER " + "x" * 90]
+
+
+@pytest.mark.parametrize("text", PLACEHOLDERS)
+def test_check_refuses_an_item_that_is_only_a_placeholder(text):
+    items = [{"title": "pytest output", "text": "3 passed"}, {"title": "Probe output, run 7", "text": text}]
+    with pytest.raises(ValueError) as e:
+        evidence.check(items)
+    msg = str(e.value)
+    assert "evidence item 2 ('Probe output, run 7') is only a placeholder" in msg and "paste the real text" in msg
+    assert "an item with an existing item's title replaces it" in msg
+
+
+@pytest.mark.parametrize("text", REAL)
+def test_check_takes_real_short_evidence(text):
+    assert evidence.check([{"title": "pytest output", "text": text}]) == [{"title": "pytest output", "text": text}]
+
+
+def test_placeholder_evidence_is_refused_before_anything_starts_and_can_be_replaced(env, no_spawn):
+    bus, repo = env["bus"], env["repo"]
+    stub = [*ITEMS, {"title": "run 7 output", "text": "RUN7PLACEHOLDER"}]
+    with pytest.raises(ValueError, match="'run 7 output'"):
+        Service(bus, HUMAN).start_discussion("Q?", peers=["codex"], evidence=stub)
+    base, commit = git_repo(repo)
+    claude = Service(bus, "claude", bus.register_session("claude"))
+    h1 = commit("one\n")
+    with pytest.raises(ValueError, match="is only a placeholder"):
+        claude.request_review("codex", str(repo), base, h1, evidence=stub)
+    assert bus.threads(True) == [] and not no_spawn
+    tid = claude.request_review("codex", str(repo), base, h1, evidence=ITEMS)["thread"]["id"]
+    run_job(bus, tid)
+    h2 = commit("two\n")
+    with pytest.raises(ValueError, match="is only a placeholder"):  # a follow-up's amendment too
+        claude.request_review("codex", str(repo), base, h2, prev_head_commit_id=h1, evidence=stub[2:])
+    assert bus.thread(tid)["refs"]["evidence"] == ITEMS and len(bus.jobs(tid)) == 1
+    # One stored before this check (t-d89da8) doesn't block amending the others, and is replaced by title.
+    kept = [*ITEMS, {"title": "run 7 output", "text": "RUN7PLACEHOLDER"}]
+    got = evidence.amend(kept, [{"title": "Issue text", "text": "Acceptance: changed"}], "h", 1)
+    assert [i["text"] for i in got] == ["FAILED tests/test_x.py::test_y - EVIDENCE-ONE", "Acceptance: changed",
+                                        "RUN7PLACEHOLDER"]
+    got = evidence.amend(kept, evidence.check([{"title": "run 7 output", "text": "exit 0\n3 passed"}]), "h", 1)
+    assert got[-1]["text"] == "exit 0\n3 passed"
