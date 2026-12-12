@@ -278,7 +278,13 @@ class Service:
                 body += f"\n\nCaveats (non-blocking): {caveats}"
         if not body or not body.strip():
             raise ValueError("body is empty")
-        if to is not None:
+        if to is not None and cfg.is_remote(to):
+            # An agent on another machine (#18) has no mailbox here: it reads a discussion it is
+            # on at its next turn, and nothing else.
+            if thread is None or to not in self.bus.thread(thread)["participants"]:
+                raise BusError("BAD_REQUEST", f"{to} is on another machine: it can be named as a peer in a "
+                                              "discussion (and addressed on that thread), not messaged")
+        elif to is not None:
             if not self.config.is_participant(to):
                 raise ValueError(f"`to` must be one of {', '.join(self.config.participant_map())}")
             self.config.require_available(to, "recipient")
@@ -343,7 +349,7 @@ class Service:
     def reply(self, message_id: int, body: str) -> dict:
         orig = self.bus.message(message_id)
         sender = orig["sender"]
-        if sender not in (HUMAN, SYSTEM, self.agent) and not self.config.is_participant(sender):
+        if sender not in (HUMAN, SYSTEM, self.agent) and not self.config.is_peer(sender):
             # A participant since removed from the config: a reply to it must not become a
             # message to the whole thread.
             raise ValueError(f"can't reply to {sender}: it is no longer a configured participant")
@@ -647,6 +653,8 @@ class Service:
         from . import isolation
         from .peers import ADAPTERS, adapter
         from .worker import usable_review_dirs
+        if cfg.is_remote(agent):
+            return None  # its own machine's gate and evidence decide (#18): ``_admit_remote`` asks it
         if self.config.harness_of(agent) not in isolation.GATED:
             return None
         ad = adapter(agent, self.config, repo=repo, read_repos=[r["repo"] for r in read or []])
@@ -664,6 +672,38 @@ class Service:
             errors.insert(0, isolation.gate(self.bus, self.config, ad, "commands", where, cwd, ad.commands_path(dirs),
                                             dirs)["error"])
         return errors[0] if all(errors) else None
+
+    def _remote_only_discussions(self, names: list, what: str) -> None:
+        """REMOTE_REPO_UNSUPPORTED (#18, stage 1) when ``names`` has an agent on another machine:
+        those take part only in discussions without files.  Nothing is shipped to them, and
+        nothing is read from a checkout of theirs that might be on another commit."""
+        there = [n for n in names if cfg.is_remote(n)]
+        if there:
+            raise BusError("REMOTE_REPO_UNSUPPORTED",
+                           f"{', '.join(there)} {'is' if len(there) == 1 else 'are'} on another machine, and "
+                           f"{what}: agents on other machines take part only in discussions without a repo, "
+                           "read repos or upstream files. Use this machine's agents, or leave the files out and "
+                           "paste what the peers need as evidence.")
+
+    def _admit_remote(self, addresses: list[str], overrides: dict | None = None) -> None:
+        """The admission probe (#18): ask the machine of each ``agent@host`` in ``addresses``
+        whether it can take a turn, before anything is created or queued; never inside a
+        transaction.  Fails with HOST_UNREACHABLE, REMOTE_VERSION_MISMATCH, AGENT_UNAVAILABLE,
+        ISOLATION_UNVERIFIED or USAGE_EXHAUSTED.  A harness with no live isolation check can't
+        take remote turns at all, which needs no network to say."""
+        from . import isolation, remote
+        there = [a for a in addresses if cfg.is_remote(a)]
+        for a in there:
+            harness = self.config.harness_of(a)
+            if harness not in isolation.REMOTE_HARNESSES:
+                raise BusError("ISOLATION_UNVERIFIED",
+                               f"{a} runs on {harness}, which has no live isolation check yet, so it can't take "
+                               f"turns for another machine (only {', '.join(sorted(isolation.REMOTE_HARNESSES))} can)")
+        if there:
+            # With the model and effort each would run with (``overrides``: the thread's
+            # peer_settings), so a limit on one model is asked about for that model.
+            remote.admit(self.config, there, settings={
+                a: self.config.check_settings(a, (overrides or {}).get(a)) for a in there})
 
     def _isolation_check(self, agent: str, repo: str | None, read: list[dict] | None, kind: str) -> None:
         why = self._isolation_refusal(agent, repo, read, kind)
@@ -690,12 +730,18 @@ class Service:
         evidence = ev.check(evidence)
         defaulted = peers is None
         if defaulted:
+            # This machine's agents only: one on another machine joins when it is named (#18), so
+            # a laptop that is asleep never stalls a discussion.
             peers = [a for a in self.config.available_agents() if a != self.agent]
         for p in peers:
-            self.config.participant(p, "peer")  # unknown names fail here
+            self.config.peer(p, "peer")  # unknown names (and unconfigured hosts) fail here
             if p == self.agent:
                 raise ValueError("you are already a participant; list only the other agents as peers")
             self.config.require_available(p, "peer")
+        if len(set(peers)) != len(peers):
+            raise ValueError("a peer is listed twice")
+        if repo or read_repos or upstream_sources:
+            self._remote_only_discussions(peers, "this discussion has a repo, read repos or upstream files")
         settings = {}
         for agent, value in (peer_settings or {}).items():
             if agent not in peers:
@@ -739,6 +785,7 @@ class Service:
             raise BusError("ISOLATION_UNVERIFIED", "no peer can take a turn: " + " ".join(
                 w.removeprefix("ISOLATION_UNVERIFIED: ") for w in unverified.values()))
         upstream_files = self._upstream(upstream_sources, repo_path, read)
+        self._admit_remote(peers, settings)  # last of the checks (it uses the network), before anything exists
         rounds = max(1, min(int(max_rounds or self.config.max_rounds), 10))
         minutes = max(1, min(int(deadline_minutes or self.config.deadline_minutes), 240))
         participants = list(peers) if self.agent == HUMAN else [self.agent, *peers]
@@ -814,6 +861,9 @@ class Service:
             raise BusError(unvotable.code(s.stuck), "no peer can take another round: "
                            + unvotable.explain(s.stuck, thread, self.config)
                            + f" Every peer backs {s.backs}: {how}, or retry once they can vote again.")
+        # The machines of the peers that would take the round (#18), asked before it is queued.
+        self._admit_remote([p for p in t["participants"] if p != t["initiator"] and p not in s.stuck],
+                           (t["refs"] or {}).get("peer_settings"))
         # Checked again where the job is queued: a sweep may have parked the thread meanwhile.
         self._launch_later = []
         try:
@@ -877,6 +927,8 @@ class Service:
             raise ValueError(f"testing must be a note of at most {MAX_TESTING_NOTE} characters")
         testing = (testing.strip() or None) if testing is not None else None
         # Read-only items shown to every reviewer of the thread (#114); a later request may amend them (#265).
+        self._remote_only_discussions([reviewer, *(reviewers if isinstance(reviewers, list) else [])],
+                                      "a review reads a repository")
         evidence = ev.check(evidence)
         if reviewers is not None:
             if reviewer is not None:
@@ -2150,6 +2202,12 @@ class Service:
         """Human only: lift the turn cap and give a stalled discussion more rounds."""
         if self.agent != HUMAN:
             raise BusError("HUMAN_ONLY", "only the human user can resume a thread")
+        # A discussion with peers on other machines (#18): each machine is asked first, outside
+        # the transaction, so a host that is still away fails the resume instead of the round.
+        before = self.bus.thread(thread)
+        if before["kind"] == "discussion" and before["status"] != "resolved":
+            self._admit_remote([p for p in before["participants"] if p != before["initiator"]],
+                               (before["refs"] or {}).get("peer_settings"))
         # One transaction from reading the thread to reopening it, so an automatic resume
         # (or its worker) can't change it in between; the worker starts after the commit.
         self._launch_later = []
@@ -2200,7 +2258,8 @@ class Service:
             self.config, p, self.config.peer_settings(p, overrides.get(p))))]
         # And the format drift that kept peers out of this discussion's rounds: the human
         # resumes once the adapter handles the new format, and a real drift is found again.
-        drifted = self.bus.clear_peer_drift(thread)
+        away = sorted(p for p, d in self.bus.peer_drift(thread).items() if d["version"] == unvotable.REMOTE_MARK)
+        drifted = [p for p in self.bus.clear_peer_drift(thread) if p not in away]
         # This resume replaces any automatic one, and restarts the count of those.
         autoresume.forget(self.bus, thread)
         note = ((f"Resumed by the human user with {extra_rounds} more round(s)."
@@ -2208,7 +2267,8 @@ class Service:
                 + (f" It allows {self.config.review_followup_budget} more follow-up request(s); request review "
                    "again to continue." if self._over_budget(t, resuming=True) else "")
                 + (f" Cleared out-of-usage state for {', '.join(cleared)}." if cleared else "")
-                + (f" Cleared format-drift state for {', '.join(drifted)}." if drifted else ""))
+                + (f" Cleared format-drift state for {', '.join(drifted)}." if drifted else "")
+                + (f" {', '.join(away)} can be reached again." if away else ""))
         return self._reopen(t, extra_rounds, note, auto_resumes=0, key=f"{time.time():.0f}")
 
     def auto_resume(self, thread: str, park_id: str, agents: list[str], extra_rounds: int = 2) -> dict:

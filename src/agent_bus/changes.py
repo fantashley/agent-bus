@@ -81,6 +81,9 @@ def start(bus: Bus, conf: cfg.Config, repo: str, base: str, participant: str, in
     _human(bus, "start")
     if not isinstance(instructions, str) or not instructions.strip():
         raise BusError("BAD_REQUEST", "a change needs instructions")
+    if cfg.is_remote(participant):
+        raise BusError("REMOTE_REPO_UNSUPPORTED", f"{participant} is on another machine: a change is written by "
+                                                  "one of this machine's participants")
     real = os.path.realpath(os.path.expanduser(repo))
     check_opt_in(conf, real, participant)
     if not writable.SHA1.fullmatch(base or ""):

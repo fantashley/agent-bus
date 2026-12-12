@@ -87,6 +87,16 @@ class TurnResult:
     # False when Adapter.run returned before the CLI started (its setup was refused, or the
     # subprocess couldn't be created): nothing ran, so no session was started or used (#129).
     launched: bool = True
+    # A turn on another machine (#18, ``remote.run``) that gave no acceptable result: the host
+    # couldn't be reached, the pipe dropped, or what came back wasn't one well-formed result.
+    # Nothing of it is used, and it is never retried in a fresh session (REMOTE_UNREACHABLE).
+    unreachable: bool = False
+    # The other machine withdrew its isolation evidence after the turn ran: the session this
+    # machine pinned for it must not be resumed.
+    discard_session: bool = False
+    # What that machine's runner refused the turn with (AGENT_UNAVAILABLE, ISOLATION_UNVERIFIED,
+    # BAD_REQUEST), when it did.
+    remote_code: str | None = None
 
 
 @dataclass

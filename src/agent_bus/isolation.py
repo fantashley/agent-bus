@@ -52,6 +52,10 @@ from . import peers
 # agreed on t-3d0f71 (P4).  Antigravity and Copilot get their live checks, and the gate, in later
 # slices of #32 (t-b8903b).
 GATED = frozenset({"codex", "claude"})
+# The harnesses whose agents may take turns for another machine (#18, t-77e421 P2): the gated
+# ones, whose read-only isolation that machine's own `doctor --live` can show.  The same set;
+# bound here so a test that turns the gate off doesn't change which harnesses may be named.
+REMOTE_HARNESSES = GATED
 # Each harness's live check revision: bump one when what doctor --live checks for it changes, or
 # how its launch is described (``describe``), so earlier results stop counting; the other
 # harness's evidence stands.  codex 4: the commands' PATH is described without the CLI's own PATH,

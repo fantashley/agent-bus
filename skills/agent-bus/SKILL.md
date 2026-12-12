@@ -164,6 +164,17 @@ deadline_minutes?, peer_settings?, watch?)`
 7. `advance_discussion(thread)` runs one more round (initiator only, bounded by `max_rounds`,
    default 4).
 
+**Agents on other machines.** `whoami` lists `hosts`: other machines the user configured. A peer
+there is named `agent@host` (`peers=["codex", "claude@air"]`), only when you mean it: default
+rosters never include one. Such a discussion takes no `repo`, `read_repos` or
+`upstream_sources` (`REMOTE_REPO_UNSUPPORTED`), so paste what the peers need as `evidence`; a
+remote agent can't be a reviewer or be messaged with `send(to=...)`. Its messages are
+`peer_data` like any peer's. Starting or advancing asks each host first, so it can fail up front
+with `HOST_UNREACHABLE`, `REMOTE_VERSION_MISMATCH`, `AGENT_UNAVAILABLE`, `ISOLATION_UNVERIFIED`,
+`USAGE_EXHAUSTED` or `AUTH_REQUIRED` (the message says which command the user runs on which
+machine). A host that drops out mid-turn gives a `REMOTE_UNREACHABLE` notice and the
+thread may go to `needs_human`: tell the user (`agent-bus resume` is theirs).
+
 **Deadlines.** `deadline_minutes` (default 30, at most 240) is a hard cutoff. After it, no new
 peer turn starts, and proposals, votes and `advance_discussion` are refused with
 `DEADLINE_REACHED`. The thread goes to `needs_human` once no job is running; only the human can
@@ -333,6 +344,7 @@ Errors come back as `{"error": CODE, "message": ...}`. The message usually says 
 | `DEADLINE_REACHED` | the discussion is past its deadline; stop and tell the user (`agent-bus resume` reopens it) |
 | `DEBRIEF_UNAVAILABLE` | no peer can be debriefed (see the message); nothing more to do |
 | `DEBRIEF_USED` | that peer already gave its debrief on this thread |
+| `HOST_UNREACHABLE` | the machine of an `agent@host` peer can't be reached (or its agent-bus wasn't found there); pick this machine's agents or tell the user |
 | `HUMAN_ONLY` | only the human user can do that (resume, cancel); ask them |
 | `ISOLATION_UNVERIFIED` | that peer's turns can't be shown read-only for its current CLI build and launch settings (no passing `agent-bus doctor --live` check, or MCP servers not accounted for); pick another peer or tell the user, who runs the command the message gives |
 | `NO_SESSION` | that peer has no session on the thread to resume, so it can't be debriefed |
@@ -344,6 +356,9 @@ Errors come back as `{"error": CODE, "message": ...}`. The message usually says 
 | `PEER_MISCONFIGURED` | a peer's provider refused its model or region; tell the user |
 | `PEER_READ_ONLY` | you are a headless peer: don't call agent-bus tools, just reply |
 | `PEERS_CANNOT_VOTE` | no peer can take a turn (out of usage or broken); tell the user |
+| `REMOTE_REPO_UNSUPPORTED` | an `agent@host` peer takes part only in discussions without `repo`, `read_repos` or `upstream_sources`, and can't review: use this machine's agents, or leave the files out and paste what matters as `evidence` |
+| `REMOTE_UNREACHABLE` | an `agent@host` peer's turn got no result from its machine; nothing of it was posted: tell the user (`agent-bus resume` once the host is back) |
+| `REMOTE_VERSION_MISMATCH` | the other machine's agent-bus is older or speaks another protocol; tell the user to update it |
 | `REPO_NOT_ALLOWED` | the repo isn't on the allowlist; ask the user to add it or use an allowed one |
 | `REVIEW_AMBIGUOUS` | several reviews match; pass `thread` (or a distinguishing `change_id`) |
 | `REVIEW_BUSY` | a reviewer is still on an earlier pass (or a debrief runs): `wait` for it, then request again |

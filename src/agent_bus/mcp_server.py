@@ -136,7 +136,9 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
     @mcp.tool()
     def whoami() -> dict[str, Any]:
         """Your agent-bus identity (participant name, harness and session id), and which other
-        agents are available on this machine to message, discuss with or ask for a review."""
+        agents are available on this machine to message, discuss with or ask for a review.
+        `hosts` lists other machines the user configured: an agent there can be a discussion
+        peer, named "agent@host" (see start_discussion)."""
         def me() -> dict[str, Any]:
             conf = svc.config
             avail = conf.availability()
@@ -145,6 +147,9 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
             limits = quota.by_participant(conf, bus.usage_limits())
             out = {"agent": agent, "harness": harness, "session_id": session_id, "cwd": cwd,
                    "available_agents": others,
+                   # Other machines whose agents can be named as peers of a discussion, as
+                   # ``agent@host`` (#18).  From the config alone: no host is asked here.
+                   "hosts": list(conf.host_map()),
                    "unavailable_agents": {a: v["reason"] for a, v in avail.items() if not v["available"]},
                    # Each other participant's harness, where it isn't the participant's own name.
                    "harnesses": {a: conf.harness_of(a) for a in others if conf.harness_of(a) != a},
@@ -291,7 +296,11 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
                          upstream_sources: list[str] | None = None) -> dict[str, Any]:
         """Start a discussion with other agents that ends in agreement or documented dissent.
 
-        peers: participant names to include (default: every other available agent). repo: an allow-listed repo the
+        peers: participant names to include (default: every other available agent on this machine). An
+        agent on another machine is named "agent@host" (a host `whoami` lists), only when you mean
+        it: such a discussion takes no repo, read_repos or upstream_sources
+        (REMOTE_REPO_UNSUPPORTED), and each host is asked first, so it can fail up front
+        (HOST_UNREACHABLE, ISOLATION_UNVERIFIED and the like). repo: an allow-listed repo the
         peers may read. Peers run headless and read-only. You take part too: post your initial
         view with send(kind="proposal") right away, then loop wait(thread). watch=True opens Rex
         viewer panes when you're running inside Rex. peer_settings optionally sets a peer's model

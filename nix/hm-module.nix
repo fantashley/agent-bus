@@ -60,6 +60,9 @@ let
     in if set == { } then r.path else { inherit (r) path; } // set) cfg.repos;
   # Only the keys that are set, so the harness's defaults apply otherwise.
   participants = lib.mapAttrs (_: v: lib.filterAttrs (_: x: x != null) v) cfg.participants;
+  # Hosts (#18), with only the keys that are set.
+  hosts = lib.mapAttrs (_: h: { transport = "ssh"; } // lib.filterAttrs (_: x: x != null && x != [ ] && x != { }) h)
+    cfg.hosts;
   # Only the keys that are set, so the CLI's defaults apply otherwise.
   peerSettings = lib.filterAttrs (_: v: v != { })
     (lib.mapAttrs (_: v: lib.filterAttrs (_: x: x != null) v) cfg.peerSettings);
@@ -152,6 +155,64 @@ in
         antigravity and copilot, and any names from `participants`. Discussions and reviews default to
         these, naming any other fails up front, and registration is only done for the
         clients they run on. Null detects them at runtime (a CLI found on PATH counts).
+      '';
+    };
+
+    hosts = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.submodule {
+        options = {
+          target = lib.mkOption {
+            type = lib.types.str;
+            example = "ashley@air.example.ts.net";
+            description = "The machine to reach over SSH, as [user@]host.";
+          };
+          agent_bus = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+            example = "/etc/profiles/per-user/ashley/bin/agent-bus";
+            description = ''
+              The agent-bus executable on that machine (null: `agent-bus` on its PATH). A
+              non-interactive SSH command often has a short PATH, so an absolute path is
+              safest. A key restricted to a forced command ignores it.
+            '';
+          };
+          identity_file = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+            example = "~/.ssh/agent-bus_air";
+            description = "The dedicated private key to use, which must exist (null: whatever SSH would offer).";
+          };
+          ssh_args = lib.mkOption {
+            type = lib.types.listOf lib.types.str;
+            default = [ ];
+            example = [ "-o" "UserKnownHostsFile=~/.ssh/agent-bus_known_hosts" ];
+            description = ''
+              More `ssh` options, from a fixed list (see the README): `-4`, `-6`,
+              `-p <port>`, and `-o Key=Value` for where the machine is and how its host key is
+              checked. No ssh config file is read, and nothing here can turn forwarding or a
+              terminal back on; anything else is refused when the config loads.
+            '';
+          };
+          participants = lib.mkOption {
+            type = lib.types.attrsOf lib.types.str;
+            default = { };
+            example = { codex-work = "codex"; };
+            description = ''
+              That machine's named participants, and the harness each runs on there, so
+              `codex-work@alias` can be named here. Its built-in claude and codex need no
+              entry.
+            '';
+          };
+        };
+      });
+      default = { };
+      example = lib.literalExpression ''{ air = { target = "ashley@air.example.ts.net"; identity_file = "~/.ssh/agent-bus_air"; }; }'';
+      description = ''
+        Other machines whose agents can take part in this machine's discussions, named as
+        `agent@alias` (the `hosts` key of config.json; README, "Agents on other
+        machines"). The alias is 1-63 lowercase letters, digits, dots, hyphens and
+        underscores; `local` is reserved. Each turn runs `agent-bus remote-turn` there
+        over SSH, read-only and behind that machine's own launch gate.
       '';
     };
 
@@ -422,7 +483,8 @@ in
           ({ inherit repos; }
             // lib.optionalAttrs (cfg.agents != null) { inherit (cfg) agents; }
             // lib.optionalAttrs (peerSettings != { }) { peers = peerSettings; }
-            // lib.optionalAttrs (participants != { }) { inherit participants; })
+            // lib.optionalAttrs (participants != { }) { inherit participants; }
+            // lib.optionalAttrs (hosts != { }) { inherit hosts; })
           cfg.settings);
     }
 

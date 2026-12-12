@@ -8,7 +8,9 @@ A peer can't take another turn in a discussion, until something outside it chang
 - ``config``: its model provider refused the model or region it asked for (#36), recorded like
   ``format`` drift, or
 - ``format``: its CLI exited normally with output agent-bus can't use (PEER_FORMAT_CHANGED).
-  That is recorded per discussion and lasts until `agent-bus resume` clears it.
+  That is recorded per discussion and lasts until `agent-bus resume` clears it, or
+- ``remote``: it runs on another machine, and its turn there gave no acceptable result (#18,
+  REMOTE_UNREACHABLE), recorded like ``format`` drift.
 
 Either way its recorded proposals and votes stand, and the same rules decide what the rest of
 the discussion can still do (first agreed for quota on agent-bus thread t-3e260b, P4, and
@@ -28,16 +30,24 @@ from . import config as cfg
 from . import quota
 
 CODES = {"quota": "USAGE_EXHAUSTED", "auth": "AUTH_REQUIRED", "format": "PEER_FORMAT_CHANGED",
-         "config": "PEER_MISCONFIGURED"}
+         "config": "PEER_MISCONFIGURED", "remote": "REMOTE_UNREACHABLE"}
 # A peer_drift row with this version records a model or region its provider refused (#36),
 # kept like format drift: per discussion, until `agent-bus resume`.
 CONFIG_MARK = "(misconfigured)"
+# And one with this version, a peer on another machine whose turn gave no acceptable result
+# (#18, REMOTE_UNREACHABLE): its turn isn't replayed by itself, so it stays out of the
+# discussion's rounds until `agent-bus resume`, which asks its host again first.
+REMOTE_MARK = "(unreachable)"
+
+
+def _why(version: str) -> str:
+    return {CONFIG_MARK: "config", REMOTE_MARK: "remote"}.get(version, "format")
 
 
 def peers(bus, config: cfg.Config, t: dict) -> dict[str, dict]:
     """{peer: reason} for this discussion's headless peers that can't vote again.  Out of
     usage wins over format drift: it says when the peer may be back."""
-    out = {p: {"why": "config" if d["version"] == CONFIG_MARK else "format", **d}
+    out = {p: {"why": _why(d["version"]), **d}
            for p, d in bus.peer_drift(t["id"]).items() if p in t["participants"] and p != t["initiator"]}
     out.update({p: {"why": "auth" if quota.is_auth(b) else "quota", "block": b}
                 for p, b in quota.blocked_peers(bus, config, t).items()})
@@ -95,6 +105,9 @@ def describe(peer: str, reason: dict, thread: str, config: cfg.Config | None = N
         return (f"peer {peer}'s model provider refused its model or region. Fix its configuration, then run "
                 f"`agent-bus resume {thread}`; a model set for this thread only stays with it, so for that cancel "
                 "the thread and start a new one with a corrected model.")
+    if reason["why"] == "remote":
+        return (f"peer {peer}'s machine gave no result for its turn (REMOTE_UNREACHABLE). Run `agent-bus resume "
+                f"{thread}` once it can be reached.")
     return (f"peer {peer} ({reason['version']}) exited normally {reason['reason']}, so its output format has "
             f"probably changed. Run `agent-bus resume {thread}` once it's fixed.")
 

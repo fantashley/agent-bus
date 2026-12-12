@@ -407,7 +407,7 @@ def cmd_ask(bus: Bus, args: argparse.Namespace) -> int:
     settings: dict = {}
     for item in args.settings:
         key, sep, value = item.partition("=")
-        agent, dot, field_ = key.partition(".")
+        agent, dot, field_ = key.rpartition(".")  # the last dot: a host alias may have dots (#18)
         if not sep or not dot or field_ not in ("model", "effort"):
             raise ValueError(f"--set expects AGENT.model=VALUE or AGENT.effort=VALUE, got {item!r}")
         settings.setdefault(agent, {})[field_] = value
@@ -429,6 +429,48 @@ def cmd_ask(bus: Bus, args: argparse.Namespace) -> int:
             worker.relaunch_stalled(bus)  # its worker may never have started (#64)
         _print_history(bus, tid, color=rex.stdout_is_tty())
     return 0
+
+
+def cmd_remote_agents(conf: cfg.Config, args: argparse.Namespace) -> int:
+    """`agents --remote` / `--host ALIAS` (#18): what each configured host says it has.  The only
+    form of `agents` that opens a connection."""
+    from . import remote
+    for alias in args.host:
+        conf.host(alias)  # an unconfigured host fails before any is asked
+    aliases = args.host or list(conf.host_map())
+    if not aliases:
+        raise ValueError("no hosts are configured: add one under `hosts` in config.json (see the README, "
+                         "\"Agents on other machines\")")
+    out: dict[str, dict] = {}
+    for alias in aliases:
+        try:
+            out[alias] = {"reachable": True, **remote.probe(conf, alias)}
+        except remote.RemoteError as e:
+            out[alias] = {"reachable": False, "error": e.code, "message": e.message}
+    if args.json:
+        print(json.dumps(out, indent=2))
+        return 0 if all(h["reachable"] for h in out.values()) else 1
+    for alias, h in out.items():
+        host = conf.host(alias)
+        where = host.target if host.transport == "ssh" else "a local command"
+        if not h["reachable"]:
+            print(f"{alias} ({where}): {h['error']}: {h['message']}")
+            continue
+        print(f"{alias} ({where}): agent-bus {h['agent_bus']} on {h['platform']}")
+        for name, a in h["agents"].items():
+            takes = a["available"] and a["gate"] is not None and a["gate"]["ok"] and not a["out_of_usage"]
+            known = conf.is_peer(f"{name}@{alias}")
+            print(f"  {'yes' if takes else 'no ':<4} {name + '@' + alias:<24} "
+                  + (a["reason"] if not a["available"] else (a["version"] or "version unknown"))
+                  + (f" [harness {a['harness']}]" if a["harness"] != name else ""))
+            if a["available"] and not known:
+                print(f"       to name it here, add hosts.{alias}.participants.{name} = \"{a['harness']}\"")
+            if a["available"] and (a["gate"] is None or not a["gate"]["ok"]):
+                print(f"       can't take turns: {((a['gate'] or {}).get('error') or 'its launch gate gave no answer')}")
+            if a["out_of_usage"]:
+                left = a["out_of_usage"]["resets_in_s"]
+                print("       out of usage" + (f" for about {round(left / 60)} more minute(s)" if left is not None else ""))
+    return 0 if all(h["reachable"] for h in out.values()) else 1
 
 
 def _instructions() -> str:
@@ -678,8 +720,8 @@ common tasks:
                                    have Codex write a change for review
 
 Commands for wiring up clients (mcp, hook, setup-codex, setup-copilot, run-job,
-self-host-info, auto-resume, stream, rex-check) are left out of this list: see
-"Wiring up clients" in the README.
+self-host-info, auto-resume, stream, rex-check, remote-turn) are left out of
+this list: see "Wiring up clients" in the README.
 """
 
 # The CLI's internal entry points, started by client configs, hooks and the worker.  A
@@ -874,6 +916,11 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--clear-quota", metavar="AGENT",
                    help="forget that AGENT is out of usage (e.g. after upgrading a plan); this lifts it for "
                         "every participant sharing its harness and account")
+    s.add_argument("--remote", action="store_true",
+                   help="ask every machine in config `hosts` which agents it has (uses the network; plain "
+                        "`agents` never does)")
+    s.add_argument("--host", action="append", default=[], metavar="ALIAS",
+                   help="ask this configured host only (repeatable)")
 
     s = sub.add_parser("doctor", help="check each agent's CLI and the isolation its peer turns ask for",
                        description="A passive local check: no agent turns, no network.  For each agent, the "
@@ -931,6 +978,13 @@ def main(argv: list[str] | None = None) -> int:
 
     s = sub.add_parser("run-job", description="Run a queued job (started by the MCP server or CLI).")
     s.add_argument("job")
+
+    sub.add_parser("remote-turn",
+                   description="Serve one request from another machine's agent-bus (#18): a probe of this "
+                               "machine's agents, or one headless, read-only, gated turn of one of them. The "
+                               "request is JSON lines on stdin and the answer on stdout; it takes no arguments, so "
+                               "an SSH key can be restricted to exactly this command. Started over SSH by the "
+                               "machine that owns the discussion, never by hand.")
 
     sub.add_parser("self-host-info", description="Print the review hand-off protocol this build speaks (#181), "
                                                  "for the installed worker that runs it as a head's build.")
@@ -1031,6 +1085,9 @@ def main(argv: list[str] | None = None) -> int:
         from . import headbuild
         print(headbuild.info())
         return 0
+    if args.cmd == "remote-turn":  # the runner side of a turn on this machine for another's bus (#18)
+        from . import remote
+        return remote.serve()
 
     bus = Bus()
     if acts_as_human(args):
@@ -1083,6 +1140,9 @@ def _dispatch(bus: Bus, args: argparse.Namespace) -> int:
             if args.repo:
                 repos = [os.path.realpath(os.path.expanduser(args.repo))]
             conf = cfg.Config.load()
+            if cfg.is_remote(args.agent):
+                raise ValueError(f"{args.agent} is on another machine: run `agent-bus doctor --live --agent "
+                                 f"{cfg.split_address(args.agent)[0]}` there; its own evidence is what counts")
             conf.participant(args.agent)
             return doctor.live(bus, conf, args.agent, repos, real=not args.no_real)
         repo = os.path.abspath(os.path.expanduser(args.repo or os.getcwd()))
@@ -1126,7 +1186,7 @@ def _dispatch(bus: Bus, args: argparse.Namespace) -> int:
         from . import isolation, quota
         conf = cfg.Config.load()
         if args.clear_quota:
-            subj = quota.subject(conf, conf.participant(args.clear_quota).name)
+            subj = quota.subject(conf, conf.peer(args.clear_quota).name)
             with bus.tx():
                 n = bus.conn.execute("DELETE FROM quota_blocks WHERE agent=?", (subj,)).rowcount
                 bus.due_now(quota.sharing(conf, subj))
@@ -1134,9 +1194,18 @@ def _dispatch(bus: Bus, args: argparse.Namespace) -> int:
             print(f"cleared {n} out-of-usage block(s) for {args.clear_quota}"
                   + (f" ({subj}, shared by {', '.join(quota.sharing(conf, subj))})"
                      if quota.sharing(conf, subj) != [args.clear_quota] else ""))
+            if cfg.is_remote(args.clear_quota):
+                # Two machines remember it (#18): this one, for its discussions' rounds, and the
+                # agent's own, which is asked before every turn and decides.
+                name, host = cfg.split_address(args.clear_quota)
+                print(f"that was this machine's record. {host} keeps its own and is asked before every turn: "
+                      f"run `agent-bus agents --clear-quota {name}` on {host} too, or its turns stay refused "
+                      "until its block runs out")
             for tid in autoresume.sweep(bus):  # threads that waited only on it go now
                 print(f"resumed {tid}")
             return 0
+        if args.remote or args.host:
+            return cmd_remote_agents(conf, args)
         avail = conf.availability()
         from .peers import cli_version, web_search_report
         for a, v in avail.items():
