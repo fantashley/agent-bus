@@ -33,10 +33,11 @@ MAX_TOTAL = 60_000  # characters over every item's title and text
 # "[]", "." (pytest progress), "3 passed", "tests/test_a.py::test_placeholder", "12:placeholder",
 # "SKIPPED [1] output to follow" or "paste emits the delimiter here" (codex-1 to codex-3).
 PLACEHOLDER_MARKERS = re.compile(
-    r"\.{3}|…|tbd|tba|todo|fixme|placeholder|lorem ipsum.*|output|transcript|results?|logs?|"
+    r"\.{3}|…|tbd|tba|todo|fixme|placeholder|lorem ipsum|output|transcript|results?|logs?|"
     r"(?:paste|insert)(?: (?:the|real|full|actual|command|pytest|probe|test|run \d+))*"
     r"(?: (?:output|transcript|results?|logs?|text|evidence))?(?: here)?|"
     r"(?:output|transcript|results?|logs?|evidence) (?:goes )?here|"
+    r"(?:(?:the|full|command|pytest|probe|test|run \d+) ){0,2}(?:output|transcript|results?|logs?) (?:to follow|tbd)|"
     r"placeholder(?: for| of|:) [\w .#:/-]{1,60}",
     re.IGNORECASE)
 PLACEHOLDER_TOKEN = re.compile(r"[A-Z0-9_-]*PLACEHOLDER[A-Z0-9_-]*")  # RUN7PLACEHOLDER, not test_placeholder

@@ -441,13 +441,15 @@ def test_failed_single_review_is_not_retried_with_other_evidence(env, no_spawn, 
 PLACEHOLDERS = ["RUN7PLACEHOLDER", "<placeholder>", "TBD", "  todo\n", "...", "…", "<output>", "(paste here)",
                 "[paste the pytest output here]", "Placeholder: run 7 output", "placeholder for run 7",
                 "<<transcript goes here>>", "`<insert log here>`", "<>", "FIXME", "Lorem ipsum", "output",
-                "{{placeholder}}", "<RUN_7_PLACEHOLDER>", "(paste the real output here)", "Output here"]
+                "{{placeholder}}", "<RUN_7_PLACEHOLDER>", "(paste the real output here)", "Output here",
+                "output to follow", "pytest results TBD", "(run 7 transcript to follow)"]
 # Real short evidence, including codex's cases on t-4483e1 (codex-1 to codex-3).
 REAL = ["3 passed", "exit 0", "ok", "x", "None", "0", "N/A: the unit has no ExecStart", "{}", "[]", ".", "..F.",
         "tests/test_parser.py::test_placeholder", "12:placeholder", '{"placeholder":0}', "test_placeholder",
         "SKIPPED [1] output to follow", "paste emits the delimiter here", "run 7 placeholder was replaced",
         "grep found no placeholder", "Replaced the placeholder", "placeholder values are rejected by parse()",
-        "TODO: in src/a.py:3 is the only match", "paste(1) here joins the columns", "pytest results TBD by CI",
+        "TODO: in src/a.py:3 is the only match", "paste(1) here joins the columns", "pytest results TBD by CI", "Lorem ipsum is the expected fixture text",
+        "Lorem ipsum dolor sit amet\nrendered by the fixture",
         "(Replaces the placeholder. This is run 5, at head 1e6ac206; exit 0.)\n\nNOTE real:keyrings absent\n" * 2,
         "RUN7PLACEHOLDER " + "x" * 90]
 
