@@ -45,6 +45,30 @@ def not_in_agent_shell(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def one_worker_per_job(monkeypatch):
+    """A job a test runs in-process (Worker(...).run(), run_job) must not also have been handed
+    to a detached worker: the two race to claim it, and when the detached one wins (a loaded
+    runner, the Nix sandbox) the test reads the thread before that worker posts, or without its
+    own patches applied (#352).  Such a test fails here at once, every time; request
+    ``no_spawn``.  Tests that request it, or patch worker.spawn themselves, replace this."""
+    from agent_bus import worker
+    real_spawn, real_run, spawned = worker.spawn, worker.Worker.run, set()
+
+    def spawn(job_id):
+        spawned.add(job_id)
+        return real_spawn(job_id)
+
+    def run(self, *a, **k):
+        if self.job["id"] in spawned:
+            pytest.fail(f"job {self.job['id']} was handed to a detached worker and is run in-process too: "
+                        "request the no_spawn fixture (#352)")
+        return real_run(self, *a, **k)
+
+    monkeypatch.setattr(worker, "spawn", spawn)
+    monkeypatch.setattr(worker.Worker, "run", run)
+
+
+@pytest.fixture(autouse=True)
 def roomy_discussion_search(monkeypatch):
     """A discussion's usage search gets DISCUSSION_SEARCH_S of wall-clock time (15 s), which a
     busy CI runner running tests in parallel could use up, dropping the search a test asserts on
