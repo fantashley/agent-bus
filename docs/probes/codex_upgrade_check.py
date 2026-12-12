@@ -303,10 +303,12 @@ def report(results: list[dict], number: str, commit: str, base: tuple[str, str, 
         print("any other way into the cloud loader or the sign-in.  Then")
     print("add this line to doctor.CODEX_CLOUD_VERIFIED in a PR (this script never edits it):")
     print(line)
-    print(f"and with codex {number} installed, run with that PR's build, keeping both outputs in the PR:")
+    print(f"and with codex {number} first on PATH (installed or a candidate binary), run with that PR's build,")
+    print("keeping both outputs in the PR:")
     print("    python3 docs/probes/codex_commands_probe.py")
     print("    nix run path:. -- doctor --live --agent codex")
-    print("The entry is accepted only if both pass (see README: Upgrading Codex).")
+    print(f"Both outputs must name codex-cli {number} and its executable: with peers.codex.command set, PATH")
+    print("doesn't pick the codex they run (see README: Upgrading Codex).  The entry is accepted only if both pass.")
     return code
 
 

@@ -51,7 +51,8 @@ MACOS = sys.platform == "darwin"
 # fetched at launch, and it can define MCP servers.  Codex 0.175.0 fetches it only for a sign-in
 # whose plan needs managed config (openai/codex@e238de1bcd1053af0d24da373a37391f5dd4df63, the commit tag rust-v0.175.0 points at:
 # cloud-config/src/chatgpt.rs ``ChatGptSource::auth`` and ``plan_requires_managed_config``:
-# business-like, education-like, enterprise and sci plans), or for a ``config_server`` in
+# business-like, education-like, enterprise and sci plans; 0.177.3 adds the business-like
+# hc_consumption, law and finserv, protocol/src/account.rs), or for a ``config_server`` in
 # /etc/codex/requirements.toml (a managed file, never interpreted here).  So it is ruled out
 # (t-b8903b) for an API-key sign-in, or a ChatGPT one whose plan claim is one of these, read
 # from CODEX_HOME/auth.json alone: no network, and no token or other field of it kept.  Team,
@@ -74,6 +75,7 @@ CODEX_PLANS_WITHOUT_CLOUD_CONFIG = frozenset({"free", "go", "plus", "pro", "prol
 CODEX_CLOUD_VERIFIED = {
     # `codex --version` line: the source read for it.
     "codex-cli 0.175.0": "openai/codex@e238de1bcd1053af0d24da373a37391f5dd4df63 (tag rust-v0.175.0)",
+    "codex-cli 0.177.3": "openai/codex@58a34cdec07973026e933ce8ee6d436df11d22b9 (tag rust-v0.177.3)",
 }
 # The codex source the reasoning above rests on (paths under codex-rs/), each with what it decides
 # and the names in it the reasoning cites.  docs/probes/codex_upgrade_check.py compares these (and
@@ -95,6 +97,8 @@ CODEX_CLOUD_SOURCES = (
     ("login/src/token_data.rs", "the ID token's plan claim", ("https://api.openai.com/auth", "chatgpt_plan_type")),
     ("protocol/src/account.rs", "the plan types and their names",
      ("pub enum PlanType", "fn is_business_like", "fn is_education_like")),
+    ("protocol/src/auth.rs", "the ID token's plan claim, by name, to a plan type",
+     ("fn from_raw_value", "pub enum KnownPlan")),
     ("exec/src/lib.rs", "how `codex exec` sets up the bundle loader and its auth",
      ("managed_config_bundle_loader_for_storage", "bootstrap_auth_config")),
     ("core/src/config/auth_keyring.rs", "the auth settings `codex exec` gives the loader (store, base URL)",
@@ -103,6 +107,8 @@ CODEX_CLOUD_SOURCES = (
      ("config_server", "cli_auth_credentials_store")),
     ("config/src/loader/mod.rs", "config layers: requirements.toml and the cloud bundle's",
      ("cloud_config_bundle", "requirements.toml")),
+    ("config/src/loader/managed_requirements.rs", "where requirements layers are read from",
+     ("fn load_requirements_from_sources", "system_requirements_toml_file_with_overrides")),
 )
 CODEX_CLOUD_CONFIG = ("workspace-managed cloud config (loaded for some ChatGPT sign-ins, possibly fetched at launch) "
                       "isn't ruled out")
