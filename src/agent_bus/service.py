@@ -238,6 +238,20 @@ def joins(fn: Callable) -> Callable:
     return wrapper
 
 
+class _Discover(list):
+    """The remote reviewers of a review request none of whose machines was asked yet (see
+    ``Service._admit_review``)."""
+
+
+class _Reprobe(Exception):
+    """A review request landed on a thread whose remote reviewers run with settings their
+    machines weren't asked about (yet): nothing was committed; ask about ``settings``."""
+
+    def __init__(self, settings: dict):
+        super().__init__("the admission probe asked about other settings")
+        self.settings = settings
+
+
 class Service:
     def __init__(self, bus: Bus, agent: str, session_id: str | None = None, config: cfg.Config | None = None):
         self.bus = bus
@@ -685,12 +699,71 @@ class Service:
                            "read repos or upstream files. Use this machine's agents, or leave the files out and "
                            "paste what the peers need as evidence.")
 
-    def _admit_remote(self, addresses: list[str], overrides: dict | None = None) -> None:
+    def _remote_review_files(self, names: list, read_repos: list | None, upstream_sources: list | None) -> None:
+        """REMOTE_REPO_UNSUPPORTED (#18 stage 2, t-d9e1d6 P2) when a review names a reviewer on
+        another machine together with read repos or upstream files: such a reviewer gets the
+        pinned head's files and the diff, and nothing else is sent to it."""
+        there = [n for n in names if cfg.is_remote(n)]
+        if there and (read_repos or upstream_sources):
+            raise BusError("REMOTE_REPO_UNSUPPORTED",
+                           f"{', '.join(there)} {'is' if len(there) == 1 else 'are'} on another machine: a "
+                           "reviewer there gets the diff and a copy of the pinned head, but no read repos or "
+                           "upstream files. Leave those out and paste what the reviewers need as evidence, or "
+                           "use this machine's agents.")
+
+    def _remote_review_search(self, names: list, repo_path: str) -> None:
+        """REMOTE_REPO_UNSUPPORTED when a review of a repository whose config turns web search
+        off names a reviewer on another machine (codex-2 on #383).  That setting keeps every
+        agent's queries about the repository off the web; the other machine launches its CLI
+        with its own settings, and nothing in the protocol yet makes it hold to this one."""
+        there = [n for n in names if n and cfg.is_remote(n)]
+        if there and not self.config.repo_web_search(repo_path):
+            raise BusError("REMOTE_REPO_UNSUPPORTED",
+                           f"{', '.join(there)} {'is' if len(there) == 1 else 'are'} on another machine, and this "
+                           "repository's config turns web search off (`web_search: false`), which agent-bus can't "
+                           "enforce there. Use this machine's agents.")
+
+    def _admit_review(self, names: list[str]) -> dict | None:
+        """The admission probe for a review request's reviewers on other machines, made before
+        its transaction, about the settings each one's pass will run with (codex-7 on #383).
+        Those are the ones the thread the request lands on keeps, merged with the request's,
+        and which thread that is (a follow-up's, a repeat's, one whose dead worker's pass is
+        retried) is only decided in the transaction.  So the first attempt of a request asks
+        nothing: it returns a ``_Discover``, on which ``_check_admitted`` ends the transaction
+        with nothing committed and reports the settings.  The next attempt (``request_review``
+        makes it) asks about exactly those, and returns what it asked.  None when no reviewer
+        is remote."""
+        there = [n for n in names if cfg.is_remote(n)]
+        if not there:
+            return None
+        known = getattr(self, "_reprobe", None)
+        if known is None:
+            return _Discover(there)
+        asked = {a: dict(known.get(a) or {}) for a in there}
+        self._admit_remote(there, asked, review=True)
+        return asked
+
+    def _check_admitted(self, probed: dict | None, tid: str | None) -> None:
+        """Last in the transaction that commits a review request, whichever thread it landed
+        on and by whichever path: the settings each remote reviewer's pass will run with there
+        must be the ones its machine was asked about.  If none was asked yet, or they differ,
+        ``_Reprobe``: nothing is committed (no job, no retry spent), and the request is made
+        again asking about them."""
+        if probed is None or tid is None:
+            return  # no remote reviewer; or no such thread, which the caller refuses next
+        kept = (self.bus.thread(tid)["refs"] or {}).get("peer_settings") or {}
+        actual = {a: dict(kept.get(a) or {}) for a in probed}
+        if isinstance(probed, _Discover) or actual != probed:
+            raise _Reprobe(actual)
+
+    def _admit_remote(self, addresses: list[str], overrides: dict | None = None, review: bool = False) -> None:
         """The admission probe (#18): ask the machine of each ``agent@host`` in ``addresses``
         whether it can take a turn, before anything is created or queued; never inside a
         transaction.  Fails with HOST_UNREACHABLE, REMOTE_VERSION_MISMATCH, AGENT_UNAVAILABLE,
         ISOLATION_UNVERIFIED or USAGE_EXHAUSTED.  A harness with no live isolation check can't
-        take remote turns at all, which needs no network to say."""
+        take remote turns at all, which needs no network to say.  ``review``: the machine must
+        also take reviews (stage 2); one whose agent-bus is from before them is a
+        REMOTE_VERSION_MISMATCH, and is sent nothing of the change."""
         from . import isolation, remote
         there = [a for a in addresses if cfg.is_remote(a)]
         for a in there:
@@ -703,7 +776,8 @@ class Service:
             # With the model and effort each would run with (``overrides``: the thread's
             # peer_settings), so a limit on one model is asked about for that model.
             remote.admit(self.config, there, settings={
-                a: self.config.check_settings(a, (overrides or {}).get(a)) for a in there})
+                a: self.config.check_settings(a, (overrides or {}).get(a)) for a in there},
+                need=remote.REVIEW if review else None)
 
     def _isolation_check(self, agent: str, repo: str | None, read: list[dict] | None, kind: str) -> None:
         why = self._isolation_refusal(agent, repo, read, kind)
@@ -893,6 +967,35 @@ class Service:
                        evidence: list | None = None, review_only: bool | None = None,
                        read_repos: list | None = None, upstream_sources: list | None = None,
                        change_thread: str | None = None) -> dict:
+        """See ``_request_review``.  With a reviewer on another machine, the request is made
+        at least twice (``_admit_review``): once to find, with nothing committed, the settings
+        its pass will run with on the thread the request lands on; then, after its machine
+        was asked about exactly those, for real.  Every refusal of the request itself so comes
+        before any machine is asked.  Settings that changed in between are asked about again
+        (twice at most)."""
+        self._reprobe = None
+        try:
+            for _ in range(4):
+                try:
+                    return self._request_review(
+                        reviewer, repo, base_commit_id, head_commit_id, change_id, prev_head_commit_id, focus,
+                        model, effort, reviewers, peer_settings, thread, testing, evidence, review_only,
+                        read_repos, upstream_sources, change_thread)
+                except _Reprobe as e:
+                    self._reprobe = e.settings
+            raise BusError("REVIEW_BUSY", "the review's settings kept changing while its reviewer's machine was "
+                                          "being asked; request again")
+        finally:
+            self._reprobe = None
+
+    def _request_review(self, reviewer: str | None, repo: str, base_commit_id: str, head_commit_id: str,
+                        change_id: str | None = None, prev_head_commit_id: str | None = None,
+                        focus: str | None = None, model: str | None = None, effort: str | None = None,
+                        reviewers: list[str] | None = None, peer_settings: dict | None = None,
+                        thread: str | None = None, testing: str | None = None,
+                        evidence: list | None = None, review_only: bool | None = None,
+                        read_repos: list | None = None, upstream_sources: list | None = None,
+                        change_thread: str | None = None) -> dict:
         """``model``/``effort`` override the config for this reviewer on this thread; a
         follow-up pass keeps the thread's settings unless it gives new ones.
 
@@ -927,8 +1030,8 @@ class Service:
             raise ValueError(f"testing must be a note of at most {MAX_TESTING_NOTE} characters")
         testing = (testing.strip() or None) if testing is not None else None
         # Read-only items shown to every reviewer of the thread (#114); a later request may amend them (#265).
-        self._remote_only_discussions([reviewer, *(reviewers if isinstance(reviewers, list) else [])],
-                                      "a review reads a repository")
+        self._remote_review_files([reviewer, *(reviewers if isinstance(reviewers, list) else [])],
+                                  read_repos, upstream_sources)
         evidence = ev.check(evidence)
         if reviewers is not None:
             if reviewer is not None:
@@ -942,7 +1045,7 @@ class Service:
                 extra = set(peer_settings or {}) - {reviewer}
                 if extra:
                     raise ValueError(f"peer_settings names {sorted(extra)[0]!r}, which isn't a reviewer here")
-                if self.config.is_participant(reviewer):  # unknown agents are refused just below
+                if self.config.is_peer(reviewer):  # unknown agents are refused just below
                     given = self.config.check_settings(reviewer, (peer_settings or {}).get(reviewer, {}))
                     model, effort = given.get("model"), given.get("effort")
             else:
@@ -951,7 +1054,8 @@ class Service:
                                              evidence, review_only, read_repos, upstream_sources, change_thread)
         elif peer_settings:
             raise ValueError("peer_settings goes with `reviewers`; use model/effort with a single `reviewer`")
-        if not self.config.is_participant(reviewer) or reviewer == self.agent:
+        # One of this machine's, or ``agent@host`` on a configured host (#18 stage 2).
+        if not self.config.is_peer(reviewer) or reviewer == self.agent:
             raise ValueError("reviewer must be one of the other agents")
         if thread is not None:
             # With one reviewer, `thread` only names a parked review to retry (#154); a single
@@ -984,6 +1088,13 @@ class Service:
             refs["review_only"] = True
         if override:
             refs["peer_settings"] = {reviewer: override}
+        # Last of the checks (it uses the network), before anything exists: a reviewer on another
+        # machine is asked whether it can take a review (#18 stage 2), with the settings its
+        # pass would run with: the thread's kept ones, then this request's (codex-7).
+        probed = None
+        if cfg.is_remote(reviewer):
+            self._remote_review_search([reviewer], repo_path)
+            probed = self._admit_review([reviewer])
         self.bus.reap()
         # Follow-up pass: same thread, so the worker resumes the reviewer's conversation.
         # The lineage lookup and every busy/stale decision and write happen in one IMMEDIATE
@@ -1108,6 +1219,7 @@ class Service:
                     self.bus.set_thread(t["id"], refs=json.dumps(refs))
             else:
                 t, job_row, created = self._fresh_review(reviewer, repo_path, refs, override, request, review_only)
+            self._check_admitted(probed, t["id"])
         if created:
             worker.launch(self.bus, job_row["id"])
         job = self._job_info(job_row, created)
@@ -1550,7 +1662,7 @@ class Service:
         Every decision, write and the reply's snapshot happen in one IMMEDIATE transaction."""
         order: list[str] = []
         for r in reviewers:
-            if not self.config.is_participant(r) or r == self.agent:
+            if not self.config.is_peer(r) or r == self.agent:
                 raise ValueError(f"each reviewer must be one of the other agents (got {r!r})")
             if r in order:
                 raise ValueError(f"{r} is listed twice in reviewers")
@@ -1575,6 +1687,12 @@ class Service:
         upstream_files = self._upstream(upstream_sources, repo_path, read)
         goal = f"Review {change_id or head_commit_id[:12]} in {os.path.basename(repo_path)} by {', '.join(order)}"
         request = [base_commit_id, prev_head_commit_id, head_commit_id]
+        # Every reviewer on another machine is asked up front (#18), with the settings its pass
+        # would run with: the thread's kept ones, then this request's (codex-7).
+        probed = None
+        if any(cfg.is_remote(r) for r in order):
+            self._remote_review_search(order, repo_path)
+            probed = self._admit_review(order)
         self.bus.reap()
         with self.bus.tx():
             # In the transaction that pins the review (codex-2 on #376); stamped once it is decided.
@@ -1597,6 +1715,7 @@ class Service:
                                                           change_id, testing, evidence, review_only, read,
                                                               upstream_files)
             self._stamp_change(t["id"], head_commit_id, prov)
+            self._check_admitted(probed, t["id"])
             t = self.bus.thread(t["id"])
             st = self.bus.review_standings(t["id"])
         if created:
@@ -1794,10 +1913,17 @@ class Service:
         self._check_review_ids(base, head, prev, None)
         repo_path = self._allowed_repo(repo)
         base, head, prev = self._resolve_review_ids(repo_path, base, head, prev)
+        # Its machine is asked before the retry is spent (#18), with the thread's own settings
+        # for this reviewer, which the retried pass runs with (codex-7).
+        probed = None
+        if cfg.is_remote(reviewer):
+            self._remote_review_search([reviewer], repo_path)
+            probed = self._admit_review([reviewer])
         self.bus.reap()
         with self.bus.tx():
             row = self.bus._one("SELECT id FROM threads WHERE id=?", thread)
             t = self.bus.thread(thread) if row else {}
+            self._check_admitted(probed, t.get("id"))
             refs = t.get("refs") or {}
             if t.get("kind") != "review" or t["initiator"] != self.agent or refs.get("repo") != repo_path \
                     or reviewer not in (refs.get("reviewers") or [refs.get("reviewer")]) or prev != head:
@@ -2208,6 +2334,11 @@ class Service:
         if before["kind"] == "discussion" and before["status"] != "resolved":
             self._admit_remote([p for p in before["participants"] if p != before["initiator"]],
                                (before["refs"] or {}).get("peer_settings"))
+        elif before["kind"] == "review" and before["status"] != "resolved":
+            # A review's reviewers on other machines too (stage 2).
+            refs = before["refs"] or {}
+            self._admit_remote(refs.get("reviewers") or [refs.get("reviewer")], refs.get("peer_settings"),
+                               review=True)
         # One transaction from reading the thread to reopening it, so an automatic resume
         # (or its worker) can't change it in between; the worker starts after the commit.
         self._launch_later = []

@@ -21,6 +21,20 @@ Runner to owner (stdout): for a probe, one ``probe`` frame; for a run, ``start``
 exit status 0.  A request it can't serve gets one ``error`` frame.  Every frame is one line ending
 in a newline.
 
+A review pass (#18 stage 2, t-d9e1d6 P2; a runner that takes one says ``"capabilities":
+["review-v1"]`` in its probe answer) is ``op: "review"``: the same fields as a run **without the
+prompt**, so a runner that will refuse gets nothing of the thread.  The runner checks the agent,
+the session and its launch gate, takes its scope's lock and answers ``ready`` with its caps
+(or a ``result`` that refuses); only then the owner sends
+
+    {"type": "prompt", "prompt", "tree": {"digest", "files", "bytes"}}
+
+and the runner says whether it still holds exactly that tree (``{"type": "tree", "have"}``).  If
+not, the owner streams it (``remotetree``: ``file`` and ``chunk`` frames, then ``tree_end``), the
+runner verifies it and puts it at ``head/`` in the scope's scratch directory, the turn's working
+directory.  From ``start`` on a review is a run.  The runner reads no repository of its own, and
+no path of the owner's crosses the pipe.
+
 The request has no command, path, environment, sender or trust: the runner decides what runs
 (a read-only, gated, headless turn of one of its own agents) and where, and the owner decides
 who said it (the address it scheduled) and that it is peer data.  No absolute time crosses the
@@ -39,7 +53,6 @@ import math
 import os
 import re
 import select
-import shutil
 import sys
 import threading
 import time
@@ -48,6 +61,7 @@ from typing import Any, Callable
 
 from . import __version__
 from . import config as cfg
+from . import remotetree as rt
 from . import transport as tp
 from .peers import TurnResult
 
@@ -65,12 +79,32 @@ SEND_TIMEOUT_S = 30.0
 CLOSE_S = 10.0
 # How long a runner waits for its request.
 REQUEST_TIMEOUT_S = 60.0
+# What a runner of this build can do beyond protocol 1's probe and run (the probe says so).
+REVIEW = "review-v1"
+CAPABILITIES = (REVIEW,)
+# A review's hand-off, each step on its own clock.  READY_S: the runner's checks and launch gate
+# before it says ``ready``.  HAVE_S: hashing the tree it holds.  FRAME_S: the longest either side
+# waits for the other's next frame of an upload.  UPLOAD_S: the whole upload.  VERIFY_S: the
+# runner's last checks (the tree on disk, the gate again) before its turn's own time starts.
+READY_S = 90.0
+HAVE_S = 180.0
+FRAME_S = 60.0
+UPLOAD_S = 900.0
+VERIFY_S = 180.0
+# How long a review waits for another turn of its scope to finish before it is refused.
+SCOPE_WAIT_S = 10.0
+# The most scopes whose ``head/`` a runner keeps at once: a new one's upload removes the trees
+# of the scopes used longest ago (never one with a turn running; its next turn is sent it
+# again).  So the trees a runner holds are bounded: this many, each within its caps.
+MAX_TREES = 32
 SCOPE_MAX_AGE_S = 30 * 86400
 SESSIONS_LOCK = ".lock"
+TREES_LOCK = ".trees.lock"  # in remote/: held while room for a review's tree is counted and taken
 
 # The progress events a runner may send (what the adapters emit): the owner's own lifecycle
 # events (turn_start, turn_end, turn_limit) are never taken from the pipe.
-EVENT_KINDS = frozenset({"api_retry", "checkin", "error", "format", "text", "thinking", "tool", "tool_failed"})
+EVENT_KINDS = frozenset({"api_retry", "checkin", "error", "format", "progress_note", "text", "thinking", "tool",
+                         "tool_failed"})
 
 _TURN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 _SCOPE = re.compile(r"[0-9a-f]{16,64}")
@@ -80,6 +114,8 @@ _SESSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}")
 
 RUN_KEYS = frozenset({"protocol", "op", "turn_id", "agent", "harness", "prompt", "scope", "timeout_s",
                       "heartbeat_s", "resume_id", "settings"})
+REVIEW_KEYS = RUN_KEYS - {"prompt"}
+PROMPT_KEYS = frozenset({"type", "prompt", "tree"})
 PROBE_KEYS = frozenset({"protocol", "op", "agents", "settings"})
 # Every key a result carries, and its type: a missing one, or anything else, makes it malformed.
 RESULT_KEYS: dict[str, tuple] = {
@@ -91,7 +127,9 @@ RESULT_KEYS: dict[str, tuple] = {
 }
 # What a runner may refuse a turn with, besides its CLI's own failures.  SESSION_UNKNOWN: the
 # session to resume isn't one it started for this scope and agent, or it no longer vouches for it.
-RUNNER_CODES = frozenset({"AGENT_UNAVAILABLE", "ISOLATION_UNVERIFIED", "BAD_REQUEST", "SESSION_UNKNOWN"})
+# SCOPE_BUSY: another turn of the same scope (thread and agent) is still running there.
+RUNNER_CODES = frozenset({"AGENT_UNAVAILABLE", "ISOLATION_UNVERIFIED", "BAD_REQUEST", "SESSION_UNKNOWN",
+                          "SCOPE_BUSY"})
 # The codes that come with ``discard_session``: the owner must drop the session it pinned.
 DISCARD_CODES = frozenset({"ISOLATION_UNVERIFIED", "SESSION_UNKNOWN"})
 USAGE_KEYS = frozenset({"input", "output", "cache_read", "cache_write", "thinking"})
@@ -101,6 +139,10 @@ QUOTA_SOURCES = frozenset({"structured", "heuristic", "throttle", "auth"})
 _LABEL = re.compile(r"[A-Za-z0-9_.-]{1,40}")
 # Set by the owner alone, on a turn it never sent (a result from the pipe can't carry it).
 PROMPT_TOO_LARGE = "PROMPT_TOO_LARGE"
+# The same, for a review whose tree the other machine's caps don't take, or that this machine
+# couldn't read to send.
+TREE_TOO_LARGE = "TREE_TOO_LARGE"
+TREE_UNREADABLE = "TREE_UNREADABLE"
 
 
 class RemoteError(Exception):
@@ -302,6 +344,8 @@ class _Runner:
             return self.probe(req)
         if op == "run":
             return self.run(req)
+        if op == "review":
+            return self.run(req, review=True)
         return self.error("BAD_REQUEST", f"unknown op {str(op)[:40]!r}")
 
     # ---- probe
@@ -355,7 +399,7 @@ class _Runner:
         finally:
             bus.close()
         self.out({"type": "probe", "protocol": PROTOCOL, "agent_bus": __version__, "platform": sys.platform,
-                  "agents": agents})
+                  "capabilities": list(CAPABILITIES), "agents": agents})
         return 0
 
     # ---- run
@@ -417,14 +461,16 @@ class _Runner:
         if not self.done.is_set():
             self.gone.set()
 
-    def run(self, req: dict) -> int:
+    def run(self, req: dict, review: bool = False) -> int:
+        """One turn.  ``review``: a review pass (``op: "review"``), whose prompt and copy of the
+        head arrive only after this machine said it is ready to run it (``take_review``)."""
         from . import isolation, quota
         from .db import Bus
         from .peers import adapter, cli_version
         turn_id = req.get("turn_id")
         if not isinstance(turn_id, str) or not _TURN_ID.fullmatch(turn_id):
             return self.error("BAD_REQUEST", "the request has no usable turn_id")
-        extra = set(req) - RUN_KEYS
+        extra = set(req) - (REVIEW_KEYS if review else RUN_KEYS)
         if extra:
             # No command, path, environment, sender or trust is taken from the caller.
             return self.refuse(turn_id, "BAD_REQUEST", f"unknown field(s) in the request: {', '.join(sorted(extra))[:200]}")
@@ -433,7 +479,7 @@ class _Runner:
         timeout_s, heartbeat_s = req.get("timeout_s"), req.get("heartbeat_s")
         if not isinstance(agent, str) or not cfg.PARTICIPANT_NAME.fullmatch(agent):
             return self.refuse(turn_id, "BAD_REQUEST", "`agent` must be one of this machine's participant names")
-        if not isinstance(prompt, str) or not prompt.strip():
+        if not review and (not isinstance(prompt, str) or not prompt.strip()):
             return self.refuse(turn_id, "BAD_REQUEST", "the prompt is empty")
         if not isinstance(scope, str) or not _SCOPE.fullmatch(scope):
             return self.refuse(turn_id, "BAD_REQUEST", "`scope` must be 16 to 64 lowercase hex digits")
@@ -470,7 +516,7 @@ class _Runner:
                                "discussion and still vouches for; a new one can be started", discard=True)
         model = quota.effective_model(conf, agent, settings)
         bus = Bus()
-        watcher = None
+        watcher = lock = None
         try:
             block = quota.block_for(bus, conf, agent, settings)
             if block:  # out of usage: don't spend a turn finding that out again
@@ -478,10 +524,28 @@ class _Runner:
                                    quota_out=_block_out(block))
             scratch = _scratch(scope)
             _sweep_scratch()
+            if review:
+                # Held until this process ends: no other turn of the scope replaces ``head/``
+                # under this one's reviewer, or reads it half written.
+                lock = _scope_lock(scratch)
+                if lock is None:
+                    return self.refuse(turn_id, "SCOPE_BUSY", f"another turn of {agent}'s for this thread is still "
+                                                              "running on that machine")
             ad = adapter(agent, conf, settings)
             ok, why, g = _gate(bus, conf, ad, scratch)
             if not ok:
                 return self.refuse(turn_id, "ISOLATION_UNVERIFIED", (why or "").removeprefix("ISOLATION_UNVERIFIED: "))
+            if review:
+                # Only now does the owner send anything of the thread: the prompt, then the tree.
+                prompt = self.take_review(turn_id, scratch, min(conf.max_snapshot_bytes, rt.MAX_BYTES))
+                if prompt is None:
+                    return 0  # said why, in an ``error`` frame
+                # The upload took its time: the launch is gated as it is now.
+                ad = adapter(agent, conf, settings)
+                ok, why, g = _gate(bus, conf, ad, scratch)
+                if not ok:
+                    return self.refuse(turn_id, "ISOLATION_UNVERIFIED",
+                                       (why or "").removeprefix("ISOLATION_UNVERIFIED: "))
             if ad.agent == "claude":  # the plugins its startup may list (#32), as Worker.isolation_gate
                 ad.init_plugins = isolation.plugin_roots(g["descriptor"])
             self.out({"type": "start", "turn_id": turn_id, "agent_bus": __version__, "platform": sys.platform,
@@ -503,7 +567,7 @@ class _Runner:
                 return self.cancel.is_set() or self.gone.is_set() or now - started > float(timeout_s) + 5.0
 
             def emit(kind: str, text: str) -> None:
-                if kind != "progress_note":  # a discussion keeps none (#289)
+                if kind != "progress_note" or review:  # a discussion keeps none (#289)
                     self.out({"type": "event", "kind": str(kind)[:40], "text": str(text)[:MAX_EVENT]})
 
             # Until the rechecks below have passed, nothing of this scope is vouched for: a
@@ -551,6 +615,167 @@ class _Runner:
             if watcher is not None:
                 watcher.join(2.0)
             bus.close()
+            if lock is not None:
+                os.close(lock)
+
+    def take_review(self, turn_id: str, scratch: str, max_bytes: int) -> str | None:
+        """A review's second half of the hand-off, with the scope's lock held: say ``ready`` with
+        this machine's caps, take the prompt and the tree's manifest, and make ``head/`` in
+        ``scratch`` exactly that tree: the one already there, hashed again from disk, or the one
+        the owner now sends, checked file by file (``remotetree.Receiver``).  Returns the prompt;
+        None after an ``error`` frame, with nothing new left behind."""
+        top = Path(scratch)
+        for old in top.iterdir():
+            if old.name.startswith(".head-"):  # an upload that never finished
+                rt.remove(old)
+        self.out({"type": "ready", "turn_id": turn_id, "max_bytes": max_bytes, "max_files": rt.MAX_FILES})
+        try:
+            line = self.input.line(MAX_REQUEST, FRAME_S)
+        except ValueError:
+            line = None
+        try:
+            frame = json.loads(line) if line else None
+        except (ValueError, RecursionError):
+            frame = None
+        if (not isinstance(frame, dict) or set(frame) != PROMPT_KEYS or frame["type"] != "prompt"
+                or not _encodable(frame) or not isinstance(frame["prompt"], str) or not frame["prompt"].strip()):
+            self.error("BAD_REQUEST", "no prompt frame followed the review request")
+            return None
+        want = frame["tree"]
+        if not rt.manifest_ok(want, max_bytes):
+            self.error("BAD_REQUEST", "the tree's manifest is malformed, or over this machine's size caps")
+            return None
+        head = top / rt.NAME
+        have = rt.digest(head, max_bytes) == (want["digest"], want["files"], want["bytes"])
+        stage = None
+        if not have:
+            # Room for it first (codex-5), and said before the owner sends a file: this scope's
+            # own tree goes (it isn't the one wanted), and its place is taken by the new stage.
+            rt.remove(head)
+            stage = _reserve_tree(top)
+            if stage is None:
+                self.error("BAD_REQUEST", f"this machine already holds {MAX_TREES} reviews' copies, all in use")
+                return None
+        self.out({"type": "tree", "turn_id": turn_id, "have": have})
+        if have:
+            return frame["prompt"]
+        receiver = rt.Receiver(stage, want)
+        end = time.monotonic() + UPLOAD_S
+        try:
+            while not receiver.done:
+                left = end - time.monotonic()
+                try:
+                    line = self.input.line(rt.MAX_FRAME, min(FRAME_S, left)) if left > 0 else None
+                except ValueError:
+                    raise rt.Refused("a frame over the size limit") from None
+                if not line:
+                    raise rt.Refused("the upload stopped" if line is None else "the connection closed")
+                try:
+                    receiver.frame(json.loads(line))
+                except (ValueError, RecursionError):
+                    raise rt.Refused("a frame that isn't JSON") from None
+            os.rename(stage, head)
+        except (rt.Refused, OSError) as e:
+            receiver.close()
+            rt.remove(stage)
+            self.error("BAD_REQUEST", f"the copy of the head wasn't taken: {e}"[:300])
+            return None
+        return frame["prompt"]
+
+
+def _trees_of(scope: Path) -> list[Path]:
+    """What ``scope`` (a scratch directory) holds of trees: its ``head/`` and any upload's stage."""
+    try:
+        return [p for p in scope.iterdir() if p.name == rt.NAME or p.name.startswith(".head-")]
+    except OSError:
+        return []
+
+
+def _reserve_tree(mine: Path) -> Path | None:
+    """A new, empty stage directory in ``mine`` (a scope's scratch directory, locked by the
+    caller and holding no tree now) for an upload, or None when this machine already holds
+    MAX_TREES scopes' trees and none can go (codex-5).
+
+    Made under one lock for the whole machine (``remote/.trees.lock``, never removed), so two
+    uploads never count the same room: every other scope that holds a ``head/`` or a stage
+    counts, a stage whose upload is gone is removed (its scope's lock is free), and while there
+    are MAX_TREES or more the one used longest ago whose lock is free loses its tree.  A scope
+    whose lock is held has a turn running and keeps what it has.  The stage is made before the
+    lock is released, so the next upload counts it."""
+    import fcntl
+    try:
+        fd = os.open(mine.parent / TREES_LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError:
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            others = [d for d in mine.parent.iterdir() if d != mine and d.is_dir() and not d.is_symlink()]
+        except OSError:
+            return None
+        held: list[tuple[float, Path]] = []
+        for d in others:
+            if not _trees_of(d):
+                continue
+            lock = _scope_lock(str(d), wait=0.0)
+            if lock is not None:
+                try:  # no turn there: a stage is an upload that died
+                    for p in _trees_of(d):
+                        if p.name != rt.NAME:
+                            rt.remove(p)
+                finally:
+                    os.close(lock)
+            if _trees_of(d):
+                try:
+                    held.append((d.stat().st_mtime, d))
+                except OSError:
+                    held.append((0.0, d))
+        held.sort(key=lambda h: h[0])
+        count = len(held)
+        for _, d in held:
+            if count < MAX_TREES:
+                break
+            lock = _scope_lock(str(d), wait=0.0)
+            if lock is None:
+                continue  # in use
+            try:
+                for p in _trees_of(d):
+                    rt.remove(p)
+                if not _trees_of(d):
+                    count -= 1
+            finally:
+                os.close(lock)
+        if count >= MAX_TREES:
+            return None
+        stage = mine / f".head-{os.urandom(8).hex()}"
+        try:
+            stage.mkdir(mode=0o700)
+        except OSError:
+            return None
+        return stage
+    finally:
+        os.close(fd)
+
+
+def _scope_lock(scratch: str, wait: float | None = None) -> int | None:
+    """An exclusive lock on a scope's scratch directory, waited for SCOPE_WAIT_S (or ``wait``
+    seconds) at most; None when another runner still holds it, or the directory is gone.  It
+    goes with the process, however that ends."""
+    import fcntl
+    try:
+        fd = os.open(scratch, os.O_RDONLY)
+    except OSError:
+        return None
+    end = time.monotonic() + (SCOPE_WAIT_S if wait is None else wait)
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except OSError:
+            if time.monotonic() >= end:
+                os.close(fd)
+                return None
+            time.sleep(0.1)
 
 
 def _block_out(block: dict) -> dict:
@@ -694,7 +919,7 @@ def _sweep_scratch() -> None:
     except OSError:
         return
     for d in old:
-        shutil.rmtree(d, ignore_errors=True)
+        rt.remove(d)  # a review's ``head/`` in it is read-only
     _sweep_sessions()  # and the records of the sessions started for them
 
 
@@ -856,7 +1081,12 @@ def probe(conf: cfg.Config, alias: str, agents: list[str] | None = None,
         if frame["type"] != "probe" or frame.get("protocol") != PROTOCOL or not isinstance(frame.get("agents"), dict):
             raise RemoteError("REMOTE_VERSION_MISMATCH",
                               f"{alias}'s agent-bus didn't answer as remote-turn protocol {PROTOCOL}")
+        caps = frame.get("capabilities")
         out: dict[str, Any] = {"agent_bus": said(frame.get("agent_bus"), 40), "platform": said(frame.get("platform"), 20),
+                               # Only the ones this build knows: a stage-1 runner sends none.
+                               "capabilities": sorted({c for c in caps if c in CAPABILITIES}
+                                                      if isinstance(caps, list) and all(isinstance(c, str) for c in caps)
+                                                      else ()),
                                "agents": {}}
         for name, a in list(frame["agents"].items())[:64]:
             if not isinstance(name, str) or not cfg.PARTICIPANT_NAME.fullmatch(name) or not isinstance(a, dict):
@@ -884,13 +1114,14 @@ def probe(conf: cfg.Config, alias: str, agents: list[str] | None = None,
 
 
 def admit(conf: cfg.Config, addresses: list[str], probe_fn: Callable[..., dict] | None = None,
-          settings: dict[str, dict] | None = None) -> dict[str, dict]:
+          settings: dict[str, dict] | None = None, need: str | None = None) -> dict[str, dict]:
     """The admission probe: before a job that would run ``addresses`` (``agent@host``) is
     queued, ask each host whether it can, with the model and effort each would run with
-    (``settings``, by address).  Raises BusError with HOST_UNREACHABLE, REMOTE_VERSION_MISMATCH,
-    AGENT_UNAVAILABLE, ISOLATION_UNVERIFIED, USAGE_EXHAUSTED, AUTH_REQUIRED or BAD_REQUEST;
-    returns {address: its probe entry}.  One pipe per host; never inside a database
-    transaction."""
+    (``settings``, by address).  ``need``: a capability each host must have (REVIEW for a review:
+    a host from before it gets nothing of the change).  Raises BusError with HOST_UNREACHABLE,
+    REMOTE_VERSION_MISMATCH, AGENT_UNAVAILABLE, ISOLATION_UNVERIFIED, USAGE_EXHAUSTED,
+    AUTH_REQUIRED or BAD_REQUEST; returns {address: its probe entry}.  One pipe per host; never
+    inside a database transaction."""
     from .db import BusError
     by_host: dict[str, list[str]] = {}
     for a in addresses:
@@ -905,6 +1136,10 @@ def admit(conf: cfg.Config, addresses: list[str], probe_fn: Callable[..., dict] 
             if e.code == "REMOTE_VERSION_MISMATCH":
                 raise BusError("REMOTE_VERSION_MISMATCH", e.message) from e
             raise BusError("HOST_UNREACHABLE", e.message) from e
+        if need is not None and need not in (got.get("capabilities") or ()):
+            raise BusError("REMOTE_VERSION_MISMATCH",
+                           f"{alias}'s agent-bus ({got.get('agent_bus') or 'an older build'}) can't take reviews "
+                           f"(it has no {need}): update agent-bus on {alias}. Nothing of the change was sent.")
         for name in names:
             address = f"{name}@{alias}"
             entry = got["agents"].get(name)
@@ -987,7 +1222,7 @@ def _result(address: str, turn_id: str, frame: dict) -> TurnResult | None:
             return None
         if code == "ISOLATION_UNVERIFIED" and discard != launched:
             return None  # the gate refuses before a launch; evidence is withdrawn after one
-        if code in ("AGENT_UNAVAILABLE", "BAD_REQUEST", "SESSION_UNKNOWN") and launched:
+        if code in ("AGENT_UNAVAILABLE", "BAD_REQUEST", "SESSION_UNKNOWN", "SCOPE_BUSY") and launched:
             return None  # those are said before anything runs
         if frame["text"]:
             return None  # a failed turn has no reply
@@ -1010,10 +1245,91 @@ def _result(address: str, turn_id: str, frame: dict) -> TurnResult | None:
     return res
 
 
+def _hand_off(ch: tp.Channel, alias: str, turn_id: str, prompt: str, tree: rt.Tree,
+              cancelled: Callable[[], bool], pending: list) -> tuple[str, Any]:
+    """A review's hand-off after its request went out (see the module's note): wait for the
+    runner's ``ready``, send the prompt and the tree's manifest, and the tree itself unless the
+    runner holds it.  Returns ("ok", None) once the runner has everything, for ``run`` to go on
+    reading; ("why", text) when nothing of the turn can be used; ("cancelled", None); or
+    ("refused", TurnResult) for this machine's own refusal, with the pipe closed.  A line that
+    isn't the next step of the hand-off (a ``result`` that refuses, an ``error``, the end of
+    the stream) is left in ``pending`` and the outcome is ("early", None): ``run`` judges that
+    line by its rules for exactly one result, and takes nothing from it but a refusal made
+    before any launch, since the runner was never given the whole turn (codex-4)."""
+
+    def await_frame(kind: str, limit: float):
+        end = time.monotonic() + limit
+        while True:
+            if cancelled():
+                return "cancelled"
+            left = end - time.monotonic()
+            if left <= 0:
+                return None
+            line = ch.get(min(0.25, left))
+            if line is None:
+                continue
+            frame = _frame(line) if isinstance(line, bytes) else None
+            if frame is not None and frame["type"] == kind and frame.get("turn_id") == turn_id:
+                return frame
+            pending.append(line)
+            return "other"
+
+    def stop(outcome: str, value=None) -> tuple[str, Any]:
+        ch.close(grace=2.0)
+        return outcome, value
+
+    ready = await_frame("ready", READY_S)
+    if ready == "cancelled":
+        return stop("cancelled")
+    if ready is None:
+        return "why", f"{alias} didn't say it was ready for the review within {round(READY_S)} s"
+    if ready == "other":
+        return "early", None
+    cap, most = ready.get("max_bytes"), ready.get("max_files")
+    if type(cap) is not int or type(most) is not int or set(ready) != {"type", "turn_id", "max_bytes", "max_files"}:
+        return "why", f"{alias} sent a malformed ready frame"
+    if tree.bytes > cap or len(tree.files) > most:
+        return stop("refused", TurnResult(
+            ok=False, refused=True, launched=False, remote_code=TREE_TOO_LARGE,
+            error=f"the head's tree ({len(tree.files)} files, {tree.bytes} bytes) is over what {alias} takes"))
+    if not ch.send({"type": "prompt", "prompt": prompt, "tree": tree.manifest()}, timeout=SEND_TIMEOUT_S,
+                   cancelled=cancelled):
+        return stop("cancelled") if cancelled() else ("why", f"{alias} didn't take the review's prompt")
+    have = await_frame("tree", HAVE_S)
+    if have == "cancelled":
+        return stop("cancelled")
+    if have is None:
+        return "why", f"{alias} didn't say whether it holds the head's tree within {round(HAVE_S)} s"
+    if have == "other":
+        return "early", None
+    if type(have.get("have")) is not bool or set(have) != {"type", "turn_id", "have"}:
+        return "why", f"{alias} sent a malformed tree frame"
+    if have["have"]:
+        return "ok", None
+    end = time.monotonic() + UPLOAD_S
+    try:
+        for frame in rt.frames(tree):
+            left = end - time.monotonic()
+            if left <= 0 or not ch.send(frame, timeout=min(FRAME_S, max(0.0, left)), cancelled=cancelled):
+                if cancelled():
+                    return stop("cancelled")
+                # It may have said why (an ``error`` frame) before it stopped reading.
+                line = ch.get(5.0)
+                if line is None:
+                    return "why", f"{alias} stopped taking the head's tree"
+                pending.append(line)
+                return "early", None
+    except OSError as e:
+        return stop("refused", TurnResult(
+            ok=False, refused=True, launched=False, remote_code=TREE_UNREADABLE,
+            error=f"this machine's copy of the head couldn't be read to send ({type(e).__name__})"))
+    return "ok", None
+
+
 def run(conf: cfg.Config, address: str, *, turn_id: str, prompt: str, scope: str, timeout_s: float,
         resume_id: str | None = None, settings: dict | None = None, emit: Callable[[str, str], None],
         cancelled: Callable[[], bool] = lambda: False, heartbeat_s: float = HEARTBEAT_S,
-        on_start: Callable[[dict], None] | None = None) -> TurnResult:
+        on_start: Callable[[dict], None] | None = None, tree: rt.Tree | None = None) -> TurnResult:
     """One turn of ``address`` on its machine.  Exactly one result is accepted: a complete,
     newline-terminated ``result`` frame with this ``turn_id``, arriving before the time limit
     plus GRACE_S, followed by nothing but the end of the stream and exit status 0 within
@@ -1022,16 +1338,22 @@ def run(conf: cfg.Config, address: str, *, turn_id: str, prompt: str, scope: str
     result: all are ``unreachable`` and nothing of the turn is used.  ``cancelled`` (the
     worker's: a cancel, or its lease lost) sends a cancel and closes the pipe, which ends the
     turn's process group on the runner.  Nothing here waits on the other machine without a time
-    limit."""
+    limit.
+
+    ``tree``: a review pass (``op: "review"``), whose prompt and copy of the head (``tree``) go
+    out only once the runner said it is ready (``_hand_off``); the turn's time limit starts
+    after that."""
     name, alias = cfg.split_address(address)
-    req = {"protocol": PROTOCOL, "op": "run", "turn_id": turn_id, "agent": name,
-           "harness": conf.harness_of(address), "prompt": prompt, "scope": scope,
+    req = {"protocol": PROTOCOL, "op": "run" if tree is None else "review", "turn_id": turn_id, "agent": name,
+           "harness": conf.harness_of(address), "scope": scope,
            "timeout_s": float(timeout_s), "heartbeat_s": float(heartbeat_s)}
+    if tree is None:
+        req["prompt"] = prompt
     if resume_id is not None:
         req["resume_id"] = resume_id
     if settings:
         req["settings"] = settings
-    if len(json.dumps(req)) > MAX_REQUEST - 1024:
+    if len(json.dumps({**req, "prompt": prompt})) > MAX_REQUEST - 1024:
         return TurnResult(ok=False, refused=True, launched=False, remote_code=PROMPT_TOO_LARGE,
                           error=f"the turn's prompt is over the {MAX_REQUEST // (1024 * 1024)} MiB a remote "
                                 "request may hold")
@@ -1042,6 +1364,8 @@ def run(conf: cfg.Config, address: str, *, turn_id: str, prompt: str, scope: str
     found: TurnResult | None = None
     why = None  # why nothing of the turn is used: a full sentence naming the host
     sent = f"{alias} sent"
+    pending: list = []  # lines a review's hand-off read that weren't its own
+    handed = True       # a review: whether the runner was given the whole turn (prompt and tree)
     try:
         # The clock starts before the request goes out: a runner that never reads it is
         # given SEND_TIMEOUT_S, not forever.
@@ -1055,6 +1379,18 @@ def run(conf: cfg.Config, address: str, *, turn_id: str, prompt: str, scope: str
                 ch.close(grace=2.0)
                 return TurnResult(ok=False, error="cancelled", launched=False)
             why = f"{alias} didn't take the request (the connection closed, or nothing there is reading it)"
+        if why is None and tree is not None:
+            outcome, value = _hand_off(ch, alias or "", turn_id, prompt, tree, cancelled, pending)
+            if outcome == "cancelled":
+                return TurnResult(ok=False, error="cancelled", launched=False)
+            if outcome == "refused":
+                return value
+            why = value if outcome == "why" else None
+            handed = outcome == "ok"
+            # The turn's own time starts now, after the runner's last checks of the tree.
+            now = time.monotonic()
+            deadline = now + VERIFY_S + float(timeout_s) + GRACE_S
+            next_beat = now + heartbeat_s
         while why is None:
             now = time.monotonic()
             if cancelled():
@@ -1072,7 +1408,7 @@ def run(conf: cfg.Config, address: str, *, turn_id: str, prompt: str, scope: str
                 # A heartbeat that can't be written doesn't fail the turn by itself (the runner
                 # may just have finished): the stream's end, or the deadline, says what happened.
                 beating = ch.send({"type": "heartbeat"}, timeout=1.0)
-            line = ch.get(0.25)
+            line = pending.pop(0) if pending else ch.get(0.25)
             if line is None:
                 continue
             if line is tp.EOF:
@@ -1100,6 +1436,8 @@ def run(conf: cfg.Config, address: str, *, turn_id: str, prompt: str, scope: str
                     why = f"{sent} a malformed event"
                 else:
                     emit(kind if kind in EVENT_KINDS else "remote", text[:MAX_EVENT])
+            elif frame["type"] == "start" and not handed:
+                why = f"{sent} a start for a review it was never given"
             elif frame["type"] == "start":
                 if frame.get("turn_id") != turn_id:
                     why = f"{sent} a start for another turn"
@@ -1112,6 +1450,10 @@ def run(conf: cfg.Config, address: str, *, turn_id: str, prompt: str, scope: str
                 found = _result(address, turn_id, frame)
                 if found is None:
                     why = f"{sent} a malformed result"
+                elif not handed and (found.ok or found.launched or not found.refused):
+                    # Only a refusal before any launch can come from a runner that never got
+                    # the prompt and the tree: a verdict from one is no verdict on this change.
+                    why = f"{sent} a result for a review it was never given"
                 else:
                     # Nothing more goes to the runner: it sees the end of its input, and must
                     # end its own side cleanly for the result to count.

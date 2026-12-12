@@ -307,6 +307,16 @@ BUILD_INSTALLED = """
 (Build: this repository opts in to self-hosted reviews, but head {head}'s own build isn't running \
 this review: {reason}. The installed agent-bus {build} runs it.)"""
 
+# The same two lines for a review with a reviewer on another machine (#18 stage 2, t-d9e1d6 P2):
+# that machine runs its own installed build, so the installed worker and prompts run the thread.
+BUILD_REMOTE = """
+(Build: this repository opts in to self-hosted reviews, but head {head}'s own build isn't running \
+this review: a reviewer is on another machine, which runs its own installed agent-bus. The \
+installed agent-bus {build} runs it here, with its installed prompts.)"""
+PROMPTS_REMOTE = """
+(Prompts: this repository opts in to the head's prompt text, but a reviewer is on another machine, \
+so this review uses agent-bus {build}'s installed prompts, not head {head}'s.)"""
+
 # How every review pass ends (#93).  Not a .format() template: it goes in as a value, and
 # its example is valid JSON, with the alternatives in prose rather than inside the JSON.  Stated
 # once, at the end of the prompt (#298).
@@ -466,6 +476,40 @@ read the repository only in this copy."""
 # already run) is in FIRST_COPY_COMMANDS, once (#343).
 ACCESS_READ_ONLY = """You are read-only. Do not edit files or run builds. The diff is below; read files in the
   repository if you need more context."""
+# For a reviewer on another machine (#18 stage 2, t-d9e1d6 P2): the head's files were sent to it
+# and are at head/ in its working directory (``remotetree``); it has no repository.  Installed
+# only, like the texts below for it (none is in headprompts.NAMES: such a review uses the
+# installed prompts).
+ACCESS_REMOTE = """You are read-only. Do not edit files or run builds or tests. The diff is below; for more
+  context read the head's files in head/, in your working directory. The repository itself is on
+  the requester's machine, not this one: there is no checkout and no history here, so git and jj
+  have nothing to read."""
+REPO_REMOTE = "{name} (on the requester's machine; this machine has only the copy of the head)"
+# FIRST_TOP's {copy}.  {left_out}: REMOTE_LEFT_OUT, when the copy leaves files out.
+FIRST_COPY_REMOTE = """
+- Copy: head/ in your working directory holds the head's files, read-only: exactly head
+  {head},
+  at the same relative paths, with no untracked or ignored files. Read them there, as
+  head/<path>.{left_out}
+- Other commits: none can be read on this machine. What the base had is what the diff removes or
+  keeps as context; if a finding depends on more of the base than that, say so in it.{output}"""
+REMOTE_LEFT_OUT = """ The copy leaves out agent tool configuration (such as .github/, .claude/,
+  AGENTS.md, CLAUDE.md and .mcp.json, at any depth), symlinks and submodules: {n} file{s} here,
+  which you can judge only from the diff."""
+# FOLLOWUP_TOP's {copy}; {replaced}: FOLLOWUP_COPY_REMOTE_NEW on a new head.
+FOLLOWUP_COPY_REMOTE = """
+- Copy: head/ in your working directory holds exactly this head, read-only, at the same relative
+  paths ({head}).{replaced}
+  No other commit can be read on this machine."""
+FOLLOWUP_COPY_REMOTE_NEW = " The earlier head's files there were replaced by this head's."
+# A pushback's reading note, and a follow-up's pointer after the diff.
+REMOTE_BRIEF = """
+Reading the pinned head: head/ in your working directory holds exactly this head, read-only, at
+the same relative paths ({head}). No other commit can be read on this machine."""
+REMOTE_POINTER = """
+Reading rules: as on your first pass (the head's files in head/; no repository or history on
+this machine)."""
+
 ACCESS_COMMANDS = """You may run commands to check what you review, only in the copy of the head listed in the
   short block under the head commit, which says which checks and what they can reach. Nothing
   outside it is writable, and your verdict is on the head as committed, not on files you change.

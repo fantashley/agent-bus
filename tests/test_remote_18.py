@@ -341,9 +341,12 @@ def test_repo_backed_work_with_a_remote_agent_is_refused(env, far, no_spawn, mon
         with pytest.raises(BusError) as e:
             claude.start_discussion("q?", peers=["codex", "codex@server"], **kw)
         assert e.value.code == "REMOTE_REPO_UNSUPPORTED", kw
+    # A review by a remote agent is stage 2 (test_remote_reviews_18): only one with read repos or
+    # upstream files is still refused.
     for kw in ({"reviewer": "codex@server"}, {"reviewer": None, "reviewers": ["codex", "codex@server"]}):
         with pytest.raises(BusError) as e:
-            claude.request_review(repo=str(env["repo"]), base_commit_id="a" * 40, head_commit_id="b" * 40, **kw)
+            claude.request_review(repo=str(env["repo"]), base_commit_id="a" * 40, head_commit_id="b" * 40,
+                                  read_repos=[str(env["repo"])], **kw)
         assert e.value.code == "REMOTE_REPO_UNSUPPORTED", kw
     with pytest.raises(BusError) as e:
         claude.send("hi", to="codex@server")

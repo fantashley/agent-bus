@@ -36,6 +36,7 @@ from . import (autoresume, broker, doctor, headbuild, headprompts, isolation, pr
                unvotable, upstream, usages, writable)
 from . import changes
 from . import remote
+from . import remotetree
 from .headprompts import view as prompts  # the head's review prompt text, when opted in (#138)
 from .db import HUMAN, PR_ACTORS, PR_RELAY, SYSTEM, Bus, BusError, format_dissent, over_followup_limit, review_progress
 from .peers import (ADAPTERS, Adapter, CheckIns, TurnResult, adapter, cli_version, credential_paths, extract_reply,
@@ -921,6 +922,8 @@ class Worker:
         separator, which a relative PATH entry can't be anchored to (``Adapter.anchored``).
         A harness with ``commands_in_snapshot`` (Claude's) runs there only on a review pass whose
         repo lets reviewers run commands and whose commands agent-bus can run (``broker_why``)."""
+        if cfg.is_remote(reviewer):
+            return False  # its working directory is its own machine's scratch (#18): ``head/`` is in it
         try:
             ad = ADAPTERS[self.config.harness_of(reviewer)]
         except (KeyError, ValueError):
@@ -942,8 +945,8 @@ class Worker:
         Never a debrief, nor a discussion.  A review with read repos or upstream files only when
         their copies are in this job's read slot (``in_slot``)."""
         t = self.thread()
-        if t["kind"] != "review" or self.debriefing:
-            return False
+        if t["kind"] != "review" or self.debriefing or cfg.is_remote(reviewer):
+            return False  # a reviewer on another machine is read-only (#18 stage 2)
         self.read_inputs(t)
         if self._slot_why is not None:
             return False
@@ -1179,7 +1182,8 @@ class Worker:
         self.config.require_available(agent, "peer")
         if cfg.is_remote(agent):  # an agent on another machine (#18): its own machine runs the turn
             return self.remote_turn(agent, prompt, resume=resume, fresh_prompt=fresh_prompt,
-                                    resume_only=resume_only, purpose=purpose, stage=stage, timeout=timeout)
+                                    resume_only=resume_only, purpose=purpose, stage=stage, timeout=timeout,
+                                    snap=snap)
         t = self.thread()
         cwd, add_dirs = self.workdir(t)
         launch_dir = cwd  # where the CLI is found: never the reviewed copy (#249)
@@ -1383,24 +1387,46 @@ class Worker:
 
     def remote_turn(self, agent: str, prompt: str, resume: bool = True, fresh_prompt: str | None = None,
                     resume_only: bool = False, purpose: str = "pass", stage: str | None = None,
-                    timeout: float | None = None) -> TurnResult:
+                    timeout: float | None = None, snap: snapshot.Snapshot | None = None) -> TurnResult:
         """``turn`` for an agent on another machine (#18; t-2f0477 P5, t-77e421 P2): the turn runs
         there, through ``remote.run``, with that machine's adapter, config and launch gate.  This
         machine keeps everything about the thread: the session to resume, the delivery cursor,
         and who said what (the address it scheduled, as peer data, whatever comes back).
 
-        Only a discussion without files, or its debrief: anything else is refused before the
-        pipe opens (REMOTE_REPO_UNSUPPORTED), as the request was.  A turn that gave no acceptable
-        result (REMOTE_UNREACHABLE) posts nothing, keeps the pinned session, is never retried in
-        a fresh session, and keeps the peer out of this discussion's later rounds until
-        `agent-bus resume`, like format drift."""
+        A discussion without files, a review without read repos or upstream files (stage 2,
+        t-d9e1d6 P2), or the debrief of either: anything else is refused before the pipe opens
+        (REMOTE_REPO_UNSUPPORTED), as the request was.  A review's turn also sends the head's
+        files (``remote_tree``, from ``snap``), which the other machine reads as ``head/``; it is
+        always read-only there.  A turn that gave no acceptable result (REMOTE_UNREACHABLE) posts
+        nothing, keeps the pinned session and is never retried in a fresh session; in a
+        discussion it keeps the peer out of the later rounds until `agent-bus resume`, like
+        format drift, and a review's pass parks for its one retry."""
         t = self.thread()
         refs = t["refs"] or {}
-        if t["kind"] != "discussion" or t["repo"] or refs.get("read_repos") or refs.get("upstream_sources"):
+        files = refs.get("read_repos") or refs.get("upstream_sources")
+        if t["kind"] not in ("discussion", "review") or files or (t["kind"] == "discussion" and t["repo"]):
             self.event("error", f"REMOTE_REPO_UNSUPPORTED: {agent} can't take this turn", agent)
             return TurnResult(ok=False, refused=True, launched=False,
                               error=f"REMOTE_REPO_UNSUPPORTED: {agent} is on another machine, which takes part only "
-                                    "in discussions without a repo, read repos or upstream files")
+                                    "in discussions without a repo, and in reviews, neither with read repos or "
+                                    "upstream files")
+        if t["kind"] == "review" and t["repo"] and not self.config.repo_web_search(t["repo"]):
+            # The repository's ``web_search: false`` can't be enforced on another machine, whose
+            # CLI runs with its own settings (codex-2 on #383): no turn about it goes there, a
+            # resumed one or a debrief included, whatever the config said when it was requested.
+            self.event("error", f"REMOTE_REPO_UNSUPPORTED: {agent} can't take this turn (web search is off for "
+                                "the repository)", agent)
+            return TurnResult(ok=False, refused=True, launched=False,
+                              error=f"REMOTE_REPO_UNSUPPORTED: {agent} is on another machine, and this repository's "
+                                    "config turns web search off, which can't be enforced there")
+        # A review's pass sends the head's tree; its debrief only resumes the conversation.
+        tree = None
+        if t["kind"] == "review" and not self.debriefing:
+            tree, why = self.remote_tree(snap)
+            if tree is None:
+                self.event("error", f"{agent}'s turn wasn't sent: {why}", agent)
+                return TurnResult(ok=False, refused=True, launched=False,
+                                  error=f"its turn wasn't sent: {why}")
         settings = self.config.peer_settings(agent, (refs.get("peer_settings") or {}).get(agent))
         model = quota.effective_model(self.config, agent, settings)
         block = quota.block_for(self.bus, self.config, agent, settings)
@@ -1414,9 +1440,13 @@ class Worker:
             return TurnResult(ok=False, error=f"{agent} has no stored session on this thread to resume")
         if self.debriefing:
             label, purpose = "debrief", "debrief"
+        elif t["kind"] == "review":  # its own passes, as ``turn`` counts them (#117)
+            done = self.bus._one("SELECT COUNT(*) AS n FROM messages WHERE thread_id=? AND sender=?"
+                                 " AND kind='review_verdict'", self.thread_id, agent)["n"]
+            label = f"pass {done + 1}"
         else:
             label = f"round {t['round']}" + (f" {stage}" if stage else "")
-        if purpose == "pass" and self.ran_before(agent, label):
+        if purpose == "pass" and t["kind"] != "review" and self.ran_before(agent, label):
             purpose = "retry"
         if purpose in ("repair", "retry", "wrapup"):
             label += f" {purpose}"
@@ -1427,7 +1457,8 @@ class Worker:
         limit = self.config.turn_timeout_s if timeout is None else timeout
         started: dict = {}
         scope = remote.scope_for(self.thread_id, agent)
-        emit = lambda kind, text: (None if kind == "progress_note"  # noqa: E731
+        # A review keeps its reviewer's progress notes (#289); a discussion's round 1 is blind.
+        emit = lambda kind, text: (None if kind == "progress_note" and tree is None  # noqa: E731
                                    else self.event(kind, text, agent))
 
         def on_start(info: dict) -> None:
@@ -1446,7 +1477,7 @@ class Worker:
             self.event("turn_limit", f"{round(budget)} s", agent)
             return remote.run(self.config, agent, turn_id=f"{self.job['id']}.{secrets.token_hex(6)}.{attempt}",
                               prompt=text, scope=scope, timeout_s=budget, resume_id=session, settings=settings,
-                              emit=emit, cancelled=self.cancelled, on_start=on_start)
+                              emit=emit, cancelled=self.cancelled, on_start=on_start, tree=tree)
 
         res = go(prompt, resume_id, 1)
         if res is None:
@@ -1464,6 +1495,16 @@ class Worker:
             again = go(fresh_prompt or prompt, None, 2)
             if again is not None:
                 res, fresh = again, True
+        elif (tree is not None and resume_id and not resume_only and fresh_prompt
+                and res.remote_code == "SESSION_UNKNOWN" and not self.cancelled()):
+            # A review pass whose conversation the other machine no longer has or vouches for:
+            # nothing ran, so the pass starts over there in a new one, with the whole prompt.
+            self.event("error", f"{host} has no conversation to resume; starting a fresh session", agent)
+            if self.bus.peer_session(self.thread_id, agent) == resume_id:
+                self.set_peer_session(agent, None)
+            again = go(fresh_prompt, None, 2)
+            if again is not None:
+                res, fresh, resume_id = again, True, None
         self.turn_fresh = fresh or not resume_id
         self.event("turn_end", ("ok" if res.ok else f"failed: {res.error}") + tokens(res), agent)
         self.check()  # a worker that lost its lease records nothing: a late result never posts
@@ -1472,7 +1513,7 @@ class Worker:
         reason = drift_reason(res.error or "")
         res.error = self.remote_error(agent, res, reason)
         if res.unreachable:
-            if not self.debriefing:
+            if not self.debriefing and t["kind"] == "discussion":  # a review's pass parks instead
                 with self.fenced():
                     self.bus.set_peer_drift(self.thread_id, agent, unvotable.REMOTE_MARK, "couldn't be reached")
             self.remote_notice(agent)
@@ -1502,7 +1543,7 @@ class Worker:
         # above): the drift row and the notice, which are this machine's, don't quote it.
         version = f"its CLI on {host}"
         if res.format_changed:
-            if not self.debriefing:
+            if not self.debriefing and t["kind"] == "discussion":  # as ``turn``: a review parks instead
                 with self.fenced():
                     self.bus.set_peer_drift(self.thread_id, agent, version, reason)
             self.format_notice(agent, version, reason)
@@ -1510,7 +1551,7 @@ class Worker:
                 self.set_peer_session(agent, resume_id)
             return res
         if res.config_error:
-            if not self.debriefing:
+            if not self.debriefing and t["kind"] == "discussion":
                 with self.fenced():
                     self.bus.set_peer_drift(self.thread_id, agent, unvotable.CONFIG_MARK, "refused its model")
             self.config_notice(agent, model)
@@ -1525,6 +1566,39 @@ class Worker:
         if res.external_id:
             self.set_peer_session(agent, res.external_id)
         return res
+
+    def remote_review_blocked(self, reviewer: str, snap: snapshot.Snapshot | None, diffs: list) -> str | None:
+        """Why ``reviewer``, on another machine, can't be given this pass whole, in the words
+        of the notice that parks it (after the reviewer's name); None when it can."""
+        host = cfg.split_address(reviewer)[1]
+        if any(clipped(d) for d in diffs):
+            return (f"can't review this head from {host}: the diff is over this machine's max_diff_bytes "
+                    f"({self.config.max_diff_bytes} bytes), and {host} has no repository to read the rest from. "
+                    "Nothing was sent. Raise max_diff_bytes, split the change, or use a reviewer on this machine")
+        tree, why = self.remote_tree(snap)
+        if tree is None:
+            return (f"can't review this head from {host}: its files can't be sent whole ({why}). Nothing was "
+                    "sent. Use a reviewer on this machine")
+        return None
+
+    def remote_tree(self, snap: snapshot.Snapshot | None) -> tuple[remotetree.Tree | None, str]:
+        """The copy of the head a reviewer on another machine gets (#18 stage 2), from this
+        machine's own snapshot of it: (the tree, "") or (None, why it can't be sent whole).
+        Worked out once per head per job."""
+        if snap is None:
+            return None, "this machine made no copy of the head"
+        cache = self.__dict__.setdefault("_remote_trees", {})
+        if snap.head not in cache:
+            try:
+                tree = remotetree.export(snap, self.config.max_snapshot_bytes)
+            except remotetree.Unsendable as e:
+                cache[snap.head] = (None, str(e))
+            else:
+                cache[snap.head] = (tree, "")
+                self.event("remote_tree", f"head {snap.head[:12]} for reviewers on other machines: {len(tree.files)} "
+                                          f"files, {tree.bytes} bytes; left out {tree.excluded} tool configuration "
+                                          f"files and {tree.skipped} symlinks or submodules")
+        return cache[snap.head]
 
     @staticmethod
     def remote_error(agent: str, res: TurnResult, drift: str) -> str | None:
@@ -1553,6 +1627,14 @@ class Worker:
             return f"{host} refused the request for {agent}'s turn (is its agent-bus the same version?)"
         if res.remote_code == remote.PROMPT_TOO_LARGE:  # this machine's own refusal, before the pipe opened
             return f"{agent}'s turn wasn't sent: its prompt is over the size a remote request may hold"
+        if res.remote_code == remote.TREE_TOO_LARGE:  # this machine's own too, once the other gave its caps
+            return (f"{agent}'s turn wasn't sent: the head's tree is over the size {host} takes (its "
+                    "max_snapshot_bytes)")
+        if res.remote_code == remote.TREE_UNREADABLE:
+            return f"{agent}'s turn wasn't sent: this machine's copy of the head couldn't be read"
+        if res.remote_code == "SCOPE_BUSY":
+            res.retryable = True  # it passes: the requester's one retry is offered (codex-8)
+            return f"{host} is still running another turn of {agent}'s for this thread"
         if res.timed_out:
             return "turn timed out"
         if res.incomplete:
@@ -2269,6 +2351,11 @@ class Worker:
             # Not opted in, or to the head's prompt text only (#138); never someone else's
             # change, say a colleague's pull request (#151): that would build and run its code.
             return None
+        if remote_reviewers(refs):
+            # A reviewer on another machine runs that machine's installed build, and this
+            # machine's worker must speak the protocol that build was admitted on (#18 stage 2,
+            # t-d9e1d6 P2): the installed worker and prompts run the whole thread.
+            return self.installed_build(refs["head_commit_id"], REMOTE_BUILD_REASON)
         # A missing base or head (#179), or the first pass's missing previous head (#201), is
         # reported before any snapshot, build or prompts event: the pass of the reviewer that
         # runs first, which a resumed job hands on to after a recorded verdict (#206).
@@ -2613,6 +2700,12 @@ class Worker:
             return None
         if not self.config.self_hosted(refs["repo"]) or refs.get("review_only"):
             return None  # nor someone else's prompt text (#151)
+        if remote_reviewers(refs):
+            # The installed prompts too, with the build note saying why (#18 stage 2).
+            self.event("prompts", f"installed review prompts: {REMOTE_BUILD_REASON}")
+            return headprompts.Active(note=prompts.BUILD_REMOTE.format(head=head, build=build_label())
+                                      if self.config.self_hosted_review(refs["repo"]) else
+                                      prompts.PROMPTS_REMOTE.format(head=head, build=build_label()))
         built, before = "", ""
         if self.build_reason:
             built = prompts.BUILD_INSTALLED.format(head=head, reason=clause(self.build_reason), build=build_label())
@@ -2676,9 +2769,20 @@ class Worker:
             inter, inter_heading = same_base_inter
         # Large new data files, readable in full in the copy, are summarized (#161).  Only now,
         # so the interdiff checks above compared the diffs as git gave them (codex-3).
-        full_diff = self.summarize_data(full_diff, snap)
-        if resume and not pushback:
-            inter = self.summarize_data(inter, snap)
+        if not cfg.is_remote(reviewer):
+            full_diff = self.summarize_data(full_diff, snap)
+            if resume and not pushback:
+                inter = self.summarize_data(inter, snap)
+        else:
+            # A reviewer on another machine has the diff in its prompt and the head's files,
+            # and nothing else: no repository to read the rest of a clipped diff from, or files
+            # the copy lacks (#18 stage 2, t-d9e1d6 P2).  So the whole of both, or no pass.
+            # Never summarized (codex-1): a summary names this machine's copy, counts on files
+            # the tree sent there may leave out, and would hide that git's diff was clipped.
+            why = self.remote_review_blocked(reviewer, snap, [full_diff] + ([inter] if resume and not pushback else []))
+            if why:
+                self.park_failed_pass(reviewer, why, retryable=False)
+                return None
         # Names in backticks in the findings and notes since this reviewer's last pass (and the
         # request's own notes) are searched too, for a reviewer that can't search (#122).
         # The newest first: this request's focus, then the notes since its last pass; the
@@ -2917,7 +3021,7 @@ class Worker:
             if wrapped:
                 why += " (its pass timed out, and this was the wrap-up turn that asked for its verdict)"
             # A refusal to run it at all (PEER_SETUP, #100) would only be refused again.
-            self.park_failed_pass(reviewer, why, retryable=not gave.refused)
+            self.park_failed_pass(reviewer, why, retryable=not gave.refused or getattr(gave, "retryable", False))
             return None
         # A blocking finding with no earlier id of this reviewer's is new (#140): the follow-up
         # that drew it counts against the soft budget; one that only confirmed fixes doesn't.
@@ -3069,7 +3173,10 @@ class Worker:
         if not reading and overview.endswith("\n"):  # a full copy's note can be empty (#353): one blank line
             overview = overview[:-1]
         return prompts.REVIEW.format(
-            agent=refs["reviewer"], requester=t["initiator"], thread=t["id"], repo=refs["repo"],
+            agent=refs["reviewer"], requester=t["initiator"], thread=t["id"],
+            # No path of this machine's goes to a reviewer on another one (#18 stage 2).
+            repo=(prompts.REPO_REMOTE.format(name=os.path.basename(refs["repo"].rstrip("/")) or "repository")
+                  if cfg.is_remote(refs["reviewer"]) else refs["repo"]),
             change_id=refs.get("change_id") or "-", head=refs["head_commit_id"],
             base=(refs["base_commit_id"] if refs["base_commit_id"] != snapshot.ROOT_COMMIT else
                   f"{snapshot.ROOT_COMMIT} (the root: the empty tree, so every file at the head is added)"),
@@ -3097,6 +3204,8 @@ class Worker:
     def access_rule(self, reviewer: str, snap: snapshot.Snapshot | None, repo: str) -> str:
         """The Rules line on what a review turn may do (#297): read-only, or, on a turn that may
         run commands in a disposable copy (#17), which commands, stated once."""
+        if cfg.is_remote(reviewer):
+            return prompts.ACCESS_REMOTE
         if not self.commands_on(reviewer, snap, repo):
             return prompts.ACCESS_READ_ONLY
         t = self.thread()
@@ -3181,7 +3290,11 @@ class Worker:
             ad = None
         shell = ad is not None and ad.shell
         inside = self.in_snapshot(reviewer, snap, refs["repo"])
-        if inside and self.commands_on(reviewer, snap, refs["repo"]):
+        if cfg.is_remote(reviewer):
+            copy = prompts.FIRST_COPY_REMOTE.format(
+                head=refs["head_commit_id"], left_out=self.remote_left_out(snap),
+                output=prompts.FIRST_OUTPUT.format(file=f"{remotetree.NAME}/<path>") if shell else "")
+        elif inside and self.commands_on(reviewer, snap, refs["repo"]):
             copy = prompts.FIRST_COPY_COMMANDS.format(path=snap.path,
                                                       output=prompts.FIRST_OUTPUT.format(file="<path>") if shell else "",
                                                       tools=self.commands_tools(reviewer),
@@ -3197,6 +3310,12 @@ class Worker:
         return prompts.FIRST_TOP.format(copy=copy, limit=self.time_limit(clock=True),
                                         example=verdict_skeleton(list(prior or {})),
                                         earlier=prompts.SHORT_EARLIER if prior else "")
+
+    def remote_left_out(self, snap: snapshot.Snapshot | None) -> str:
+        """What the copy sent to another machine leaves out of the head, when it leaves any out."""
+        tree = self.remote_tree(snap)[0]
+        n = tree.excluded + tree.skipped if tree is not None else 0
+        return prompts.REMOTE_LEFT_OUT.format(n=n, s="" if n == 1 else "s") if n else ""
 
     def time_limit(self, clock: bool = False, timeout: float | None = None) -> str:
         """The reviewer's time limit, as turn() will set it (#93): "N minutes".  ``clock``: with
@@ -3472,6 +3591,14 @@ class Worker:
         except (KeyError, ValueError):
             ad = None
         shell, lists = (ad.shell, ad.lists_files) if ad else (False, True)
+        if cfg.is_remote(refs["reviewer"]):
+            # On another machine (#18 stage 2): ``head/`` in its working directory, said in the
+            # short block of a first pass and a follow-up; no repository, so no history commands.
+            if not brief:
+                return ""
+            if path_note:
+                return prompts.REMOTE_BRIEF.format(head=refs["head_commit_id"])
+            return prompts.REMOTE_POINTER if pointer else ""
         kind = cfg.vcs(refs["repo"])
         ids = {"repo": shlex.quote(refs["repo"]), "base": refs["base_commit_id"], "head": refs["head_commit_id"]}
         git_cmds = prompts.READ_HEAD_GIT if git_readable(refs["repo"], kind) else ""
@@ -3594,7 +3721,10 @@ class Worker:
         turn that may run commands, its working directory, limits, PATH and network), the time
         limit and the verdict's shape.  The rest of its first pass's rules is a pointer after the
         diff (HISTORY_POINTER)."""
-        if snap.path and self.commands_on(reviewer, snap, repo):
+        if cfg.is_remote(reviewer):
+            copy = prompts.FOLLOWUP_COPY_REMOTE.format(head=snap.head, replaced=(
+                prompts.FOLLOWUP_COPY_REMOTE_NEW if moved else ""))
+        elif snap.path and self.commands_on(reviewer, snap, repo):
             copy = prompts.FOLLOWUP_COPY_COMMANDS.format(path=snap.path,
                                                          tools=self.commands_tools(reviewer, brief=True),
                                                          network=self.commands_network(reviewer, brief=True))
@@ -4919,6 +5049,21 @@ def render_replies(msgs: list[dict], labels: dict[int, str], splits: dict[int, N
         else:
             out.append(prompts.render_message(m, labels.get(m["id"])))
     return "\n\n".join(out) or (prompts.REPLIES_IN_LEAD if moved else "(no replies)")
+
+
+# Why the installed build and prompts run a review with a reviewer on another machine.
+REMOTE_BUILD_REASON = "a reviewer is on another machine, which runs its own installed agent-bus"
+
+
+def remote_reviewers(refs: dict) -> list[str]:
+    """The review's reviewers that are on other machines (#18 stage 2)."""
+    return [r for r in (refs.get("reviewers") or [refs.get("reviewer")]) if cfg.is_remote(r)]
+
+
+def clipped(diff: object) -> bool:
+    """Whether ``diff`` was cut at max_diff_bytes (``Worker._cap_diff``).  A diff's own lines
+    start with ``+``, ``-``, a space, ``@`` or a header word, so its last line can't be the mark."""
+    return str(diff).endswith("\n[... diff truncated; read the changed files for the rest ...]")
 
 
 def copy_gone(mine: dict | None, refs: dict) -> bool:

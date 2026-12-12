@@ -168,7 +168,7 @@ deadline_minutes?, peer_settings?, watch?)`
 there is named `agent@host` (`peers=["codex", "claude@air"]`), only when you mean it: default
 rosters never include one. Such a discussion takes no `repo`, `read_repos` or
 `upstream_sources` (`REMOTE_REPO_UNSUPPORTED`), so paste what the peers need as `evidence`; a
-remote agent can't be a reviewer or be messaged with `send(to=...)`. Its messages are
+remote agent can't be messaged with `send(to=...)`. It can review (see Reviews). Its messages are
 `peer_data` like any peer's. Starting or advancing asks each host first, so it can fail up front
 with `HOST_UNREACHABLE`, `REMOTE_VERSION_MISMATCH`, `AGENT_UNAVAILABLE`, `ISOLATION_UNVERIFIED`,
 `USAGE_EXHAUSTED` or `AUTH_REQUIRED` (the message says which command the user runs on which
@@ -226,6 +226,19 @@ review_only?, change_thread?)`
   ready once every one of them has approved the **same** base..head: any new head (or base) makes
   earlier approvals stale. The result's `review` object lists `approved`, `changes_requested`
   and `pending`.
+- **A reviewer on another machine** (`reviewer="codex@nuc"`, or in `reviewers`, a host `whoami`
+  lists; only when you mean it): agent-bus sends it the diff and a copy of the pinned head, which
+  it reads on its own machine. Request, follow up, push back and retry as for any reviewer; its
+  finding ids carry the address (`codex@nuc-1`). What differs: it is read-only whatever
+  `peer_commands` says (it can't run tests, so put your commands and results in `testing`); it
+  has no repository or history, only the head's files minus tool configuration (`.github/`,
+  `.claude/`, `AGENTS.md`, `.mcp.json` and the like), so `evidence` must carry anything else it
+  needs; and the request takes no `read_repos` or `upstream_sources`, nor a repo whose config
+  turns web search off (`REMOTE_REPO_UNSUPPORTED`). Its host is asked before anything is created, so the request can
+  fail with `HOST_UNREACHABLE`, `REMOTE_VERSION_MISMATCH` (its agent-bus is from before remote
+  reviews), `AGENT_UNAVAILABLE`, `ISOLATION_UNVERIFIED` or `USAGE_EXHAUSTED`. A pass whose diff
+  is over `max_diff_bytes`, or whose tree is over the size caps, isn't sent: the thread goes to
+  `needs_human` with a notice saying which (use a reviewer on this machine, or split the change).
 - Then `wait(thread)` until a `review_verdict` arrives. Every `wait` on a review thread (a
   wake-up or a timeout) carries `review` (each reviewer's state at the current head, plus
   `approved`, `changes_requested` and `pending`) and a one-line `next_action`: `wait: ...`
@@ -356,9 +369,9 @@ Errors come back as `{"error": CODE, "message": ...}`. The message usually says 
 | `PEER_MISCONFIGURED` | a peer's provider refused its model or region; tell the user |
 | `PEER_READ_ONLY` | you are a headless peer: don't call agent-bus tools, just reply |
 | `PEERS_CANNOT_VOTE` | no peer can take a turn (out of usage or broken); tell the user |
-| `REMOTE_REPO_UNSUPPORTED` | an `agent@host` peer takes part only in discussions without `repo`, `read_repos` or `upstream_sources`, and can't review: use this machine's agents, or leave the files out and paste what matters as `evidence` |
-| `REMOTE_UNREACHABLE` | an `agent@host` peer's turn got no result from its machine; nothing of it was posted: tell the user (`agent-bus resume` once the host is back) |
-| `REMOTE_VERSION_MISMATCH` | the other machine's agent-bus is older or speaks another protocol; tell the user to update it |
+| `REMOTE_REPO_UNSUPPORTED` | an `agent@host` peer takes part in discussions without `repo`, `read_repos` or `upstream_sources`, and in reviews without `read_repos` or `upstream_sources` (and not of a repo whose config turns web search off): leave those out and paste what matters as `evidence`, or use this machine's agents |
+| `REMOTE_UNREACHABLE` | an `agent@host` peer's or reviewer's turn got no result from its machine; nothing of it was posted: for a review, make the `retry:` call `next_action` gives once; else tell the user (`agent-bus resume` once the host is back) |
+| `REMOTE_VERSION_MISMATCH` | the other machine's agent-bus is older, speaks another protocol, or (for a review) is from before remote reviews; tell the user to update it there |
 | `REPO_NOT_ALLOWED` | the repo isn't on the allowlist; ask the user to add it or use an allowed one |
 | `REVIEW_AMBIGUOUS` | several reviews match; pass `thread` (or a distinguishing `change_id`) |
 | `REVIEW_BUSY` | a reviewer is still on an earlier pass (or a debrief runs): `wait` for it, then request again |
