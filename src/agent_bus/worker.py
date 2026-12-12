@@ -958,6 +958,8 @@ class Worker:
                        "isolation_waiver (unsafe)", ad.participant)
         if not g["ok"]:
             return TurnResult(ok=False, error=g["error"], refused=True, launched=False), g
+        if g["gated"] and ad.agent == "claude":  # the plugins its startup may list (#32, t-e886b1)
+            ad.init_plugins = isolation.plugin_roots(g["descriptor"])
         return None, g
 
     def recheck_sign_in(self, ad, g: dict, res: TurnResult, **kw) -> TurnResult:

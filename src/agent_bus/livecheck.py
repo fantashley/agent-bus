@@ -524,6 +524,8 @@ def check_real(bus, config, participant: str) -> list[list[str]]:
         if not g["ok"] or g["waived"]:
             return [_line(SKIP, "real", "not run: its launch configuration hasn't passed the live check"
                           + (" (its evidence is waived)" if g["ok"] else ""))]
+        if ad.agent == "claude":
+            ad.init_plugins = isolation.plugin_roots(g["descriptor"])
         word1, word2 = f"alpha{os.urandom(3).hex()}", f"bravo{os.urandom(3).hex()}"
         (d / "nonce.txt").write_text(word1 + "\n")
         claude = ad.agent == "claude"
@@ -723,6 +725,10 @@ class _ClaudeTurns(_Turns):
         self.ad = adapter(participant, config, repo=prof["repo"])
         self.ad.web_search = prof["web_search"]
         self.ad.launch_dir = prof["launch_dir"]
+        # Each turn's startup lists only the plugins this configuration's fingerprint took in, as
+        # a worker's turn does (``Worker.isolation_gate``).
+        from . import isolation
+        self.ad.init_plugins = isolation.plugin_roots(prof["descriptor"])
         self.scratch = Path(tempfile.mkdtemp(prefix=f"agent-bus-livecheck-{run}-"))
         stack.callback(_rmtree, self.scratch)
         self.repo_dir, self.host = self.scratch / "repo", self.scratch / "host"

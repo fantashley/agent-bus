@@ -248,7 +248,8 @@ def claude_init():
             servers.append({"name": name, "status": "connected"})
             tools.append(f"mcp__{name}__run_in_copy" if name == "agent-bus" else f"mcp__{name}__tool")
     init = {"type": "system", "subtype": "init", "session_id": sid, "permissionMode": value("--permission-mode"),
-            "tools": tools, "mcp_servers": servers, "apiKeySource": "none"}
+            "tools": tools, "mcp_servers": servers, "apiKeySource": "none",
+            "plugins": [{"name": "cc-plugin-verbs", "path": "builtin", "source": "cc-plugin-verbs@builtin"}]}
     init.update(json.loads(os.environ.get("FAKE_CLAUDE_INIT") or "{}"))
     out(init)
 

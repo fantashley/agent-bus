@@ -160,19 +160,32 @@ def test_settings_that_can_change_a_turn_are_in_the_fingerprint(claude_gated):
     assert fingerprint(claude_gated)[0] != fp
 
 
-def test_an_enabled_plugins_update_is_a_new_fingerprint(claude_gated):
-    settings(claude_gated, enabledPlugins={"p@m": True, "off@m": False})
-    plugins = config_dir(claude_gated) / "plugins"
-    plugins.mkdir()
-    listing = lambda v: json.dumps({"plugins": {"p@m": [{"version": v, "gitCommitSha": "abc"}]}})  # noqa: E731
-    (plugins / "installed_plugins.json").write_text(listing("1.0"))
+def install(e, pid="p@m", version="1.0", sha="abc", files=None, record=None, scope="user"):
+    """An installed, enabled plugin ``pid`` in the scratch config directory, its folder holding
+    ``files`` ({relative path: text}) and a manifest of ``version``: its folder."""
+    plugins = config_dir(e) / "plugins"
+    root = plugins / "cache" / pid.replace("@", "-") / version
+    for rel, text in {".claude-plugin/plugin.json": json.dumps({"name": pid.split("@")[0], "version": version}),
+                      **(files or {})}.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text)
+    listing = plugins / "installed_plugins.json"
+    known = json.loads(listing.read_text()) if listing.exists() else {"plugins": {}}
+    known["plugins"][pid] = [{"version": version, "gitCommitSha": sha, "scope": scope, "installPath": str(root),
+                              **(record or {})}]
+    listing.write_text(json.dumps(known))
+    on = json.loads((config_dir(e) / "settings.json").read_text()).get("enabledPlugins", {}) \
+        if (config_dir(e) / "settings.json").exists() else {}
+    settings(e, enabledPlugins={**on, pid: True})
+    return root
+
+
+def test_an_enabled_plugins_update_is_a_new_fingerprint_when_a_part_that_counts_changes(claude_gated):
+    install(claude_gated, files={"agents/a.md": "one"})
     fp = fingerprint(claude_gated)[0]
-    assert policy()["plugins"] == [["p@m", "1.0", "abc", None, None, None]]
-    (plugins / "installed_plugins.json").write_text(listing("1.1"))
+    assert [p["id"] for p in policy()["plugins"]] == ["p@m"]
+    install(claude_gated, version="1.1", sha="def", files={"agents/a.md": "two"})
     assert fingerprint(claude_gated)[0] != fp
-    conf = cfg.Config.load()
-    desc = isolation.describe(claude_gated["bus"], adapter("claude", conf), "read-only", "/", "/")[0]
-    assert "the enabled Claude Code plugins" in isolation._changed({**desc, "plugins": []}, desc)
 
 
 def test_codex_evidence_keeps_its_fingerprint(claude_gated):
@@ -180,7 +193,7 @@ def test_codex_evidence_keeps_its_fingerprint(claude_gated):
     assert isolation.CHECK_RECIPES["codex"] == isolation.CHECK_RECIPE == "4"
     conf = cfg.Config.load()
     desc = isolation.describe(claude_gated["bus"], adapter("codex", conf), "read-only", "/", "/")[0]
-    assert desc["check"] == "4" and not {"claude_auth", "claude_settings", "plugins"} & set(desc)
+    assert desc["check"] == "4" and not {"claude_auth", "claude_settings", "plugins", isolation.ABOUT} & set(desc)
 
 
 # ------------------------------------------------------------- the gate
@@ -217,7 +230,8 @@ def test_a_claude_check_without_isolation_evidence_names_the_change(claude_gated
     pass_isolation(claude_gated, participant="claude")
     settings(claude_gated, permissions={"allow": ["Bash"]})
     g = gate(claude_gated)
-    assert not g["ok"] and "Claude Code's user settings changed since the last passing check" in g["error"]
+    assert not g["ok"] and "changed since the last passing check" in g["error"]
+    assert g["changed"] == ["Claude Code's user settings: permissions"]
 
 
 # ------------------------------------------------------------- a turn's own startup
@@ -526,10 +540,13 @@ def test_plugins_from_elsewhere_or_unresolved_are_refused(claude_gated, monkeypa
     plugins = config_dir(claude_gated) / "plugins"
     plugins.mkdir()
     (plugins / "installed_plugins.json").write_text(json.dumps({"plugins": {"p@m": [
-        {"version": "1", "scope": "user"}, {"version": "2", "scope": "project", "projectPath": "/r"}]}}))
+        {"version": "1", "scope": "user", "installPath": str(plugins)},
+        {"version": "2", "scope": "project", "projectPath": "/r"}]}}))
     pol = policy()
     assert any("q@m isn't in its installed plugin list" in w for w in pol["unaccounted"])
-    assert [p[1] for p in pol["plugins"]] == ["1", "2"]
+    assert [p["scope"] for p in pol["plugins"]] == ["user", "project"]
+    # An installation whose folder can't be found can't have its content taken in.
+    assert any("p@m's folder can't be found (none recorded)" in w for w in pol["unaccounted"])
 
 
 def test_organization_type_of_another_type_is_refused_not_raised(claude_gated):
