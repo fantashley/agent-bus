@@ -34,6 +34,9 @@ Behaviour is driven by env vars so tests can script outcomes:
   FAKE_REPLAY     a captured stream (tests/data/bedrock) that FAKE_REPLAY_AGENTS print instead,
                   exiting with FAKE_REPLAY_EXIT (default 1); FAKE_LOG also records the env vars
                   named in FAKE_LOG_ENV
+  FAKE_CODEX_EDIT  (codex) a shell script run in the turn's working directory before its reply, with
+                  FAKE_TURN (the turn's number in its session) and FAKE_RESUMED set (#17 stage 2);
+                  FAKE_CODEX_SLEEP: seconds to sleep after it, before the reply
   FAKE_BROKER_CMD  on a turn whose environment names a command grant (AGENT_BUS_COMMANDS), run
                   this command through the real broker, as agy's agent-bus MCP server would (#17):
                   waited for, its result written to FAKE_BROKER_OUT; else left running
@@ -402,6 +405,13 @@ if agent == "claude":
 elif agent == "codex":
     out({"type": "thread.started", "thread_id": sid})
     tool_steps()
+    if os.environ.get("FAKE_CODEX_EDIT"):  # a writable turn's edits, run in its working directory (#17)
+        import subprocess
+        subprocess.run(["sh", "-c", os.environ["FAKE_CODEX_EDIT"]], check=False,
+                       env={**os.environ, "FAKE_TURN": str(session_turns()), "FAKE_RESUMED": "1" if resumed else ""})
+    if os.environ.get("FAKE_CODEX_SLEEP"):  # a turn that outlives its time limit
+        import time
+        time.sleep(float(os.environ["FAKE_CODEX_SLEEP"]))
     out({"type": "item.started", "item": {"type": "command_execution", "command": "ls"}})
     out({"type": "item.completed", "item": {"type": "agent_message", "text": reply}})
     if os.environ.get("CODEX_HOME"):  # its rollout file, as codex 0.171.0 writes one

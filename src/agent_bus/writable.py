@@ -32,6 +32,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -254,8 +255,10 @@ def cgroup_problems() -> list[str]:
     own = cgroup_of(os.getpid())
     if own and not os.path.exists(os.path.join(own, "cgroup.kill")):
         problems.append("this kernel's cgroups have no cgroup.kill (Linux 5.14 or later is needed)")
-    if not shutil.which("systemd-run"):
+    if not systemd_run():
         problems.append("systemd-run isn't on PATH")
+    if not _unshare():
+        problems.append("unshare (util-linux) isn't on PATH: a turn runs in a cgroup namespace of its own")
     runtime = os.environ.get("XDG_RUNTIME_DIR")
     if not runtime or not os.path.exists(os.path.join(runtime, "systemd", "private")) \
             and not os.path.exists(os.path.join(runtime, "bus")):
@@ -276,7 +279,94 @@ def scope_command(unit: str, argv: list[str]) -> list[str]:
     does with sessions or process groups) is in that cgroup."""
     if not UNIT.fullmatch(unit):
         raise ValueError(f"bad scope name {unit!r}")
-    return ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--unit={unit}", "--", *argv]
+    launcher = systemd_run()
+    if not launcher:
+        raise BusError("CGROUP_UNAVAILABLE", "systemd-run isn't on agent-bus's PATH")
+    return [launcher, "--user", "--scope", "--quiet", "--collect", f"--unit={unit}", "--", *argv]
+
+
+def _absolute(name: str) -> str | None:
+    """``name`` as found on agent-bus's own PATH, by its real path: what a writable turn is launched
+    with and what the launch gate fingerprints are the same file, whatever PATH the participant's
+    turn gets (codex-6 on #375)."""
+    found = shutil.which(name)
+    return os.path.realpath(found) if found and os.path.isabs(found) else None
+
+
+def systemd_run() -> str | None:
+    return _absolute("systemd-run")
+
+
+def _unshare() -> str | None:
+    return _absolute("unshare")
+
+
+# The launch fence (codex-2 on #375): the contained command execs the CLI only once the worker,
+# having seen it in its scope and cgroup namespace, writes "go" on the pipe at fd argv[1].  A
+# launcher whose worker died before that reads EOF (the kernel closes the write end) and exits,
+# so a scope that appears after recovery gave up on it can hold nothing that writes.
+FENCE = (
+    "import os, sys\n"
+    "fd = int(sys.argv[1])\n"
+    "got = b''\n"
+    "while len(got) < 3:\n"
+    "    part = os.read(fd, 3 - len(got))\n"
+    "    if not part:\n"
+    "        break\n"
+    "    got += part\n"
+    "os.close(fd)\n"
+    "if got != b'go\\n':\n"
+    "    sys.exit(97)\n"
+    "os.execv(sys.argv[2], sys.argv[2:]) if os.path.isabs(sys.argv[2]) else os.execvp(sys.argv[2], sys.argv[2:])\n"
+)
+
+
+def fence_command(fd: int, argv: list[str]) -> list[str]:
+    """``argv`` behind the launch fence (FENCE), reading "go" from inherited fd ``fd``."""
+    return [os.path.realpath(sys.executable), "-I", "-S", "-c", FENCE, str(fd), *argv]
+
+
+def contained_command(unit: str, argv: list[str], fence_fd: int | None = None) -> list[str]:
+    """``argv`` as a writable turn launches it (PR 2, docs/design/writable-participants.md
+    "Containment"): in a transient scope of its own (``scope_command``), and there in a cgroup
+    namespace rooted at that scope (``unshare --user --map-current-user --cgroup``: no mount or
+    pid namespace, so the CLI's own sandbox nests as it runs unwrapped).  Step 0 found that a
+    same-user process outside a cgroup namespace can move itself into a sibling scope; inside
+    one, with nsdelegate, the move is refused, so nothing the turn starts can leave the scope
+    that ``quiesce`` empties.  The uid inside stays the user's, and an exec drops the namespace's
+    capabilities (a non-root uid)."""
+    unshare = _unshare()
+    if not unshare:
+        raise BusError("CGROUP_UNAVAILABLE", "unshare (util-linux) isn't on agent-bus's PATH")
+    if fence_fd is not None:
+        argv = fence_command(fence_fd, argv)
+    return scope_command(unit, [unshare, "--user", "--map-current-user", "--cgroup", "--", *argv])
+
+
+def _cgroup_ns(pid: int) -> str | None:
+    try:
+        return os.readlink(f"/proc/{pid}/ns/cgroup")
+    except OSError:
+        return None
+
+
+def contained(pid: int, unit: str, wait_s: float = 10.0) -> str | None:
+    """The scope's cgroup once ``pid`` (started with contained_command) is in it and in a cgroup
+    namespace of its own (systemd-run has exec'd unshare, and unshare has unshared); None if that
+    never happened in time (the caller ends the process group and the turn: fail closed)."""
+    cgdir = scope_dir(pid, unit, wait_s)
+    if cgdir is None:
+        return None
+    own = _cgroup_ns(os.getpid())
+    deadline = time.monotonic() + wait_s
+    while time.monotonic() < deadline:
+        ns = _cgroup_ns(pid)
+        if ns is None or cgroup_of(pid) != cgdir:
+            return None
+        if ns != own:
+            return cgdir
+        time.sleep(0.01)
+    return None
 
 
 def cgroup_of(pid: int) -> str | None:
@@ -335,6 +425,53 @@ def quiesce(cgdir: str, wait_s: float = 10.0) -> bool:
         if time.monotonic() >= deadline:
             return False
         time.sleep(0.01)
+
+
+def scope_cgroup(unit: str) -> tuple[bool, str | None]:
+    """(known, cgroup directory) of a recorded scope from the user manager: (True, None) when no
+    such unit is loaded (it ended: an empty transient scope is collected), (False, None) when that
+    can't be told (the caller then counts it as still running: fail closed)."""
+    if not UNIT.fullmatch(unit):
+        return False, None
+    ctl = _absolute("systemctl")
+    if not ctl:
+        return False, None
+    try:
+        out = subprocess.run([ctl, "--user", "show", "--property=ControlGroup", "--value", "--", f"{unit}.scope"],
+                             capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False, None
+    if out.returncode != 0:
+        return False, None
+    cg = out.stdout.strip()
+    return True, (CGROUP_ROOT + cg if cg.startswith("/") else None)
+
+
+def settle_scopes(bus: Bus, thread_id: str, wait_s: float = 30.0) -> list[str]:
+    """Empty every scope recorded for the thread's writable turns (``Bus.add_scope``, before each
+    launch) and forget those seen empty.  One never seen, and not loaded now, is forgotten: its
+    launcher either never made it, or is behind the launch fence (FENCE), which its dead worker
+    never opened, so nothing in it ever runs the CLI.  Returns the ones still running, or that can't be told
+    apart from running: while any is left, the workspace may still be written to, so it is neither
+    reused, captured nor removed (codex-2 on #375).  A worker that died mid-turn, or a scope that
+    wouldn't empty, leaves its record for this."""
+    left: list[str] = []
+    for row in bus.scopes(thread_id):
+        cg = row["cgroup"]
+        if cg is None:
+            known, cg = scope_cgroup(row["unit"])
+            if not known:
+                left.append(f"{row['unit']}: its state can't be read")
+                continue
+        try:
+            quiet = cg is None or quiesce(cg, wait_s)
+        except ValueError:
+            quiet = False
+        if quiet:
+            bus.forget_scope(row["unit"])
+        else:
+            left.append(cg or row["unit"])
+    return left
 
 
 # ---------------------------------------------------------------- pinned identities
@@ -500,7 +637,7 @@ def _remove_entry(parent: int, name: str) -> None:
 
 
 def make_workspace(bus: Bus, conf: cfg.Config, thread_id: str, repo: str, base: str,
-                   snap: snapshot.Snapshot) -> dict:
+                   snap: snapshot.Snapshot, content: str | None = None, locked: bool = False) -> dict:
     """Make and record the change thread's workspace, ``<writable_root>/<bus>/<thread>/ws``: a
     plain-file, owner-only copy of the base's full snapshot (no .git or .jj), pinned by device and
     inode with the checkout and its git directory.  Refused unless the root passes check_root and
@@ -511,14 +648,18 @@ def make_workspace(bus: Bus, conf: cfg.Config, thread_id: str, repo: str, base: 
     anything is made, then its thread directory is made by agent-bus alone (an existing one, or a
     link, is refused and never touched) and pinned; everything in that directory is the thread's.
     Every directory on the way is opened without following a link, and the copy goes through the
-    thread directory's descriptor."""
+    thread directory's descriptor.
+
+    ``content``: the commit whose tree the workspace holds, when not the base's (PR 2: a workspace
+    gone or discarded between turns is rebuilt from the thread's last published proposal, still on
+    its base).  ``locked``: the caller already holds the thread's workspace lock (a change job)."""
     if not snapshot._ID.fullmatch(thread_id):
         raise BusError("BAD_REQUEST", f"bad thread id {thread_id!r}")
-    if not SHA1.fullmatch(base):
+    if not SHA1.fullmatch(base) or (content is not None and not SHA1.fullmatch(content)):
         raise BusError("BAD_REQUEST", "the base must be a full SHA-1 commit id")
-    if not snap.path or snap.mode != "full" or snap.skipped or snap.head != base:
+    if not snap.path or snap.mode != "full" or snap.skipped or snap.head != (content or base):
         why = snap.reason or (f"{snap.skipped} entries (symlinks out of the tree, submodules) can't be copied"
-                              if snap.skipped else "it isn't a full copy of the base")
+                              if snap.skipped else "it isn't a full copy of the commit")
         raise BusError("SNAPSHOT_INCOMPLETE", f"the base's snapshot can't make a workspace: {why}")
     real_root = check_root(conf, checkout=repo)
     ident = repo_identity(repo)
@@ -527,7 +668,7 @@ def make_workspace(bus: Bus, conf: cfg.Config, thread_id: str, repo: str, base: 
     tname = f"{thread_id}-{uuid.uuid4().hex}"
     tdir_path = os.path.join(real_root, snapshot.root().name, tname)
     path = os.path.join(tdir_path, "ws")
-    with ws_lock(thread_id) as mine:
+    with (_held() if locked else ws_lock(thread_id)) as mine:
         if not mine:
             raise BusError("THREAD_BUSY", f"{thread_id}'s workspace is in use")
         if bus.workspace(thread_id):
@@ -569,11 +710,24 @@ def make_workspace(bus: Bus, conf: cfg.Config, thread_id: str, repo: str, base: 
     return bus.workspace(thread_id)
 
 
+def _gone_with_parents(path: str) -> bool:
+    """Whether nothing is at ``path`` and its nearest existing ancestor is a directory reached
+    without a link: gone with some of its parents, never replaced through a symlink."""
+    p = path
+    while not os.path.lexists(p):
+        if p == os.path.dirname(p):
+            return False
+        p = os.path.dirname(p)
+    return p != path and pin(p) is not None
+
+
 def verify_workspace(rec: dict) -> None:
     """Refuse a workspace whose pinned workspace, checkout or git directory is gone or replaced
     (BAD_REQUEST, or WORKSPACE_GONE when only the workspace is missing or was never finished).
     Nothing is followed."""
     ws = "gone" if rec["dev"] is None else pin_state(rec["path"], rec["dev"], rec["ino"])
+    if ws == "replaced" and _gone_with_parents(rec["path"]):
+        ws = "gone"  # its thread directory went too (a sweep, a tmpfs emptied by a reboot)
     states = {"workspace": ws,
               "checkout": pin_state(rec["repo"], rec["repo_dev"], rec["repo_ino"]),
               "git directory": pin_state(rec["gitdir"], rec["gitdir_dev"], rec["gitdir_ino"])}
@@ -583,6 +737,72 @@ def verify_workspace(rec: dict) -> None:
     if set(bad) == {"workspace"} and bad["workspace"] == "gone":
         raise BusError("WORKSPACE_GONE", f"{rec['thread_id']}'s workspace is gone")
     raise BusError("BAD_REQUEST", f"{rec['thread_id']}: " + ", ".join(f"the {k} is {v}" for k, v in bad.items()))
+
+
+def _blob_id(data: bytes) -> str:
+    import hashlib
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def codex_config_changes(rec: dict) -> list[str]:
+    """What the participant added, changed or removed under ``.codex/`` in its workspace, relative
+    to the base (docs/design/writable-participants.md: checked before every run of the CLI in it,
+    before Codex reads any project config there).  Each entry as git sees it (mode and blob), read
+    without following a link; any link there (``.codex`` itself or in it) is refused, whatever
+    the base has, and anything that can't be read counts as a change (fail closed)."""
+    top = os.path.join(rec["path"], ".codex")
+    with tempfile.TemporaryDirectory(prefix="agent-bus-ref-") as scratch:
+        out = _git(rec["gitdir"], ["ls-tree", "-r", "-z", rec["base"], "--", ".codex"], scratch, _git_env()).stdout
+    base: dict[str, tuple[str, str]] = {}
+    for item in [x for x in out.split(b"\0") if x]:
+        meta, _, path = item.partition(b"\t")
+        mode, _, sha = meta.decode().split(" ")
+        base[os.fsdecode(path)] = (mode, sha)
+    now: dict[str, tuple[str, str]] = {}
+    problems: list[str] = []
+    try:
+        st = os.lstat(top)
+    except FileNotFoundError:
+        st = None
+    except OSError:
+        return [".codex: unreadable"]
+    if st is not None and not stat.S_ISDIR(st.st_mode):
+        problems.append(".codex: a link (Codex would read where it leads)" if stat.S_ISLNK(st.st_mode)
+                        else ".codex: not a directory")
+    elif st is not None:
+        def unreadable(e: OSError) -> None:
+            problems.append(f"{os.path.relpath(e.filename or top, rec['path'])}: unreadable")
+        for root, dirs, names in os.walk(top, followlinks=False, onerror=unreadable):
+            for name in dirs + names:
+                path = os.path.join(root, name)
+                rel = os.path.relpath(path, rec["path"])
+                try:
+                    lst = os.lstat(path)
+                    if stat.S_ISLNK(lst.st_mode):
+                        # Its target may be anywhere in the workspace, which the turn writes: never
+                        # trusted, even one the base has (codex-7 on #375).
+                        problems.append(f"{rel}: a link (Codex would read where it leads)")
+                        now[rel] = ("link", "")
+                    elif stat.S_ISREG(lst.st_mode):
+                        data = _read_nofollow(rec["path"], rel)
+                        if data is None:
+                            problems.append(f"{rel}: unreadable")
+                            continue
+                        now[rel] = ("100755" if lst.st_mode & 0o100 else "100644", _blob_id(data))
+                    elif not stat.S_ISDIR(lst.st_mode):
+                        problems.append(f"{rel}: special file")
+                except OSError:
+                    problems.append(f"{rel}: unreadable")
+    for rel in sorted(set(base) | set(now)):
+        if now.get(rel, ("",))[0] == "link":
+            continue  # already reported
+        if rel not in now:
+            problems.append(f"{rel}: removed")
+        elif rel not in base:
+            problems.append(f"{rel}: added")
+        elif base[rel] != now[rel]:
+            problems.append(f"{rel}: changed")
+    return problems
 
 
 def _verify_gitdir(pub: dict) -> None:
@@ -601,10 +821,20 @@ def _thread_open(bus: Bus, thread_id: str) -> bool:
 
 
 def _remove_locked(bus: Bus, thread_id: str) -> bool:
-    """remove_workspace's work, with the workspace lock held."""
+    """remove_workspace's work, with the workspace lock held.  Only once every scope recorded for
+    the thread is seen empty (settle_scopes), and after any publication a dead worker left
+    unfinished has been finished from the workspace (recover_publications, codex-3 on #375)."""
     rec = bus.workspace(thread_id)
     if not rec:
         return True
+    if settle_scopes(bus, thread_id):
+        return False
+    try:
+        max_total = cfg.Config.load().max_snapshot_bytes
+    except Exception:  # noqa: BLE001 - an unreadable config: kept for the next sweep
+        return False
+    if recover_publications(bus, thread_id, max_total):
+        return False  # its only copy of an unpublished turn's work: kept for the next try
     try:
         parent = _open_dir(os.path.dirname(rec["tdir"]))
     except FileNotFoundError:
@@ -702,6 +932,13 @@ def prune(bus: Bus, older_than_s: float = 0.0) -> dict:
             except BusError:
                 closed = True
             if closed:
+                # An intent a dead worker left before capturing anything is refused here, under the
+                # lock: never captured (and its ref created) by the workspace's removal after this
+                # scan (codex-10 on #375).
+                for pub in bus.publications(tid):
+                    if pub["state"] == "intent" and pub["commit_id"] is None and not pub["pruned_at"]:
+                        bus.advance_publication(pub["job_id"], "intent", "refused",
+                                                refusal="CHANGE_PRUNED: its thread was pruned before it was captured")
                 with bus.tx():
                     in_use = bus.open_review_commits()
                     for pub in bus.publications(tid):
@@ -1024,6 +1261,11 @@ class TurnOutcome:
     session_id: str | None = None
 
 
+@contextmanager
+def _held() -> Iterator[bool]:
+    yield True
+
+
 def _checkpoint(stage: str) -> None:
     """Called after each durable publication step (tests crash here)."""
 
@@ -1032,6 +1274,37 @@ def _park(bus: Bus, thread_id: str, why: str) -> None:
     with bus.tx():
         bus.transition(thread_id, "needs_human", ("open",))
         bus.post(thread_id, SYSTEM, why, kind="status")
+
+
+LOST_REPLY = ("(agent-bus stopped before this turn's reply was recorded: the change is the workspace as the turn "
+              "left it)")
+
+
+def recover_publications(bus: Bus, thread_id: str, max_total: int) -> list[str]:
+    """Finish every publication of the thread a dead worker left unfinished (``intent`` or
+    ``ref_written``), each by its own job's row, as ``publish`` replays it: called with the
+    workspace lock held, after settle_scopes, before any turn may change the workspace again or
+    it is removed (codex-3 on #375).  An ``intent`` whose capture can no longer be made from the
+    workspace its turn wrote (gone or replaced) is marked refused: nothing else could be
+    published as that turn's.  A capture made here, never by the turn's job, has lost the turn's
+    reply and is marked partial.  Returns what couldn't be finished (a ref conflict parks the
+    thread, as ``publish`` does)."""
+    problems: list[str] = []
+    for pub in bus.publications(thread_id):
+        if pub["state"] not in ("intent", "ref_written") or pub["pruned_at"]:
+            continue
+        outcome = TurnOutcome(reply=LOST_REPLY, partial=True,
+                              partial_reason="agent-bus stopped before recording how the turn ended")
+        try:
+            publish(bus, pub["job_id"], thread_id, pub["participant"], outcome, max_total, locked=True)
+        except CaptureRefused:
+            continue  # marked refused by publish
+        except BusError as e:
+            if pub["state"] == "intent" and pub["commit_id"] is None and e.code in ("BAD_REQUEST", "WORKSPACE_GONE"):
+                bus.advance_publication(pub["job_id"], "intent", "refused", refusal=f"{e.code}: {e.message}")
+                continue
+            problems.append(f"{pub['ref']}: {e.code}: {e.message}")
+    return problems
 
 
 def proposal_message(pub: dict) -> tuple[str, dict]:
@@ -1055,7 +1328,7 @@ def proposal_message(pub: dict) -> tuple[str, dict]:
 
 
 def publish(bus: Bus, job_id: str, thread_id: str, participant: str, outcome: TurnOutcome,
-            max_total: int) -> dict:
+            max_total: int, locked: bool = False) -> dict:
     """Publish a finished (quiescent) change turn: commit the thread's workspace, create
     ``refs/agent-bus/<thread>/<n>`` and post change_proposal, through a ``change_publications``
     row keyed by the job, so the same job replayed after a crash at any point reconciles instead
@@ -1065,7 +1338,13 @@ def publish(bus: Bus, job_id: str, thread_id: str, participant: str, outcome: Tu
     is never moved.  Returns the row, at ``posted``.  The job is to be acknowledged only after.
     A job that already published (or was refused) gets that answer whatever became of the thread
     and its workspace since (codex-7 on #373); every ref change first checks the git directory
-    pinned when the publication began."""
+    pinned when the publication began.
+
+    A new publication's ``intent`` is recorded only while neither its job nor its thread is
+    cancelled, in one transaction (``Bus.begin_publication``), and ``Bus.cancel_thread`` cancels
+    both in one too: a cancel lands either before the capture (CANCELLED, nothing published) or
+    after the intent is recorded, and the proposal then goes out.  ``locked``: the caller already
+    holds the thread's workspace lock (a change job holds it from its turn through publication)."""
     pub = bus.publication(job_id)
     if pub is None:
         rec = bus.workspace(thread_id)
@@ -1080,7 +1359,7 @@ def publish(bus: Bus, job_id: str, thread_id: str, participant: str, outcome: Tu
     if pub["state"] == "refused":
         raise BusError("WORKSPACE_REFUSED", pub["refusal"] or "the capture was refused")
     gitdir = pub["gitdir"]
-    with ws_lock(thread_id) as mine:
+    with (_held() if locked else ws_lock(thread_id)) as mine:
         if not mine:
             raise BusError("THREAD_BUSY", f"{thread_id}'s workspace is in use")
         pub = bus.publication(job_id)  # prune marks only under this lock: what it says now holds

@@ -64,7 +64,7 @@ def test_doctor_reports_each_agent_without_turns_or_listings(env, passive, capsy
     rc, out = run(capsys, "--repo", str(env["repo"]))
     assert rc == 0
     assert "passive: no agent turns, no network" in out
-    for agent, recipe in (("claude", "11"), ("codex", "7"), ("antigravity", "20"), ("copilot", "3")):
+    for agent, recipe in (("claude", "11"), ("codex", "8"), ("antigravity", "20"), ("copilot", "3")):
         assert f"fake-{agent} 0.0.0" in out and f"recipe       {agent}/{recipe}" in out
     assert 'INCONCLUSIVE: --ignore-rules, -c sandbox_mode="read-only"' in out
     assert "INCONCLUSIVE: --permission-mode dontAsk" in out
@@ -80,7 +80,7 @@ def test_doctor_json(env, passive, capsys):
     rep = json.loads(out)
     assert rc == 0 and rep["passive"] is True and rep["checkout"] == str(env["repo"]) and rep["failed"] == 0
     codex = rep["agents"]["codex"]
-    assert codex["version"] == "fake-codex 0.0.0" and codex["recipe"] == "codex/7"
+    assert codex["version"] == "fake-codex 0.0.0" and codex["recipe"] == "codex/8"
     assert codex["executable"]["path"].endswith("fake-codex")
     for a in rep["agents"].values():
         assert a["write_isolation"]["status"] == "inconclusive"

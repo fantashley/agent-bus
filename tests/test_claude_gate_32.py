@@ -190,10 +190,10 @@ def test_an_enabled_plugins_update_is_a_new_fingerprint_when_a_part_that_counts_
 
 def test_codex_evidence_keeps_its_fingerprint(claude_gated):
     """The Claude slice leaves Codex's descriptor, and so its stored evidence, as it was."""
-    assert isolation.CHECK_RECIPES["codex"] == isolation.CHECK_RECIPE == "4"
+    assert isolation.CHECK_RECIPES["codex"] == isolation.CHECK_RECIPE == "5"
     conf = cfg.Config.load()
     desc = isolation.describe(claude_gated["bus"], adapter("codex", conf), "read-only", "/", "/")[0]
-    assert desc["check"] == "4" and not {"claude_auth", "claude_settings", "plugins", isolation.ABOUT} & set(desc)
+    assert desc["check"] == "5" and not {"claude_auth", "claude_settings", "plugins", isolation.ABOUT} & set(desc)
 
 
 # ------------------------------------------------------------- the gate

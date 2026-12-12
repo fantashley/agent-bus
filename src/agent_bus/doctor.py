@@ -996,6 +996,8 @@ def gate_report(bus, conf: Config, participant: str, repo: str) -> list[dict]:
     if allowed and ad.runs_commands and conf.peer_commands(repo) and not ad.commands_unavailable():
         dirs = usable_review_dirs(conf, repo)[0]
         modes.append(("commands", ad.commands_path(dirs), dirs))
+        if participant in conf.peer_writes(repo):  # a change turn (#17 stage 2)
+            modes.append(("writable", ad.commands_path(dirs), dirs))
     out = []
     for mode, path, dirs in modes:
         g = isolation.gate(bus, conf, ad, mode, repo, repo, path, dirs)

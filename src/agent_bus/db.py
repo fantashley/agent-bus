@@ -333,6 +333,13 @@ CREATE TABLE IF NOT EXISTS change_publications (  -- one change job's proposal, 
     UNIQUE (thread_id, n)
 );
 CREATE INDEX IF NOT EXISTS change_publications_commit ON change_publications(commit_id);
+CREATE TABLE IF NOT EXISTS change_scopes (  -- a writable turn's systemd scope until it is seen empty (#17 stage 2)
+    unit TEXT PRIMARY KEY,              -- agent-bus-<job>-<nonce>, recorded before the CLI is launched in it
+    thread_id TEXT NOT NULL,
+    job_id TEXT NOT NULL,
+    cgroup TEXT,                        -- its cgroup directory, once seen
+    created_at REAL NOT NULL
+);
 """
 
 # Created by Bus._migrate, not SCHEMA: its absence marks a database from before #41,
@@ -950,6 +957,27 @@ class Bus:
                                     (thread_id, tdir_dev, tdir_ino))
         return cur.rowcount == 1
 
+    # A writable turn's scope is recorded before its CLI is launched and forgotten only once it is
+    # seen empty (writable.settle_scopes), so a worker that dies mid-turn leaves it to be emptied
+    # before the workspace is used or removed again (codex-2 on #375).
+
+    def add_scope(self, unit: str, thread_id: str, job_id: str) -> None:
+        with self.tx():
+            self.conn.execute("INSERT INTO change_scopes (unit, thread_id, job_id, created_at) VALUES (?,?,?,?)",
+                              (unit, thread_id, job_id, _now()))
+
+    def set_scope_cgroup(self, unit: str, cgroup: str) -> None:
+        with self.tx():
+            self.conn.execute("UPDATE change_scopes SET cgroup=? WHERE unit=?", (cgroup, unit))
+
+    def scopes(self, thread_id: str) -> list[dict]:
+        return [dict(r) for r in self._all("SELECT * FROM change_scopes WHERE thread_id=? ORDER BY created_at",
+                                           thread_id)]
+
+    def forget_scope(self, unit: str) -> None:
+        with self.tx():
+            self.conn.execute("DELETE FROM change_scopes WHERE unit=?", (unit,))
+
     # A publication row moves intent -> ref_written -> posted (or intent -> refused); each step is
     # conditional on the state it leaves, so a replay racing the original can't redo one.
 
@@ -966,11 +994,18 @@ class Bus:
     def begin_publication(self, job_id: str, thread_id: str, participant: str, base: str,
                           ws_dev: int, ws_ino: int, repo: str, gitdir: str, gitdir_dev: int, gitdir_ino: int) -> dict:
         """The job's publication row: the one it already has (a replay never allocates n + 1), or
-        a new ``intent`` row with the thread's next n, allocated in the same transaction."""
+        a new ``intent`` row with the thread's next n, allocated in the same transaction.  A new
+        one only while neither the job nor the thread is cancelled (CANCELLED otherwise), checked
+        in that transaction: ``cancel_thread`` cancels both in one of its own, so a cancel lands
+        either before the intent (nothing is published) or after it (PR 2 of #17 stage 2)."""
         with self.tx():
             row = self.publication(job_id)
             if row:
                 return row
+            job = self._one("SELECT status FROM jobs WHERE id=?", job_id)
+            t = self._one("SELECT status FROM threads WHERE id=?", thread_id)
+            if (job is not None and job["status"] == "cancelled") or (t is not None and t["status"] == "cancelled"):
+                raise BusError("CANCELLED", f"{thread_id} was cancelled before its change was captured")
             n = self._one("SELECT COALESCE(MAX(n), 0) + 1 AS n FROM change_publications WHERE thread_id=?",
                           thread_id)["n"]
             now = _now()

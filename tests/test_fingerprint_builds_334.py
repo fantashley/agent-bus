@@ -120,7 +120,7 @@ def test_a_review_dir_already_first_on_the_callers_path_still_counts(env, gated,
 
 def test_old_evidence_stops_counting(env):
     # The formula changed (#334): every earlier check is of another revision.
-    assert isolation.CHECK_RECIPE == "4"
+    assert isolation.CHECK_RECIPE == "5"
 
 
 def test_evidence_from_one_build_lets_another_builds_review_run(env, no_spawn, gated, monkeypatch, builds):

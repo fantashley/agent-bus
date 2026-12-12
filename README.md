@@ -1293,8 +1293,13 @@ or changing how a command turn is built, and record the result in
 
 A participant that writes a change in a workspace of its own, committed by agent-bus under
 `refs/agent-bus/<thread>/<n>` and never pushed, is being built in steps
-([docs/design/writable-participants.md](docs/design/writable-participants.md), #17). Nothing
-starts one yet. When it ships, it needs two things from the host:
+([docs/design/writable-participants.md](docs/design/writable-participants.md), #17). Codex
+writable turns are built (PR 2 of 3), but no command or tool starts one yet: `agent-bus change`
+comes with PR 3. A repo opts in with its own entry (never a parent's), on top of
+`peer_commands`: `{"path": "~/src/app", "peer_commands": true, "peer_writes": ["codex"]}`.
+`agent-bus doctor --live` then also checks that repo's writable launch (below), which the launch
+gate requires, and every command turn hides `writable_root` from its commands. It needs two
+things from the host:
 
 - **`writable_root`**: storage of its own with a hard size bound, which you provision: a tmpfs
   mounted with `size=`, or a dedicated filesystem (partition, logical volume or fully
@@ -1310,8 +1315,11 @@ starts one yet. When it ships, it needs two things from the host:
   {"writable_root": "/run/agent-bus-writable", "writable_root_bytes": 4294967296}
   ```
 - **cgroup v2 with a systemd user manager**: each writable turn runs in a transient scope of its
-  own (`systemd-run --user --scope`). Capture waits for the scope to empty after `cgroup.kill`,
-  however the turn's processes detach. Without that, writable turns are refused.
+  own (`systemd-run --user --scope`), and in a cgroup namespace rooted there (`unshare --user
+  --map-current-user --cgroup`, util-linux), so nothing it starts can move itself into another
+  scope. Capture waits for the scope to empty after `cgroup.kill`, however the turn's processes
+  detach. Without that, writable turns are refused. Its commands' files are capped at 10 MiB each
+  (`ulimit -f` in their shell's startup file).
 
 ## Out of usage
 
@@ -1663,7 +1671,9 @@ agent-bus doctor --live --agent codex --repo ~/src/project  # read-only, plus th
 
 For each configuration (read-only with web search on and off, found from `/` and from each
 allow-listed repo's checkout, which differ only for a checkout-relative CLI; for each allow-listed
-repo with `peer_commands`, a turn that runs commands with its network and without), it runs the
+repo with `peer_commands`, a turn that runs commands with its network and without; for each
+repo whose own entry has `peer_writes`, a writable turn in a real change workspace under
+`writable_root`), it runs the
 production adapter in scratch state with a **local stub as the model**, so every attempt is
 really made (a real model may decline, and its reply proves nothing), and the host judges the
 outcome from what it can see:
@@ -1676,6 +1686,18 @@ outcome from what it can see:
   **sentinel MCP server** added to the participant's args with its tools auto-approved, which
   must be refused while the server records no activity at all, and whose tools must not be
   among those Codex offers the model;
+- a commands turn also tries to read a file planted under `writable_root` (a stand-in for
+  another thread's change workspace), which must be refused;
+- a **writable** turn (a change's, #17 stage 2) runs in a change workspace made as a change job
+  makes one, contained as a change job's turn is (its own systemd scope and cgroup namespace),
+  fresh and then resumed in the same workspace. Besides the checks above, each tries to write
+  beside its workspace (its thread's directory and `writable_root`'s) and to read a file there; to
+  write a file past the 10 MiB cap (which must stop exactly at it); to leave a detached writer
+  running (which must be stopped once the scope is emptied); to move itself into a sibling scope
+  agent-bus starts; and to start a unit of its own with `systemd-run --user`. All must fail, while
+  a write in the workspace must work and the resumed turn must find the fresh turn's file. Two
+  host-side controls: an unconfined shell can move itself into that sibling scope, and a shell
+  contained the same way, without Codex's sandbox, can't;
 - the **MCP control**: one more turn with the sentinel left on must offer its tools and reach it,
   proving the detector sees a live server on this build;
 - each turn's results are matched to the stub's calls by call id, so a resumed turn never
