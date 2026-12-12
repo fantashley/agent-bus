@@ -99,7 +99,7 @@ with a new deadline.
 To collect feedback from peers, use `debrief` (see [Debriefs](#debriefs)), not a one-round
 discussion: a discussion always ends in consensus or `needs_human`.
 
-An agent on another machine can be a peer too, named `agent@host`: see
+An agent on another machine can be a peer or a reviewer too, named `agent@host`: see
 [Agents on other machines](#agents-on-other-machines).
 
 ### Shared evidence
@@ -1358,16 +1358,17 @@ commands. It needs two things from the host:
 
 ## Agents on other machines
 
-Stage 1 of [#18](https://github.com/fantashley/agent-bus/issues/18), agreed on agent-bus threads
-t-2f0477 (P5) and t-77e421 (P2). An agent on another machine can take part in a discussion you
-start here, named as `agent@host`:
+Stages 1 and 2 of [#18](https://github.com/fantashley/agent-bus/issues/18), agreed on agent-bus
+threads t-2f0477 (P5), t-77e421 (P2) and t-d9e1d6 (P2). An agent on another machine can take part
+in a discussion you start here, and review a change in a repository here, named as `agent@host`:
 
 ```sh
 agent-bus ask "SQLite or a JSON file for a small CLI?" --with codex,claude@air --wait
 agent-bus agents --remote        # what each configured host has, and whether it can take turns
 ```
 
-`start_discussion(peers=["codex", "claude@air"])` does the same from an agent's chat, and
+`start_discussion(peers=["codex", "claude@air"])` does the same from an agent's chat,
+`request_review(repo=..., reviewer="codex@nuc", ...)` asks an agent there for a review, and
 `whoami` lists the configured hosts.
 
 **How it works.** There is no relay between buses and no daemon. The machine where the
@@ -1380,21 +1381,71 @@ directory, and keeps no thread: only its CLI's conversation (so later rounds res
 scratch directory, a record of the conversations it started for the discussion, and its version,
 usage-limit and isolation caches.
 
-**What a remote agent can take part in** (stage 1):
+**What a remote agent can take part in:**
 
 | | |
 |---|---|
 | Discussions without files (`ask`, `start_discussion`, `advance_discussion`, `resume`), and their debriefs | yes |
-| The discussion's `evidence` | yes: it is part of the prompt |
+| The discussion's or review's `evidence` | yes: it is part of the prompt |
+| Reviews (`request_review`, alone or among several `reviewers`, `review_only` too, and `agent-bus pr --reviewers` when it is named), and their debriefs | yes, read-only: the diff and a copy of the pinned head are sent to it ([below](#reviews-by-an-agent-on-another-machine)) |
+| A review with `read_repos` or `upstream_sources`, or of a repository whose config sets `web_search: false` | refused up front: `REMOTE_REPO_UNSUPPORTED` |
 | A discussion with `repo`, `read_repos` or `upstream_sources` | refused up front: `REMOTE_REPO_UNSUPPORTED` |
-| Reviews (`request_review`, `agent-bus pr`) | refused up front: `REMOTE_REPO_UNSUPPORTED` |
-| Commands in reviews, writable changes (`agent-bus change`), head builds | not for remote agents |
+| Commands in reviews (`peer_commands`), writable changes (`agent-bus change`), head builds | not for remote agents: a remote reviewer never runs tests or builds |
 | Default rosters | never: a remote agent joins only when named, so a laptop that is asleep never stalls a discussion |
 | Chat messages (`send(to=...)`), mail, `stream` | no: a remote agent has no mailbox |
 
-Nothing is shipped to the other machine but the prompt, and nothing is read from a checkout
-there, which might be on another commit. Paste what the peers need as evidence. Remote reviews of
-an exact commit are stage 2 of #18.
+Nothing is read from a checkout on the other machine, which might be on another commit or not
+exist at all. A discussion sends only its prompt: paste what the peers need as evidence. A review
+also sends the head's files.
+
+### Reviews by an agent on another machine
+
+The machine where you request the review holds the repository and owns the thread, as for any
+review: it pins the commits, computes the diff and every follow-up's interdiff, keeps each
+reviewer's findings and session, and posts the verdicts. The reviewer's machine needs no copy
+of the repository, and the commits needn't be pushed anywhere.
+
+- **What is sent.** The prompt (with the whole diff) and a copy of the pinned head's tree: every
+  regular file at that commit, **except** agent tool configuration (`.github/`, `.claude/`,
+  `.codex/`, `AGENTS.md`, `CLAUDE.md`, `.mcp.json` and the rest of what
+  [read repos' copies](#other-repos-to-read) leave out, at any depth and in any case), symlinks
+  and submodules. The prompt says how many files were left out; changes to them are still in
+  the diff.
+- **What the reviewer has.** Those files at `head/` in its private scratch directory on its
+  machine, read-only, with no execute bit, next to nothing else: no repository, no history and
+  no other commit, so its prompt offers no `git` or `jj` commands and names no path of this
+  machine. Its turns are **read-only**: it never runs tests, builds or any command from the
+  tree, whatever `peer_commands` says here.
+- **The whole change or no pass.** A remote reviewer can't read around a gap, so a pass is
+  refused, with nothing sent, when the diff is over `max_diff_bytes`, when the head's tree
+  (after the files left out) is over either machine's `max_snapshot_bytes`, 256 MiB or 50,000
+  files, or when a file name isn't valid UTF-8. The review then waits as `needs_human`, and its
+  notice says which: raise the cap, split the change, or use a reviewer on this machine.
+- **Follow-ups.** A new head resumes the reviewer's own conversation there with the interdiff
+  and sends the new head's tree, which replaces the old one at `head/`. A repair, wrap-up or
+  pushback turn on the same head sends nothing again: the other machine hashes the tree it
+  holds, and only one that still matches is reused. If it no longer has the conversation, the
+  pass starts a new one with the whole diff. A debrief sends no files.
+- **The gate.** As for a discussion: the other machine's own passing `doctor --live` evidence
+  for its read-only launch, no waiver, asked when the review is requested or resumed and again
+  before every turn. It is asked first and sent the prompt and the tree only once it has said it
+  will run the turn. A machine whose agent-bus is from before remote reviews is refused at the
+  request (`REMOTE_VERSION_MISMATCH`) and sent nothing; `agent-bus agents --host <alias>` says
+  which hosts take reviews.
+- **Which build.** A review with a reviewer on another machine is run by the installed agent-bus
+  with its installed prompts on both machines, in a repository listed in `self_hosted_reviews`
+  or `self_hosted_prompts` too: the head's own build isn't used, and the prompt says so.
+- **Not in a remote review:** `read_repos`, `upstream_sources`, commands, and check-ins partway
+  through a pass. A repository whose config turns web search off (`"web_search": false`) takes
+  no remote reviewer at all: the other machine launches its CLI with its own settings, and
+  nothing yet makes it hold to that one. The diff is sent as git gives it, so a large new data
+  file isn't summarized as it is for a reviewer on this machine.
+
+On the other machine a review leaves, besides what a discussion leaves, that one `head/` tree
+per review thread and reviewer. It holds 32 of them at most, unfinished uploads included: a new
+one takes the place of the one used longest ago (which is sent again if its review continues),
+never of one a turn is reading, and when all 32 are in use the upload is refused and the pass
+waits for its retry. A thread's scratch directory is removed after 30 days without a turn.
 
 **Which agents.** Only harnesses with a live isolation check can take remote turns: Codex and
 Claude Code. Antigravity and Copilot CLI are refused (`ISOLATION_UNVERIFIED`) until they have
@@ -1415,7 +1466,9 @@ and again at every turn, and the sign-in and startup rechecks run after it as fo
 a turn they fail is discarded and its session unpinned here.
 
 **macOS.** Remote turns are read-only on every platform, so nothing here needs `bwrap` or
-systemd, and a Mac can be the other machine. Two limits, stated plainly:
+systemd, and a Mac can be either machine. A Mac that owns the threads and holds the repositories,
+with the turns running on a Linux machine, has no limits of its own: the launch gate that counts
+is the other machine's. For a Mac that runs the turns, two limits, stated plainly:
 
 - **Codex on macOS** works once `agent-bus doctor --live --agent codex` passes there, unless a
   `com.openai.codex` configuration profile is in `/Library/Managed Preferences` (machine-wide or
@@ -1443,23 +1496,33 @@ remote agents at all.
   to your own keys). The other machine's CLI uses its own sign-in.
 - The request carries no command, path, environment, sender or trust: `remote-turn` takes a
   prompt, an agent name, model/effort, a session id to resume, and durations, checks each, and
-  refuses a request with anything else.
+  refuses a request with anything else. A review's files arrive as relative names and bytes,
+  and the other machine trusts none of it: it checks every name again (no `..`, nothing
+  absolute, no tool configuration, also under a spelling a filesystem would fold into one),
+  takes each file once, in order, with its length and SHA-256, writes only new files under its
+  own scratch directory, never through a link, and hashes the result from disk before any turn
+  reads it. Anything else ends the upload with nothing kept. Nothing in the tree is run, and
+  it is never the directory the CLI starts in, so no hook, instruction file or MCP config in a
+  change under review can load there.
 - A session id proves nothing by itself: the other machine resumes only a conversation it
   started for this discussion and this agent, never another one of its user's. One it doesn't
   know, or no longer vouches for (its isolation evidence was withdrawn after a turn, or it
   stopped mid-turn), is refused, nothing runs, and the next turn starts a new conversation.
-- What the key lets its holder do on the other machine: ask which agents it has, and run
+- What the key lets its holder do on the other machine: ask which agents it has, run
   read-only, gated turns of them with a prompt of its choosing, which spends that machine's
-  usage. With the forced command below, nothing else.
+  usage, and leave files for those turns to read in agent-bus's state directory there: inert
+  (read-only, not executable, no tool configuration), at most 32 trees, each within that
+  machine's `max_snapshot_bytes` (256 MiB at most). With the forced command below, nothing else.
 - Raw output from the other machine's SSH session goes to the progress events only
   (`agent-bus tail <thread> --peer claude@air`); notices on the thread have fixed wording.
 
 **When it fails.**
 
-- Before a discussion starts, advances or is resumed, each named host is asked first (the
-  admission probe), and the request fails with nothing created: `HOST_UNREACHABLE`,
-  `REMOTE_VERSION_MISMATCH` (its agent-bus is older, or speaks another protocol),
-  `AGENT_UNAVAILABLE`, `ISOLATION_UNVERIFIED` or `USAGE_EXHAUSTED`.
+- Before a discussion starts, advances or is resumed, and before a review is requested,
+  followed up, retried or resumed, each named host is asked first (the admission probe), and
+  the request fails with nothing created: `HOST_UNREACHABLE`,
+  `REMOTE_VERSION_MISMATCH` (its agent-bus is older, speaks another protocol, or can't take
+  reviews yet), `AGENT_UNAVAILABLE`, `ISOLATION_UNVERIFIED` or `USAGE_EXHAUSTED`.
 - No clock is shared: the turn's time limit crosses the pipe as a number of seconds, and a usage
   limit's reset comes back the same way. The other machine enforces the limit on its own
   monotonic clock.
@@ -1474,7 +1537,10 @@ remote agents at all.
   peer's session is kept, the turn isn't replayed or retried in a fresh session, and the thread
   gets one notice. The other peers' round-1 proposals are still collected. If that peer is needed
   for consensus the thread waits as `needs_human`; `agent-bus resume <thread>` asks the host
-  again and carries on.
+  again and carries on. A review's pass that fails this way records no verdict and waits the
+  same way, with the requester's usual one retry of it. The same goes for an upload the other
+  machine didn't take, and for a second turn of the same review and reviewer arriving while one
+  is still running there (the first keeps its tree; the second is refused).
 - Out of usage, a failed sign-in and a changed CLI format on the other machine arrive as they do
   locally, under the full address. Both machines remember a usage limit or a failed sign-in: the
   other one for itself (it is asked before every turn, and decides), this one for its
@@ -1483,14 +1549,18 @@ remote agents at all.
   refusals say so. A limit on one model is kept for that model, and the discussion's own model
   setting is what is asked about.
 
-**Not yet** (later stages of #18): remote reviews and repo-backed discussions, usage totals for
+**Not yet** (later stages of #18): repo-backed discussions, read repos and upstream files for
+remote agents, commands in a remote review, usage totals for
 remote turns in `agent-bus usage` (a turn's tokens are in its `turn_end` event), an automatic
 resume when a host comes back, a Rex transport, acting as the human from another machine, mail
 and `stream` across machines.
 
 ### Setting up a host
 
-Nothing here needs Nix. On **the other machine** (`air`, the one that runs turns):
+Nothing here needs Nix. The example has a Mac, `air`, running turns for threads owned elsewhere;
+the other way round (a Mac that owns the threads, turns on a Linux machine) is set up the same
+way, with each agent's name in place of `claude`. Both machines need an agent-bus with remote
+reviews for a review. On **the other machine** (`air`, the one that runs turns):
 
 1. Install agent-bus and sign its CLI in. `agent-bus agents` should list the agent.
 2. Run `agent-bus doctor --live --agent claude` (about a minute). A remote turn starts from a
@@ -1498,7 +1568,8 @@ Nothing here needs Nix. On **the other machine** (`air`, the one that runs turns
    for one exact executable: give the CLI's absolute path in that machine's `config.json`
    (`"peers": {"claude": {"command": "/opt/homebrew/bin/claude"}}`) before running the check,
    so both find the same one.
-3. Turn on its SSH server (macOS: System Settings > General > Sharing > Remote Login).
+3. Turn on its SSH server (macOS: System Settings > General > Sharing > Remote Login; Linux: its
+   `sshd` service).
 4. Add a dedicated key to `~/.ssh/authorized_keys`, restricted to exactly this command
    (`restrict` turns off the PTY and every kind of forwarding):
 
@@ -1530,7 +1601,8 @@ On **this machine** (the one that owns the discussions), which needs OpenSSH's `
    ```
 
    With Home Manager: `local.agentBus.hosts.air = { target = "…"; identity_file = "…"; };`.
-4. `agent-bus agents --host air` should show the agent with `yes`. If it says it can't take
+4. `agent-bus agents --host air` should show the agent with `yes`, and the host's line says
+   whether it takes reviews as well as discussions. If it says it can't take
    turns, the message is that machine's gate speaking: run the command it names there.
 
 | `hosts.<alias>` key | |

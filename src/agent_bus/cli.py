@@ -456,7 +456,11 @@ def cmd_remote_agents(conf: cfg.Config, args: argparse.Namespace) -> int:
         if not h["reachable"]:
             print(f"{alias} ({where}): {h['error']}: {h['message']}")
             continue
-        print(f"{alias} ({where}): agent-bus {h['agent_bus']} on {h['platform']}")
+        # Reviews need a host whose agent-bus has them (#18 stage 2): said here, so an older one
+        # is found before a review is refused with REMOTE_VERSION_MISMATCH.
+        reviews = ("discussions and reviews" if remote.REVIEW in h["capabilities"] else
+                   "discussions only: its agent-bus is from before remote reviews, update it to review there")
+        print(f"{alias} ({where}): agent-bus {h['agent_bus']} on {h['platform']} ({reviews})")
         for name, a in h["agents"].items():
             takes = a["available"] and a["gate"] is not None and a["gate"]["ok"] and not a["out_of_usage"]
             known = conf.is_peer(f"{name}@{alias}")

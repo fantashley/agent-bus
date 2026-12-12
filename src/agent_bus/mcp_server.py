@@ -138,7 +138,7 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
         """Your agent-bus identity (participant name, harness and session id), and which other
         agents are available on this machine to message, discuss with or ask for a review.
         `hosts` lists other machines the user configured: an agent there can be a discussion
-        peer, named "agent@host" (see start_discussion)."""
+        peer or a reviewer, named "agent@host" (see start_discussion and request_review)."""
         def me() -> dict[str, Any]:
             conf = svc.config
             avail = conf.availability()
@@ -350,6 +350,19 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
         its earlier findings and sees only the interdiff plus any replies you posted on the thread.
         model/effort optionally set the reviewer's model and reasoning effort for this review
         thread (kept for follow-up passes unless given again).
+
+        A reviewer on another machine is named "agent@host" (a host `whoami` lists), alone or in
+        `reviewers`, only when you mean it. agent-bus sends it the diff and a copy of the pinned
+        head, minus tool configuration (.github/, .claude/, AGENTS.md, .mcp.json and the like),
+        symlinks and submodules, which it reads on its own machine: it has no repository or
+        history, and it is read-only whatever the repo's peer_commands says, so give your
+        commands and results in `testing` and anything else it needs in `evidence`. Such a
+        review takes no read_repos or upstream_sources, and no repo whose config turns web
+        search off (REMOTE_REPO_UNSUPPORTED). Its host is
+        asked first, so the request can fail up front (HOST_UNREACHABLE, ISOLATION_UNVERIFIED,
+        or REMOTE_VERSION_MISMATCH when its agent-bus is from before remote reviews). A pass
+        whose diff or tree is over the size caps isn't sent: the thread waits for the human
+        with a notice saying which.
 
         Give `reviewers` (a list) instead of `reviewer` when several agents must all approve.
         They review one at a time on one thread: each approval hands the head to the next, a
