@@ -28,35 +28,33 @@ MAX_TOTAL = 60_000  # characters over every item's title and text
 
 
 # What an item's whole text may be when it is only a stand-in for output not yet pasted (#368:
-# "RUN7PLACEHOLDER" on t-d89da8, and t-431ade): checked on the text with surrounding brackets,
-# quotes and punctuation stripped, and only on a short one, so real evidence that merely
-# mentions a placeholder (or is short, like "3 passed") is never refused.
-PLACEHOLDER_MAX = 80
-WRAPPERS = " \t\r\n<>[]{}()\"'`*_.,:;!?-#|…"
-PLACEHOLDER_WORDS = {"tbd", "tba", "todo", "fixme", "xxx", "placeholder", "output", "transcript", "result",
-                     "results", "logs", "paste", "pasteme", "insert", "fill", "fillme", "lorem", "lorem ipsum",
-                     "to do", "to be added", "to follow", "coming soon", "fill in", "fill me in", "paste here",
-                     "insert here", "output here", "results here", "transcript here", "log here", "logs here"}
-PLACEHOLDER_PHRASES = re.compile(
-    r"(?:paste|insert|fill in)\b.{0,60}\b(?:here|later|below)"  # "paste the output here"
-    r"|placeholder(?:\s*:|\s+for\b).{0,60}"  # "placeholder: run 7 output", "placeholder for run 7"
-    r"|(?!.*\b(?:no|not|without|never|replaced|removed|found|fixed|rejected)\b)(?:\S+\s+){1,3}placeholder"
-    r"|(?:\S+\s+){0,3}(?:output|transcript|results?|logs?|evidence)\s+(?:goes here|will go here|tbd|to follow"
-    r"|to be (?:added|pasted|filled in))")  # "run 7 output goes here", "pytest results tbd"
+# "RUN7PLACEHOLDER" on t-d89da8, and t-431ade).  Explicit shapes only, matched on the whole text
+# (inside at most one pair of brackets or backticks), so real short output is never refused: "{}",
+# "[]", "." (pytest progress), "3 passed", "tests/test_a.py::test_placeholder", "12:placeholder",
+# "SKIPPED [1] output to follow" or "paste emits the delimiter here" (codex-1 to codex-3).
+PLACEHOLDER_MARKERS = re.compile(
+    r"\.{3}|…|tbd|tba|todo|fixme|placeholder|lorem ipsum.*|output|transcript|results?|logs?|"
+    r"(?:paste|insert)(?: (?:the|real|full|actual|command|pytest|probe|test|run \d+))*"
+    r"(?: (?:output|transcript|results?|logs?|text|evidence))?(?: here)?|"
+    r"(?:output|transcript|results?|logs?|evidence) (?:goes )?here|"
+    r"placeholder(?: for| of|:) [\w .#:/-]{1,60}",
+    re.IGNORECASE)
+PLACEHOLDER_TOKEN = re.compile(r"[A-Z0-9_-]*PLACEHOLDER[A-Z0-9_-]*")  # RUN7PLACEHOLDER, not test_placeholder
+PAIRS = {"<": ">", "[": "]", "(": ")", "{": "}", "`": "`"}
 
 
 def placeholder(text: str) -> bool:
-    """Whether an item's text is obviously only a placeholder (#368): nothing but brackets and
-    punctuation ("...", "<>"), one marker word or token ("TBD", "<output>", "RUN7PLACEHOLDER"),
-    or a short stand-in phrase ("(paste output here)", "placeholder for run 7")."""
-    core = " ".join(text.strip(WRAPPERS).split()).lower()
-    if not core:
+    """Whether an item's text is obviously only a placeholder (#368): a marker such as "TBD",
+    "...", "<output>", "(paste the pytest output here)" or "placeholder for run 7", or an
+    all-capitals token naming one ("RUN7PLACEHOLDER"), each as the whole text."""
+    core = text.strip()
+    if core in ("<>", "<...>", "[...]", "(...)", "<…>"):
         return True
-    if len(core) > PLACEHOLDER_MAX:
-        return False
-    if core in PLACEHOLDER_WORDS or (" " not in core and "placeholder" in core):
-        return True
-    return PLACEHOLDER_PHRASES.fullmatch(core) is not None
+    for _ in range(2):  # "<output>", "{{placeholder}}", "`<insert log here>`"
+        if len(core) > 2 and PAIRS.get(core[0]) == core[-1]:
+            core = core[1:-1].strip()
+    core = " ".join(core.split())
+    return bool(PLACEHOLDER_MARKERS.fullmatch(core) or PLACEHOLDER_TOKEN.fullmatch(core))
 
 
 def check(evidence: Any, placeholders: bool = True) -> list[dict] | None:
