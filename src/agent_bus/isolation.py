@@ -18,9 +18,13 @@ check runs again.
 
 A Claude launch is described by the same common part (no sandbox launcher: its commands run in
 agent-bus's own sandbox) and what else could change its tools, MCP servers or hooks
-(``doctor.claude_policy``: its sign-in, its user settings and enabled plugins); a managed or
-server-managed source, or any sign-in but a personal claude.ai plan, refuses it outright
-(t-3d0f71, P4).
+(``doctor.claude_policy``: its sign-in, its user settings key by key, and the plugins it loads by
+the content of the parts a turn can use); a managed or server-managed source, or any sign-in but
+a personal claude.ai plan, refuses it outright (t-3d0f71, P4).  A descriptor's ``about`` part
+(plugin versions and folders) is shown and checked but doesn't count in its fingerprint.
+
+A refusal for want of evidence names what changed since the nearest passing check
+(``_changed``), part by part, and the command to run (#32, t-e886b1 item 2).
 
 The gate (``gate``) refuses a launch with ``ISOLATION_UNVERIFIED`` when the newest check of its
 fingerprint didn't pass for both capabilities (none, failed or inconclusive; a version bump is a
@@ -51,8 +55,10 @@ GATED = frozenset({"codex", "claude"})
 # Each harness's live check revision: bump one when what doctor --live checks for it changes, or
 # how its launch is described (``describe``), so earlier results stop counting; the other
 # harness's evidence stands.  codex 4: the commands' PATH is described without the CLI's own PATH,
-# which held the computing agent-bus build's directories (#334).  claude 1: the first.
-CHECK_RECIPES = {"codex": "4", "claude": "2"}
+# which held the computing agent-bus build's directories (#334).  claude 3: plugins by the content
+# a turn can use, not their version or commit, each turn checking the ones it loads, and user
+# settings key by key (#32, t-e886b1 item 2).
+CHECK_RECIPES = {"codex": "4", "claude": "3"}
 CHECK_RECIPE = CHECK_RECIPES["codex"]
 CAPABILITIES = ("write", "mcp")
 MODES = ("read-only", "commands")
@@ -168,6 +174,7 @@ def describe(bus, ad, mode: str, launch_dir: str, cwd: str, path: str | None = N
         desc["claude_auth"] = pol["basis"]
         desc["claude_settings"] = pol["settings"]
         desc["plugins"] = pol["plugins"]
+        desc[ABOUT] = {"plugins": pol["plugin_about"]}
         if mode == "commands":
             # The review_path directories the broker binds first on the commands' PATH (#319), as
             # ``Worker.tools_plan`` keeps them, whichever caller gives them.
@@ -250,8 +257,26 @@ def _launcher(bus, ad, launch_dir: str, path: str | None) -> dict:
     return {"bwrap": os.path.realpath(ident[0]), "sha256": exe_digest(bus, ident)}
 
 
+# A descriptor's part that is shown but doesn't count in its fingerprint: what a refusal names
+# when the part that counts changes (a plugin's version), and what a turn checks its startup
+# against (where each plugin loads from, ``ClaudeAdapter.init_plugins``).
+ABOUT = "about"
+
+
 def fingerprint(desc: dict) -> str:
-    return _digest(desc)
+    return _digest({k: v for k, v in desc.items() if k != ABOUT})
+
+
+def plugin_roots(desc: dict | None) -> dict | None:
+    """{plugin id: the real paths of the folders it loads from} of a Claude descriptor, for its
+    turn's own startup check (``ClaudeAdapter.init_plugins``); None for another harness's."""
+    if not desc or desc.get("harness") != "claude":
+        return None
+    out: dict = {}
+    for x in (desc.get(ABOUT) or {}).get("plugins") or ():
+        if isinstance(x, dict) and isinstance(x.get("id"), str) and isinstance(x.get("root"), str):
+            out.setdefault(x["id"], set()).add(os.path.realpath(x["root"]))
+    return out
 
 
 def verdict(checks: list[list[str]], capability: str) -> str:
@@ -271,25 +296,122 @@ def _when(t: float) -> str:
     return time.strftime("%Y-%m-%d %H:%M", time.localtime(t))
 
 
+_NAMES = {"executable": "the executable", "version": "the CLI version", "recipe": "agent-bus's adapter recipe",
+          "check": "the live check's revision", "web_search": "web search", "network": "the commands' network",
+          "commands_path": "the commands' review_path", "sandbox_launcher": "the sandbox's bwrap",
+          "args": "the configured args", "env": "the configured env", "codex_home": "CODEX_HOME",
+          "mcp_servers": "the configured MCP servers", "cloud_config": "the sign-in", "claude_auth": "the sign-in",
+          "claude_settings": "Claude Code's user settings", "plugins": "the Claude Code plugins"}
+
+
+def _short(value: object, n: int = 80) -> str:
+    """A value from a config file or CLI, fit for a notice: no controls, at most ``n`` characters."""
+    from .provenance import printable
+    text = printable(value if isinstance(value, str) else json.dumps(value, sort_keys=True))
+    return text if len(text) <= n else text[:n - 1] + "…"
+
+
+def _was(a: object, b: object) -> str:
+    return f"{_short(a) if a is not None else 'none'} -> {_short(b) if b is not None else 'none'}"
+
+
+def _plugin_changes(old: dict, new: dict) -> list[str]:
+    """Which plugins changed between two Claude descriptors, by id: added, removed, or which of
+    their parts that count (``doctor.claude_plugin_parts``), with their version before and after."""
+    a, b = old.get("plugins"), new.get("plugins")
+    if not (isinstance(a, list) and isinstance(b, list) and all(isinstance(x, dict) for x in a + b)):
+        return [f"{_NAMES['plugins']} (recorded differently by the earlier check)"]
+    vers = {side: {x.get("id"): x.get("version") for x in (d.get(ABOUT) or {}).get("plugins") or ()
+                   if isinstance(x, dict)} for side, d in (("old", old), ("new", new))}
+    key = lambda x: (x.get("id"), x.get("scope"), x.get("project"))  # noqa: E731
+    was, now = {key(x): x for x in a}, {key(x): x for x in b}
+    out = []
+    for k in sorted(set(was) | set(now), key=lambda k: json.dumps(k)):
+        pid = _short(k[0])
+        where = f" ({_short(k[1])} scope)" if k[1] not in (None, "user") else ""
+        if k not in now:
+            out.append(f"plugin {pid}{where} removed")
+        elif k not in was:
+            v = vers["new"].get(k[0])
+            out.append(f"plugin {pid}{where} added" + (f" ({_short(v)})" if v else ""))
+        elif was[k] != now[k]:
+            pa, pb = was[k].get("parts") or {}, now[k].get("parts") or {}
+            parts = sorted(p for p in set(pa) | set(pb) if pa.get(p) != pb.get(p))
+            va, vb = vers["old"].get(k[0]), vers["new"].get(k[0])
+            out.append(f"plugin {pid}{where}" + (f" {_was(va, vb)}" if va != vb else "")
+                       + f": {', '.join(_short(p, 40) for p in parts[:6]) or 'its record'}"
+                       + (f" and {len(parts) - 6} more" if len(parts) > 6 else "") + " changed")
+    return out
+
+
+def _change(k: str, a: object, b: object, old: dict, new: dict) -> list[str]:
+    """What changed in part ``k`` of a launch descriptor, as specifically as it can say."""
+    name = _NAMES.get(k, k)
+    if k == "plugins":
+        return _plugin_changes(old, new)
+    if k == "version":
+        return [f"{name} ({_was(a, b)})"]
+    if k == "executable" and isinstance(a, dict) and isinstance(b, dict):
+        if a.get("real") != b.get("real"):
+            return [f"{name}'s path ({_was(a.get('real'), b.get('real'))})"]
+        if old.get("version") != new.get("version"):
+            return []  # the version line says it
+        return [f"{name}'s contents at the same version (sha256 {_was((a.get('sha256') or '?')[:12], (b.get('sha256') or '?')[:12])})"]
+    if k == "claude_settings" and isinstance(a, dict) and isinstance(b, dict):
+        keys = sorted(x for x in set(a) | set(b) if a.get(x) != b.get(x))
+        return [f"{name}: {', '.join(_short(x, 40) for x in keys[:8])}" + (f" and {len(keys) - 8} more" if len(keys) > 8 else "")]
+    if k == "claude_settings":
+        return [f"{name} (recorded differently by the earlier check)"]
+    if k == "claude_auth" and isinstance(a, dict) and isinstance(b, dict):
+        return [f"{name} (plan {_was(a.get('plan'), b.get('plan'))})"]
+    if k == "sandbox_launcher" and isinstance(a, dict) and isinstance(b, dict):
+        out = []
+        if a.get("broker") != b.get("broker"):
+            out.append("agent-bus's broker code (" + ", ".join(BROKER_MODULES) + ")")
+        if a.get("bwrap") != b.get("bwrap"):
+            out.append(f"{name} ({_was(a.get('bwrap'), b.get('bwrap'))})")
+        elif a.get("sha256") != b.get("sha256"):
+            out.append(f"{name}'s contents ({_short(b.get('bwrap'))})")
+        return out or [name]
+    if k == "commands_path" and isinstance(a, dict) and isinstance(b, dict):
+        ra, rb = a.get("review_path") or [], b.get("review_path") or []
+        diff = [f"+{_short(d)}" for d in rb if d not in ra] + [f"-{_short(d)}" for d in ra if d not in rb]
+        if a.get("guard") != b.get("guard"):
+            diff.append("its guard directory")
+        return [f"{name}" + (f" ({', '.join(diff)})" if diff else "")]
+    if k == "mcp_servers" and isinstance(a, list) and isinstance(b, list):
+        na = {x[0] for x in a if isinstance(x, list) and x}
+        nb = {x[0] for x in b if isinstance(x, list) and x}
+        diff = [f"+{_short(n)}" for n in sorted(nb - na)] + [f"-{_short(n)}" for n in sorted(na - nb)]
+        return [f"{name}" + (f" ({', '.join(diff)})" if diff else " (their sources)")]
+    if k in ("recipe", "check", "codex_home", "web_search", "network"):
+        return [f"{name} ({_was(a, b)})"]
+    return [name]
+
+
+def _distance(old: dict, new: dict) -> int:
+    return sum(old.get(k) != new.get(k) for k in (set(old) | set(new)) - {ABOUT})
+
+
 def _changed(old: dict, new: dict) -> list[str]:
-    """Which parts of a launch configuration differ, by name."""
-    names = {"executable": "the executable", "version": "the CLI version", "recipe": "agent-bus's adapter recipe",
-             "check": "the live check", "web_search": "web search", "network": "the commands' network",
-             "commands_path": "the commands' PATH (review_path)", "sandbox_launcher": "the sandbox's bwrap",
-             "args": "the configured args",
-             "env": "the configured env", "codex_home": "CODEX_HOME", "mcp_servers": "the configured MCP servers",
-             "cloud_config": "the sign-in", "claude_auth": "the sign-in",
-             "claude_settings": "Claude Code's user settings", "plugins": "the enabled Claude Code plugins"}
-    return [names.get(k, k) for k in sorted(set(old) | set(new)) if old.get(k) != new.get(k)]
+    """What differs between two launch descriptors, as specifically as each part allows: which
+    plugin and which of its parts (with its version before and after), which settings keys, the
+    CLI version or, at the same version, its binary, and so on (#32, t-e886b1 item 2)."""
+    out: list[str] = []
+    for k in sorted((set(old) | set(new)) - {ABOUT}):
+        if old.get(k) != new.get(k):
+            out += _change(k, old.get(k), new.get(k), old, new)
+    return out
 
 
 def gate(bus, config, ad, mode: str, launch_dir: str, cwd: str, path: str | None = None,
          dirs: list[str] | None = None) -> dict:
     """Whether a headless launch of ``ad`` may go ahead (see ``describe`` for the arguments):
     {"ok": bool, "gated": bool, "error": an ISOLATION_UNVERIFIED message or None,
-    "waived": the capabilities let through on a waiver, "fingerprint", "descriptor", "check"}."""
+    "waived": the capabilities let through on a waiver, "fingerprint", "descriptor", "check",
+    "changed": what changed since the last passing check (``_changed``), when that's why}."""
     out: dict = {"ok": True, "gated": ad.agent in GATED, "error": None, "waived": [], "fingerprint": None,
-                 "descriptor": None, "check": None}
+                 "descriptor": None, "check": None, "changed": []}
     if not out["gated"]:
         return out
     name = ad.participant
@@ -322,13 +444,17 @@ def gate(bus, config, ad, mode: str, launch_dir: str, cwd: str, path: str | None
     if not short:
         return out
     if found is None:
-        earlier = next((r for r in bus.isolation_checks(name, mode)
-                        if r["write_status"] == PASS and r["mcp_status"] == PASS), None)
+        # The passing check nearest this launch (fewest parts differing, then newest): another
+        # repo's configuration, also passing, would name differences that aren't the cause.
+        passed = [r for r in bus.isolation_checks(name, mode)
+                  if r["write_status"] == PASS and r["mcp_status"] == PASS][:200]
+        earlier = min(passed, key=lambda r: _distance(r["descriptor"], desc), default=None)
         why = "have no live isolation check for this launch configuration"
         if earlier is not None:
             changed = _changed(earlier["descriptor"], desc)
-            why += (f": {', '.join(changed) or 'it'} changed since the last passing check "
-                    f"({_when(earlier['checked_at'])})")
+            out["changed"] = changed
+            why += (f"; changed since the last passing check ({_when(earlier['checked_at'])}): "
+                    f"{'; '.join(changed) or 'its launch configuration'}")
     else:
         bad = ", ".join(f"{c} {statuses[c]}" for c in short)
         failed = any(statuses[c] == FAIL for c in short)

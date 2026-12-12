@@ -1710,11 +1710,44 @@ claude` shows it):
 
 A Claude launch configuration is the common part above (for commands turns, the `bwrap`
 agent-bus's own broker finds on the turn's PATH, a digest of the broker's sandbox code, and
-`review_path` as the broker binds it) plus the sign-in (kind and plan), a digest of your
-`settings.json` without its cosmetic keys (theme, model, effort level, status line and the like),
-and every installation of the enabled plugins with its version and commit. A launch the gate
-refuses outright isn't started by `doctor --live` at all. A
-change to any of these, a plugin update included, needs a new `doctor --live`.
+`review_path` as the broker binds it) plus the sign-in (kind and plan), each key of your
+`settings.json` by digest, without its cosmetic keys (theme, model, effort level, status line and
+the like), and every installation of the enabled plugins, **by the content of the parts a peer
+turn can use, not by version or commit**. Left out, because a live probe of Claude Code 2.1.345 showed a peer turn can't use
+them ([`claude_plugin_probe.py`](docs/probes/claude_plugin_probe.py)): command hooks and hooks
+modules (`hooks/`; `disableAllHooks` turns both off), MCP servers (`.mcp.json`;
+`--strict-mcp-config`), skills and commands (no Skill tool, and agent-bus's prompts never start
+with `/`), metadata (version, description, README, LICENSE) and Claude Code's `.in_use`
+bookkeeping. Everything else stays in: a plugin's `settings.json` still sets the turn's agent
+(its prompt and tools applied in the probe), its output styles still apply, and its agents,
+themes, workflows, LSP servers, monitors, `bin/` and other files count by content; a plugin with
+LSP servers, monitors or `bin/` keeps every file in, since those could run any of them. So a
+plugin update that changes only its version, skills, commands, hooks or MCP servers (an
+auto-update of agent-bus's own plugin, say) keeps the evidence; one that changes a part that
+counts needs a new `doctor --live`, as does a Claude Code upgrade. Each turn's system/init must
+list no plugin but those, from the folders whose content was taken in, or the turn is stopped and
+its evidence withdrawn; the binary's own, a skills folder's (skills only) and claude.ai's synced
+plugins are the exceptions. Synced plugins aren't fingerprinted: Claude Code fetches them anew
+as each session starts (a live check saw the folder rewritten under it), so no check before a
+launch can hold them, and only a turn's own checks (its tools, MCP servers, permission mode, no
+hooks) bound what one could change, as before. A launch the gate refuses outright isn't started
+by `doctor --live` at all.
+
+When the gate refuses a launch for lack of evidence, the refusal (on the thread, and in
+`agent-bus doctor --agent claude`, one per line) names what changed since the nearest passing
+check, then the command to run:
+
+```
+  gate         read-only turns REFUSED: claude's read-only turns (...) have no live isolation check for this launch configuration; changed since the last passing check (2026-12-11 22:54):
+               - plugin gopls-lsp@claude-plugins-official 1.0.0 -> 1.0.1: marketplace entry changed
+               - Claude Code's user settings: permissions
+               run `agent-bus doctor --live --agent claude`, then retry
+```
+
+It names a plugin added, removed or changed (with its version before and after, and which of its
+parts changed), the settings keys, the CLI version, or at the same version the binary's digest,
+agent-bus's broker code, the sandbox's bwrap, `review_path` and so on; Codex refusals name theirs
+the same way.
 
 For each configuration (read-only with web search on and off; commands turns per allow-listed
 repo with `peer_commands`, when `offline_commands` is on):

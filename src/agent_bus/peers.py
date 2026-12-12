@@ -1551,7 +1551,9 @@ class ClaudeAdapter(Adapter):
     # 10: while the gate is on, every turn takes its prompt as stream-json input, held until its
     # answers to `initialize` and `mcp_status` (permission mode, sign-in, MCP servers) match the
     # turn's evidence (``handshake_problem``, codex-5 on PR #347).
-    recipe = "10"
+    # 11: while the gate is on, a run's system/init must also list no plugin but those its launch's
+    # fingerprint took in, from the same folders (``plugins_problem``; #32, t-e886b1 item 2).
+    recipe = "11"
     # Claude Code 2.1.337 (live probe 2026-12-07, docs/mid-turn-check-ins.md): a user message
     # written to the stream-json stdin mid-turn reaches the model after its next tool call, in
     # the same turn, and it answered it there.
@@ -1596,6 +1598,10 @@ class ClaudeAdapter(Adapter):
     widening_flags = (*broker_conflicts, "--plugin-dir")
     # MCP servers a system/init event may also list: none, but a live check's control turn (#32).
     init_extra_servers: frozenset = frozenset()
+    # The plugins a system/init event may list besides the binary's own ("<name>@builtin"): those
+    # the launch gate fingerprinted, {id: the folder it loads from} (``isolation.plugin_roots``),
+    # set from the gate's answer for each turn; None: not checked (#32, t-e886b1 item 2).
+    init_plugins: dict | None = None
     # Where Claude Code reads settings a turn loads (``--setting-sources user``, and managed
     # settings, which outrank everything): their ``env`` can switch Bedrock or Vertex on (codex-3).
     managed_settings = "/etc/claude-code/managed-settings.json"
@@ -1864,6 +1870,38 @@ class ClaudeAdapter(Adapter):
                       if not (t.startswith(prefixes) if t.startswith("mcp__") else t in exp["tools"])})
         if odd:
             return f"tool(s) agent-bus didn't give it: {', '.join(odd[:5])}"
+        return self.plugins_problem(obj.get("plugins"))
+
+    # Plugin sources a turn may list without a fingerprint of their own (#32, t-e886b1): the
+    # binary's own ("@builtin", its executable's), a skills folder's (skills only, which a turn
+    # can't use), and claude.ai's synced ones, fetched anew as each session starts, so no check
+    # before a launch can hold them (``doctor.CLAUDE_PLUGIN_INERT_KEYS``): a turn's own checks
+    # bound them, as they did before plugins were checked here.
+    unfingerprinted_plugins = ("@builtin", "@skills-dir", "@synced")
+
+    def plugins_problem(self, plugins: object) -> str | None:
+        """Why a system/init event's plugin list contradicts the launch's fingerprint
+        (``init_plugins``): a plugin it didn't take in (but ``unfingerprinted_plugins``), or one
+        loaded from another folder than the one whose content it took in."""
+        if self.init_plugins is None:
+            return None
+        if not isinstance(plugins, list) or not all(isinstance(x, dict) and isinstance(x.get("source"), str)
+                                                    for x in plugins):
+            return "no readable plugin list"
+        odd, moved = set(), set()
+        for x in plugins:
+            src = x["source"]
+            if src.endswith(self.unfingerprinted_plugins) and (x.get("path") == "builtin") == src.endswith("@builtin"):
+                continue
+            roots = self.init_plugins.get(src)
+            if roots is None:
+                odd.add(_plugin_id(src))
+            elif not isinstance(x.get("path"), str) or os.path.realpath(x["path"]) not in roots:
+                moved.add(_plugin_id(src))
+        if odd:
+            return f"plugin(s) agent-bus's fingerprint didn't take in: {', '.join(sorted(odd)[:5])}"
+        if moved:
+            return f"plugin(s) loaded from another folder than the one fingerprinted: {', '.join(sorted(moved)[:5])}"
         return None
 
     def check_init(self, obj: dict, st: StreamState) -> None:
@@ -3625,6 +3663,12 @@ def _copilot_usage(data: dict) -> dict | None:
 
 
 _NAME = re.compile(r"[A-Za-z0-9_.:-]{1,40}")
+_PLUGIN_ID = re.compile(r"[A-Za-z0-9_.:-]{1,64}@[A-Za-z0-9_.:-]{1,64}")
+
+
+def _plugin_id(value: object) -> str:
+    """A plugin's id ("<name>@<marketplace>") from a CLI event, fit for a thread notice, else "?"."""
+    return value if isinstance(value, str) and _PLUGIN_ID.fullmatch(value) else "?"
 
 
 def _safe_name(value: object) -> str:

@@ -18,6 +18,7 @@ incomplete, and so ineligible for the future launch gate.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -244,9 +245,13 @@ def codex_sign_in_recheck(home: str | None, basis: dict, version: str | None) ->
 #   .credentials.json (``claudeAiOauth.subscriptionType``); no token is read or kept;
 # - any other way of signing in (an API key or token, a gateway's base URL, Bedrock, Vertex or
 #   Foundry, an apiKeyHelper): not ruled out in this first slice, so refused;
-# - the user's settings.json (its keys but the cosmetic ones below) and its enabled plugins, whose
-#   hooks and servers agent-bus turns off (disableAllHooks, --strict-mcp-config): part of the
-#   launch's fingerprint, so a change needs a new live check.
+# - the user's settings.json (its keys but the cosmetic ones below) and its enabled plugins, by
+#   the content of the parts a turn can use (CLAUDE_PLUGIN_INERT_KEYS): part of the launch's
+#   fingerprint, so a change needs a new live check; and each turn's system/init must list no
+#   other plugin (``ClaudeAdapter.plugins_problem``) but claude.ai's synced ones, which Claude
+#   Code fetches anew as each session starts (a folder rewritten under a check, live 2026-12-12),
+#   so no fingerprint taken before a launch can hold them: as before, only what the turn's own
+#   checks pin (its tools, MCP servers, hooks off, permission mode) bounds them.
 CLAUDE_MANAGED_DIR = Path("/Library/Application Support/ClaudeCode") if MACOS else Path("/etc/claude-code")
 CLAUDE_MANAGED = ("managed-settings.json", "managed-mcp.json", "managed-settings.d")
 # macOS MDM delivers managed settings as a configuration profile (codex-3 on PR #347): the
@@ -346,13 +351,214 @@ def claude_sign_in(config_dir: str | None, account_file: str | None) -> dict:
     return {"basis": {"auth": "claude.ai", "plan": plan, "subscription": sub}, "why": None}
 
 
+# What of an enabled plugin counts in a Claude launch's fingerprint (#32, t-e886b1 item 2): its
+# content, not its version or commit, less the parts a peer turn can't use.  Claude Code 2.1.345,
+# live probe 2026-12-12 (docs/probes/claude_plugin_probe.py): a plugin loaded into a turn with
+# agent-bus's own flags (``ClaudeAdapter.invocation``) and a positive control without them showed
+# - command hooks and a hooks module (``hooks/``, manifest ``hooks``) never run: disableAllHooks
+#   turns both off (the control ran each, a wildcard module hook included);
+# - its MCP servers (``.mcp.json``, manifest ``mcpServers``) never start: --strict-mcp-config;
+# - its skills and commands are listed but can't be used: a turn has no Skill tool (the init
+#   check refuses one), and agent-bus's prompts and check-ins never start with "/";
+# - but its ``settings.json`` (the ``agent`` key) still sets the main thread's agent, whose
+#   prompt and tool list applied, and a forced output style applied: those, and every other part
+#   (agents, output styles, themes, workflows, LSP servers, monitors, ``bin/``, any other file),
+#   stay in, by content.
+# A plugin with LSP servers, monitors or ``bin/`` keeps every file in: a process of those could
+# run any of them.  Metadata (version, description, README, LICENSE) and Claude Code's own
+# ``.in_use`` bookkeeping never count.
+CLAUDE_PLUGIN_INERT_KEYS = frozenset({"hooks", "mcpServers", "skills", "commands"})
+CLAUDE_PLUGIN_INERT_FILES = frozenset({"hooks", "skills", "commands", ".mcp.json"})
+CLAUDE_PLUGIN_METADATA = frozenset({"name", "version", "description", "author", "homepage", "repository", "license",
+                                    "keywords", "category", "tags", "source", "icon", "$schema"})
+CLAUDE_PLUGIN_UNREAD_FILES = frozenset({"README.md", "README", "LICENSE", "LICENSE.md", "LICENSE.txt"})
+CLAUDE_PLUGIN_EXECUTOR_KEYS = frozenset({"lspServers", "monitors"})
+CLAUDE_PLUGIN_EXECUTOR_FILES = frozenset({".lsp.json", "monitors", "bin"})
+CLAUDE_PLUGIN_MAX_FILES = 20_000
+
+
+def _kept(obj: dict | None) -> dict | None:
+    """A plugin manifest or marketplace entry less its metadata and the parts a turn can't use."""
+    if not isinstance(obj, dict):
+        return None
+    return {k: v for k, v in obj.items() if k not in CLAUDE_PLUGIN_METADATA | CLAUDE_PLUGIN_INERT_KEYS}
+
+
+def _declared_paths(obj: object):
+    """Every plugin-relative path a manifest value names ("./x", "${CLAUDE_PLUGIN_ROOT}/x")."""
+    if isinstance(obj, str):
+        s = obj.replace("${CLAUDE_PLUGIN_ROOT}", ".")
+        if s.startswith(("./", "../")) or s in (".", ".."):
+            yield os.path.normpath(s)
+        else:
+            for word in s.split():
+                if word.startswith(("./", "../")):
+                    yield os.path.normpath(word)
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            yield from _declared_paths(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from _declared_paths(v)
+
+
+def _marketplaces(config_dir: str, unaccounted: list[str]) -> dict:
+    data = _json_file(os.path.join(config_dir, "plugins", "known_marketplaces.json"), unaccounted,
+                      "its marketplace list")
+    return data or {}
+
+
+def _marketplace_entry(markets: dict, market: str, name: str, unaccounted: list[str]) -> tuple[dict | None, str | None]:
+    """(the plugin's entry in its marketplace's catalog, the folder it loads from when that
+    marketplace is a local directory, where Claude Code loads it in place)."""
+    m = markets.get(market)
+    if not isinstance(m, dict) or not isinstance(m.get("installLocation"), str):
+        return None, None
+    loc = m["installLocation"]
+    catalog = _json_file(os.path.join(loc, ".claude-plugin", "marketplace.json"), unaccounted,
+                         f"marketplace {_name(market)}'s catalog")
+    entries = (catalog or {}).get("plugins")
+    entry = next((e for e in entries if isinstance(e, dict) and e.get("name") == name), None) \
+        if isinstance(entries, list) else None
+    src = m.get("source") if isinstance(m.get("source"), dict) else {}
+    root = None
+    if src.get("source") == "directory" and entry is not None and isinstance(entry.get("source"), str):
+        root = os.path.normpath(os.path.join(loc, entry["source"]))
+    return entry, root
+
+
+def _file_digest(path: str, st: os.stat_result) -> str:
+    key = (path, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    hit = _FILE_DIGESTS.get(key)
+    if hit is None:
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for block in iter(lambda: f.read(1 << 20), b""):
+                h.update(block)
+        hit = _FILE_DIGESTS[key] = h.hexdigest()
+    return hit
+
+
+_FILE_DIGESTS: dict = {}
+
+
+def claude_plugin_parts(pid: str, root: str | None, entry: dict | None, unaccounted: list[str]) -> dict:
+    """The parts of plugin ``pid`` (installed at ``root``, with its marketplace ``entry``) that
+    count in a launch's fingerprint, each by digest: "manifest" and "marketplace entry" (as
+    ``_kept`` leaves them) and each top-level file or folder of ``root`` but the inert ones (see
+    CLAUDE_PLUGIN_INERT_KEYS).  What can't be read is unaccounted for, never left out."""
+    label = f"enabled plugin {_name(pid)}"
+    if not root or not os.path.isabs(root) or not os.path.isdir(root) or os.path.islink(root):
+        unaccounted.append(f"{label}'s folder can't be found ({_name(root) if root else 'none recorded'})")
+        return {}
+    manifest = _json_file(os.path.join(root, ".claude-plugin", "plugin.json"), unaccounted, f"{label}'s manifest")
+    declared = {**(_kept(entry) or {}), **(_kept(manifest) or {})}
+    paths = list(_declared_paths(declared))
+    if any(p.split(os.sep)[0] == ".." for p in paths):
+        unaccounted.append(f"{label} names files outside its folder")
+    executors = bool(CLAUDE_PLUGIN_EXECUTOR_KEYS & set(declared)) or any(
+        os.path.lexists(os.path.join(root, f)) for f in CLAUDE_PLUGIN_EXECUTOR_FILES)
+    # A part kept in can't live in a folder left out: then nothing is left out (fail closed).
+    inert = set() if executors or any(p.split(os.sep)[0] in CLAUDE_PLUGIN_INERT_FILES for p in paths) \
+        else set(CLAUDE_PLUGIN_INERT_FILES | CLAUDE_PLUGIN_UNREAD_FILES)
+    parts: dict = {}
+    if manifest is not None:
+        parts["manifest"] = _json_digest(_kept(manifest))
+    if entry is not None:
+        parts["marketplace entry"] = _json_digest(_kept(entry))
+    files: dict[str, list] = {}
+    count = 0
+    try:
+        for top, dirs, names in os.walk(root):
+            rel_top = os.path.relpath(top, root)
+            if rel_top == ".":
+                dirs[:] = [d for d in dirs if d not in inert and d != ".in_use"]
+                names = [n for n in names if n not in inert]
+            for d in list(dirs):  # a link to a folder is recorded, never followed
+                if os.path.islink(os.path.join(top, d)):
+                    names.append(d)
+                    dirs.remove(d)
+            for n in names:
+                rel = os.path.normpath(os.path.join(rel_top, n))
+                if rel in (os.path.join(".claude-plugin", "plugin.json"), os.path.join(".claude-plugin", "marketplace.json")):
+                    continue  # the manifest counts as kept above; a catalog is its marketplace's
+                full = os.path.join(top, n)
+                st = os.lstat(full)
+                count += 1
+                if count > CLAUDE_PLUGIN_MAX_FILES:
+                    unaccounted.append(f"{label} has over {CLAUDE_PLUGIN_MAX_FILES} files to fingerprint")
+                    return parts
+                if os.path.islink(full):
+                    item = [rel, "link", os.readlink(full)]
+                elif os.path.isfile(full):
+                    item = [rel, "file", _file_digest(full, st), bool(st.st_mode & 0o111)]
+                else:
+                    item = [rel, "other", st.st_mode]
+                files.setdefault(rel.split(os.sep)[0], []).append(item)
+    except OSError as e:
+        unaccounted.append(f"{label}'s files can't all be read ({type(e).__name__})")
+    for top, items in files.items():
+        parts[top] = _json_digest(sorted(items))
+    return parts
+
+
+def _json_digest(value: object) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def claude_plugins(config_dir: str | None, enabled: dict, unaccounted: list[str]) -> tuple[list[dict], list[dict]]:
+    """The installed plugins a Claude turn loads from ``config_dir``: the enabled ones, every
+    installation (user, project or local scope), each {"id": as Claude Code's system/init names
+    it, "scope", "project", "parts":
+    ``claude_plugin_parts``}; and, in the same order, where each loads from and its version
+    ({"id", "root", "version"}), which don't count: the content does, and a turn checks the
+    folder (``ClaudeAdapter.init_problem``)."""
+    plugins: list[dict] = []
+    about: list[dict] = []
+    if not config_dir:
+        return plugins, about
+    on = sorted(n for n, v in enabled.items() if v)
+    installed = (_json_file(os.path.join(config_dir, "plugins", "installed_plugins.json"), unaccounted,
+                            "its plugin list") if on else None) or {}
+    listed = installed.get("plugins") if isinstance(installed.get("plugins"), dict) else {}
+    markets = _marketplaces(config_dir, unaccounted) if on else {}
+    for pid in on:
+        entries = listed.get(pid)
+        found = [e for e in entries if isinstance(e, dict)] if isinstance(entries, list) else []
+        if not found:  # codex-7 on PR #347: what can't be resolved isn't taken as absent
+            unaccounted.append(f"enabled plugin {_name(pid)} isn't in its installed plugin list")
+        name, _, market = pid.rpartition("@")
+        entry, local = _marketplace_entry(markets, market, name, unaccounted) if name else (None, None)
+        for e in found:
+            root = local or e.get("installPath")
+            parts = claude_plugin_parts(pid, root if isinstance(root, str) else None, entry, unaccounted)
+            plugins.append({"id": pid, "scope": e.get("scope"), "project": e.get("projectPath"), "parts": parts})
+            about.append({"id": pid, "root": root if isinstance(root, str) else None,
+                          "version": _plugin_version(root, e)})
+    return plugins, about
+
+
+def _plugin_version(root: object, record: dict) -> str | None:
+    """The version a plugin states (its manifest's, as Claude Code reports it; else its install
+    record's): shown when it changes, never part of the fingerprint."""
+    if isinstance(root, str):
+        try:
+            v = json.loads(Path(root, ".claude-plugin", "plugin.json").read_text()).get("version")
+            if isinstance(v, str):
+                return v
+        except (OSError, UnicodeError, ValueError, AttributeError):
+            pass
+    v = record.get("version")
+    return v if isinstance(v, str) else None
+
+
 def claude_policy(ad: peers.ClaudeAdapter) -> dict:
     """What, besides its own flags, could change a Claude turn's tools, MCP servers or hooks
     (see CLAUDE_MANAGED_DIR): {"basis": the sign-in that rules out server-managed settings, or
-    None; "settings": a digest of the user settings that count; "plugins": the enabled plugins
-    with their installed version and commit; "unaccounted": reasons the gate refuses the
-    launch}.  Local reads only: no network, nothing run, no credential kept."""
-    import hashlib
+    None; "settings": each user setting that counts, by digest; "plugins": the plugins a turn
+    loads, by the content that counts (``claude_plugins``); "plugin_about": where each loads from
+    and its version, which don't count; "unaccounted": reasons the gate refuses the launch}.
+    Local reads only: no network, nothing run, no credential kept."""
     unaccounted: list[str] = []
     for name in CLAUDE_MANAGED:
         if os.path.lexists(CLAUDE_MANAGED_DIR / name):
@@ -396,20 +602,10 @@ def claude_policy(ad: peers.ClaudeAdapter) -> dict:
         unaccounted.append(sign_in["why"])
     kept = {k: v for k, v in settings.items() if k not in CLAUDE_COSMETIC}
     enabled = settings.get("enabledPlugins") if isinstance(settings.get("enabledPlugins"), dict) else {}
-    installed = (_json_file(os.path.join(config_dir, "plugins", "installed_plugins.json"), unaccounted,
-                            "its plugin list") if config_dir and enabled else None) or {}
-    listed = installed.get("plugins") if isinstance(installed.get("plugins"), dict) else {}
-    plugins = []
-    for name in sorted(n for n, on in enabled.items() if on):
-        entries = listed.get(name)
-        found = [e for e in entries if isinstance(e, dict)] if isinstance(entries, list) else []
-        if not found:  # codex-7 on PR #347: what can't be resolved isn't taken as absent
-            unaccounted.append(f"enabled plugin {_name(name)} isn't in its installed plugin list")
-        for e in found:  # every installation (user, project or local scope)
-            plugins.append([name, e.get("version"), e.get("gitCommitSha"), e.get("scope"), e.get("installPath"),
-                            e.get("projectPath")])
-    return {"basis": sign_in["basis"], "plugins": plugins, "config_dir": config_dir,
-            "settings": hashlib.sha256(json.dumps(kept, sort_keys=True).encode()).hexdigest(),
+    plugins, about = claude_plugins(config_dir, enabled, unaccounted)
+    # Each key by digest, so a refusal can name the keys that changed.
+    return {"basis": sign_in["basis"], "plugins": plugins, "plugin_about": about, "config_dir": config_dir,
+            "settings": {k: _json_digest(v) for k, v in sorted(kept.items())},
             "unaccounted": list(dict.fromkeys(unaccounted))}
 
 
@@ -638,7 +834,7 @@ def inspect(bus, conf: Config, participant: str, repo: str) -> dict:
             mcp.update(status=WAIVED, detail="the configured args pass --mcp-config: its servers load in peer turns "
                                              "despite --strict-mcp-config (unsafe)")
         pol = claude_policy(ad)
-        out["claude_policy"] = {"basis": pol["basis"], "plugins": list(dict.fromkeys(p[0] for p in pol["plugins"])),
+        out["claude_policy"] = {"basis": pol["basis"], "plugins": list(dict.fromkeys(p["id"] for p in pol["plugins"])),
                                 "unaccounted": pol["unaccounted"]}
     elif harness == "codex":
         _check(failed, "write", "checkout's Codex config", lambda: peers._codex_project_check(repo))
@@ -754,7 +950,14 @@ def format_report(rep: dict) -> str:
             state = ("launches" + (f" (on a waiver of its {' and '.join(g['waived'])} evidence: unsafe)"
                                    if g["waived"] else f": passed its live check {when}")
                      if g["ok"] else "REFUSED: " + g["error"].removeprefix("ISOLATION_UNVERIFIED: "))
+            if g.get("changed"):  # each change on its own line, then the command (#32, t-e886b1)
+                cut = state.find("; changed since")
+                state = state[:state.find("): ", cut) + 1] + ":"
             lines.append(f"  gate         {g['mode']} turns {state}")
+            for change in g.get("changed") or ():
+                lines.append(f"               - {change}")
+            if g.get("changed"):
+                lines.append(f"               run `agent-bus doctor --live --agent {name}`, then retry")
         lines.append("")
     # Names, paths and details can come from a checkout's own files: no terminal controls.
     return "\n".join(printable(line) for line in lines).rstrip() + "\n"
@@ -779,7 +982,7 @@ def gate_report(bus, conf: Config, participant: str, repo: str) -> list[dict]:
     for mode, path, dirs in modes:
         g = isolation.gate(bus, conf, ad, mode, repo, repo, path, dirs)
         out.append({"mode": mode, "ok": g["ok"], "error": g["error"], "waived": g["waived"],
-                    "checked_at": g["check"]["checked_at"] if g["check"] else None})
+                    "checked_at": g["check"]["checked_at"] if g["check"] else None, "changed": g["changed"]})
     return out
 
 

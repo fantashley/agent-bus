@@ -220,7 +220,10 @@ def test_a_change_since_the_last_pass_is_named(env, gated):
     script = env["tmp"] / "bin" / "fake-codex"
     script.write_text(script.read_text() + "# upgraded\n")
     g = gate(env)
-    assert not g["ok"] and "the executable changed since the last passing check" in g["error"]
+    assert not g["ok"] and "changed since the last passing check" in g["error"]
+    # The same version with another binary is named as such, with both digests (#32, t-e886b1).
+    assert "the executable's contents at the same version (sha256 " in g["error"]
+    assert g["changed"] == [c for c in g["changed"] if c.startswith("the executable's contents")]
 
 
 def test_a_version_bump_is_never_a_pass(env, gated, monkeypatch):
@@ -232,7 +235,8 @@ def test_a_version_bump_is_never_a_pass(env, gated, monkeypatch):
     # ...and one that has been read still needs a new check.
     monkeypatch.setitem(doctor.CODEX_CLOUD_VERIFIED, "codex-cli 9.9.9", "read")
     g = gate(env)
-    assert not g["ok"] and "the CLI version changed" in g["error"]
+    assert not g["ok"] and "the CLI version (" in g["error"] and "-> codex-cli 9.9.9)" in g["error"]
+    assert not any(c.startswith("the executable") for c in g["changed"])  # the version line says it
 
 
 def test_modes_need_their_own_evidence(env, gated):
