@@ -482,11 +482,11 @@ def pin(path: str) -> tuple[int, int] | None:
     way (a symlink or a file anywhere on the way)."""
     if not os.path.isabs(path):
         return None
-    fd = os.open("/", os.O_PATH | os.O_DIRECTORY)
+    fd = os.open("/", _O_PATH | os.O_DIRECTORY)
     try:
         for part in [p for p in path.split("/") if p]:
             try:
-                nxt = os.open(part, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                nxt = os.open(part, _O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             except OSError:
                 return None
             os.close(fd)
@@ -593,13 +593,16 @@ def ws_lock(thread_id: str, wait: float = LOCK_WAIT_S) -> Iterator[bool]:
         os.close(fd)
 
 
-_DIR = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW
+# O_PATH is Linux-only; writable participants are too (cgroup scopes, mountinfo), but the module
+# is imported everywhere, so it must import on macOS: a plain read-only open stands in there.
+_O_PATH = getattr(os, "O_PATH", os.O_RDONLY)
+_DIR = _O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
 def _open_dir(path: str) -> int:
     """An O_PATH descriptor of the directory at ``path`` (absolute), reached one component at a
     time without following a link (OSError otherwise)."""
-    fd = os.open("/", os.O_PATH | os.O_DIRECTORY)
+    fd = os.open("/", _O_PATH | os.O_DIRECTORY)
     try:
         for part in [p for p in path.split("/") if p]:
             nxt = os.open(part, _DIR, dir_fd=fd)
