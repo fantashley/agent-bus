@@ -2226,8 +2226,9 @@ entry goes in through a PR, after these steps:
    It finds the release's commit on github.com/openai/codex (tag `rust-v<version>`; an annotated
    tag at the commit it points at) and compares, by git blob id in the two commits' trees, the
    files in `doctor.CODEX_CLOUD_SOURCES` (cloud-config loading and its ChatGPT eligibility, the
-   sign-in manager, auth.json storage, the ID token's plan claim, the plan types, `codex exec`'s
-   loader and auth setup, requirements.toml's fields and the config layers) and every other
+   sign-in manager, auth.json storage, the ID token's plan claim and the plan each name maps to,
+   the plan types, `codex exec`'s loader and auth setup, requirements.toml's fields, where
+   requirements layers are read from and the config layers) and every other
    non-test source file under `cloud-config/src/` and `login/src/auth/` with the newest verified
    build's. A file that differs is fetched at both commits, checked against its blob id (a
    truncated download is never compared) and diffed. The verdict: **unchanged** (exit 0: the
@@ -2247,15 +2248,32 @@ entry goes in through a PR, after these steps:
    one after it (`("new/path.rs", "old/path.rs")`), so comparisons with older verified builds
    still find it. Then rerun the script.
 3. **Add the line the script prints** to `CODEX_CLOUD_VERIFIED`, in a PR with the script's output.
-4. **With the new codex installed**, run the release probe and the live check with that PR's
-   build, and keep both outputs in the PR:
+4. **With the new codex first on your `PATH`**, run the release probe and the live check with
+   that PR's build, and keep both outputs in the PR. It needn't be installed: a candidate
+   binary in a scratch directory keeps the verified codex the bus runs untouched until the
+   candidate passes. The release's npm package works when no Nix package has it yet (its native
+   binary is `vendor/<target>/bin/codex`):
 
    ```sh
+   (cd "$scratch" && npm install --ignore-scripts @openai/codex@0.177.3)
+   export PATH="$scratch/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin:$PATH"
    python3 docs/probes/codex_commands_probe.py      # paid: one real codex turn
    nix run path:. -- doctor --live --agent codex    # needs the new entry, so the PR's build
    ```
 
-   The entry is accepted only if the comparison was clean or read, and both of these pass.
+   `PATH` decides only when your codex participant has no `command` (`peers.codex.command`).
+   With one set, point it at the candidate in a copy of your config for these two commands
+   instead (`AGENT_BUS_CONFIG=$scratch/config.json`, with `command` set to the candidate's
+   absolute path). Either way, check that both outputs name the candidate: the probe's first
+   line gives the `codex-cli` version it ran, and each configuration `doctor --live` checks shows
+   the version and the executable's path and hash. A run that shows the installed codex proves
+   nothing about the new one.
+
+   The entry is accepted only if the comparison was clean or read, and both of these pass on
+   the candidate. Evidence is kept per executable (its path and SHA-256), so a candidate's run
+   only adds rows and the installed codex's evidence stays. For the same reason the build you
+   install later (another path and hash) has no evidence until `agent-bus doctor --live --agent
+   codex` runs again after the install: its turns are refused until then.
 
 ### Which agents
 
