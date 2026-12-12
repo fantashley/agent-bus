@@ -29,7 +29,8 @@ Behaviour is driven by env vars so tests can script outcomes:
   FAKE_CLAUDE_USED / FAKE_CODEX_USED  how full the five_hour / primary usage-limit window is
                   (a fraction for claude's stream, a percentage in codex's rollout file)
   FAKE_RESUME_FAILS  comma-separated agents whose resumed turns fail (exit 1, nothing on
-                  stdout), as when the CLI no longer has the session
+                  stdout), as when the CLI no longer has the session (FAKE_RESUME_FAIL_COST: claude
+                  first prints an error result reporting that cost, #82)
   FAKE_REPLAY     a captured stream (tests/data/bedrock) that FAKE_REPLAY_AGENTS print instead,
                   exiting with FAKE_REPLAY_EXIT (default 1); FAKE_LOG also records the env vars
                   named in FAKE_LOG_ENV
@@ -257,6 +258,10 @@ def listed(var):
 
 
 if resumed and listed("FAKE_RESUME_FAILS"):
+    if agent == "claude" and os.environ.get("FAKE_RESUME_FAIL_COST"):
+        out({"type": "result", "subtype": "error_during_execution", "is_error": True, "session_id": sid,
+             "usage": {"input_tokens": 7, "output_tokens": 1},
+             "total_cost_usd": float(os.environ["FAKE_RESUME_FAIL_COST"])})
     print(f"error: no session {sid}", file=sys.stderr)
     sys.exit(1)
 

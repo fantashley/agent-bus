@@ -231,7 +231,7 @@ CREATE INDEX IF NOT EXISTS turn_usage_session ON turn_usage(agent, session, id);
 -- on the same database.  A row whose turn_usage row is gone is pruned with it (_prune_usage).
 CREATE TABLE IF NOT EXISTS turn_cost (
     usage_id INTEGER PRIMARY KEY,       -- its turn_usage row
-    usd REAL NOT NULL,                  -- the CLI's estimate, in US dollars
+    usd REAL,                           -- the CLI's estimate, in US dollars (NULL: a launched run reported none)
     basis TEXT,                         -- how the CLI priced it (Claude Code's costBasis: "list")
     provider TEXT,                      -- whose API served it ("firstParty", "bedrock", "mixed")
     key_source TEXT                     -- the CLI's apiKeySource ("none": a claude.ai sign-in, or cloud credentials)
@@ -1838,7 +1838,8 @@ class Bus:
         of its own: only its total is kept.
 
         ``cost``: the CLI's own estimate of the turn's cost (peers.claude_cost, #82), kept in
-        turn_cost when this Bus can write there (see usage_rows)."""
+        turn_cost when this Bus can write there (see usage_rows); ``{"usd": None}`` for a run of a
+        CLI that reports costs which reported none (with ``usage`` None: it reported nothing)."""
         now = _now()
         with self.tx():
             if session_total is not None:
@@ -1862,7 +1863,8 @@ class Bus:
             if cost is not None:
                 try:
                     self.conn.execute("INSERT OR REPLACE INTO turn_cost VALUES (?,?,?,?,?)",
-                                      (row, cost["usd"], cost.get("basis"), cost.get("provider"), cost.get("key_source")))
+                                      (row, cost.get("usd"), cost.get("basis"), cost.get("provider"),
+                                       cost.get("key_source")))
                 except sqlite3.DatabaseError:
                     pass  # no turn_cost this Bus may use (see usage_rows): the tokens are kept, with no cost
             self._prune_usage(now)

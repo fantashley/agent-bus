@@ -1204,7 +1204,8 @@ class Worker:
             if block:
                 self.event("turn_end", f"failed: {res.error}" + tokens(res), agent)
                 return self.blocked(agent, block)
-            self.event("error", f"resume failed ({res.error}); starting a fresh session", agent)
+            # The failed attempt's own tokens and cost, as turn_end shows only the fresh one's (#82).
+            self.event("error", f"resume failed ({res.error}); starting a fresh session" + tokens(res), agent)
             row = self.begin_usage(ad, model, None)
             left = self.deadline_left()  # again just before the hand-off (#74)
             if left > 0:
@@ -1312,8 +1313,11 @@ class Worker:
         total = res.usage if ad.session_usage else None
         if total is not None:
             res.session_usage, res.usage = total, None
+        # A launched run of a CLI that reports costs, which reported none (it stopped before its
+        # result): kept with no cost (usd None), so totals over it say they are partial (#82).
+        cost = res.cost or ({"usd": None} if ad.reports_cost and res.launched else None)
         try:
-            if res.usage is None and total is None and res.cost is None:
+            if res.usage is None and total is None and cost is None:
                 # Nothing reported (e.g. a cancelled turn): the started row stays as a gap.
                 if row is not None:
                     self.bus.close_usage(row)
@@ -1321,7 +1325,7 @@ class Worker:
             res.usage = self.bus.record_usage(
                 self.thread_id, ad.participant, res.usage, ok=res.ok, job_id=self.job["id"], model=model,
                 session=res.external_id, session_total=total, resumed=resumed, row=row,
-                partial=res.partial_usage, cost=res.cost)
+                partial=res.partial_usage, cost=cost)
         except Exception as e:  # noqa: BLE001 - history must never fail a turn
             self.event("error", f"could not record token usage: {e!r}", ad.participant)
             if row is not None:

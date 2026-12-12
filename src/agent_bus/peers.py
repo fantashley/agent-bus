@@ -220,6 +220,10 @@ class Adapter:
     # The CLI's usage report is the whole session's running total, so a resumed turn's own
     # share is the difference from the session's previous report (issue #26).
     session_usage: bool = False
+    # Whether the CLI reports what a run cost (#82; TurnResult.cost): a launched run of it that
+    # reported none (it stopped before its result) is then recorded as such, so a total over it
+    # is flagged as partial.
+    reports_cost: bool = False
     # How the discussion preamble describes the web access a turn gets (issue #46).
     web_note: str = " and search the web"
     # Variables removed from the CLI's environment: ones that would widen what a headless
@@ -1552,6 +1556,7 @@ class ClaudeAdapter(Adapter):
     # written to the stream-json stdin mid-turn reaches the model after its next tool call, in
     # the same turn, and it answered it there.
     checkin_mode = "steer"
+    reports_cost = True  # the result event's total_cost_usd (claude_cost)
     known_events = frozenset({"system", "assistant", "user", "result", "rate_limit_event", "stream_event",
                               "control_response"})
     default_command = cfg.AGENT_INFO["claude"]["cli"]

@@ -334,6 +334,7 @@ def test_usage_command(env, no_spawn, capsys):
                                        "input": 20, "output": 10,
                                        "cache_read": 200, "cache_write": 0, "thinking": 6,
                                        "cached_input": 200, "uncached_input": 20, "input_total": 220,
+                                       "silent_turns": 0, "tokenless_turns": 0,
                                        "cost_usd": 0.025, "costed_turns": 2, "notional_turns": 2}
     assert rep["agents"]["codex"]["turns"] == 3 and rep["agents"]["codex"]["unreported_turns"] == 1
     assert [t["thread"] for t in rep["threads"]] == ["t-gone", tid]  # most recent first
@@ -505,3 +506,49 @@ def test_an_older_database_without_turn_cost_still_records_tokens(env, monkeypat
     head.record_usage("t-x", "claude", {"input": 2}, ok=True, cost={"usd": 2.0})
     assert [(r["input"], r["cost"]) for r in head.usage_rows(0)] == [(1, None), (2, None)]
     assert bus.conn.execute("SELECT COUNT(*) FROM turn_cost").fetchone()[0] == 0
+
+
+def test_a_claude_run_that_reported_nothing_makes_its_totals_partial(env, no_spawn, capsys):
+    """codex-1 on #351: a launched Claude run that stopped before its result (a timeout) reported
+    neither tokens nor cost; it is kept, so totals over it are flagged as partial."""
+    from agent_bus.peers import TurnResult, adapter
+    bus = env["bus"]
+    tid = worker_turns(bus, ("claude",), n=1)
+    w = Worker(bus, bus.jobs(tid)[-1]["id"])
+    ad = adapter("claude", cfg.Config.load())
+    w.account(ad, None, TurnResult(ok=False, timed_out=True, error="turn timed out"), False, None)
+    # One that never started its CLI spent nothing: not kept.
+    w.account(ad, None, TurnResult(ok=False, error="setup refused", launched=False), False, None)
+    rep = usage.report(bus, thread=tid)
+    claude = rep["agents"]["claude"]
+    assert (claude["turns"], claude["costed_turns"], claude["silent_turns"]) == (2, 1, 1)
+    assert [x["cost"] and x["cost"]["usd"] for x in rep["turns"]] == [0.0125, None]
+    assert cli.main(["usage", "--thread", tid]) == 0
+    out = capsys.readouterr().out
+    assert "$0.0125 (1 of 2 turns)" in out and "partial: 1 of 2 turns reported no cost" in out
+    assert "stopped before reporting anything, tokens or cost: claude 1" in out and "reported nothing" in out
+
+
+def test_a_failed_resume_shows_its_own_cost_before_the_fresh_session(env, no_spawn, monkeypatch):
+    """codex-2 on #351: turn_end shows the fresh session's run; the failed resume's estimate is
+    on the event that says it failed."""
+    bus = env["bus"]
+    tid = Service(bus, HUMAN).start_discussion("Which DB?", peers=["claude"])["thread"]["id"]
+    w = Worker(bus, bus.jobs(tid)[-1]["id"])
+    assert bus.claim_job(w.job["id"], w.owner)
+    assert w.turn("claude", "Which DB?").ok
+    monkeypatch.setenv("FAKE_RESUME_FAILS", "claude")
+    monkeypatch.setenv("FAKE_RESUME_FAIL_COST", "0.003")
+    w.turn("claude", "Which DB?", resume=True)  # the fake fails the fresh session's run too
+    errors = [e["text"] for e in bus.events(tid) if e["kind"] == "error" and e["agent"] == "claude"]
+    assert errors == ["resume failed (error_during_execution); starting a fresh session"
+                      " · tokens in 7 (7 uncached) out 1 · est. cost $0.0030 (the CLI's estimate)"]
+    assert [r["cost"]["usd"] for r in rows(bus, tid)][:2] == [0.0125, 0.003]
+
+
+def test_a_cost_only_turn_is_noted_as_such(env):
+    """codex-3 on #351: a row with a cost and no tokens has no session total either."""
+    bus = env["bus"]
+    bus.record_usage("t-x", "claude", None, ok=False, cost={"usd": 0.5})
+    t = usage.report(bus, thread="t-x")["turns"][0]
+    assert usage._turn_note(t) == "failed; no token counts"

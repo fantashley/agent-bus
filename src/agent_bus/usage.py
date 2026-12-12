@@ -33,15 +33,21 @@ def _totals(rows: list[dict]) -> dict:
     the sum of the CLI-estimated costs of the ``costed_turns`` that reported one (#82); the
     total is partial when that is fewer than ``turns``."""
     out = {"turns": len(rows), "unreported_turns": 0, "partial_turns": 0, "unsplit_turns": 0,
+           "silent_turns": 0, "tokenless_turns": 0,
            **{k: 0 for k in USAGE_KEYS}, **{f"unsplit_{k}": 0 for k in INPUT_KEYS},
            "cost_usd": 0.0, "costed_turns": 0, "notional_turns": 0}
     for r in rows:
-        if r.get("cost"):
-            out["cost_usd"] += r["cost"]["usd"]
+        cost = r.get("cost") if r.get("cost") and r["cost"]["usd"] is not None else None
+        if cost:
+            out["cost_usd"] += cost["usd"]
             out["costed_turns"] += 1
-            out["notional_turns"] += notional(r["cost"])
+            out["notional_turns"] += notional(cost)
         unsplit = not r["input_split"] and any(r[k] is not None for k in USAGE_KEYS)
-        if all(r[k] is None for k in USAGE_KEYS):
+        if all(r[k] is None for k in USAGE_KEYS) and not (r["session_total"] or r["split_total"]):
+            # No tokens and no session total: a run that reported only its cost, or (a run of a
+            # CLI that reports costs, recorded as such) nothing at all (#82).
+            out["tokenless_turns" if cost else "silent_turns"] += 1
+        elif all(r[k] is None for k in USAGE_KEYS):
             out["unreported_turns"] += 1
         elif unsplit:
             out["unsplit_turns"] += 1
@@ -175,9 +181,9 @@ def _turn(r: dict) -> dict:
     t = _totals([r])
     return {"agent": r["agent"], "job": r["job_id"], "model": r["model"], "ok": bool(r["ok"]),
             "started_at": r["started_at"] or r["created_at"], "ended_at": r["created_at"],
-            **{k: t[k] for k in ("unreported_turns", "partial_turns", "unsplit_turns", "uncached_input",
-                                 "cached_input", "output", "thinking")},
-            "cost": r["cost"]}
+            **{k: t[k] for k in ("unreported_turns", "partial_turns", "unsplit_turns", "silent_turns",
+                                 "tokenless_turns", "uncached_input", "cached_input", "output", "thinking")},
+            "cost": r["cost"] if r["cost"] and r["cost"]["usd"] is not None else None}
 
 
 def _n(v: int) -> str:
@@ -229,6 +235,10 @@ def format_report(rep: dict) -> str:
                                  + (f" cache write {_n(rep['agents'][a]['unsplit_cache_write'])}"
                                     if rep['agents'][a]['unsplit_cache_write'] else "")
                                  for a, n in unsplit.items()) + ")")
+    silent = {a: v["silent_turns"] for a, v in rep["agents"].items() if v["silent_turns"]}
+    if silent:
+        lines.append("  (turns that stopped before reporting anything, tokens or cost: "
+                     + ", ".join(f"{a} {n}" for a, n in silent.items()) + ")")
     if any(v["costed_turns"] for v in rep["agents"].values()):
         lines.append("  (" + COST_NOTE + ")")
     sub = {a: v["notional_turns"] for a, v in rep["agents"].items() if v["notional_turns"]}
@@ -277,8 +287,9 @@ def format_report(rep: dict) -> str:
 def _turn_note(t: dict) -> str:
     out = [] if t["ok"] else ["failed"]
     out += [why for k, why in (("unreported_turns", "only a session total"), ("partial_turns", "counted in part"),
-                               ("unsplit_turns", "recorded before the cached/uncached split")) if t[k]]
-    if not t["cost"]:
+                               ("unsplit_turns", "recorded before the cached/uncached split"),
+                               ("silent_turns", "reported nothing"), ("tokenless_turns", "no token counts")) if t[k]]
+    if not t["cost"] and not t["silent_turns"]:
         out.append("no cost reported")
     elif notional(t["cost"]):
         out.append("notional cost (claude.ai sign-in)")
@@ -292,6 +303,8 @@ def _caveats(p: dict) -> str:
         out.append(f"{p['unreported_turns']} with only a session total")
     if p["partial_turns"]:
         out.append(f"{p['partial_turns']} counted in part")
+    if p["silent_turns"]:
+        out.append(f"{p['silent_turns']} that reported nothing")
     if p["unsplit_turns"]:
         out.append(f"{p['unsplit_turns']} recorded before the cached/uncached split, input "
                    f"{_n(p['unsplit_input'])} cache read {_n(p['unsplit_cache_read'])}"
