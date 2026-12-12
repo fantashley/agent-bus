@@ -66,7 +66,7 @@ def test_codex_ignores_rules_and_turns_hooks_off(env):
         configs = flag_values(a, "-c")
         assert configs[-1 - configs[::-1].index("features.hooks=false")] == "features.hooks=false"
         assert "features.hooks=true" not in configs
-    assert adapter("codex", cfg.Config.load()).recipe == "7"
+    assert adapter("codex", cfg.Config.load()).recipe == "8"
 
 
 def test_codex_turns_plugins_off_in_the_turn_and_its_mcp_listing(env, monkeypatch):

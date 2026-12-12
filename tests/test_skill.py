@@ -20,7 +20,10 @@ INTERNAL = {"LEASE_LOST", "NO_SUCH_JOB", "COMMANDS_UNAVAILABLE", "COMMANDS_FAILE
             # The writable-participant substrate's (#17 stage 2): no agent tool reaches it yet.  Move
             # each to the skill's table when a tool can return it (agent-started changes).
             "COMMIT_FAILED", "REF_CONFLICT", "SNAPSHOT_INCOMPLETE", "UNSUPPORTED_VCS", "WORKSPACE_GONE",
-            "WORKSPACE_REFUSED"}
+            "WORKSPACE_REFUSED",
+            # Codex writable turns (#17 stage 2, PR 2): only the internal changes.start/revise and the
+            # change job return these, until PR 3's human CLI (and later agent-started changes).
+            "CANCELLED", "CGROUP_UNAVAILABLE", "PEER_WRITES_OFF", "PEER_WRITE_UNSUPPORTED"}
 
 
 def skill_text() -> str:

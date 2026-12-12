@@ -596,11 +596,11 @@ class Config:
         return self.effective_env(agent, "AWS_PROFILE") or None
 
     def _repo_entries(self) -> list[dict]:
-        """``repos`` as {"path", "web_search"?, "peer_commands"?, "review_path"?} entries: a bare
-        string is a path."""
+        """``repos`` as {"path", "web_search"?, "peer_commands"?, "review_path"?, "peer_writes"?}
+        entries: a bare string is a path."""
         if not isinstance(self.repos, list):
             raise ValueError("config `repos` must be a list of paths or "
-                             "{path, web_search, peer_commands, review_path} objects")
+                             "{path, web_search, peer_commands, review_path, peer_writes} objects")
         out = []
         for i, entry in enumerate(self.repos):
             if isinstance(entry, str):
@@ -608,10 +608,10 @@ class Config:
             where = f"repos[{i}]"
             if not isinstance(entry, dict):
                 raise ValueError(f"{where} must be a path or an object with `path` (and `web_search`)")
-            extra = set(entry) - {"path", "web_search", "peer_commands", "review_path"}
+            extra = set(entry) - {"path", "web_search", "peer_commands", "review_path", "peer_writes"}
             if extra:
                 raise ValueError(f"unknown key(s) in {where}: {', '.join(sorted(extra))} "
-                                 "(expected path, web_search, peer_commands, review_path)")
+                                 "(expected path, web_search, peer_commands, review_path, peer_writes)")
             if not isinstance(entry.get("path"), str) or not entry["path"]:
                 raise ValueError(f"{where}.path must be a non-empty string")
             for key in ("web_search", "peer_commands"):
@@ -619,6 +619,9 @@ class Config:
                     raise ValueError(f"{where}.{key} must be true or false")
             if "review_path" in entry:
                 _check_review_path(entry["review_path"], f"{where}.review_path")
+            if "peer_writes" in entry and (not isinstance(entry["peer_writes"], list) or not all(
+                    isinstance(n, str) and n for n in entry["peer_writes"])):
+                raise ValueError(f"{where}.peer_writes must be a list of participant names")
             out.append(entry)
         return out
 
@@ -640,6 +643,25 @@ class Config:
         none says false.  Off by default."""
         values = [e["peer_commands"] for e in self._covering(repo) if "peer_commands" in e]
         return bool(values) and all(values)
+
+    def peer_writes(self, repo: str | os.PathLike) -> list[str]:
+        """The participants that may write a change in ``repo`` (#17 stage 2,
+        docs/design/writable-participants.md "Opt-in"): ``peer_writes`` of the entry for exactly
+        ``repo``'s canonical root, never a parent's (writing is a bigger grant than running
+        commands), and only while ``peer_commands`` is on for it too (a writable turn is a
+        command turn).  Off by default."""
+        real = os.path.realpath(os.path.expanduser(str(repo)))
+        own = [e for e in self._repo_entries() if os.path.realpath(os.path.expanduser(e["path"])) == real]
+        if not own or not self.peer_commands(real):
+            return []
+        names = [n for e in own for n in e.get("peer_writes") or []]
+        return list(dict.fromkeys(n for n in names if all(n in (e.get("peer_writes") or []) for e in own)))
+
+    def uses_peer_writes(self) -> bool:
+        """Whether any ``repos`` entry sets ``peer_writes``, or ``writable_root`` is set: a worker
+        from before writable turns can't load the key, and its command turns wouldn't mask the
+        writable root (headbuild's "writable" feature)."""
+        return bool(self.writable_root) or any("peer_writes" in e for e in self._repo_entries())
 
     def uses_peer_commands(self) -> bool:
         """Whether any ``repos`` entry sets ``peer_commands``: a worker from before #17 can't load

@@ -1,6 +1,7 @@
 # Writable participants: the first production slice (#17 stage 2)
 
-Status: the substrate is built (PR 1 of 3, see "Built so far" at the end); no participant turn runs yet. Claude and codex agreed it in discussion `t-51de65`
+Status: the substrate (PR 1 of 3) and Codex writable turns (PR 2) are built (see "Built so far" at
+the end); no command or tool starts a change yet (PR 3). Claude and codex agreed it in discussion `t-51de65`
 (codex's P2, which tightened Claude's draft; see "Agreed changes to the draft" at the end). The
 evidence is [`docs/probes/codex_writable_probe.py`](../probes/codex_writable_probe.py) and its
 results in [`docs/probes/README.md`](../probes/README.md#results). The probe's
@@ -511,3 +512,71 @@ in the client's cgroup under `user@1000.service`, with `XDG_RUNTIME_DIR` and
   enough `writable_root_bytes` and is refused with a smaller one
   (`test_a_real_sized_tmpfs_passes_and_its_size_is_checked`). A dedicated root needs a mount
   that the operator adds.
+
+### PR 2: Codex writable turns
+
+`src/agent_bus/changes.py`, the worker's `change` job, the `writable` launch gate and its live
+check, and `tests/test_writable_turns.py`.
+
+- **Entry points:** a `change` thread and job kind. `changes.start` and `changes.revise` are
+  internal: no CLI command or MCP tool calls them yet (PR 3's human-only `agent-bus change`
+  will, with provenance). They check the opt-in and the limits (2 open change threads per repo,
+  5 revisions, a turn of 30 s to 60 minutes, 20 by default).
+- **Opt-in:** `peer_writes` on the repo's own entry, with `peer_commands`; Codex only
+  (`PEER_WRITE_UNSUPPORTED` otherwise); usable scopes (`CGROUP_UNAVAILABLE`). Each job checks all
+  of it again, and that the checkout is still there.
+- **The job** (`changes.run`): makes the workspace, or makes it again from the last published
+  proposal when it is gone (resuming the session, with a notice) or from the base with a fresh
+  session when nothing was published. Before a resume, it refuses a workspace whose `.codex/`
+  differs from the base's (`writable.codex_config_changes`, by git blob ids, no link followed).
+  It then holds the thread's workspace lock through the turn, quiescence and publication.
+- **Containment** (`changes.contained_run`, shared by the worker and `doctor --live`): each run of
+  the CLI is `systemd-run --user --scope` → `unshare --user --map-current-user --cgroup` → codex.
+  - Not an outer bwrap: no mount or pid namespace, so Codex's own bwrap nests as it runs
+    unwrapped. A live check confirms its sandbox works there.
+  - The run is refused unless the CLI is seen in its scope and in a cgroup namespace other than
+    the worker's (`writable.contained`).
+  - Once the run returns, whatever happened, the scope gets `cgroup.kill` and must read
+    `populated 0` or be gone. Otherwise, or if the scope was never seen, the thread is parked
+    and nothing is captured.
+  - Check-ins are off for change turns.
+- **End of a turn:** a successful or timed-out turn is published, a timeout as `partial`; a
+  failed turn publishes nothing and keeps the workspace. `WORKSPACE_TOO_LARGE` discards the
+  workspace (the next revision rebuilds it); another refusal keeps it.
+- **Cancel:** `Bus.begin_publication` records a new intent only while neither the job nor the
+  thread is cancelled, in the same SQLite transaction, and `cancel_thread` cancels both in one.
+  So a cancel lands before the capture (nothing published) or after the intent (published).
+  This is the serialization point rather than the workspace lock: a cancel is a database
+  transaction, and the lock is held by the very turn the cancel stops.
+- **Per-file cap (differs from the design):** not `RLIMIT_FSIZE` on the CLI. Codex's own state
+  files (its sqlite logs, 60 to 200 MB here) are past 10 MiB, and the limit counts every write
+  of the process. Instead, the commands' shell startup file (`peer_shell_writable/.zshenv`, as
+  `BASH_ENV` and in `ZDOTDIR`) runs `ulimit -f` at the commit cap. That sets the soft and hard
+  limit, which an unprivileged command can't raise, and a shell that can't set it runs nothing.
+  - Codex's own `apply_patch` writes aren't capped. The root's size bounds them, and the commit
+    cap refuses a big file.
+  - The live check writes past the cap from a command, and it must stop exactly there.
+- **Workspace gone:** also when its thread directory went with it (a tmpfs emptied by a reboot),
+  so long as nothing on the way is a link (`_gone_with_parents`).
+- **Privacy:** every command turn masks `writable_root` (`peers.writable_root_mask` in
+  `credential_paths`); a writable turn is then granted its own workspace inside it.
+  - **Codex:** checked live. The commands live check (codex check 5) tries to read a planted
+    file there, and a writable turn tries to read a file beside its workspace.
+  - **Claude and Antigravity:** their brokered commands get the same list
+    (`broker.masked_paths`), checked by unit test. Their live checks are unchanged (no
+    revision bump, which would force a paid recheck).
+  - **Read-only turns** aren't confined to begin with, as for snapshots.
+  - **Head builds:** a head build's worker must know the `writable` feature when the config sets
+    `writable_root` or `peer_writes`.
+- **The gate:** a `writable` launch mode, described like a commands launch plus its containment
+  (systemd-run and unshare by identity and digest, and the file cap). Codex recipe 8 and check
+  revision 5 re-require every Codex launch's evidence. `doctor --live` checks a writable profile
+  for each repo whose own entry lets the participant write. It runs a fresh turn and a resume in
+  a real change workspace (see the README).
+- **Live, 2026-12-12 (codex-cli 0.175.0, this host):**
+  - Every check of every profile passed, the writable one included.
+  - A real start and revision on a scratch repo published `refs/agent-bus/<t>/1` and `/2`, both on
+    the base, the revision resuming the same session in the same workspace.
+  - In the live turns, the detached writer was already gone when the CLI's run ended (Codex's
+    sandbox ends it), so `cgroup.kill` is shown stopping one by
+    `test_a_contained_process_is_in_its_own_scope_and_cgroup_namespace_and_quiesced`.

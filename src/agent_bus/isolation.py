@@ -58,10 +58,16 @@ GATED = frozenset({"codex", "claude"})
 # which held the computing agent-bus build's directories (#334).  claude 3: plugins by the content
 # a turn can use, not their version or commit, each turn checking the ones it loads, and user
 # settings key by key (#32, t-e886b1 item 2).
-CHECK_RECIPES = {"codex": "4", "claude": "3"}
+# codex 5: a commands turn's check also tries to read a change workspace under writable_root
+# (other threads' workspaces stay private, #17 stage 2), and a writable launch is checked
+# (``livecheck.check_profile``'s writable lines).
+CHECK_RECIPES = {"codex": "5", "claude": "3"}
 CHECK_RECIPE = CHECK_RECIPES["codex"]
 CAPABILITIES = ("write", "mcp")
-MODES = ("read-only", "commands")
+# "writable" (#17 stage 2, PR 2): a change turn, in its workspace, contained (writable.contained_command).
+MODES = ("read-only", "commands", "writable")
+# The modes whose commands run in a writable copy or workspace.
+COMMAND_MODES = ("commands", "writable")
 PASS, FAIL, INCONCLUSIVE = "pass", "fail", "inconclusive"
 HINT = "agent-bus doctor --live --agent {name}"
 # The check line a turn's sign-in recheck adds when it withdraws a fingerprint's MCP evidence
@@ -135,17 +141,21 @@ def describe(bus, ad, mode: str, launch_dir: str, cwd: str, path: str | None = N
                   "executable": {"path": ident[0], "real": os.path.realpath(ident[0]), "sha256": sha},
                   "version": peers.cli_version(bus, ad.agent, ad.command, cwd=launch_dir, run_in=ad.probe_dir),
                   "web_search": bool(ad.web_search),
-                  "network": bool(ad.web_search) if mode == "commands" else None,
-                  "commands_path": commands_path_key(ad, path, dirs) if mode == "commands" else None,
+                  "network": bool(ad.web_search) if mode in COMMAND_MODES else None,
+                  "commands_path": commands_path_key(ad, path, dirs) if mode in COMMAND_MODES else None,
                   # A brokered harness's commands run in agent-bus's own sandbox, whose bwrap is
                   # agent-bus's (``broker.bwrap_path``), never one the CLI finds.
-                  "sandbox_launcher": (None if mode != "commands"
+                  "sandbox_launcher": (None if mode not in COMMAND_MODES
                                        else _broker_launcher(bus, ad, launch_dir) if ad.brokered
                                        else _launcher(bus, ad, launch_dir, path)),
                   # As configured: how the recipe filters them is the recipe's (and per-thread
                   # model settings, which drop a configured -m, don't change isolation).
                   "args": _digest(ad.extra),
                   "env": _digest(ad.config.peer_env(ad.participant))}
+    if mode == "writable":
+        desc["containment"] = _containment(bus)
+        if not desc["containment"]["contained"]:
+            problems.append("its containment can't be fingerprinted: " + desc["containment"]["why"])
     launcher = desc["sandbox_launcher"]
     if launcher and "broker" in launcher and not (launcher["broker"] and launcher["bwrap"]):
         problems.append("its commands' sandbox can't be fingerprinted: "
@@ -155,7 +165,7 @@ def describe(bus, ad, mode: str, launch_dir: str, cwd: str, path: str | None = N
         problems.append(f"its sandbox launcher {launcher['bwrap']} can't be read to fingerprint it")
     if ad.agent == "codex":
         desc["codex_home"] = doctor.codex_home(ad)
-        inv = doctor.codex_mcp_inventory(ad, cwd, user_config=mode != "commands", version=desc["version"])
+        inv = doctor.codex_mcp_inventory(ad, cwd, user_config=mode not in COMMAND_MODES, version=desc["version"])
         problems += [f"its MCP servers can't all be accounted for: {why}" for why in inv["unaccounted"]]
         # The servers a turn switches off by name, from the layers that apply to every checkout:
         # a checkout's own project config is listed and switched off at each launch.
@@ -175,7 +185,7 @@ def describe(bus, ad, mode: str, launch_dir: str, cwd: str, path: str | None = N
         desc["claude_settings"] = pol["settings"]
         desc["plugins"] = pol["plugins"]
         desc[ABOUT] = {"plugins": pol["plugin_about"]}
-        if mode == "commands":
+        if mode in COMMAND_MODES:
             # The review_path directories the broker binds first on the commands' PATH (#319), as
             # ``Worker.tools_plan`` keeps them, whichever caller gives them.
             from . import broker
@@ -206,6 +216,26 @@ def commands_path_key(ad, path: str | None, dirs: list[str] | None) -> dict | st
 
 
 BROKER_MODULES = ("broker.py", "procinfo.py", "snapshot.py")
+
+
+def _containment(bus) -> dict:
+    """How a writable turn is contained (``writable.contained_command``): systemd-run and unshare
+    by identity and digest, and the per-file cap its commands get; {"contained": False, "why"}
+    when a scope can't be used here (``writable.cgroup_problems``)."""
+    import shutil
+    from . import writable
+    why = writable.cgroup_problems()
+    if why:
+        return {"contained": False, "why": "; ".join(why)}
+    out: dict = {"contained": True, "file_cap": writable.MAX_FILE_BYTES}
+    for name in ("systemd-run", "unshare"):
+        found = shutil.which(name)
+        ident = peers.cli_identity(found, "/") if found and os.path.isabs(found) else None
+        sha = exe_digest(bus, ident) if ident else None
+        if sha is None:
+            return {"contained": False, "why": f"{name} can't be found or read"}
+        out[name] = {"real": os.path.realpath(ident[0]), "sha256": sha}
+    return out
 
 
 def _broker_launcher(bus, ad, launch_dir: str) -> dict:
@@ -299,6 +329,7 @@ def _when(t: float) -> str:
 _NAMES = {"executable": "the executable", "version": "the CLI version", "recipe": "agent-bus's adapter recipe",
           "check": "the live check's revision", "web_search": "web search", "network": "the commands' network",
           "commands_path": "the commands' review_path", "sandbox_launcher": "the sandbox's bwrap",
+          "containment": "the writable turn's containment (systemd-run, unshare)",
           "args": "the configured args", "env": "the configured env", "codex_home": "CODEX_HOME",
           "mcp_servers": "the configured MCP servers", "cloud_config": "the sign-in", "claude_auth": "the sign-in",
           "claude_settings": "Claude Code's user settings", "plugins": "the Claude Code plugins"}

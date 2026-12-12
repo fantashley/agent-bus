@@ -1159,3 +1159,80 @@ def render_standings(bus, thread_id: str) -> str:
             # Reasons are peer text; they appear fenced in the transcript, not here.
             lines.append(f"- {who}: {s['stance']} {s['proposal_id']}")
     return "\n".join(lines)
+
+
+# A writable Codex turn (#17 stage 2, PR 2; docs/design/writable-participants.md "Lifecycle"): the
+# participant edits its own workspace, a plain-file copy of the base, and agent-bus commits it once
+# the turn ends.  The instructions are the human user's (only the human starts or revises a
+# change).  {tools} and {network}: the commands' PATH and network lines a review's commands turn
+# gets (COMMANDS_TOOLS*, PEER_COMMANDS_(NO_)NET).  The rules restate the committer's refusals
+# (writable.scan_workspace) and the per-file cap the commands' shell sets (peer_shell_writable).
+CHANGE_RULES = """\
+Rules:
+- Edit files only in your working directory, {ws}: nothing outside it is writable. Run commands
+  there too.
+- Run no git, jj or other version-control commands that write: agent-bus makes the commit. A .git
+  or .jj directory, a symlink that leads out of the directory, a hard link or a special file makes
+  the change uncommittable, and so does a file over 10 MiB (your commands can't write one that
+  big) or more than 20,000 files. Ignored files (by .gitignore) are left out of the commit.
+- Check your change with targeted checks only (the tests of what you changed, a short script),
+  never the whole suite, which the human and CI run.{tools}{network}
+- Your turn has {limit}. Past that it is stopped, and what you wrote by then is
+  published as a partial change.
+- End with a short summary of what you changed and what you checked (and what you couldn't
+  run): it is posted with the change."""
+
+CHANGE_START = """\
+You are writing a change, as {participant}, for the human user who asked for it below. Your
+working directory is your own copy of the repository at commit {base} (plain files, no .git or
+.jj). When your turn ends, agent-bus commits everything in it on that commit, under a ref it owns
+({ref}), and posts the change on the thread for review. Nothing is pushed or merged: only the
+human user imports it.
+
+""" + CHANGE_RULES + """
+
+The human user's instructions:
+~~~~instructions
+{instructions}
+~~~~
+"""
+
+# A revision resumes the same session in the same workspace.  {rebuilt}: CHANGE_REBUILT when the
+# workspace was gone or discarded and agent-bus made it again from the last published change.
+CHANGE_REVISE = """\
+The human user asks for a revision of your change. Your working directory holds your change so
+far{rebuilt}: edit it again. When your turn ends, agent-bus commits the whole directory as change
+{n} ({ref}) on the same base, {base}: a whole change from the base, not a patch on your last one.
+
+""" + CHANGE_RULES + """
+
+The human user's instructions for this revision:
+~~~~instructions
+{instructions}
+~~~~
+"""
+
+CHANGE_REBUILT = """ (agent-bus made it again from your last published change, {ref}: files that
+change left out, such as ignored files, and empty directories from your earlier turns are gone)"""
+
+# A revision whose session couldn't be resumed starts a fresh one in the same workspace: the
+# start prompt, with the earlier instructions, since the new session never saw them.
+CHANGE_FRESH = """\
+You are revising a change, as {participant}, for the human user who asked for it. Your working
+directory is your own copy of the repository at commit {base} (plain files, no .git or .jj) with
+the change so far in it{rebuilt}, from an earlier session that can't be resumed. When your turn
+ends, agent-bus commits the whole directory as change {n} ({ref}) on that commit and posts it on
+the thread for review. Nothing is pushed or merged: only the human user imports it.
+
+""" + CHANGE_RULES + """
+
+The human user's earlier instructions, oldest first:
+~~~~instructions
+{earlier}
+~~~~
+
+The human user's instructions for this revision:
+~~~~instructions
+{instructions}
+~~~~
+"""

@@ -16,8 +16,9 @@ agent-bus = "agent_bus.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-# A Codex reviewer's commands' startup file (#356, peers.CodexAdapter.command_args).
-agent_bus = ["peer_shell/.zshenv"]
+# A Codex reviewer's commands' startup file (#356, peers.CodexAdapter.command_args), and a writable
+# turn's (#17 stage 2).
+agent_bus = ["peer_shell/.zshenv", "peer_shell_writable/.zshenv"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
