@@ -758,7 +758,8 @@ def main(argv: list[str] | None = None) -> int:
                         "turn pair (spends a little usage).  Its result is what the launch gate needs")
     s.add_argument("--no-real", action="store_true", help="with --live: skip the real (paid) turn pair")
 
-    s = sub.add_parser("usage", help="how many tokens your agents' turns used, per agent and per thread")
+    s = sub.add_parser("usage", help="how many tokens your agents' turns used, and what the CLI estimated they cost "
+                                     "where it reports one, per agent and per thread")
     s.add_argument("--hours", type=float, default=24, help="how far back to look (default 24)")
     s.add_argument("--thread", help="only this thread")
     s.add_argument("--agent", help="only this agent")

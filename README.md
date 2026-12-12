@@ -55,7 +55,7 @@ run are left out of it (see [Wiring up clients](#wiring-up-clients)).
 | `cancel` | threads stopped and dismissed, several at once |
 | `finish` | a review ended without every approval, its open findings recorded |
 | `debrief` | a finished thread's agents on what got in their way |
-| `agents`, `usage` | which agents you have, whether they're out of usage, and tokens used |
+| `agents`, `usage` | which agents you have, whether they're out of usage, tokens used and (Claude) estimated cost |
 | `doctor` | each agent's CLI, version and recipe, and the isolation its peer turns ask for; `--live` checks it (see When a CLI changes) |
 | `watch` | inside Rex: panes following a thread and each agent on it |
 
@@ -1311,8 +1311,28 @@ turns on it and tells you when it should be back. This was agreed on agent-bus t
   ```sh
   agent-bus usage                    # the last 24 hours, per agent and per thread
   agent-bus usage --hours 168 --agent codex --json
-  agent-bus usage --thread t-1a2b3c   # a review's also per pass
+  agent-bus usage --thread t-1a2b3c   # also per turn, and a review's per pass
   ```
+
+  **Cost (#82).** Next to the tokens, `turn_end` and `agent-bus usage` show `est. cost`: the
+  CLI's own estimate of what a turn cost, where the CLI reports one, per turn (`--thread`'s
+  `by turn` table, and `turn_end`), per pass, per agent and per thread. What is and isn't counted:
+  - Only **Claude Code** reports a cost: its result event's `total_cost_usd` (checked live on
+    2.1.330 and 2.1.345), priced at list price (`costBasis: "list"`), first-party or Bedrock.
+    It is Claude Code's estimate, not a bill: agent-bus records it as given.
+  - A Claude turn **signed in to claude.ai** (not with an API key; `apiKeySource: "none"` on
+    Anthropic's API) runs on a subscription, which isn't billed per token: its cost is
+    **notional**, what the tokens would cost at list price. The report counts those turns
+    apart. On Bedrock it is list price too, before any discount your AWS account has.
+  - **Codex, Antigravity and Copilot** report tokens only (Copilot's `cost` counts premium
+    requests, not money), so their turns have no cost. agent-bus never works one out from
+    token prices.
+  - A total over turns some of which reported no cost (a Codex turn, a Claude turn that timed
+    out or stopped before its result) says so: `(n of m turns)` per agent, `partial: ...` per
+    thread.
+
+  The costs are kept in a `turn_cost` table of their own, so an older agent-bus build on the
+  same database keeps working (and records no costs).
 
   For a review thread, `--thread` also lists each pass (one reviewer's turns in one job: its
   pass plus any repair turn) with its uncached and cached input and output, oldest first, and

@@ -225,6 +225,17 @@ CREATE TABLE IF NOT EXISTS turn_usage (  -- tokens each headless turn used (issu
 );
 CREATE INDEX IF NOT EXISTS turn_usage_time ON turn_usage(created_at);
 CREATE INDEX IF NOT EXISTS turn_usage_session ON turn_usage(agent, session, id);
+-- What a headless turn's CLI itself estimated the turn cost (#82), for a CLI that reports one
+-- (Claude Code), never worked out from token prices.  A table of its own, not columns of
+-- turn_usage, so an older build (and a head build's worker, which migrates nothing) keeps working
+-- on the same database.  A row whose turn_usage row is gone is pruned with it (_prune_usage).
+CREATE TABLE IF NOT EXISTS turn_cost (
+    usage_id INTEGER PRIMARY KEY,       -- its turn_usage row
+    usd REAL,                           -- the CLI's estimate, in US dollars (NULL: a launched run reported none)
+    basis TEXT,                         -- how the CLI priced it (Claude Code's costBasis: "list")
+    provider TEXT,                      -- whose API served it ("firstParty", "bedrock", "mixed")
+    key_source TEXT                     -- the CLI's apiKeySource ("none": a claude.ai sign-in, or cloud credentials)
+);
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     thread_id TEXT NOT NULL,
@@ -1795,6 +1806,10 @@ class Bus:
             "DELETE FROM turn_usage WHERE (agent, session) IN (SELECT agent, session FROM turn_usage"
             " WHERE session IS NOT NULL GROUP BY agent, session HAVING MAX(created_at)<? AND MIN(done)=1)",
             (cutoff,))
+        try:  # row ids are never reused (AUTOINCREMENT), so a leftover is never misattributed
+            self.conn.execute("DELETE FROM turn_cost WHERE usage_id NOT IN (SELECT id FROM turn_usage)")
+        except sqlite3.DatabaseError:  # no turn_cost table this Bus may use (see usage_rows)
+            pass
 
     def close_usage(self, row: int) -> None:
         """A started turn ended without reporting anything: it can't report any more.  Its
@@ -1810,7 +1825,7 @@ class Bus:
     def record_usage(self, thread_id: str, agent: str, usage: dict | None, *, ok: bool,
                      job_id: str | None = None, model: str | None = None, session: str | None = None,
                      session_total: dict | None = None, resumed: bool = False, row: int | None = None,
-                     partial: bool = False) -> dict | None:
+                     partial: bool = False, cost: dict | None = None) -> dict | None:
         """Record one headless turn's token counts and return them (``partial``: only the
         part of the turn the CLI reported before it stopped).
 
@@ -1820,7 +1835,11 @@ class Bus:
         total of the turn just before it in that session (see _session_share).  When the
         order of the session's turns is in any doubt, or the totals don't line up counter
         by counter, the difference may cover more than this turn, so the turn gets no share
-        of its own: only its total is kept."""
+        of its own: only its total is kept.
+
+        ``cost``: the CLI's own estimate of the turn's cost (peers.claude_cost, #82), kept in
+        turn_cost when this Bus can write there (see usage_rows); ``{"usd": None}`` for a run of a
+        CLI that reports costs which reported none (with ``usage`` None: it reported nothing)."""
         now = _now()
         with self.tx():
             if session_total is not None:
@@ -1839,8 +1858,15 @@ class Bus:
                 self.conn.execute(f"UPDATE turn_usage SET ({cols}, created_at) ="
                                   f" ({','.join('?' * (len(values) + 1))}) WHERE id=?", (*values, now, row))
             else:
-                self.conn.execute(f"INSERT INTO turn_usage ({cols}, started_at, created_at) VALUES"
-                                  f" ({','.join('?' * (len(values) + 2))})", (*values, now, now))
+                row = self.conn.execute(f"INSERT INTO turn_usage ({cols}, started_at, created_at) VALUES"
+                                        f" ({','.join('?' * (len(values) + 2))})", (*values, now, now)).lastrowid
+            if cost is not None:
+                try:
+                    self.conn.execute("INSERT OR REPLACE INTO turn_cost VALUES (?,?,?,?,?)",
+                                      (row, cost.get("usd"), cost.get("basis"), cost.get("provider"),
+                                       cost.get("key_source")))
+                except sqlite3.DatabaseError:
+                    pass  # no turn_cost this Bus may use (see usage_rows): the tokens are kept, with no cost
             self._prune_usage(now)
         return usage
 
@@ -1881,12 +1907,28 @@ class Bus:
         return turn_share(total, base)
 
     def usage_rows(self, since: float, thread_id: str | None = None, agent: str | None = None) -> list[dict]:
+        """turn_usage rows, each with its turn_cost (#82) as ``cost`` (None: no cost recorded)."""
         sql, args = "SELECT * FROM turn_usage WHERE created_at>=?", [since]
         if thread_id:
             sql, args = sql + " AND thread_id=?", [*args, thread_id]
         if agent:
             sql, args = sql + " AND agent=?", [*args, agent]
-        return [dict(r) for r in self._all(sql + " ORDER BY id", *args)]
+        rows = [dict(r) for r in self._all(sql + " ORDER BY id", *args)]
+        costs = {}
+        if rows:
+            try:
+                costs = {r["usage_id"]: {k: r[k] for k in ("usd", "basis", "provider", "key_source")}
+                         for r in self._all("SELECT * FROM turn_cost WHERE usage_id>=?", rows[0]["id"])}
+            except sqlite3.DatabaseError:
+                # turn_cost is new (#82).  Every Bus that migrates creates it, but a head build's
+                # worker (migrate=False, #181) on a database an older installed build made finds
+                # none, and may neither create it nor use one another build created since (#217).
+                # Its statements on turn_cost then fail on their own (SQLite keeps the transaction
+                # as it was) and are skipped: tokens are still recorded, with no cost.
+                pass
+        for r in rows:
+            r["cost"] = costs.get(r["id"])
+        return rows
 
     # ------------------------------------------------------------------- reviews
 

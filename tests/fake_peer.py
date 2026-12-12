@@ -29,7 +29,8 @@ Behaviour is driven by env vars so tests can script outcomes:
   FAKE_CLAUDE_USED / FAKE_CODEX_USED  how full the five_hour / primary usage-limit window is
                   (a fraction for claude's stream, a percentage in codex's rollout file)
   FAKE_RESUME_FAILS  comma-separated agents whose resumed turns fail (exit 1, nothing on
-                  stdout), as when the CLI no longer has the session
+                  stdout), as when the CLI no longer has the session (FAKE_RESUME_FAIL_COST: claude
+                  first prints an error result reporting that cost, #82)
   FAKE_REPLAY     a captured stream (tests/data/bedrock) that FAKE_REPLAY_AGENTS print instead,
                   exiting with FAKE_REPLAY_EXIT (default 1); FAKE_LOG also records the env vars
                   named in FAKE_LOG_ENV
@@ -247,7 +248,7 @@ def claude_init():
             servers.append({"name": name, "status": "connected"})
             tools.append(f"mcp__{name}__run_in_copy" if name == "agent-bus" else f"mcp__{name}__tool")
     init = {"type": "system", "subtype": "init", "session_id": sid, "permissionMode": value("--permission-mode"),
-            "tools": tools, "mcp_servers": servers}
+            "tools": tools, "mcp_servers": servers, "apiKeySource": "none"}
     init.update(json.loads(os.environ.get("FAKE_CLAUDE_INIT") or "{}"))
     out(init)
 
@@ -257,6 +258,10 @@ def listed(var):
 
 
 if resumed and listed("FAKE_RESUME_FAILS"):
+    if agent == "claude" and os.environ.get("FAKE_RESUME_FAIL_COST"):
+        out({"type": "result", "subtype": "error_during_execution", "is_error": True, "session_id": sid,
+             "usage": {"input_tokens": 7, "output_tokens": 1},
+             "total_cost_usd": float(os.environ["FAKE_RESUME_FAIL_COST"])})
     print(f"error: no session {sid}", file=sys.stderr)
     sys.exit(1)
 
@@ -389,7 +394,10 @@ if agent == "claude":
         "session_id": sid})
     out({"type": "result", "subtype": "success", "is_error": False, "result": reply, "session_id": sid,
          "usage": {"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 100,
-                   "output_tokens_details": {"thinking_tokens": 3}}})
+                   "output_tokens_details": {"thinking_tokens": 3}},
+         # The CLI's own cost estimate (#82), as Claude Code 2.1.345 reports it.
+         "total_cost_usd": 0.0125, "modelUsage": {"claude-fake": {"costUSD": 0.0125, "provider": "firstParty",
+                                                                  "costBasis": "list"}}})
 elif agent == "codex":
     out({"type": "thread.started", "thread_id": sid})
     tool_steps()

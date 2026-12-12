@@ -1,6 +1,7 @@
 """Token usage history: what headless turns used, per agent and per thread (issue #26).
 
-The worker records each CLI run's tokens in the ``turn_usage`` table (Bus.record_usage);
+The worker records each CLI run's tokens in the ``turn_usage`` table (Bus.record_usage), and
+the CLI's own estimate of its cost, where the CLI reports one, in ``turn_cost`` (#82);
 ``agent-bus usage`` reports them from here.
 """
 
@@ -20,13 +21,33 @@ LABELS = {"input_total": "INPUT", "cached_input": "CACHED IN", "uncached_input":
           "cache_write": "CACHE WRITE", "output": "OUTPUT", "thinking": "THINKING"}
 
 
+def notional(cost: dict | None) -> bool:
+    """Whether a turn's reported cost is notional (#82): Claude Code priced it at list price
+    (costBasis "list") for Anthropic's own API, signed in to claude.ai rather than with an API
+    key (apiKeySource "none"), so a subscription, which isn't billed per token, ran it."""
+    return bool(cost) and cost.get("provider") == "firstParty" and cost.get("key_source") == "none"
+
+
 def _totals(rows: list[dict]) -> dict:
-    """Turns, counter sums, and how many turns reported no share of their own."""
+    """Turns, counter sums, and how many turns reported no share of their own.  ``cost_usd``:
+    the sum of the CLI-estimated costs of the ``costed_turns`` that reported one (#82); the
+    total is partial when that is fewer than ``turns``."""
     out = {"turns": len(rows), "unreported_turns": 0, "partial_turns": 0, "unsplit_turns": 0,
-           **{k: 0 for k in USAGE_KEYS}, **{f"unsplit_{k}": 0 for k in INPUT_KEYS}}
+           "silent_turns": 0, "tokenless_turns": 0,
+           **{k: 0 for k in USAGE_KEYS}, **{f"unsplit_{k}": 0 for k in INPUT_KEYS},
+           "cost_usd": 0.0, "costed_turns": 0, "notional_turns": 0}
     for r in rows:
+        cost = r.get("cost") if r.get("cost") and r["cost"]["usd"] is not None else None
+        if cost:
+            out["cost_usd"] += cost["usd"]
+            out["costed_turns"] += 1
+            out["notional_turns"] += notional(cost)
         unsplit = not r["input_split"] and any(r[k] is not None for k in USAGE_KEYS)
-        if all(r[k] is None for k in USAGE_KEYS):
+        if all(r[k] is None for k in USAGE_KEYS) and not (r["session_total"] or r["split_total"]):
+            # No tokens and no session total: a run that reported only its cost, or (a run of a
+            # CLI that reports costs, recorded as such) nothing at all (#82).
+            out["tokenless_turns" if cost else "silent_turns"] += 1
+        elif all(r[k] is None for k in USAGE_KEYS):
             out["unreported_turns"] += 1
         elif unsplit:
             out["unsplit_turns"] += 1
@@ -125,7 +146,7 @@ def report(bus: Bus, hours: float = 24, thread: str | None = None, agent: str | 
     since = time.time() - hours * 3600
     # A turn marked started that reported nothing (cancelled, or its worker died) isn't one.
     rows = [r for r in bus.usage_rows(since, thread_id=thread, agent=agent)
-            if r["session_total"] or r["split_total"] or any(r[k] is not None for k in USAGE_KEYS)]
+            if r["session_total"] or r["split_total"] or r["cost"] or any(r[k] is not None for k in USAGE_KEYS)]
     by_agent: dict[str, list] = {}
     by_thread: dict[str, list] = {}
     for r in rows:
@@ -151,11 +172,39 @@ def report(bus: Bus, hours: float = 24, thread: str | None = None, agent: str | 
         found = passes(bus, thread, rows)
         if found is not None:
             out["passes"] = found
+        out["turns"] = [_turn(r) for r in rows]
     return out
+
+
+def _turn(r: dict) -> dict:
+    """One turn's row for ``report``'s per-turn list: its own counts, and the cost its CLI reported."""
+    t = _totals([r])
+    return {"agent": r["agent"], "job": r["job_id"], "model": r["model"], "ok": bool(r["ok"]),
+            "started_at": r["started_at"] or r["created_at"], "ended_at": r["created_at"],
+            **{k: t[k] for k in ("unreported_turns", "partial_turns", "unsplit_turns", "silent_turns",
+                                 "tokenless_turns", "uncached_input", "cached_input", "output", "thinking")},
+            "cost": r["cost"] if r["cost"] and r["cost"]["usd"] is not None else None}
 
 
 def _n(v: int) -> str:
     return f"{v:,}"
+
+
+def _usd(v: float) -> str:
+    return f"${v:,.2f}" if v >= 100 else f"${v:,.4f}"
+
+
+def _cost(v: dict) -> str:
+    """A total's estimated cost, flagged as partial when some of its turns reported none."""
+    if not v["costed_turns"]:
+        return "-"
+    return _usd(v["cost_usd"]) + ("" if v["costed_turns"] == v["turns"] else f" ({v['costed_turns']} of {v['turns']} turns)")
+
+
+# What every report with a cost in it says about them (#82).
+COST_NOTE = ("EST. COST is the CLI's own estimate, summed over the turns that reported one; only Claude Code reports "
+             "one (codex, antigravity and copilot report tokens only, and agent-bus never prices tokens itself). A "
+             "total marked \"n of m turns\" is partial.")
 
 
 def format_report(rep: dict) -> str:
@@ -163,8 +212,8 @@ def format_report(rep: dict) -> str:
     lines = [f"token usage of headless turns in the last {rep['hours']:g}h (since {when})"]
     if not rep["agents"]:
         return lines[0] + ": none recorded"
-    head = ("AGENT", "TURNS", *LABELS.values())
-    table = [head] + [(a, _n(v["turns"]), *(_n(v[k]) for k in LABELS)) for a, v in rep["agents"].items()]
+    head = ("AGENT", "TURNS", *LABELS.values(), "EST. COST")
+    table = [head] + [(a, _n(v["turns"]), *(_n(v[k]) for k in LABELS), _cost(v)) for a, v in rep["agents"].items()]
     widths = [max(len(r[i]) for r in table) for i in range(len(head))]
     lines += ["", "by agent:"]
     lines += ["  " + "  ".join(c.ljust(w) if i == 0 else c.rjust(w) for i, (c, w) in enumerate(zip(r, widths)))
@@ -186,6 +235,17 @@ def format_report(rep: dict) -> str:
                                  + (f" cache write {_n(rep['agents'][a]['unsplit_cache_write'])}"
                                     if rep['agents'][a]['unsplit_cache_write'] else "")
                                  for a, n in unsplit.items()) + ")")
+    silent = {a: v["silent_turns"] for a, v in rep["agents"].items() if v["silent_turns"]}
+    if silent:
+        lines.append("  (turns that stopped before reporting anything, tokens or cost: "
+                     + ", ".join(f"{a} {n}" for a, n in silent.items()) + ")")
+    if any(v["costed_turns"] for v in rep["agents"].values()):
+        lines.append("  (" + COST_NOTE + ")")
+    sub = {a: v["notional_turns"] for a, v in rep["agents"].items() if v["notional_turns"]}
+    if sub:
+        lines.append("  (turns signed in to claude.ai rather than with an API key run on a subscription, which isn't "
+                     "billed per token: their est. cost is notional, at list price: "
+                     + ", ".join(f"{a} {n} turn{'s' if n != 1 else ''}" for a, n in sub.items()) + ")")
     lines += ["", "by thread (most recent first):"]
     for t in rep["threads"]:
         desc = f"{t['kind']} {t['status']}: {t['goal'][:80]}" if t["kind"] else "(thread no longer exists)"
@@ -193,19 +253,47 @@ def format_report(rep: dict) -> str:
         for a, v in t["agents"].items():
             counts = " ".join(f"{LABELS[k].lower()} {_n(v[k])}" for k in LABELS if v[k])
             lines.append(f"    {a:<12} {v['turns']} turn{'s' if v['turns'] != 1 else ''}"
-                         + (f"  {counts}" if counts else ""))
+                         + (f"  {counts}" if counts else "")
+                         + (f"  est. cost {_cost(v)}" if v["costed_turns"] else ""))
+        if t["total"]["costed_turns"]:
+            tot = t["total"]
+            lines.append(f"    {'thread':<12} est. cost {_usd(tot['cost_usd'])}"
+                         + ("" if tot["costed_turns"] == tot["turns"] else
+                            f" (partial: {tot['turns'] - tot['costed_turns']} of {tot['turns']} turns reported no cost)"))
     if rep["more_threads"]:
         lines.append(f"  … and {rep['more_threads']} more thread(s) (use --limit)")
     if rep.get("passes"):
-        head = ("AGENT", "PASS", "TURNS", "UNCACHED IN", "CACHED IN", "OUTPUT", "VERDICT", "NOTE")
+        head = ("AGENT", "PASS", "TURNS", "UNCACHED IN", "CACHED IN", "OUTPUT", "EST. COST", "VERDICT", "NOTE")
         table = [head] + [(p["agent"], p["kind"], _turns(p), _n(p["uncached_input"]), _n(p["cached_input"]),
-                           _n(p["output"]), " ".join(x for x in (p["verdict"], p["head"] and f"at {p['head']}") if x)
+                           _n(p["output"]), _cost(p),
+                           " ".join(x for x in (p["verdict"], p["head"] and f"at {p['head']}") if x)
                            or "-", _caveats(p)) for p in rep["passes"]]
         widths = [max(len(r[i]) for r in table) for i in range(len(head))]
         lines += ["", "by pass (oldest first):"]
-        lines += ["  " + "  ".join(c.ljust(w) if i in (0, 1, 2, 6, 7) else c.rjust(w)
+        lines += ["  " + "  ".join(c.ljust(w) if i in (0, 1, 2, 7, 8) else c.rjust(w)
+                                   for i, (c, w) in enumerate(zip(r, widths))).rstrip() for r in table]
+    if rep.get("turns"):
+        head = ("STARTED", "AGENT", "UNCACHED IN", "CACHED IN", "OUTPUT", "EST. COST", "NOTE")
+        table = [head] + [(time.strftime("%m-%d %H:%M:%S", time.localtime(t["started_at"])), t["agent"],
+                           _n(t["uncached_input"]), _n(t["cached_input"]), _n(t["output"]),
+                           _usd(t["cost"]["usd"]) if t["cost"] else "-", _turn_note(t)) for t in rep["turns"]]
+        widths = [max(len(r[i]) for r in table) for i in range(len(head))]
+        lines += ["", "by turn (oldest first):"]
+        lines += ["  " + "  ".join(c.ljust(w) if i in (0, 1, 6) else c.rjust(w)
                                    for i, (c, w) in enumerate(zip(r, widths))).rstrip() for r in table]
     return "\n".join(lines)
+
+
+def _turn_note(t: dict) -> str:
+    out = [] if t["ok"] else ["failed"]
+    out += [why for k, why in (("unreported_turns", "only a session total"), ("partial_turns", "counted in part"),
+                               ("unsplit_turns", "recorded before the cached/uncached split"),
+                               ("silent_turns", "reported nothing"), ("tokenless_turns", "no token counts")) if t[k]]
+    if not t["cost"] and not t["silent_turns"]:
+        out.append("no cost reported")
+    elif notional(t["cost"]):
+        out.append("notional cost (claude.ai sign-in)")
+    return "; ".join(out)
 
 
 def _caveats(p: dict) -> str:
@@ -215,6 +303,8 @@ def _caveats(p: dict) -> str:
         out.append(f"{p['unreported_turns']} with only a session total")
     if p["partial_turns"]:
         out.append(f"{p['partial_turns']} counted in part")
+    if p["silent_turns"]:
+        out.append(f"{p['silent_turns']} that reported nothing")
     if p["unsplit_turns"]:
         out.append(f"{p['unsplit_turns']} recorded before the cached/uncached split, input "
                    f"{_n(p['unsplit_input'])} cache read {_n(p['unsplit_cache_read'])}"
