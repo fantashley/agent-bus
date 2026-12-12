@@ -461,9 +461,21 @@ def test_migration_marks_old_usage_rows(env):
     env["bus"].record_usage("t-1", "codex", {"input": 9}, ok=True)
     env["bus"].close()
     con = sqlite3.connect(path)
-    con.execute("ALTER TABLE turn_usage DROP COLUMN input_split")
-    con.execute("ALTER TABLE turn_usage DROP COLUMN split_total")
+    # A table from before #101: rebuilt without the two columns rather than with ALTER TABLE DROP
+    # COLUMN, which fails on older SQLite ("incomplete input", e.g. Python's own builds on CI).
+    cols = [r for r in con.execute("PRAGMA table_info(turn_usage)") if r[1] not in ("input_split", "split_total")]
+    defs = ", ".join("id INTEGER PRIMARY KEY AUTOINCREMENT" if name == "id" else
+                     f"{name} {typ}" + (" NOT NULL" if notnull else "") + (f" DEFAULT {dflt}" if dflt is not None else "")
+                     for _, name, typ, notnull, dflt, _ in cols)
+    names = ", ".join(r[1] for r in cols)
+    con.executescript(f"""
+        ALTER TABLE turn_usage RENAME TO turn_usage_new;
+        CREATE TABLE turn_usage ({defs});
+        INSERT INTO turn_usage ({names}) SELECT {names} FROM turn_usage_new;
+        DROP TABLE turn_usage_new;
+    """)
     con.commit()
+    assert "input_split" not in {r[1] for r in con.execute("PRAGMA table_info(turn_usage)")}
     con.close()
     bus = Bus(path)
     bus.record_usage("t-1", "codex", {"input": 9}, ok=True)
