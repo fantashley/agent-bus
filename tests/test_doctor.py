@@ -1,6 +1,7 @@
 """`agent-bus doctor` (issue #32 stage 2A, agent-bus thread t-606fcd, P4): a passive local
 inspection that runs no agent turn and contacts nothing."""
 import json
+import os
 
 import pytest
 
@@ -224,11 +225,24 @@ def test_codex_inventory_with_a_relative_codex_home(env, passive, no_cloud, caps
     assert not inv["complete"] and "relative" in inv["unaccounted"][0]
 
 
-def test_codex_inventory_on_macos_is_incomplete(env, passive, no_cloud, capsys, monkeypatch):
+@pytest.mark.parametrize("where", [None, ".", "ashley"])
+def test_codex_inventory_on_macos_counts_a_managed_profile(env, passive, no_cloud, capsys, monkeypatch, tmp_path,
+                                                          where):
+    """Codex reads forced managed preferences on macOS only from a com.openai.codex profile, machine-wide
+    or per user: none, and the inventory is complete; one, and it isn't."""
+    mdm = tmp_path / "Managed Preferences"
+    mdm.mkdir()
     monkeypatch.setattr(doctor, "MACOS", True)
+    monkeypatch.setattr(doctor, "MDM_DIR", mdm)
+    if where:
+        (mdm / where).mkdir(exist_ok=True)
+        (mdm / where / doctor.CODEX_MDM_DOMAIN).write_text("")
     inv = json.loads(run(capsys, "--json", "--repo", str(env["repo"]), "--agent", "codex")[1])[
         "agents"]["codex"]["mcp_isolation"]["inventory"]
-    assert not inv["complete"] and "MDM" in inv["unaccounted"][0]
+    if where:
+        assert not inv["complete"] and any("MDM" in u and "com.openai.codex" in u for u in inv["unaccounted"])
+    else:
+        assert not any("MDM" in u for u in inv["unaccounted"])
 
 
 def test_codex_inventory_survives_an_unreadable_directory(env, passive, no_cloud, capsys, monkeypatch):
@@ -418,3 +432,30 @@ def test_checkout_discovery_errors_are_unaccounted(env, passive, no_cloud, capsy
     inv = json.loads(run(capsys, "--json", "--repo", str(env["repo"]), "--agent", "codex")[1])[
         "agents"]["codex"]["mcp_isolation"]["inventory"]
     assert not inv["complete"] and "can't be found (PermissionError)" in inv["unaccounted"][0]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads any directory")
+def test_an_unreadable_per_user_managed_preferences_dir_refuses_codex_on_macos(monkeypatch, tmp_path):
+    """codex-1 on #383: a profile behind a directory the gate can't look into isn't taken as absent."""
+    mdm = tmp_path / "Managed Preferences"
+    (mdm / "ashley").mkdir(parents=True)
+    (mdm / "ashley" / doctor.CODEX_MDM_DOMAIN).write_text("")
+    monkeypatch.setattr(doctor, "MDM_DIR", mdm)
+    (mdm / "ashley").chmod(0)
+    try:
+        got = doctor.mdm_profiles(doctor.CODEX_MDM_DOMAIN, "a managed config")
+    finally:
+        (mdm / "ashley").chmod(0o755)
+    assert got and "can't be read" in got[0] and "ashley" in got[0]
+
+
+def test_a_symlink_in_managed_preferences_refuses_on_macos(monkeypatch, tmp_path):
+    """codex-2 on #383: a symlinked per-user directory isn't followed, and isn't taken as absent."""
+    mdm = tmp_path / "Managed Preferences"
+    mdm.mkdir()
+    (tmp_path / "elsewhere").mkdir()
+    (tmp_path / "elsewhere" / doctor.CODEX_MDM_DOMAIN).write_text("")
+    (mdm / "ashley").symlink_to(tmp_path / "elsewhere")
+    monkeypatch.setattr(doctor, "MDM_DIR", mdm)
+    got = doctor.mdm_profiles(doctor.CODEX_MDM_DOMAIN, "a managed config")
+    assert got and "symlink" in got[0]

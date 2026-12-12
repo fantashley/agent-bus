@@ -509,7 +509,7 @@ def test_macos_mdm_profiles_are_refused(claude_gated, monkeypatch, tmp_path):
     """codex-3"""
     mdm = tmp_path / "Managed Preferences"
     monkeypatch.setattr(doctor, "MACOS", True)
-    monkeypatch.setattr(doctor, "CLAUDE_MDM_DIR", mdm)
+    monkeypatch.setattr(doctor, "MDM_DIR", mdm)
     assert policy()["unaccounted"] == []
     (mdm / "ashley").mkdir(parents=True)
     (mdm / "ashley" / doctor.CLAUDE_MDM_DOMAIN).write_text("")

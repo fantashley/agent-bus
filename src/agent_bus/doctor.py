@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 import re
 import sys
 import time
@@ -46,8 +47,15 @@ WHY_INCONCLUSIVE = ("no controlled test with a positive control has shown the CL
 # server or plugins back on), and doctor doesn't interpret them.
 CODEX_SYSTEM_CONFIG = Path("/etc/codex/config.toml")
 CODEX_MANAGED = (Path("/etc/codex/managed_config.toml"), Path("/etc/codex/requirements.toml"))
-# macOS managed preferences (MDM) are another managed layer doctor can't read.
+# On macOS, Codex also takes a managed config and requirements from forced managed preferences
+# (MDM): the com.openai.codex domain's config_toml_base64 and requirements_toml_base64, read with
+# CFPreferencesAppValueIsForced, so ordinary user defaults never count (codex-rs/config/src/loader/
+# macos.rs, the same at openai/codex@e238de1bcd1053af0d24da373a37391f5dd4df63 (0.175.0) and
+# @58a34cdec07973026e933ce8ee6d436df11d22b9 (0.177.3)).  Forced values come from a configuration
+# profile in /Library/Managed Preferences (MDM_DIR), machine-wide or per user: doctor doesn't
+# interpret one, so a com.openai.codex profile there refuses the launch, as Claude's does.
 MACOS = sys.platform == "darwin"
+CODEX_MDM_DOMAIN = "com.openai.codex.plist"
 # Codex also loads a workspace-managed config bundle for some ChatGPT sign-ins, from a cache or
 # fetched at launch, and it can define MCP servers.  Codex 0.175.0 fetches it only for a sign-in
 # whose plan needs managed config (openai/codex@e238de1bcd1053af0d24da373a37391f5dd4df63, the commit tag rust-v0.175.0 points at:
@@ -256,8 +264,50 @@ CLAUDE_MANAGED_DIR = Path("/Library/Application Support/ClaudeCode") if MACOS el
 CLAUDE_MANAGED = ("managed-settings.json", "managed-mcp.json", "managed-settings.d")
 # macOS MDM delivers managed settings as a configuration profile (codex-3 on PR #347): the
 # com.anthropic.claudecode preference domain, machine-wide or per user.
-CLAUDE_MDM_DIR = Path("/Library/Managed Preferences")
+MDM_DIR = Path("/Library/Managed Preferences")
 CLAUDE_MDM_DOMAIN = "com.anthropic.claudecode.plist"
+
+
+def mdm_profiles(domain: str, what: str) -> list[str]:
+    """Why the gate refuses for a ``domain`` profile among macOS managed preferences: one for each
+    profile there, machine-wide or per user, and one for anything that can't be looked at (a
+    directory or profile whose stat fails other than as missing); [] if there's none.  Only a
+    missing path counts as absent: a failed lookup never does (codex-1 on #383)."""
+    found: list[str] = []
+
+    def unreadable(path: Path, e: OSError) -> str:
+        return f"macOS managed preferences ({path}) can't be read ({type(e).__name__})"
+
+    try:
+        entries = list(os.scandir(MDM_DIR))
+    except FileNotFoundError:
+        return found
+    except OSError as e:
+        return [unreadable(MDM_DIR, e)]
+    dirs = [MDM_DIR]
+    for entry in entries:
+        try:
+            mode = os.lstat(entry.path).st_mode
+            if stat.S_ISDIR(mode):
+                dirs.append(Path(entry.path))
+            elif stat.S_ISLNK(mode):
+                # Where it leads isn't followed or interpreted (codex-2 on #383).
+                found.append(f"macOS managed preferences ({entry.path}) is a symlink")
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            found.append(unreadable(Path(entry.path), e))
+    for d in dirs:
+        f = d / domain
+        try:
+            os.lstat(f)
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            found.append(unreadable(f, e))
+            continue
+        found.append(f"{what} from MDM ({f}) outrank agent-bus's own")
+    return found
 # Settings that run a command of the user's (codex-4 on PR #347): apiKeyHelper, otelHeadersHelper
 # and any other ``*Helper``, and the cloud credential commands (awsAuthRefresh is off in every
 # turn's own settings).  Refused: a check can't see what such a command does.
@@ -582,16 +632,7 @@ def claude_policy(ad: peers.ClaudeAdapter) -> dict:
         if os.path.lexists(CLAUDE_MANAGED_DIR / name):
             unaccounted.append(f"managed settings ({CLAUDE_MANAGED_DIR / name}) outrank agent-bus's own")
     if MACOS:
-        mdm = [CLAUDE_MDM_DIR / CLAUDE_MDM_DOMAIN]
-        try:
-            mdm += [d / CLAUDE_MDM_DOMAIN for d in CLAUDE_MDM_DIR.iterdir() if d.is_dir()]
-        except FileNotFoundError:
-            pass
-        except OSError as e:
-            unaccounted.append(f"macOS managed preferences ({CLAUDE_MDM_DIR}) can't be read ({type(e).__name__})")
-        for f in mdm:
-            if os.path.lexists(f):
-                unaccounted.append(f"managed settings from MDM ({f}) outrank agent-bus's own")
+        unaccounted += mdm_profiles(CLAUDE_MDM_DOMAIN, "managed settings")
     where = claude_config_dir_problem(ad)
     if where:
         unaccounted.append(where)
@@ -664,7 +705,7 @@ def codex_mcp_inventory(ad: peers.CodexAdapter, repo: str, user_config: bool = T
     sources: list[dict] = []
     unaccounted: list[str] = []
     if MACOS:
-        unaccounted.append("macOS managed preferences (MDM) for Codex aren't read")
+        unaccounted += mdm_profiles(CODEX_MDM_DOMAIN, "a managed config and requirements")
     files = [("system config", CODEX_SYSTEM_CONFIG)]
     if home is None:
         unaccounted.append("neither CODEX_HOME nor HOME is set for the turn, so its user config is unknown")

@@ -35,6 +35,8 @@ from agent_bus import cli, doctor, isolation, remote  # noqa: E402
 # The gate's inventory is of a Linux host unless the test says this machine is a Mac
 # (REMOTE_MACOS=1), whatever the machine running the tests is (see conftest).
 doctor.MACOS = os.environ.get("REMOTE_MACOS") == "1"
+# Its managed preferences: REMOTE_MDM_DIR, else none, never the real machine's.
+doctor.MDM_DIR = Path(os.environ.get("REMOTE_MDM_DIR") or "/nonexistent/agent-bus-test/Managed Preferences")
 
 if os.environ.get("REMOTE_EXIT"):
     sys.exit(int(os.environ["REMOTE_EXIT"]))

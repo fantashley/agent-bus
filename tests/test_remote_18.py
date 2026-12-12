@@ -899,14 +899,18 @@ def test_a_prompt_over_the_request_limit_is_not_sent(env, far, monkeypatch):
 
 
 
-def test_codex_on_a_mac_is_refused_even_with_evidence(env, far):
-    """macOS managed preferences for Codex aren't read, so a Mac's own gate refuses its Codex
-    launch whatever evidence it holds: the probe says so and no turn runs."""
+def test_codex_on_a_mac_runs_unless_a_managed_profile_is_there(env, far, tmp_path):
+    """On a Mac, Codex's forced managed preferences come only from a com.openai.codex profile in
+    /Library/Managed Preferences: with none the Mac's own gate admits its evidence; with one it
+    refuses the launch whatever evidence it holds, the probe says so, and no turn runs."""
     far_evidence(far)
+    mdm = tmp_path / "Managed Preferences"
+    mdm.mkdir()
+    far["set"](REMOTE_MACOS="1", REMOTE_MDM_DIR=str(mdm))
     assert remote.probe(cfg.Config.load(), "server")["agents"]["codex"]["gate"]["ok"]
-    far["set"](REMOTE_MACOS="1")
+    (mdm / "com.openai.codex.plist").write_text("")
     got = remote.probe(cfg.Config.load(), "server")["agents"]["codex"]["gate"]
-    assert not got["ok"] and "ISOLATION_UNVERIFIED" in got["error"] and "macOS" in got["error"]
+    assert not got["ok"] and "ISOLATION_UNVERIFIED" in got["error"] and "MDM" in got["error"]
     with pytest.raises(BusError) as e:
         human(env).start_discussion("q?", peers=["codex@server"])
     assert e.value.code == "ISOLATION_UNVERIFIED"
