@@ -208,24 +208,24 @@ def test_every_reviewer_reads_the_snapshot(env, no_spawn, monkeypatch):
     scratch = str(cfg.state_dir() / "scratch" / tid)
     assert path not in a and a[a.index(scratch) - 1] == "--add-dir"  # spill files go to scratch
     for agent, c in by.items():
-        assert f"Files under\n{path}\nare exactly head {head}" in c["prompt"], agent
-        # codex's working directory; agy's workspace, not its working directory (#265).
-        assert ("It is also your working directory" in c["prompt"]) == (agent == "codex"), agent
-        assert ("This copy is in your workspace" in c["prompt"]) == (agent == "antigravity"), agent
+        # The copy's path once, in the short block (#353): codex's working directory; agy's
+        # workspace, not its working directory (#265).
+        assert c["prompt"].count(path) == 1 and "Reading the pinned head" not in c["prompt"], agent
         # A first pass's workspace holds only this turn's directories: no warning about others (#294).
         assert "from earlier turns of this conversation" not in c["prompt"] and "live checkout, even" not in c["prompt"]
         # The copy's path right by the head's id (#265), in the short block (#343).
         where = prompts.FIRST_WHERE_CWD if agent == "codex" else prompts.FIRST_WHERE_PATHS
         assert c["prompt"].index(f"Head commit: {head}\n") < c["prompt"].index("\nThis pass, in short:\n"), agent
-        assert f"\n- Copy: the head's read-only copy{where}:\n  {path}\n" in c["prompt"], agent
+        assert f"\n- Copy: the head's read-only copy (its files at the same relative paths, with no untracked or\n  ignored files){where}:\n  {path}\n" in c["prompt"], agent
         assert ("Files in the copy (" in c["prompt"]) == (agent == "antigravity"), agent
     # Only codex, which can search, is told relative paths, searches and globs work; agy's
     # read_file takes absolute paths, so it gets the copy's (#253).
-    assert "relative paths, searches and globs" in by["codex"]["prompt"]
-    assert "relative paths, searches and globs" not in by["antigravity"]["prompt"]
-    assert f"Read files by their absolute paths in the copy, {path}/<path>." in by["antigravity"]["prompt"]
+    assert "relative paths and searches read the head" in by["codex"]["prompt"]
+    assert "relative paths and searches" not in by["antigravity"]["prompt"]
+    assert prompts.FIRST_WHERE_PATHS + f":\n  {path}\n" in by["antigravity"]["prompt"]
     assert "\nsrc/other.py\n" in by["antigravity"]["prompt"] and "dep.js" not in by["antigravity"]["prompt"]
-    assert f"git -C {repo} --no-replace-objects log" in by["codex"]["prompt"] and "For history and the other pinned commits" in by["codex"]["prompt"]
+    assert f"git -C {repo} --no-replace-objects show <commit>:<path>" in by["codex"]["prompt"]  # a full copy (#353)
+    assert "For history and the other pinned commits" not in by["codex"]["prompt"]
     # The thread is resolved: its snapshot is gone.
     assert not (snapshot.root() / tid).exists()
     kinds = [e["text"] for e in bus.events(tid) if e["kind"] == "snapshot"]

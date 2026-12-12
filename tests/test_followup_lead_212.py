@@ -90,7 +90,8 @@ def test_a_resumed_follow_up_leads_with_the_ids_the_path_and_the_format(env, no_
     assert "Tests: ok." not in rest and "moved the check" not in rest and "#3 [message" not in rest
     assert f"Replies on the review thread since your last verdict:\n{prompts.REPLIES_IN_LEAD}\n" in rest
     # The fresh first pass had the full verdict format and the read tip; the resumed one, neither.
-    assert prompts.READ_TIP_SHELL.strip() in first and prompts.READ_TIP_SHELL.strip() not in p
+    tip = prompts.FIRST_OUTPUT.format(file="<path>")  # in the short block since #353
+    assert tip in first and tip not in p and prompts.READ_TIP_SHELL.strip() not in first + p
     assert "Awaiting your decision" not in first
     # Its commit messages are the same as the session was given: named, not repeated.
     assert f"Commit messages: the same as you were given at head {h1[:12]}." in p

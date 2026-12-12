@@ -317,13 +317,11 @@ def test_agy_review_shows_usages_and_codex_gets_numbered_reads(env, no_spawn, mo
     assert "nl -ba" not in a
     assert any(e["kind"] == "usages" for e in bus.events(tid))
     # codex has a shell and its own search: numbered, copyable reads and a hint to read a
-    # little at a time, but no usages section.
+    # little at a time (in its short block since #353), but no usages section.
     p = codex["prompt"]
     assert codex["agent"] == "codex" and "agent-bus searched head" not in p
-    assert f"git -C {repo} --no-replace-objects show {head}:<path> | nl -ba" in p
-    snap = [e["text"] for e in bus.events(tid) if e["kind"] == "snapshot"][0].rsplit("at ", 1)[1]
-    assert f"nl -ba {snap}/<path>" in p
-    assert prompts.READ_TIP_SHELL.strip() in p
+    assert f"git -C {repo} --no-replace-objects show <commit>:<path> | nl -ba" in p
+    assert prompts.FIRST_OUTPUT.format(file="<path>") in p
 
 
 def test_agy_followup_searches_the_interdiff(env, no_spawn, monkeypatch):

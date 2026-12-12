@@ -51,8 +51,22 @@ def review_first_commit(env, sh, base, reviewers=None):
 def test_first_commit_in_plain_git(env, no_spawn, no_jj, base):
     sh = git_repo(env["repo"])
     first = review_first_commit(env, sh, base)
-    # The commit log lists the first commit, and the git commands diff from the empty tree.
-    assert "base\n" in first and f"diff --no-ext-diff --no-textconv {snapshot.EMPTY_TREE} " in first
+    # The commit log lists the first commit; with a full copy, no git command names the base (#353).
+    assert "base\n" in first and f"{ROOT}.." not in first and f"{ROOT}^" not in first
+    assert "show <commit>:<path>" in first and "--no-textconv" not in first
+
+
+def test_first_commit_with_no_copy_diffs_from_the_empty_tree(env, no_spawn, no_jj):
+    # Without a copy the git commands are the way to read, base included (#295).
+    path = env["tmp"] / "config" / "agent-bus" / "config.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "max_snapshot_bytes": 0}))
+    sh = git_repo(env["repo"])
+    repo, bus = env["repo"], env["bus"]
+    claude = Service(bus, "claude", bus.register_session("claude"))
+    tid = claude.request_review("codex", str(repo), "root", sh("git", "rev-parse", "HEAD"))["thread"]["id"]
+    Worker(bus, bus.jobs(tid)[-1]["id"]).run()
+    first = prompts(env)[0]
+    assert f"diff --no-ext-diff --no-textconv {snapshot.EMPTY_TREE} " in first
     assert f"{ROOT}.." not in first and f"{ROOT}^" not in first
 
 

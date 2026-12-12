@@ -22,6 +22,10 @@ from test_read_repos import calls, library, set_repos
 from test_review_rounds import git_repo
 
 
+def flat(text: str) -> str:
+    return re.sub(r"\s+", " ", text)
+
+
 def flag_values(argv, flag):
     return [argv[i + 1] for i, a in enumerate(argv) if a == flag]
 
@@ -340,9 +344,9 @@ def test_an_opted_in_review_runs_codex_in_a_writable_copy(env, no_spawn, monkeyp
     assert f'default_permissions="{CODEX_PROFILE}"' in flag_values(codex_call["argv"], "-c")
     # Web search is on, so the shell reaches public hosts.
     assert f"permissions.{CODEX_PROFILE}.network.enabled=true" in flag_values(codex_call["argv"], "-c")
-    assert "- " + prompts.ACCESS_COMMANDS in codex_call["prompt"] and prompts.PEER_COMMANDS in codex_call["prompt"]
+    assert "- " + prompts.ACCESS_COMMANDS in codex_call["prompt"] and "rm -f" not in codex_call["prompt"]
     # The copy, its limits, PATH and network in one block under the head commit (#17, #343).
-    block = prompts.FIRST_COPY_COMMANDS.format(path=codex_call["cwd"], output=prompts.FIRST_OUTPUT_CLAUSE,
+    block = prompts.FIRST_COPY_COMMANDS.format(path=codex_call["cwd"], output=prompts.FIRST_OUTPUT.format(file="<path>"),
                                                tools=prompts.COMMANDS_TOOLS_NONE, network=prompts.PEER_COMMANDS_NET)
     assert block in codex_call["prompt"] and "- Copy:" not in codex_call["prompt"]
     assert codex_call["prompt"].index("Head commit:") < codex_call["prompt"].index("This pass, in short:") \
@@ -369,7 +373,7 @@ def test_without_the_opt_in_codex_stays_read_only(env, no_spawn, monkeypatch):
     codex_call = by["codex"]
     assert 'sandbox_mode="read-only"' in flag_values(codex_call["argv"], "-c")
     assert "-work" not in codex_call["cwd"] and codex_call["env"]["GH_TOKEN"] == "secret"
-    assert prompts.SNAPSHOT_CWD in codex_call["prompt"]
+    assert flat(prompts.FIRST_WHERE_CWD) in flat(codex_call["prompt"])
 
 
 def test_the_prompt_forbids_the_whole_suite():

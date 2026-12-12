@@ -389,20 +389,15 @@ as a fileset, so keep it inside root:"..."; the first numbers the lines):
   jj -R {repo} --ignore-working-copy diff --git --from 'commit_id("{base}")' --to 'commit_id("{head}")' 'root:"<path>"'
   jj -R {repo} --ignore-working-copy log -r 'commit_id("{base}")..commit_id("{head}")'"""
 
-# A read-only copy of the pinned head's tree, which every peer can read (#111).
+# A read-only copy of the pinned head's tree, which every peer can read (#111).  Since #353 no
+# installed pass uses it, or SNAPSHOT_SHELL and READ_TIP_SHELL (a first pass's short block, FIRST_TOP,
+# says it all once): kept for headprompts.NAMES, which a head's prompts.py must define.
 SNAPSHOT = """
 Reading the pinned head: the repository's working copy may have moved on since these commits
 were pinned, so agent-bus made a read-only copy of the head commit. Files under
 {path}
 are exactly head {head}: the same relative paths as in the repository, with no untracked or
 ignored files. Read files there rather than from the working copy."""
-
-# SNAPSHOT on a turn that may run commands (#304), followed by PEER_COMMANDS: one description of
-# the copy.  Installed only, like PEER_COMMANDS.
-SNAPSHOT_WRITABLE = """
-Reading the pinned head: your working directory (above) is a copy of head {head}, with
-the same relative paths as in the repository and no untracked or ignored files; the repository's
-working copy may have moved on since."""
 
 # For a peer with a shell: a copyable command that numbers the lines (#117).
 SNAPSHOT_SHELL = """ With line numbers, for citing them:
@@ -493,22 +488,40 @@ COMMANDS_TOOLS_PREFIX = """
 
 # FIRST_COPY_COMMANDS's {network} (#17).  Loopback as codex 0.175.0's sandbox does it (live probe,
 # 2026-12-10): with network on, commands run in their own network namespace behind codex's proxy
-# (HTTP_PROXY and the rest set, NO_PROXY empty), so a server a test starts on 127.0.0.1 is
-# reachable directly but 403 through the proxy, and the host's own local services are not; with
-# it off, no TCP socket can be made at all.  Unix sockets are refused either way.
+# (HTTP_PROXY, ALL_PROXY and the rest set, NO_PROXY empty), so a server a test starts on 127.0.0.1
+# is reachable directly but 403 through the proxy, and the host's own local services are not; with
+# it off, no TCP socket can be made at all.  Unix sockets are refused either way.  And (#353,
+# `codex exec` with this profile, 2026-12-12, after codex in t-be5c5e and t-a5672c was blocked
+# "even with NO_PROXY"): one proxied request to a local address anywhere in a command fails the
+# whole command (exit -1) and codex replaces its output with "Network access to "127.0.0.1" was
+# blocked: local/private network addresses are blocked by the sandbox policy.", even when its
+# direct connections in the same command succeeded; a command whose every connection is direct
+# (NO_PROXY=127.0.0.1,localhost on it) completes.  So a test whose client or subprocess ignores
+# NO_PROXY can't run here, whatever the command sets.
 PEER_COMMANDS_NET = """
 - Network: public hosts only (documentation, a git clone of a public repo into the copy); the
-  host's local and private addresses are blocked, and no credentials are available. A test may
-  start its own server on 127.0.0.1 if its client skips the proxy (NO_PROXY=127.0.0.1,localhost);
-  Unix sockets are blocked."""
+  host's local and private addresses are blocked, no credentials are available, and Unix sockets
+  are blocked. Loopback: a test's own server on 127.0.0.1 works only if every connection to it
+  skips the proxy, so put NO_PROXY=127.0.0.1,localhost on the command. One request through the
+  proxy to 127.0.0.1 (from a client or subprocess that ignores NO_PROXY) fails the whole command
+  and loses its output ("Network access to "127.0.0.1" was blocked"): then don't retry it; run a
+  narrower test, or say which test needs loopback and that you couldn't run it."""
 
 PEER_COMMANDS_NO_NET = """
 - Network: none. No socket can be opened, so a test that starts its own server can't run here."""
 
+# On a resumed pass whose copy is partial (codex-2 of t-1d7712): its first pass may have had a full
+# copy, and so only FIRST_HISTORY's lookup of other commits, so a file outside this copy gets the
+# same lookup at the pinned head, after SNAPSHOT_SPARSE.  {commands}: FIRST_HISTORY_GIT/_JJ.
+# Installed only.
+SPARSE_HEAD_LOOKUP = """
+With your shell, read such a file at the head instead (read-only):{commands}"""
+
 # The same on a resumed pass (#304), which had them in full on its first: COMMANDS_BLOCK_BRIEF's.
 PEER_COMMANDS_NET_BRIEF = """
-- Network: public hosts only, not local or private ones (a test's own server on 127.0.0.1 works
-  with NO_PROXY=127.0.0.1,localhost)."""
+- Network: public hosts only, not local or private ones; a test's own server on 127.0.0.1 only
+  if every connection to it skips the proxy (NO_PROXY=127.0.0.1,localhost): one proxied request
+  to it fails the whole command and loses its output."""
 PEER_COMMANDS_NO_NET_BRIEF = """
 - Network: none (no socket can be opened)."""
 
@@ -535,18 +548,6 @@ BROKER_HOW = {
 BROKER_COMMANDS_BRIEF = """
 - How: agent-bus's run_in_copy tool (`sh -c` in the copy, up to {limit} s a call; no network, no
   Unix sockets)."""
-
-# After SNAPSHOT_WRITABLE, on a review turn that may run commands (#17): installed only, like
-# SNAPSHOT_CWD.  What it may run is in the short block (FIRST_COPY_COMMANDS, #343).  The `rm -f` refusal is
-# codex's, not agent-bus's (#289): its built-in dangerous-command check rejects them under
-# approval_policy="never" ("rm -f style commands are not permitted", codex 0.174.0).  Left as it
-# is, rather than loosen codex's policy (the turn loads no execpolicy rules: --ignore-rules, #98):
-# nothing needs removing in a copy deleted after the pass.
-# Since #343 only for a peer with a shell of its own (the brokered ones run agent-bus's), and
-# without "the live checkout is not in your workspace", which the short block says.
-PEER_COMMANDS = """
-Your harness may refuse `rm -f` style commands even here (Codex's own command policy does); there
-is no need to clean up."""
 
 # A resumed follow-up's short block under the new head, before the open findings and the
 # interdiff (#339, t-dc771b: codex asked three times for the operative parts in one place, and the
@@ -644,7 +645,7 @@ COMMANDS_TOOLS_PREFIX_BRIEF = """
 
 # On a resumed pass in a copy its session didn't run in before (#253): codex's shell kept the
 # earlier directory as its default, and its first command failed with "No such file or directory".
-# After SNAPSHOT_CWD or PEER_COMMANDS.  Since #17 a resumed codex turn starts in this pass's copy
+# After SNAPSHOT_CWD.  Since #17 a resumed codex turn starts in this pass's copy
 # (`codex exec -C <copy> resume`), so its commands need no workdir: telling it to pass one on
 # every command was friction (codex in #276 and #280).
 SNAPSHOT_CWD_MOVED = """
@@ -963,31 +964,56 @@ This pass, in short:
   {example}
   Each finding has "file", "line", "severity" and "comment".{earlier} The full format and its
   rules are at the end."""
-# {copy} on a turn that may run commands (#17).  {output}: FIRST_OUTPUT_CLAUSE for a peer with a
-# shell; {tools}: COMMANDS_TOOLS(_NONE, _PREFIX); {network}: PEER_COMMANDS_(NO_)NET or, brokered,
-# BROKER_COMMANDS (its How and Network lines).
+# {copy} on a turn that may run commands (#17).  {output}: FIRST_OUTPUT for a peer with a shell;
+# {tools}: COMMANDS_TOOLS(_NONE, _PREFIX); {network}: PEER_COMMANDS_(NO_)NET or, brokered,
+# BROKER_COMMANDS (its How and Network lines).  Since #353 (codex in t-236a55, t-a634de and
+# t-a5672c) it also says what the copy holds and that nothing needs cleaning up (#289: Codex's
+# policy refuses `rm -f`), so the reading notes don't describe the copy again (Worker._reading_note).
 FIRST_COPY_COMMANDS = """
-- Working directory: a writable copy of the head, made for this pass and deleted when it ends.
-  Read files there, not in the live checkout, which is not in your workspace:
+- Working directory: a writable copy of the head (its files at the same relative paths, with no
+  untracked or ignored files), made for this pass and deleted when it ends. Read files there, not
+  in the live checkout, which is not in your workspace:
   {path}
 - Commands: only targeted checks there that confirm or rule out a specific finding (one test file
   or test, a small repro script, rg/grep, a quick build of one target), never the whole test suite
-  or `nix flake check`: the author and CI already run them. Nothing written there is
-  kept{output}.{tools}{network}"""
-FIRST_OUTPUT_CLAUSE = "; keep each command's output small (long output is cut short)"
+  or `nix flake check`: the author and CI already run them. Nothing written there is kept, so
+  there is nothing to clean up.{output}{tools}{network}"""
 # {copy} on a read-only turn with a copy of the head; {partial}: FIRST_PARTIAL for a sparse copy
 # (codex in t-c5ddf2); {where}: FIRST_WHERE_CWD when the turn runs in it, else FIRST_WHERE_PATHS.
 FIRST_COPY_READ = """
-- Copy: the head's read-only copy{partial}{where}:
+- Copy: the head's read-only copy (its files at the same relative paths, with no untracked or
+  ignored files){partial}{where}:
   {path}{output}"""
 FIRST_PARTIAL = " (partial: the reading notes below say what it holds)"
-FIRST_WHERE_CWD = ", your working directory; read files there"
+FIRST_WHERE_CWD = """, your working directory, so relative paths and searches read the head
+  (the live checkout is not in your workspace)"""
 FIRST_WHERE_PATHS = "; read files there by absolute path"
 # With no copy.
 FIRST_COPY_NONE = """
 - Read files: at the head commit, as the reading notes below say.{output}"""
+# For a peer with a shell (Codex): the output cap and how to read within it, once (#353: it was
+# both a clause here and READ_TIP_SHELL's paragraph).  The cap, live probe of codex-cli 0.175.0
+# (#327): see READ_TIP_SHELL.  {file}: "<path>" in a copy that is the working directory.
 FIRST_OUTPUT = """
-- Output: keep each command's output small (long output is cut short)."""
+- Output: a command's output over about 10,000 tokens (some 500 lines of code) loses its middle,
+  and you then have to read it again. Find lines with rg -n first, then read a few files per
+  command or a range of up to 300 lines, numbered for citing: nl -ba {file} | sed -n '100,400p'.
+  Never a whole long file."""
+# After the copy notes on a first pass with a full copy (#353): the history commands, cut to the
+# one lookup the copy, the diff and the commit messages don't cover, and named as the exception
+# to reading in the copy (codex in t-854c17).  It keeps HISTORY_BRIEF and HISTORY_POINTER (a
+# resumed pass's "the read-only git/jj commands from your first pass") true.  {commands}: one
+# FIRST_HISTORY_GIT and/or FIRST_HISTORY_JJ, with {commit} "<commit>".  Not when the prompt's diff or
+# commit log was cut short (codex-1 of t-1d7712): then SNAPSHOT_HISTORY's whole set.
+FIRST_HISTORY = """
+Other commits, only if you need a file as it was there (at the base, say): a read-only lookup in
+the repository, the one read outside the copy (read and check the head itself in the copy).{commands}"""
+FIRST_HISTORY_GIT = """
+  git -C {repo} --no-replace-objects show {commit}:<path> | nl -ba"""
+FIRST_HISTORY_JJ = """
+  jj -R {repo} --ignore-working-copy file show -r 'commit_id("{commit}")' 'root:"<path>"' | nl -ba
+In jj, --ignore-working-copy is required (without it jj takes write locks and fails with
+"Read-only file system"); name commits by id, never @ (the workspace's own commit)."""
 # The Verdict line's addition on a pass with blocking findings of the reviewer's own to settle.
 SHORT_EARLIER = """ "earlier" settles each of your open blocking findings: its
   "status" is "fixed", "withdrawn" or "still_blocking"."""

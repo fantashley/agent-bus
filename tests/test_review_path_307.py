@@ -84,7 +84,7 @@ def test_a_command_turn_gets_the_prefix_and_the_cli_its_own_path(env, no_spawn, 
     codex, claude = by["codex"], by["claude"]
     prefix = path_prefix([os.path.realpath(d)])
     block = prompts.FIRST_COPY_COMMANDS.format(path=codex["cwd"], network=prompts.PEER_COMMANDS_NET,
-                                               output=prompts.FIRST_OUTPUT_CLAUSE,
+                                               output=prompts.FIRST_OUTPUT.format(file="<path>"),
                                                tools=prompts.COMMANDS_TOOLS_PREFIX.format(prefix=prefix))
     assert block in codex["prompt"] and prompts.COMMANDS_TOOLS_NONE not in codex["prompt"]
     assert "never the whole test suite" in flat(codex["prompt"])  # still targeted checks only

@@ -56,7 +56,7 @@ def test_a_resumed_pass_that_may_run_commands_gets_the_short_permission(env, no_
     assert c["prompt"].count(brief) == 1 and c["prompt"].index(brief) < c["prompt"].index("```diff")
     # One description of the copy (#304): writable, and no "read-only" for it, nor a moved note.
     assert "read-only copy" not in c["prompt"] and "has moved to /" not in c["prompt"]
-    assert prompts.PEER_COMMANDS not in c["prompt"] and "Rules:" not in c["prompt"]
+    assert "rm -f" not in c["prompt"] and "Rules:" not in c["prompt"]
 
 
 def test_progress_notes_carry_no_time_estimate():

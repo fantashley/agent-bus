@@ -41,10 +41,10 @@ def test_a_discussion_round_has_the_lookup_stop_rule(env, no_spawn):
             in prompt[prompt.index("Rules:"):])
 
 
-def test_the_commands_note_says_rm_f_may_be_refused_and_nothing_needs_cleaning_up():
-    note = flat(prompts.PEER_COMMANDS)
-    assert ("Your harness may refuse `rm -f` style commands even here (Codex's own command policy "
-            "does); there is no need to clean up.") in note
+def test_the_commands_note_says_nothing_needs_cleaning_up():
+    # Since #353 in the Commands line (codex in t-854c17 dropped the rm -f aside).
+    note = flat(prompts.FIRST_COPY_COMMANDS)
+    assert "Nothing written there is kept, so there is nothing to clean up." in note
 
 
 def test_request_authors_are_told_to_put_host_facts_in_evidence(env):

@@ -34,9 +34,9 @@ def test_a_first_pass_has_the_example_and_the_limits_in_its_short_block(env, no_
         assert '"earlier"' not in short
         # The full format (and its example) once, after the diff.
         assert p.count("for a whole file") == 1 and p.index("for a whole file") > p.index("```diff")
-    # codex runs commands with a shell: the limits and the output rule in one line (#343).
+    # codex runs commands with a shell: the output rule once, in its own line (#343, #353).
     codex = by["codex"]["prompt"]
-    assert prompts.FIRST_OUTPUT_CLAUSE + "." in codex and prompts.FIRST_OUTPUT not in codex
+    assert codex.count(prompts.FIRST_OUTPUT.format(file="<path>")) == 1 and "Keep command output small" not in codex
 
 
 def test_a_read_only_first_pass_has_no_command_limits(env, no_spawn, monkeypatch):
@@ -47,7 +47,7 @@ def test_a_read_only_first_pass_has_no_command_limits(env, no_spawn, monkeypatch
     tid = Service(bus, "claude", bus.register_session("claude")).request_review("codex", str(repo), base, h1)
     run_job(bus, tid["thread"]["id"])
     p = calls(env)[-1]["prompt"]
-    assert "- Commands: only targeted checks" not in p and prompts.FIRST_OUTPUT in p
+    assert "- Commands: only targeted checks" not in p and prompts.FIRST_OUTPUT.format(file="<path>") in p
     assert verdict_skeleton([]) in p
 
 

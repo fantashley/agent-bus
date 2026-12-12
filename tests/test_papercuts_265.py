@@ -141,9 +141,9 @@ def test_a_first_review_prompt_starts_with_a_short_block(env, no_spawn, monkeypa
         block = p[p.index("This pass, in short:"):p.index("Changed files in this change:")]
         # The verdict's format only at the end (#298): the block points there.
         # Since #325 with a compact example that points there.
-        assert f"\n- Copy: the head's read-only copy{where}:\n" in block and "- Verdict: end your reply with one " \
+        assert f"\n- Copy: the head's read-only copy (its files at the same relative paths, with no untracked or\n  ignored files){where}:\n" in block and "- Verdict: end your reply with one " \
             "JSON object, e.g.\n  " + verdict_skeleton([]) + "\n" in block and "for a whole file" not in block
-        assert (prompts.FIRST_OUTPUT in block) == (agent == "codex")  # only a shell's output is cut short
+        assert ("- Output:" in block) == (agent == "codex")  # only a shell's output is cut short
         assert "time limit" not in p  # said once, in the block
 
 
