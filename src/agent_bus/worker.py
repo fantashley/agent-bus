@@ -812,9 +812,64 @@ class Worker:
             reason=copy.reason or "it could not be made")
         return prompts.UPSTREAM_SOURCES.format(host=upstream.HOST, files="\n".join(lines), why=reason)
 
-    def read_note(self, t: dict, lists_files: bool = True) -> str:
-        """The read repos' note (``_read_note``) and the upstream sources' (``upstream_note``)."""
-        return self._read_note(t, lists_files) + self.upstream_note(t)
+    def read_note(self, t: dict, lists_files: bool = True, resumed: str | None = None) -> str:
+        """The read repos' note (``_read_note``) and the upstream sources' (``upstream_note``).
+        ``resumed``: the peer whose saved session takes this prompt (a resumed follow-up,
+        pushback, discussion round or debrief).  When the note reads as that session was given it
+        (reads_baseline), whatever the copies' paths, it is cut to where the copies are now
+        (READ_REPOS_SAME, UPSTREAM_SAME: #361); only while every copy is whole, so a file
+        missing now is always named.  A session with no record (an earlier build's, or one
+        that never had a copy: codex-3 of #118) gets it in full."""
+        full = self._read_note(t, lists_files) + self.upstream_note(t)
+        if not resumed or not full:
+            return full
+        reads, up = self.read_inputs(t)
+        if not all(c.path for c in reads) or (up is not None and (not up.path or up.failed)):
+            return full
+        if self.reads_baseline(resumed) != self.reads_digest(t, full):
+            return full
+        out = ""
+        if reads:
+            out += prompts.READ_REPOS_SAME.format(repos="\n".join(
+                prompts.READ_REPO_SAME.format(repo=c.repo, commit=c.commit[:12], path=c.path) for c in reads))
+        if up is not None:
+            out += prompts.UPSTREAM_SAME.format(n=len(up.files), path=up.path)
+        return out
+
+    def reads_digest(self, t: dict, note: str) -> str | None:
+        """``note`` (a full read_note) as a digest, whatever the copies' paths (they can move
+        between jobs: a read slot, #17), for reads_baseline; None for no note."""
+        if not note:
+            return None
+        reads, up = self.read_inputs(t)
+        for p in sorted({c.path for c in [*reads, up] if c is not None and c.path}, key=len, reverse=True):
+            note = note.replace(p, "<copy>")
+        return hashlib.sha256(note.encode("utf-8", "surrogateescape")).hexdigest()[:32]
+
+    def record_reads(self, t: dict, agent: str, session: str | None) -> None:
+        """After a review pass that gave a verdict, or a delivered discussion turn: the digest of
+        the read note the session that took it now has (#361), as a "reads" event read by
+        reads_baseline.  A fresh session had it in full; a resumed one, in full or cut to the same."""
+        refs = t.get("refs") or {}
+        if not session or not (refs.get("read_repos") or refs.get("upstream_sources")):
+            return
+        note = self._read_note(t, self.lists_files(agent)) + self.upstream_note(t)
+        digest = self.reads_digest(t, note)
+        if digest:
+            self.event("reads", json.dumps({"session": session, "hash": digest}, sort_keys=True), agent)
+
+    def reads_baseline(self, agent: str) -> str | None:
+        """The digest of the read note ``agent``'s saved session was given, from its latest
+        "reads" event (#361): None if that is from another session, or there is none."""
+        rows = [e for e in self.bus.events(self.thread_id, agent=agent) if e["kind"] == "reads"]
+        try:
+            rec = json.loads(rows[-1]["text"]) if rows else {}
+        except ValueError:
+            return None
+        session = self.bus.peer_session(self.thread_id, agent)
+        if not isinstance(rec, dict) or not session or rec.get("session") != session:
+            return None
+        return rec.get("hash") if isinstance(rec.get("hash"), str) else None
 
     def _read_note(self, t: dict, lists_files: bool = True) -> str:
         """Where the peer reads the thread's other repositories (#118): each one's commit and
@@ -1720,7 +1775,7 @@ class Worker:
             return fresh, fresh, upto
         # A resumed session had the question and the evidence in its first prompt; the read
         # repos' copies are told again (codex-3 of #118).
-        return (ev.unchanged(t) + self.read_note(t, self.lists_files(agent))
+        return (ev.unchanged(t) + self.read_note(t, self.lists_files(agent), resumed=agent)
                 + body(new, "Messages since your last turn:"), fresh, upto)
 
     def contribute(self, agent: str, prompt: str, resume: bool = True, blind: bool = False,
@@ -1737,6 +1792,8 @@ class Worker:
             return
         if delivered_upto is not None and (res.ok or res.text):
             self.mark_delivered(agent, delivered_upto)
+        if res.ok or res.text:  # the session took the prompt, its read note included (#361)
+            self.record_reads(self.thread(), agent, res.external_id)
         if not res.ok and not res.text:
             self.system(f"{agent} could not take its turn: {res.error}")
             return
@@ -2636,6 +2693,7 @@ class Worker:
         self.record_outlines(refs, outlines, fresh_turn, gave.external_id)
         self.record_commits(refs, resume, fresh_turn, gave.external_id)
         self.record_history(refs, resume, fresh_turn, gave.external_id)
+        self.record_reads(t, reviewer, gave.external_id)
         # The session that gave the verdict, so a later pass resumes it only if it is still
         # the saved one (see interdiff_from).  That turn's own id: a turn that failed without
         # reporting one leaves an older session saved, which never saw this pass.
@@ -2972,7 +3030,8 @@ class Worker:
         except (KeyError, ValueError):
             ad = None
         if refs.get("read_repos") or refs.get("upstream_sources"):  # other repos (#118), upstream files (#300)
-            out += self.read_note(self.thread(), ad is None or ad.lists_files)
+            out += self.read_note(self.thread(), ad is None or ad.lists_files,
+                                  resumed=refs["reviewer"] if brief else None)
         # READ_TIP_SHELL is the first pass's Output line since #353 (FIRST_OUTPUT), and a resumed
         # session had it (#212).
         # A pushback (no listing, no new diff) still searches the names its replies give (codex-5).
@@ -3722,7 +3781,7 @@ class Worker:
                                       asker="The human user" if asker == HUMAN else asker,
                                       question=question) + (
             prompts.DEBRIEF_NO_CHECKOUT.format(repo=t["repo"]) if self.checkout_gone(t) else "") + self.read_note(
-            t, self.lists_files(agent))
+            t, self.lists_files(agent), resumed=agent)
 
 
 # The most a discussion's usage search may hold up its peers' turns, in seconds (#202).
@@ -4565,9 +4624,7 @@ def confirm_lead(reviewer: str, prev: str, prior: dict[str, dict], notes: list[d
     unsaid = [fid for fid in prior if not parts[fid] and fid not in mentioned]
     if unsaid:
         text += "\n" + prompts.LEAD_NO_NOTE.format(ids=", ".join(unsaid))
-    kept = json.dumps({"id": next(iter(prior)), "status": "still_blocking", "note": "Why it still blocks.",
-                       "comment": "What is still wrong.", "line": 48})
-    text += "\n" + prompts.LEAD_VERDICT.format(example=verdict_skeleton(list(prior)), kept=kept)
+    text += "\n" + lead_example(list(prior))
     return prompts.CONFIRM_LEAD.format(prev=prev, findings=text)
 
 
@@ -4713,6 +4770,21 @@ def verdict_skeleton(ids: list[str]) -> str:
     if ids:
         out["earlier"] = [{"id": i, "status": "fixed", "note": "How it was fixed."} for i in ids]
     return json.dumps({**out, "findings": []})
+
+
+def lead_example(ids: list[str]) -> str:
+    """The lead's verdict example (LEAD_VERDICT), valid JSON with every open id in ``ids``: one
+    verdict that settles all but the last as fixed and keeps the last blocking, with its text
+    and line updated (#361: codex asked for one example of both, not an approval and a separate
+    still_blocking entry); with a single id, the approval, and the entry that would keep it."""
+    kept = {"id": ids[-1], "status": "still_blocking", "note": "Why it still blocks.",
+            "comment": "What is still wrong.", "line": 48}
+    if len(ids) == 1:
+        return prompts.LEAD_VERDICT.format(case=prompts.LEAD_CASE_ONE.format(kept=json.dumps(kept)),
+                                           example=verdict_skeleton(ids))
+    earlier = [{"id": i, "status": "fixed", "note": "How it was fixed."} for i in ids[:-1]] + [kept]
+    return prompts.LEAD_VERDICT.format(case=prompts.LEAD_CASE_SOME.format(kept=ids[-1]), example=json.dumps(
+        {"verdict": "request_changes", "summary": "One paragraph.", "earlier": earlier, "findings": []}))
 
 
 def verdict_tail(review_only: bool) -> str:

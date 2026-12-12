@@ -161,10 +161,12 @@ or `.mcp.json`, in any case), no symlinks and no submodules: a harness may load 
 skills, agents, hooks or MCP servers from a directory it is given. The prompt names each repo,
 its commit and its copy's path (with the copy's files for a peer that can't list directories),
 or why there is no copy (over the cap, or a partial clone, whose missing files git would fetch),
-in every prompt. A read repo whose `repos` entry turns web search off turns it off for
-the thread's peers. In a `self_hosted_reviews` repo, a review with `read_repos` runs on the
-head's build only if that build handles them (its `self-host-info` names the `read_repos`
-feature).
+in every prompt; a resumed session (a follow-up, a pushback, a later discussion round or a
+debrief) whose earlier prompt gave the same note, every copy whole, gets one line each for the
+read repos and the upstream files instead, with where the copies are now. A read repo whose
+`repos` entry turns web search off turns it off for the thread's peers. In a
+`self_hosted_reviews` repo, a review with `read_repos` runs on the head's build only if that
+build handles them (its `self-host-info` names the `read_repos` feature).
 
 ### Upstream files to read
 
