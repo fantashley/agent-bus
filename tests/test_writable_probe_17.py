@@ -10,7 +10,10 @@ from pathlib import Path
 import pytest
 
 PROBES = Path(__file__).resolve().parents[1] / "docs" / "probes"
-pytestmark = pytest.mark.skipif(not PROBES.is_dir(), reason="docs/probes isn't in this source tree")
+pytestmark = [
+    pytest.mark.skipif(not PROBES.is_dir(), reason="docs/probes isn't in this source tree"),
+    pytest.mark.skipif(sys.platform != "linux", reason="the writable probe is Linux-only"),
+]
 GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
 
 

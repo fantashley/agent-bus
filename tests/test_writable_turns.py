@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -16,6 +17,9 @@ from agent_bus import config as cfg
 from agent_bus.db import HUMAN, BusError
 from agent_bus.peers import adapter, credential_paths
 from agent_bus.worker import Worker
+
+# Writable participants are Linux-only (O_PATH, cgroup v2 scopes, /proc/self/mountinfo).
+pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="writable participants are Linux-only")
 
 GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
 

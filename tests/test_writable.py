@@ -4,6 +4,7 @@ publication and the cgroup scope helpers.  No peer turn runs here."""
 import json
 import os
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -13,6 +14,9 @@ from agent_bus import config as cfg
 from agent_bus import snapshot, writable
 from agent_bus.db import HUMAN, BusError
 from agent_bus.service import Service
+
+# Writable participants are Linux-only (O_PATH, cgroup v2 scopes, /proc/self/mountinfo).
+pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="writable participants are Linux-only")
 
 GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
 
