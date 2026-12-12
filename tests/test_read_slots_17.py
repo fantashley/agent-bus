@@ -157,11 +157,18 @@ def test_the_network_line_says_whether_a_loopback_test_can_run():
     # And (#353, codex exec 2026-12-12) one proxied request to it fails the whole command.
     from agent_bus import prompts
     on = " ".join(prompts.PEER_COMMANDS_NET.split())
-    assert "a test's own server on 127.0.0.1 works only if every connection to it skips the proxy" in on
-    assert "NO_PROXY=127.0.0.1,localhost" in on and "fails the whole command and loses its output" in on
+    # Since #356 NO_PROXY is set for loopback, so only a client that ignores it fails the command.
+    assert "A test's own server on 127.0.0.1 works: bash and zsh set NO_PROXY for loopback" in on
+    # sh -c reads no startup file (codex-1 of t-a64ecf): the explicit form stays.
+    # Both names: codex empties both, and urllib reads no_proxy first (codex-1 of t-a64ecf).
+    assert "with sh, or if it is empty, start the command with both" in on
+    assert "NO_PROXY=localhost,127.0.0.1 no_proxy=localhost,127.0.0.1" in on
+    assert "ignores NO_PROXY fails the whole command and loses its output" in on
     assert "Unix sockets" in on
     brief = " ".join(prompts.PEER_COMMANDS_NET_BRIEF.split())
-    assert "only if every connection to it skips the proxy" in brief and "fails the whole command" in brief
+    assert "bash and zsh set NO_PROXY for loopback; with sh, start the command with both" in brief
+    assert "NO_PROXY=localhost,127.0.0.1 no_proxy=localhost,127.0.0.1" in brief
+    assert "ignores NO_PROXY" in brief
     assert "a test that starts its own server can't run here" in " ".join(prompts.PEER_COMMANDS_NO_NET.split())
 
 

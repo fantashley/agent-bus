@@ -62,7 +62,7 @@ def test_a_confirmation_pass_says_the_earlier_copy_is_gone_and_how_to_read_the_o
     assert calls(env)[-1]["cwd"] == os.path.realpath(snapshot.root() / tid / h2)
     # With the copy's path to pass as codex's workdir (#265).
     assert prompts.SNAPSHOT_CWD + prompts.SNAPSHOT_CWD_MOVED.format(path=snapshot.root() / tid / h2) in p
-    assert "or the head you last reviewed)." in p  # one pointer line since #339
+    assert "or the\nhead you last reviewed): use the read-only git lookup from your first pass." in p  # #339, #356
     # How to update a carried-over finding: on its "earlier" entry since v4 (#151); one example (#196 again).
     # Since #348 in the checklist after the diff, with the one example in the lead (#325).
     assert '"still_blocking" (the verdict is then "request_changes"; no "findings" entry' in p

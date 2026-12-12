@@ -2423,6 +2423,7 @@ class Worker:
         # The long files' outlines this reviewer's session was given, by head (#196): a resumed
         # prompt shows only what changed since; usages_note records what each prompt gives.
         self.outlines_given, self.legend_given, self.outline_legend, self.commits_shown = {}, False, False, {}
+        self.history_given = None
         outlines = self.outlined_baseline(reviewer) if resume else None
         fresh = self.review_prompt(t, refs, full_diff, heading,
                                    notes(everything), earlier, framing=framing, pushback=pushback, snap=snap,
@@ -2632,6 +2633,7 @@ class Worker:
         # The outlines the session that gave the verdict has (#196), for its next resumed pass.
         self.record_outlines(refs, outlines, fresh_turn, gave.external_id)
         self.record_commits(refs, resume, fresh_turn, gave.external_id)
+        self.record_history(refs, resume, fresh_turn, gave.external_id)
         # The session that gave the verdict, so a later pass resumes it only if it is still
         # the saved one (see interdiff_from).  That turn's own id: a turn that failed without
         # reporting one leaves an older session saved, which never saw this pass.
@@ -3096,6 +3098,34 @@ class Worker:
             return None
         return {"hash": rec["hash"], "head": rec["head"]}
 
+    def record_history(self, refs: dict, resume: bool, fresh: bool, session: str | None) -> None:
+        """After a pass that gave a verdict: how the session that gave it reads other commits,
+        from its first pass (codex's debrief on t-1d7712), as a "history" event read by
+        history_baseline: "lookup" (a full copy's one lookup, FIRST_HISTORY, #353), "full" (the
+        git/jj commands) or "none".  A session that started in this pass has the fresh prompt's;
+        a resumed one keeps what it had (a resumed prompt only points back at it)."""
+        if not session:
+            return
+        form = (getattr(self, "history_given", None) if fresh or not resume
+                else self.history_baseline(refs["reviewer"]))
+        self.event("history", json.dumps({"session": session, "form": form or "none"}, sort_keys=True),
+                   refs["reviewer"])
+
+    def history_baseline(self, reviewer: str) -> str | None:
+        """How this reviewer's saved session's first pass was told to read other commits
+        ("lookup", "full" or "none"), from its latest "history" event: None if that record is
+        from another session, before any, or for a thread from a build that didn't record it."""
+        rows = [e for e in self.bus.events(self.thread_id, agent=reviewer) if e["kind"] == "history"]
+        try:
+            rec = json.loads(rows[-1]["text"]) if rows else {}
+        except ValueError:
+            return None
+        session = self.bus.peer_session(self.thread_id, reviewer)
+        if not isinstance(rec, dict) or not session or rec.get("session") != session \
+                or rec.get("form") not in ("lookup", "full", "none"):
+            return None
+        return rec["form"]
+
     def outlined_baseline(self, reviewer: str) -> dict[str, str]:
         """The long files whose whole outline this reviewer's saved session was given, with the
         head it was given at (path -> head), from its latest "outline" event (#196): none if
@@ -3146,6 +3176,8 @@ class Worker:
                 out += prompts.SNAPSHOT_GONE
             if not (shell and commands):
                 return out + prompts.READ_HEAD_FILES
+            if not brief:
+                self.history_given = "full"
             return out + prompts.READ_HEAD_SHELL.format(commands=commands.format(**ids))
         reviewer = refs["reviewer"]
         if brief and path_note:
@@ -3193,13 +3225,24 @@ class Worker:
                                                  ("jj (with --ignore-working-copy)", kind == "jj")) if ok)
             base = (f"{ids['base']} (in git, the empty tree {snapshot.EMPTY_TREE})"
                     if ids["base"] == snapshot.ROOT_COMMIT and git_readable(refs["repo"], kind) else ids["base"])
-            out += (prompts.HISTORY_POINTER if pointer else prompts.HISTORY_BRIEF).format(
-                tools=tools, base=base, head=ids["head"])
+            # What its first pass had (codex's debrief on t-1d7712): the history commands, or a
+            # full copy's one lookup (#353); with neither, or no record, the lookup itself.
+            had = self.history_baseline(refs["reviewer"])
+            if had == "full":
+                out += (prompts.HISTORY_POINTER if pointer else prompts.HISTORY_BRIEF).format(
+                    tools=tools, base=base, head=ids["head"])
+            else:
+                how = (prompts.HISTORY_LOOKUP_KNOWN.format(tools=tools) if had == "lookup" else
+                       prompts.HISTORY_LOOKUP_SPELLED.format(commands=lookup("<commit>")))
+                out += (prompts.HISTORY_POINTER_LOOKUP if pointer else prompts.HISTORY_BRIEF_LOOKUP).format(
+                    base=base, how=how)
         elif shell and commands and snap.mode == "full" and not cut:
             # The head's files, its diff and its commit messages are all in the prompt: only a file
-            # at another commit is left (#353), one lookup per tool, for HISTORY_BRIEF to point at.
+            # at another commit is left (#353), one lookup per tool, for HISTORY_POINTER_LOOKUP.
+            self.history_given = "lookup"
             out += prompts.FIRST_HISTORY.format(commands=lookup("<commit>"))
         elif shell and commands:  # a partial copy, or a diff or log cut short: the whole set
+            self.history_given = "full"
             out += prompts.SNAPSHOT_HISTORY.format(commands=commands.format(**ids))
         return out
 

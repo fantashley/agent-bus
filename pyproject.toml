@@ -15,6 +15,10 @@ agent-bus = "agent_bus.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+# A Codex reviewer's commands' startup file (#356, peers.CodexAdapter.command_args).
+agent_bus = ["peer_shell/.zshenv"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 # A targeted test in a reviewer's copy of the head imports that copy's code (#319).

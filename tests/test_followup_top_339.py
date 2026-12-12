@@ -53,7 +53,9 @@ def test_the_short_block_holds_the_copy_commands_time_and_verdict(env, no_spawn,
     # Nothing of it is repeated after the diff; the first pass's rules are one pointer line.
     for gone in ("- PATH:", "- Network:", "Time limit:", "Commands for this pass", "whole test suite"):
         assert gone not in tail, gone
-    pointer = prompts.HISTORY_POINTER.format(tools="git", base=base, head=h2)
+    # Its first pass had a full copy, so the one lookup (#356).
+    pointer = prompts.HISTORY_POINTER_LOOKUP.format(
+        base=base, how=prompts.HISTORY_LOOKUP_KNOWN.format(tools="git"))
     assert pointer in tail and pointer.strip().count("\n") == 1
     # A fresh session's prompt keeps the full rules.
     # Since #353 with the one history lookup it points at, and the output rule in the short block.
@@ -122,8 +124,8 @@ def test_a_resumed_pushback_keeps_its_history_note(env, no_spawn, monkeypatch):
     run_job(bus, tid)
     p = calls(env)[-1]["prompt"]
     assert "push back" in p and "This pass, in short" not in p
-    assert prompts.HISTORY_BRIEF.format(tools="git", base=base, head=h1) in p
-    assert "Reading, history and sandbox rules" not in p and "\nCommands: your working directory has moved" in p
+    assert prompts.HISTORY_BRIEF_LOOKUP.format(base=base, how=prompts.HISTORY_LOOKUP_KNOWN.format(tools="git")) in p
+    assert "Reading and sandbox rules" not in p and "\nCommands: your working directory has moved" in p
 
 
 def test_antigravity_keeps_its_run_in_copy_line_and_its_file_list(env, no_spawn, monkeypatch):

@@ -14,7 +14,7 @@ import pytest
 from agent_bus import config as cfg
 from agent_bus import headbuild, peers, prompts, snapshot
 from agent_bus.db import HUMAN
-from agent_bus.peers import CODEX_PROFILE, Invocation, PeerSetupError, adapter, credential_paths, scrubbed
+from agent_bus.peers import CODEX_PROFILE, PEER_SHELL_STARTUP, Invocation, PeerSetupError, adapter, credential_paths, scrubbed
 from agent_bus.service import Service
 from agent_bus.worker import Worker
 
@@ -104,8 +104,11 @@ def test_codex_runs_commands_under_agent_bus_profile(env):
         assert f'default_permissions="{CODEX_PROFILE}"' in configs
         assert 'shell_environment_policy.inherit="core"' in configs and "allow_login_shell=false" in configs
         assert "features.shell_snapshot=false" in configs  # it sources ~/.bashrc into commands
+        # With network on, the one startup file is agent-bus's own, setting NO_PROXY (#356).
+        startup = PEER_SHELL_STARTUP
+        zdot, bash_env = (startup.parent, startup) if network else (f"{copy}.no-startup-files", "")
         assert ('shell_environment_policy.set={"AGENT_BUS_PEER"="j-1", "GIT_TERMINAL_PROMPT"="0", '
-                f'"ZDOTDIR"="{copy}.no-startup-files", "BASH_ENV"="", "ENV"="", "SHLVL"="1"}}') in configs
+                f'"ZDOTDIR"="{zdot}", "BASH_ENV"="{bash_env}", "ENV"="", "SHLVL"="1"}}') in configs
         fs = filesystem(configs)
         assert fs[":root"] == "read" and fs[copy] == "write"
         assert [k for k, v in fs.items() if v != "none"] == [":root", copy]

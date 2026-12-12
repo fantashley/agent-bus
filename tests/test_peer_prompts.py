@@ -425,8 +425,8 @@ def test_a_confirmation_pass_leads_with_the_open_findings(env, no_spawn, monkeyp
     # The note isn't repeated below the diff (#234).
     assert p.count("`release_lock` now runs") == 1
     assert "introduced\n  or exposed since your last pass" in p  # the checklist's new-findings rule (#348)
-    # The snapshot's path first, then the commands by name with the pinned ids.
-    assert f"(read-only git commands, with base\n{base} and head {h2}" in p
+    # The snapshot's path first, then its first pass's one lookup by name, with the base (#356).
+    assert f"A file at another commit (base {base}, or the\nhead you last reviewed): use the read-only git lookup" in p
     assert "git -C" not in p and "git -C" in first
     assert "--no-replace-objects show" not in p and prompts.FIRST_HISTORY.format(commands="") in first
 
