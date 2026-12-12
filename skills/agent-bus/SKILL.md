@@ -110,7 +110,8 @@ Peers start cold: they know only what you give them and what they find in the re
   notes (and a discussion's evidence): a peer that can't search (Antigravity) is told where the
   backticked ones are used and defined, and only those.
 - **For a review, state what the change must do.** Put a one-to-three line summary of the
-  issue's acceptance criteria in `focus`, so the reviewer can check the change against them.
+  issue's acceptance criteria in `focus`, so the reviewer can check the change against them,
+  not a retelling of the commit message.
 - **Keep the requested output short.** Ask for a few concrete points, not an essay: a peer's
   reply ends in one JSON object (a long proposal or review summary can go in a fenced block
   next to it), and long ones are hard to weigh.
@@ -183,17 +184,20 @@ review_only?)`
   the empty tree, so every file shows as added.
 - **`change_id`** is a short label: a jj change id, a branch name or `PR #12` (letters, digits,
   space and `._/#:+-`, up to 100 characters, no parentheses).
+- **Don't restate the commit messages.** Reviewers get them (the newest 20, up to 6,000
+  characters), with `focus` right after them. `focus`, `testing` and `evidence` add to them.
 - **`focus`**: what the change must do (the acceptance criteria, in one to three lines) and
-  anything the reviewer should know that it can't read itself. On a follow-up, pass `focus` only
-  when the criteria change: one the review already has isn't posted again (your note covers the
-  fixes).
-- **Your change's context in `evidence`:** an item titled `Change description` (the PR body: why,
-  and what a reviewer would otherwise query, such as a version bump), and, when the diff relies on
+  anything the reviewer should know that it can't read itself: the criteria, not a retelling of
+  the commit messages. On a follow-up, pass `focus` only when the criteria change: one the
+  review already has isn't posted again (your note covers the fixes).
+- **Your change's context in `evidence`:** only what the commits don't say and reviewers can't
+  fetch: an issue excerpt, measurements, before-and-after output (an item titled `Change
+  description` for the why, if the commit messages lack it), and, when the diff relies on
   something reviewers can't fetch (a private repo, CI action or build module), one titled
   `References reviewers may not be able to access`: each exact ref or URL, with a short excerpt
-  where it matters. Amend either by title on a follow-up.
-- **`testing`**: a short note on how you tested this head (commands and results). Reviewers
-  can't run tests, so they see it as your unchecked claim.
+  where it matters. Amend an item by title on a follow-up.
+- **`testing`**: commands run on this head and their results, nothing else. Reviewers can't
+  run tests, so they see it as your unchecked claim.
 - **Several required reviewers:** `reviewers=["codex", "antigravity"]` instead of `reviewer`.
   They review one at a time on one thread; an approval hands the head to the next. The list's
   order sets only who goes first: a follow-up starts with the reviewer after the one that asked

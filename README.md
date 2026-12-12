@@ -135,11 +135,14 @@ they are on GitHub (below). A web search returns summaries, not the lines. `cont
 or may not be able to read; `evidence` carries the content itself.
 
 For a review of your own change, two items save reviewers guesswork (#313): one titled
-`Change description` (the pull request's body: why the change is made, and what a reviewer would
-otherwise query, such as a version bump), and, when the diff relies on things reviewers can't
+`Change description` (what the commit messages don't say: why the change is made, an issue
+excerpt, measurements, what a reviewer would otherwise query, such as a version bump), and, when the diff relies on things reviewers can't
 fetch (a private repository, CI action or build module), one titled `References reviewers may not
 be able to access`, naming each exact ref or URL with a short excerpt where it matters. Amend
 either by its title on a follow-up. (`agent-bus pr` adds the pull request's description itself.)
+Reviewers get the commit messages (the newest 20, up to 6,000 characters), with `focus` right
+after them, so neither `focus` (the acceptance criteria) nor `testing` (commands and results) nor
+this item restates them (#364).
 
 ### Other repos to read
 
