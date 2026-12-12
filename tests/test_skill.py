@@ -16,7 +16,11 @@ SRC = ROOT / "src" / "agent_bus"
 # Raised only inside the worker, never returned to an agent's tool call.
 # Never returned to an agent the skill is for: the worker's own, and those of run_in_copy, a tool
 # only a headless reviewer's MCP server registers (#17), which doesn't read the skill.
-INTERNAL = {"LEASE_LOST", "NO_SUCH_JOB", "COMMANDS_UNAVAILABLE", "COMMANDS_FAILED"}
+INTERNAL = {"LEASE_LOST", "NO_SUCH_JOB", "COMMANDS_UNAVAILABLE", "COMMANDS_FAILED",
+            # The writable-participant substrate's (#17 stage 2): no agent tool reaches it yet.  Move
+            # each to the skill's table when a tool can return it (agent-started changes).
+            "COMMIT_FAILED", "REF_CONFLICT", "SNAPSHOT_INCOMPLETE", "UNSUPPORTED_VCS", "WORKSPACE_GONE",
+            "WORKSPACE_REFUSED"}
 
 
 def skill_text() -> str:
