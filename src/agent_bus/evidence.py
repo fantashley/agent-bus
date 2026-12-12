@@ -16,6 +16,7 @@ allowlist.  Over-limit input is refused, never cut short, so no peer ever sees p
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from .db import HUMAN, wrap_peer
@@ -26,9 +27,42 @@ MAX_TEXT = 20_000  # characters per item
 MAX_TOTAL = 60_000  # characters over every item's title and text
 
 
-def check(evidence: Any) -> list[dict] | None:
+# What an item's whole text may be when it is only a stand-in for output not yet pasted (#368:
+# "RUN7PLACEHOLDER" on t-d89da8, and t-431ade).  Explicit shapes only, matched on the whole text
+# (inside at most one pair of brackets or backticks), so real short output is never refused: "{}",
+# "[]", "." (pytest progress), "3 passed", "tests/test_a.py::test_placeholder", "12:placeholder",
+# "SKIPPED [1] output to follow" or "paste emits the delimiter here" (codex-1 to codex-3).
+PLACEHOLDER_MARKERS = re.compile(
+    r"\.{3}|…|tbd|tba|todo|fixme|placeholder|lorem ipsum|output|transcript|results?|logs?|"
+    r"(?:paste|insert)(?: (?:the|real|full|actual|command|pytest|probe|test|run \d+))*"
+    r"(?: (?:output|transcript|results?|logs?|text|evidence))?(?: here)?|"
+    r"(?:output|transcript|results?|logs?|evidence) (?:goes )?here|"
+    r"(?:(?:the|full|command|pytest|probe|test|run \d+) ){0,2}(?:output|transcript|results?|logs?) (?:to follow|tbd)|"
+    r"placeholder(?: for| of|:) [\w .#:/-]{1,60}",
+    re.IGNORECASE)
+PLACEHOLDER_TOKEN = re.compile(r"[A-Z0-9_-]*PLACEHOLDER[A-Z0-9_-]*")  # RUN7PLACEHOLDER, not test_placeholder
+PAIRS = {"<": ">", "[": "]", "(": ")", "{": "}", "`": "`"}
+
+
+def placeholder(text: str) -> bool:
+    """Whether an item's text is obviously only a placeholder (#368): a marker such as "TBD",
+    "...", "<output>", "(paste the pytest output here)" or "placeholder for run 7", or an
+    all-capitals token naming one ("RUN7PLACEHOLDER"), each as the whole text."""
+    core = text.strip()
+    if core in ("<>", "<...>", "[...]", "(...)", "<…>"):
+        return True
+    for _ in range(2):  # "<output>", "{{placeholder}}", "`<insert log here>`"
+        if len(core) > 2 and PAIRS.get(core[0]) == core[-1]:
+            core = core[1:-1].strip()
+    core = " ".join(core.split())
+    return bool(PLACEHOLDER_MARKERS.fullmatch(core) or PLACEHOLDER_TOKEN.fullmatch(core))
+
+
+def check(evidence: Any, placeholders: bool = True) -> list[dict] | None:
     """The validated items (each title's whitespace collapsed, the text verbatim), or None for no evidence.  Raises
-    ValueError, naming the limit, for anything malformed or over a cap."""
+    ValueError, naming the limit, for anything malformed or over a cap, or (with ``placeholders``) naming an
+    item whose text is only a placeholder (#368).  ``amend`` turns that off for the items a review already has:
+    only the new ones were just sent."""
     if evidence is None:
         return None
     if not isinstance(evidence, list):
@@ -49,6 +83,11 @@ def check(evidence: Any) -> list[dict] | None:
         if "\x00" in title or "\x00" in text:
             raise ValueError(f"evidence item {i} ({title[:60]!r}) contains a NUL character, which can't be "
                              "passed to a peer's CLI; remove it")
+        if placeholders and placeholder(text):
+            raise ValueError(f"evidence item {i} ({title[:60]!r}) is only a placeholder ({text.strip()[:40]!r}), "
+                             "not the facts it names. Nothing was sent: paste the real text (command output, a "
+                             "transcript), or leave the item out. On a follow-up, an item with an existing item's "
+                             "title replaces it")
         if len(title) > MAX_TITLE:
             raise ValueError(f"evidence item {i}'s title is {len(title)} characters; at most {MAX_TITLE}")
         if len(text) > MAX_TEXT:
@@ -97,7 +136,7 @@ def amend(items: list[dict], more: list[dict] | None, head: str, round_: int) ->
     if [(i["title"], i["text"]) for i in merged] == [(i["title"], i["text"]) for i in items]:
         return None
     try:
-        check([{"title": it["title"], "text": it["text"]} for it in merged])
+        check([{"title": it["title"], "text": it["text"]} for it in merged], placeholders=False)
     except ValueError as e:
         raise ValueError(f"with the evidence the review already has, {e}".replace("Nothing was created", "Nothing "
                                                                                     "was changed")) from None
