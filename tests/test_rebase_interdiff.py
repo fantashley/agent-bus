@@ -299,3 +299,51 @@ def test_jj_repo_gets_the_rebase_aware_interdiff(env, no_spawn, colocate):
     assert FOLLOWUP in p and "pure rebase" in p and "MAIN-CHANGE" not in p
     # git's range-diff only where git reads the repository itself (#135).
     assert ("git range-diff of" in p) == colocate
+
+
+# #358: git's hunk-header context (its funcname heuristic) names a line that isn't the enclosing
+# function, or echoes a changed one; every diff in a prompt leaves it empty.
+BAIT = "".join(f"line {i}\n" for i in range(30))  # the heuristic would pick "line N"
+
+
+def test_hunk_headers_carry_no_context_in_any_diff_of_a_prompt(env, no_spawn, repo):
+    repo.m1 = repo.commit({"b.txt": BAIT}, "bait", parent=repo.m1)
+    bus, claude, tid, f1 = reviewed(env, repo, {"b.txt": BAIT.replace("line 20\n", "line twenty\n")})
+    first = calls(env)[-1]["prompt"]
+    assert "\n@@ -18,7 +18,7 @@\n line 17\n" in first and "@@ line" not in first
+    f1b = repo.commit({"b.txt": BAIT.replace("line 20\n", "line XX\n")}, "change", parent=repo.m1)
+    p = followup(env, claude, bus, tid, repo, repo.m1, f1b, f1)["prompt"]  # same-base interdiff
+    assert "\n@@ -18,7 +18,7 @@\n line 17\n line 18\n line 19\n-line twenty\n+line XX\n" in p and "@@ line" not in p
+    m2 = repo.commit({"c.txt": "MAIN-CHANGE\n"}, "main moves on", parent=repo.m1)
+    f2 = repo.commit({"b.txt": BAIT.replace("line 20\n", "line YY\n")}, "change", parent=m2)
+    p = followup(env, claude, bus, tid, repo, m2, f2, f1b)["prompt"]  # rebase-aware, with a range-diff
+    assert "rebase-aware" in p and "\n@@ -18,7 +18,7 @@\n line 17\n line 18\n line 19\n-line XX\n+line YY\n" in p
+    assert re.search(r"1:  [0-9a-f]+ ! 1:  [0-9a-f]+ change\n", p) and "\n    @@ b.txt\n" in p
+    assert "@@ line" not in p and "b.txt: line" not in p
+
+
+def test_the_repositorys_attributes_and_config_run_nothing_and_name_nothing(env, no_spawn, repo):
+    # A diff driver's textconv and external diff are commands; its xfuncname picks the header.
+    repo.git("config", "diff.evil.textconv", "touch TEXTCONV-RAN; cat")
+    repo.git("config", "diff.evil.command", "touch EXTDIFF-RAN; false")
+    repo.git("config", "diff.external", "touch EXTERNAL-RAN; false")
+    repo.git("config", "diff.evil.xfuncname", "^(.*)$")
+    repo.m1 = repo.commit({"b.txt": BAIT, ".gitattributes": "* diff=evil\n"}, "bait", parent=repo.m1)
+    bus, claude, tid, f1 = reviewed(env, repo, {"b.txt": BAIT.replace("line 20\n", "INJECTED\n")})
+    assert (repo.path / ".gitattributes").exists()  # checked out, where git reads it
+    p = calls(env)[-1]["prompt"]
+    assert "\n@@ -18,7 +18,7 @@\n line 17\n line 18\n line 19\n-line 20\n+INJECTED\n" in p and "@@ line" not in p
+    assert not any((repo.path / f).exists() for f in ("TEXTCONV-RAN", "EXTDIFF-RAN", "EXTERNAL-RAN"))
+
+
+def test_range_diff_header_a_path_and_its_context_could_both_name_is_bare(env, no_spawn, repo):
+    # Both "f" and "f: line 19" change; git's header for a hunk in f reads "@@ f: line 19" (codex-1).
+    repo.m1 = repo.commit({"f": BAIT, "f: line 19": BAIT}, "bait", parent=repo.m1)
+    bus, claude, tid, f1 = reviewed(env, repo, {"f": BAIT.replace("line 23\n", "A\n"),
+                                                "f: line 19": BAIT.replace("line 3\n", "B\n")})
+    m2 = repo.commit({"c.txt": "MAIN-CHANGE\n"}, "main moves on", parent=repo.m1)
+    f2 = repo.commit({"f": BAIT.replace("line 23\n", "C\n"), "f: line 19": BAIT.replace("line 3\n", "B\n")},
+                     "change", parent=m2)
+    p = followup(env, claude, bus, tid, repo, m2, f2, f1)["prompt"]
+    assert re.search(r"1:  [0-9a-f]+ ! 1:  [0-9a-f]+ change\n", p) and "-+A\n    ++C\n" in p
+    assert "\n    @@\n" in p and "@@ f: line" not in p

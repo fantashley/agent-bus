@@ -2522,7 +2522,7 @@ class Worker:
                 where=self.followup_top(reviewer, snap, refs["repo"], bool(prior), moved), rebase=rebase_note,
                 reading=reading, overview=overview, converge=converge, severity=severity,
                 budget="\n" + budget if (budget := budget_note(t)) else "", time_limit="",
-                diff_heading=inter_heading, diff=inter, verdict_format=verdict)
+                diff_heading=inter_heading, diff=bare_hunks(inter), verdict_format=verdict)
         else:
             prompt = fresh
         asked = requested_note(t, refs)
@@ -2782,7 +2782,7 @@ class Worker:
             time_limit="",  # in first_top
             access=self.access_rule(refs["reviewer"], snap, refs["repo"]),
             severity=prompts.SEVERITY, converge=converge,
-            diff_heading=heading, diff=diff, verdict_format=verdict_format(prior or {}, bool(refs.get("review_only")),
+            diff_heading=heading, diff=bare_hunks(diff), verdict_format=verdict_format(prior or {}, bool(refs.get("review_only")),
                                                                          followup=bool(earlier)))
 
     def access_rule(self, reviewer: str, snap: snapshot.Snapshot | None, repo: str) -> str:
@@ -3601,6 +3601,13 @@ class Worker:
             return ""
         # No NUL byte: an argv (agy's prompt) can't hold one.
         text = raw.decode("utf-8", "replace").replace("\0", "\\0").rstrip()
+        # Without git's hunk-header context (#358), the paths either range changes kept.
+        paths: set[str] = set()
+        for r in ranges:
+            names = git("diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", r, "--")
+            if names is not None and names.returncode == 0:
+                paths.update(n for n in names.stdout.split("\0") if n)
+        text = bare_range_hunks(text, paths)
         if cut or len(text) > RANGE_DIFF_MAX:
             text = text[:RANGE_DIFF_MAX] + "\n[... range-diff truncated; the diff below has the content ...]"
         # A fence longer than any run of backticks in it, so repository text can't close it.
@@ -3826,6 +3833,37 @@ def summarize_data_files(diff: str, snap: snapshot.Snapshot) -> str:
         out.append("\n".join(lines[:start] + [note] + kept + more)
                    + ("\n" if section.endswith("\n") else ""))
     return "".join(out)
+
+
+# A unified diff's hunk header and the text git (and jj) put after it: the line its funcname
+# heuristic picked, or a .gitattributes driver's, which is often not the enclosing function or
+# echoes a changed line (#358).  In a diff, only a hunk header starts with "@@ -".
+_HUNK_CONTEXT = re.compile(r"^(@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@)[^\n]*", re.M)
+# A range-diff's hunk headers (#358), outer ("    @@ ") or of a patch (a marker, then "@@"):
+# "@@", "@@ <label>" or "@@ <label>: <context>", the label a path, "old => new" or Metadata.
+_RANGE_HUNK = re.compile(r"^( {4}[ +-]?@@)(?: ([^\n]*))?$", re.M)
+_RANGE_LABEL = re.compile(r"^ {4}[ +-]? ?## (.+) ##$", re.M)
+
+
+def bare_hunks(diff: str) -> str:
+    """``diff`` with its hunk headers' context left empty (#358), otherwise byte for byte."""
+    return _HUNK_CONTEXT.sub(r"\1", diff)
+
+
+def bare_range_hunks(text: str, paths: set[str]) -> str:
+    """A `git range-diff`'s ``text`` with its hunk headers' context dropped (#358): a header
+    keeps its label when exactly one of ``paths`` or the sections the range-diff itself names
+    ("## <label> ##") fits it, and is a bare "@@" when the label can't be told apart from the
+    context (a path can hold ": " too)."""
+    labels = {"Metadata", *paths, *_RANGE_LABEL.findall(text)}
+
+    def one(m: re.Match) -> str:
+        rest = m.group(2) or ""
+        fits = [x for x in labels if rest == x or rest.startswith(x + ":")]
+        # Only one label fits: with "f" and "f: line 19" both paths, "@@ f: line 19" can be either.
+        return m.group(1) + (f" {fits[0]}" if len(fits) == 1 else "")
+
+    return _RANGE_HUNK.sub(one, text)
 
 
 class Diff(str):
