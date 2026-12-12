@@ -547,11 +547,11 @@ class Adapter:
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True, env=env,
                 pass_fds=(fence[0],) if fence else ())
         except OSError as e:
-            _close_fence(fence)
+            _close_fence((None, fence[1]) if fence else None)  # the read end: the finally's (codex-11)
             return TurnResult(ok=False, error=f"could not start {inv.argv[0]}: {e}", launched=False)
         finally:
             if fence:
-                os.close(fence[0])  # the child's now (or no one's)
+                os.close(fence[0])  # the child's now (or no one's): closed here, only here
         stop_scope = (self.commands or {}).get("stop_scope")
         abandon = threading.Event()
 
@@ -693,7 +693,8 @@ class Adapter:
         assert proc.stdout
         try:
             rc = self._read_stream(proc, st, emit, plan, stdin_lock if inv.keep_stdin else None,
-                                   source=_lines_until(proc, abandon) if stop_scope is not None else None)
+                                   source=_lines_until(proc, abandon) if stop_scope is not None else None,
+                                   abandoned=abandon if stop_scope is not None else None)
         except BaseException:
             # Nothing of the turn may outlive a failed read: the worker removes a writable copy
             # once this returns (#17).
@@ -719,10 +720,13 @@ class Adapter:
         return rc, timed_out, stderr_tail
 
     def _read_stream(self, proc: subprocess.Popen, st: StreamState, emit: Emit, plan: _CheckInPlan | None = None,
-                     stdin_lock: threading.Lock | None = None, source=None) -> int:
+                     stdin_lock: threading.Lock | None = None, source=None,
+                     abandoned: threading.Event | None = None) -> int:
         """Parse the CLI's stdout until it ends (or the stream aborts the turn, or ``plan`` stops
         it for a check-in); its exit code.  ``source``: its lines, when not read from
-        ``proc.stdout`` directly (a writable turn's, ``_lines_until``)."""
+        ``proc.stdout`` directly (a writable turn's, ``_lines_until``).  ``abandoned``: once set,
+        the CLI isn't waited for either (codex-1 on #375: its scope wouldn't empty, so the CLI
+        itself may never exit); the exit code is then SIGKILL's."""
         for line in (proc.stdout if source is None else source):
             line = line.strip()
             if not line:
@@ -783,6 +787,11 @@ class Adapter:
                     _killpg(proc)
                     proc.wait()
                     return 0
+        if abandoned is not None:
+            while (rc := proc.poll()) is None:
+                if abandoned.wait(0.1):
+                    return -signal.SIGKILL
+            return rc
         return proc.wait()
 
     def _result(self, st: StreamState, rc: int, timed_out: bool, stderr_tail: list[str], emit: Emit) -> TurnResult:

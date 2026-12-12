@@ -819,3 +819,56 @@ def test_a_recorded_workspace_needs_a_head_build_that_masks_it(wc, env):
     Service(bus, HUMAN).cancel(t["id"])
     writable.sweep_workspaces(bus)
     assert not Worker(bus, bus.jobs(t["id"])[-1]["id"]).needs_writable_build()
+
+
+# ---------------------------------------------------------------- review t-42a795, pass 3
+
+def test_a_cli_that_outlives_its_kill_doesnt_hold_the_worker(wc, monkeypatch):
+    """codex-1: the CLI itself survives the kill (as in uninterruptible I/O) and its scope won't
+    empty: the turn still ends at its limit, parks and keeps the scope's record."""
+    bus = wc["bus"]
+    wc["scopes"].quiet = False
+    monkeypatch.setattr(peers, "_killpg", lambda proc: None)  # nothing it does ends the CLI
+    monkeypatch.setenv("FAKE_CODEX_SLEEP", "150")
+    t, _ = changes.start(bus, wc["conf"], str(wc["repo"]), wc["base"], "codex", "x", timeout_s=30)
+    done = threading.Event()
+    threading.Thread(target=lambda: (run_job(bus, t["id"]), done.set()), daemon=True).start()
+    try:
+        assert done.wait(75), "the worker waited for a CLI that never exits"
+    finally:
+        subprocess.run(["pkill", "-f", os.path.realpath(wc["root"])], check=False)
+    assert bus.thread(t["id"])["status"] == "needs_human" and not bus.publications(t["id"])
+    assert len(bus.scopes(t["id"])) == 1
+
+
+def test_a_launch_that_fails_closes_each_fence_end_once(wc, monkeypatch):
+    """codex-11: the launch error is the one reported, and no descriptor is closed twice."""
+    closed: list[int] = []
+    fence: list[int] = []
+    real_close, real_pipe = os.close, os.pipe
+
+    def close(fd):
+        closed.append(fd)
+        real_close(fd)
+
+    def pipe():
+        fence[:] = [*real_pipe(), len(closed)]  # the last pipe made, and the closes before it
+        return tuple(fence[:2])
+    real_popen = subprocess.Popen
+
+    def popen(*a, **kw):
+        if kw.get("pass_fds"):  # the fenced launch only
+            raise FileNotFoundError(2, "No such file or directory", "systemd-run")
+        return real_popen(*a, **kw)
+    ad = adapter("codex", wc["conf"], repo=str(wc["repo"]))
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    monkeypatch.setattr(os, "pipe", pipe)
+    monkeypatch.setattr(os, "close", close)
+    res = changes.contained_run(ad, str(wc["root"]), "p", 30, lambda *a: None, tag="j-1", path=None, unquiet=[])
+    monkeypatch.setattr(os, "close", real_close)
+    monkeypatch.setattr(os, "pipe", real_pipe)
+    monkeypatch.setattr(subprocess, "Popen", real_popen)
+    assert res.error.startswith("could not start") and not res.launched
+    r, w, before = fence  # the fence's: the last pipe made before the launch
+    after = closed[before:]
+    assert after.count(r) == 1 and after.count(w) == 1
