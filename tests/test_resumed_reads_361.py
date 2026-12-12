@@ -11,7 +11,7 @@ import pytest
 from agent_bus import headprompts, prompts, upstream
 from agent_bus.db import HUMAN
 from agent_bus.service import Service
-from agent_bus.worker import Worker, lead_example, verdict_skeleton
+from agent_bus.worker import Worker, followup_example, verdict_skeleton
 
 from test_claude_commands_17 import offline
 from test_followup_top_339 import HIGH
@@ -109,23 +109,23 @@ def test_a_missing_upstream_file_is_always_named(env, no_spawn, monkeypatch):
         assert FULL_UP in p and "lib/modules.nix: no copy (not found at that commit (HTTP 404)" in p
 
 
-def test_the_lead_has_one_example_for_a_fixed_and_a_still_blocking_finding():
-    two = lead_example(["codex-1", "codex-2", "codex-3"])
+def test_the_checklist_has_one_example_for_a_fixed_and_a_still_blocking_finding():
+    two = followup_example(["codex-1", "codex-2", "codex-3"])
     v = json.loads(two.split("\n")[-1])
     assert v["verdict"] == "request_changes" and v["findings"] == []
     assert [(e["id"], e["status"]) for e in v["earlier"]] == [
         ("codex-1", "fixed"), ("codex-2", "fixed"), ("codex-3", "still_blocking")]
     assert {"comment", "line"} <= set(v["earlier"][-1])
-    assert 'e.g. with codex-3 still blocking (with each "fixed" or "withdrawn", the verdict is "approve")' in two
-    one = lead_example(["codex-1"])
-    assert one.endswith("\n" + verdict_skeleton(["codex-1"]))
+    assert 'For example, with codex-3 still blocking (with each "fixed" or "withdrawn", the verdict is "approve")' in two
+    one = followup_example(["codex-1"])
+    assert one.endswith("\n  " + verdict_skeleton(["codex-1"]))
     kept = json.loads(one[one.index('{"id": "codex-1", "status": "still_blocking"'):one.index('}):') + 1])
     assert kept["status"] == "still_blocking" and {"note", "comment", "line"} <= set(kept)
 
 
 def test_the_new_templates_are_installed_only_and_the_head_ones_still_load():
-    for name in ("READ_REPOS_SAME", "READ_REPO_SAME", "UPSTREAM_SAME", "LEAD_VERDICT", "LEAD_CASE_SOME",
-                 "LEAD_CASE_ONE"):
+    for name in ("READ_REPOS_SAME", "READ_REPO_SAME", "UPSTREAM_SAME", "FOLLOWUP_EXAMPLE",
+                 "FOLLOWUP_CASE_SOME", "FOLLOWUP_CASE_ONE"):
         assert name not in headprompts.NAMES and isinstance(getattr(prompts, name), str)
     assert all(isinstance(getattr(prompts, n), str) for n in headprompts.NAMES)
-    assert set(headprompts.fields(prompts.LEAD_VERDICT)) == {"case", "example"}
+    assert set(headprompts.fields(prompts.FOLLOWUP_EXAMPLE)) == {"case", "example"}

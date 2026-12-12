@@ -1,6 +1,7 @@
 """#325: codex asked twice (t-e353de, t-156d70) for a compact verdict example, and the command
 limits, near the work.  The full format stays once, at the end (#298); a one-line, valid-JSON
-example sits in the first pass's short block and after a resumed follow-up's open findings, and
+example sits in the first pass's short block and (since #371) in a resumed follow-up's closing
+checklist, and
 a follow-up's command limits go with its copy's path, ahead of the findings."""
 import json
 
@@ -51,12 +52,12 @@ def test_a_read_only_first_pass_has_no_command_limits(env, no_spawn, monkeypatch
     assert verdict_skeleton([]) in p
 
 
-def test_a_resumed_follow_up_shows_the_example_after_the_findings(env, no_spawn, monkeypatch):
+def test_a_resumed_follow_up_shows_the_example_with_the_checklist(env, no_spawn, monkeypatch):
     first, second, third = _three_passes(env, monkeypatch)
     for p in (second, third):
         lead = p[p.index("Your open blocking findings"):p.index("```diff")]
-        assert verdict_skeleton(["codex-1"]) in lead
-        assert lead.index("- codex-1 [high]") < lead.index(verdict_skeleton(["codex-1"]))
+        assert '{"verdict"' not in lead  # #371: with the rules at the end, not in the lead
+        assert p.index("Before your verdict:") < p.index(verdict_skeleton(["codex-1"]))
         # The limits with the copy's path, PATH and network, above the findings (#339).
         top = p[:p.index("Your open blocking findings")]
         assert "only targeted checks there, never the whole test suite" in top

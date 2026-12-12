@@ -100,9 +100,9 @@ def test_findings_get_stable_ids_and_follow_ups_settle_them(env, no_spawn, monke
     assert p.index("Your open blocking findings") < p.index("- codex-1 [high]") < p.index("```diff")
     # One complete follow-up verdict example (#126, #159): valid JSON, with "earlier", using this
     # reviewer's own ids; since #265 it closes them all and keeps a non-blocking note.
-    examples = [json.loads(line) for line in p.splitlines() if line.startswith('{"verdict"')]
-    # Since #325 also the lead's compact one, with no findings, before the diff; since #348 a
-    # resumed pass has only that one (its checklist has none), and a fresh one the complete one.
+    examples = [json.loads(line) for line in p.splitlines() if line.lstrip().startswith('{"verdict"')]
+    # Since #325 also a compact one, with no findings (the lead's, at the checklist's end since
+    # #371); since #348 a resumed pass has only that one, and a fresh one the complete one.
     (lead,) = [e for e in examples if e.get("earlier")]
     closed = [json.loads(line) for line in verdict_format({"codex-1": {}, "codex-2": {}}).splitlines()
               if line.startswith('{"verdict"') and '"low"' in line][0]

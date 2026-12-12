@@ -87,8 +87,8 @@ def test_a_finding_moved_to_another_file_never_pairs_the_new_line_with_the_old_f
         "codex-5": ("docs/probe.py", 752, False), "codex-6": ("docs/design.md", 121, False)}
     assert carried(line=752) == {"codex-5": ("docs/design.md", 141, True), "codex-6": ("docs/design.md", 121, False)}
     # The examples a reviewer copies name the file with the line.
-    from agent_bus.worker import lead_example, verdict_format
-    for text in (lead_example(["codex-5"]), lead_example(["codex-5", "codex-6"]), verdict_format(prior)):
+    from agent_bus.worker import followup_example, verdict_format
+    for text in (followup_example(["codex-5"]), followup_example(["codex-5", "codex-6"]), verdict_format(prior)):
         assert '"file": "src/app.py", "line": 48' in text
     assert "a \"line\" without its \"file\" is ignored" in prompts.VERDICT_FOLLOWUP
 

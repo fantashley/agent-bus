@@ -64,10 +64,10 @@ def test_a_confirmation_pass_says_the_earlier_copy_is_gone_and_how_to_read_the_o
     assert prompts.SNAPSHOT_CWD + prompts.SNAPSHOT_CWD_MOVED.format(path=snapshot.root() / tid / h2) in p
     assert "or the\nhead you last reviewed): use the read-only git lookup from your first pass." in p  # #339, #356
     # How to update a carried-over finding: on its "earlier" entry since v4 (#151); one example (#196 again).
-    # Since #348 in the checklist after the diff, with the one example in the lead (#325).
+    # Since #348 in the checklist after the diff, and since #371 the one example (#325) with it.
     assert '"still_blocking" (the verdict is then "request_changes"; no "findings" entry' in p
     assert "The updated text." not in p and p.count('{"verdict": ') == 1
-    assert p.index(verdict_skeleton(["codex-1"])) < p.index("```diff")
+    assert p.index("Before your verdict:") < p.index(verdict_skeleton(["codex-1"]))
     # The resumed session had the severity rules and the verdict format in full on its first pass:
     # since #348 a one-line rule in the checklist.
     assert prompts.SEVERITY_BRIEF not in p and prompts.SEVERITY not in p and prompts.FOLLOWUP_CHECKLIST.split("{")[0] in p
