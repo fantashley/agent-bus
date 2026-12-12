@@ -2084,6 +2084,23 @@ _CODEX_SANDBOX_BOOL_FLAGS = {"--dangerously-bypass-approvals-and-sandbox", "--yo
 # arg may not set, since ours decides (a later -c can't be relied on to replace a whole table,
 # and another profile, sandbox mode or writable directory would widen it).
 CODEX_PROFILE = "agent_bus_review"
+# The commands' NO_PROXY (and no_proxy) with network on (#356), set by PEER_SHELL_STARTUP:
+# loopback names only, so a test's own server is reached directly and nothing else skips codex's
+# proxy.
+LOOPBACK_NO_PROXY = "localhost,127.0.0.1,::1"
+# Package data (pyproject.toml): read-only where agent-bus is installed, outside any copy.
+PEER_SHELL_STARTUP = Path(__file__).resolve().parent / "peer_shell" / ".zshenv"
+
+
+def peer_shell_startup() -> tuple[str, str]:
+    """BASH_ENV and ZDOTDIR for a codex command turn with network on (#356): PEER_SHELL_STARTUP,
+    which only sets NO_PROXY to the loopback names.  A turn is refused if it is missing (a
+    broken install): its prompt says loopback works directly."""
+    path = PEER_SHELL_STARTUP
+    if not path.is_file():
+        raise PeerSetupError(f"PEER_SETUP: agent-bus's startup file for Codex reviewers' commands is missing "
+                             f"({path}): reinstall agent-bus, or turn web search off for this reviewer.")
+    return str(path), str(path.parent)
 _CODEX_COMMAND_FLAGS = {"-P", "--permission-profile", "--add-dir", "-p", "--profile"}
 _CODEX_COMMAND_KEYS = {"default_permissions", "permission_profile", "permissions", "permissions.", "sandbox_mode",
                        "features", "allow_login_shell",
@@ -2497,6 +2514,19 @@ class CodexAdapter(Adapter):
                  "ZDOTDIR": c["copy"] + ".no-startup-files", "BASH_ENV": "", "ENV": "", "SHLVL": "1"}
         if c.get("path"):
             guard["PATH"] = c["path"]
+        if c.get("network"):
+            # A test's own server on the commands' loopback, reached directly (#356): codex sets
+            # NO_PROXY empty after applying shell_environment_policy (so setting it there does
+            # nothing), and one proxied request to a local address fails the whole command and
+            # replaces its output (#353).  So the commands' one startup file is agent-bus's own,
+            # read-only, setting NO_PROXY to loopback names only (codex-cli 0.175.0, live
+            # 2026-12-12): a test's own server is reached directly, in the commands' own network
+            # namespace, where the host's loopback is not; every other request still goes through
+            # the proxy, which still refuses local and private addresses.  Not
+            # features.network_proxy.allow_local_binding=true: codex then sets that NO_PROXY, but
+            # its proxy also lets a request reach the host's own 127.0.0.1 (a listener there
+            # answered through it).
+            guard["BASH_ENV"], guard["ZDOTDIR"] = peer_shell_startup()
         return args + ["-c", "allow_login_shell=false", "-c", "features.shell_snapshot=false",
                        "-c", 'shell_environment_policy.inherit="core"',
                        "-c", f"shell_environment_policy.set={_toml_table(guard)}"]

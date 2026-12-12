@@ -1057,9 +1057,11 @@ pinned head (issue #17). It is off unless a `repos` entry covering the repo sets
   makes the filesystem readable except the paths below, writable only in the copy (not `/tmp`,
   not the checkout, not `$HOME`). Commands get only codex's core environment variables
   (`shell_environment_policy.inherit = "core"`) plus `AGENT_BUS_PEER` and `GIT_TERMINAL_PROMPT=0`,
-  and no shell startup file runs (one could export a credential): no login shell, no shell
-  snapshot (`features.shell_snapshot`, which sources `~/.bashrc` into commands), an empty
-  `BASH_ENV` and `ENV`, a `ZDOTDIR` that doesn't exist, and the startup files (`~/.bashrc`,
+  and no shell startup file of the user's runs (one could export a credential): no login shell,
+  no shell snapshot (`features.shell_snapshot`, which sources `~/.bashrc` into commands), an
+  empty `ENV`, and with network off an empty `BASH_ENV` and a `ZDOTDIR` that doesn't exist; with
+  network on, both name agent-bus's own read-only startup file, which only sets `NO_PROXY` to the
+  loopback names (see Network below, #356); and the startup files (`~/.bashrc`,
   `~/.profile`, `~/.zshenv`, fish's config, …) unreadable. The turn passes
   `--ignore-user-config`, so no part of `~/.codex/config.toml` (an environment policy, proxy
   setting, profile, provider or `cli_auth_credentials_store`) applies to it: put the model and
@@ -1097,11 +1099,17 @@ pinned head (issue #17). It is off unless a `repos` entry covering the repo sets
   with every public host allowed: loopback, private and link-local addresses (127.0.0.1,
   localhost, the machine's LAN address, 169.254.169.254) are refused, and the host's own local
   services can't be reached by skipping the proxy: commands run in a network namespace of their
-  own. A test that starts its own server on that namespace's 127.0.0.1 can reach it, with a client
-  that skips the proxy (`NO_PROXY=127.0.0.1,localhost`); through the proxy it gets 403, and then
-  codex fails the whole command and replaces its output with "Network access to "127.0.0.1" was
-  blocked", even when the command's direct connections worked (`codex exec`, 2026-12-12, #353).
-  So such a test runs only if every connection it makes skips the proxy. With
+  own. A test that starts its own server on that namespace's 127.0.0.1 reaches it directly:
+  agent-bus gives the commands one startup file of its own (`BASH_ENV`, and `ZDOTDIR` for zsh;
+  read-only, installed with agent-bus) that sets `NO_PROXY` to `localhost,127.0.0.1,::1`, which
+  codex otherwise leaves empty (#356). A command run with `sh` (codex's default shell when the
+  user's is neither bash nor zsh, or one the model picks) reads no startup file, so there the
+  command must set both `NO_PROXY` and `no_proxy` itself (codex empties both, and Python's
+  urllib reads the lowercase one first); the prompt says so. A client or subprocess that ignores
+  `NO_PROXY` still goes through the proxy, gets 403, and then codex fails the whole command and replaces its output
+  with "Network access to "127.0.0.1" was blocked" (`codex exec`, 2026-12-12, #353). Codex's own
+  `features.network_proxy.allow_local_binding=true` would set a wider `NO_PROXY`, but its proxy then
+  also reaches the host's own 127.0.0.1, so agent-bus keeps it off. With
   network off, commands can't open any TCP socket, so such a test can't run. Unix sockets are
   refused either way (codex 0.175.0, checked 2026-12-10 with `codex sandbox`; the prompt says so). A peer with a shell and network can send what it reads, private code included,
   to any public host, so turn web search off for a repo where that matters.

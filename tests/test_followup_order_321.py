@@ -25,7 +25,7 @@ def test_the_findings_and_the_interdiff_come_before_the_reused_setup(env, no_spa
         # Nothing but the short block between the head and the findings (#339).
         assert top.startswith("\nThis pass, in short") and top.count("\n") <= 18, top
         order = [p.index(s) for s in ("has a new head:", "This pass, in short", "Working directory:",
-                                      "Awaiting your decision", "```diff", "Reading, history and sandbox rules",
+                                      "Awaiting your decision", "```diff", "Reading and sandbox rules",
                                       "Before your verdict:", "as on your first pass, and nothing after it")]
         assert order == sorted(order)
     # The first pass keeps its whole short block under the head (#343).

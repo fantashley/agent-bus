@@ -496,16 +496,17 @@ COMMANDS_TOOLS_PREFIX = """
 # whole command (exit -1) and codex replaces its output with "Network access to "127.0.0.1" was
 # blocked: local/private network addresses are blocked by the sandbox policy.", even when its
 # direct connections in the same command succeeded; a command whose every connection is direct
-# (NO_PROXY=127.0.0.1,localhost on it) completes.  So a test whose client or subprocess ignores
-# NO_PROXY can't run here, whatever the command sets.
+# (NO_PROXY=127.0.0.1,localhost on it) completes.  Since #356 a bash or zsh command has NO_PROXY
+# set to the loopback names (CodexAdapter.command_args' startup file); sh -c reads no startup
+# file (codex-1 of t-a64ecf: codex may run sh), so the line still gives the explicit form.
 PEER_COMMANDS_NET = """
 - Network: public hosts only (documentation, a git clone of a public repo into the copy); the
   host's local and private addresses are blocked, no credentials are available, and Unix sockets
-  are blocked. Loopback: a test's own server on 127.0.0.1 works only if every connection to it
-  skips the proxy, so put NO_PROXY=127.0.0.1,localhost on the command. One request through the
-  proxy to 127.0.0.1 (from a client or subprocess that ignores NO_PROXY) fails the whole command
-  and loses its output ("Network access to "127.0.0.1" was blocked"): then don't retry it; run a
-  narrower test, or say which test needs loopback and that you couldn't run it."""
+  are blocked. A test's own server on 127.0.0.1 works: bash and zsh set NO_PROXY for loopback
+  (with sh, or if it is empty, start the command with both
+  NO_PROXY=localhost,127.0.0.1 no_proxy=localhost,127.0.0.1). A client
+  that ignores NO_PROXY fails the whole command and loses its output ("Network access to
+  "127.0.0.1" was blocked"): don't retry it; run a narrower test, or say what couldn't run."""
 
 PEER_COMMANDS_NO_NET = """
 - Network: none. No socket can be opened, so a test that starts its own server can't run here."""
@@ -519,9 +520,10 @@ With your shell, read such a file at the head instead (read-only):{commands}"""
 
 # The same on a resumed pass (#304), which had them in full on its first: COMMANDS_BLOCK_BRIEF's.
 PEER_COMMANDS_NET_BRIEF = """
-- Network: public hosts only, not local or private ones; a test's own server on 127.0.0.1 only
-  if every connection to it skips the proxy (NO_PROXY=127.0.0.1,localhost): one proxied request
-  to it fails the whole command and loses its output."""
+- Network: public hosts only, not local or private ones; a test's own server on 127.0.0.1 works
+  (bash and zsh set NO_PROXY for loopback; with sh, start the command with both
+  NO_PROXY=localhost,127.0.0.1 no_proxy=localhost,127.0.0.1), unless a client ignores NO_PROXY:
+  that fails the command."""
 PEER_COMMANDS_NO_NET_BRIEF = """
 - Network: none (no socket can be opened)."""
 
@@ -674,6 +676,20 @@ this prompt) in place of the head's."""
 HISTORY_POINTER = """
 Reading, history and sandbox rules: as on your first pass (read-only {tools} commands, with base
 {base} and head {head}, or the head you last reviewed)."""
+
+# HISTORY_POINTER and HISTORY_BRIEF for a session whose first pass had a full copy, and so only
+# FIRST_HISTORY's one lookup of a file at another commit (#353), not the history commands (codex's
+# debrief on t-1d7712).  {how}: HISTORY_LOOKUP_KNOWN, or for a session with no record of what its
+# first pass had (one from an earlier build), HISTORY_LOOKUP_SPELLED with the lookup itself.
+# Installed only (HISTORY_BRIEF is in headprompts.NAMES, so a head's own keeps its fields).
+HISTORY_POINTER_LOOKUP = """
+Reading and sandbox rules: as on your first pass. A file at another commit (base {base}, or the
+head you last reviewed): use {how}"""
+HISTORY_BRIEF_LOOKUP = """
+For a file at another commit (base {base}, or the head you last reviewed: its id is at the top of
+this prompt), use {how}"""
+HISTORY_LOOKUP_KNOWN = "the read-only {tools} lookup from your first pass."
+HISTORY_LOOKUP_SPELLED = "this read-only lookup, outside the copy:{commands}"
 
 SNAPSHOT_SPARSE = """
 The copy is partial ({n} of the head's {total} files): the whole tree is over agent-bus's size
