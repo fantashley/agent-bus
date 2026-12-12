@@ -17,6 +17,10 @@ from test_review_rounds import BOTH, calls, git_repo, run_job
 from fake_peer_argv import resumed
 
 
+def flat(text: str) -> str:
+    return re.sub(r"\s+", " ", text)
+
+
 def no_doubled_braces(prompt: str) -> None:
     assert "{{" not in prompt and "}}" not in prompt, prompt
 
@@ -189,13 +193,13 @@ def test_review_prompt_leads_with_files_commits_and_testing(env, no_spawn, monke
     # In the short block (#265), with its wall-clock times (#289).
     assert re.search(r"- Time: about 1 minute \(from \d\d:\d\d to about \d\d:\d\d UTC\); near the limit", p)
     assert "time limit" not in p
-    # codex has a shell: copyable read-only commands for the pinned head.
-    assert f"git -C {repo} --no-replace-objects show {head}:<path>" in p
+    # codex has a shell and a full copy: one read-only lookup for other commits (#353).
+    assert f"git -C {repo} --no-replace-objects show <commit>:<path>" in p and p.count("git -C") == 1
     assert "jj -R" not in p  # a plain git repo: no jj commands (#76)
     # antigravity has only read_file: it reads the pinned head's snapshot (#111).
     agy = calls(env)[1]
     assert agy["agent"] == "antigravity" and "git -C" not in agy["prompt"]
-    assert f"are exactly head {head}" in agy["prompt"] and "may not match the head commit" not in agy["prompt"]
+    assert "Reading the pinned head" not in agy["prompt"] and "may not match the head commit" not in agy["prompt"]
     for c in calls(env):
         no_doubled_braces(c["prompt"])
 
@@ -214,11 +218,11 @@ def test_review_prompt_gives_a_shell_reviewer_read_only_jj_commands_in_a_jj_repo
     run_job(bus, claude.request_review(None, str(repo), base, head, reviewers=BOTH)["thread"]["id"])
     codex, agy = calls(env)[:2]
     p = codex["prompt"]
-    assert f"git -C {repo} --no-replace-objects show {head}:<path>" in p
-    assert f"""jj -R {repo} --ignore-working-copy file show -r 'commit_id("{head}")' 'root:"<path>"'""" in p
-    assert f"""--ignore-working-copy diff --git --from 'commit_id("{base}")' --to 'commit_id("{head}")'""" in p
-    assert f"""jj -R {repo} --ignore-working-copy log -r 'commit_id("{base}")..commit_id("{head}")'""" in p
-    assert "never @" in p
+    # A full copy (#353): one lookup per tool for a file at another commit, with jj's rules.
+    assert f"git -C {repo} --no-replace-objects show <commit>:<path>" in p
+    assert f"""jj -R {repo} --ignore-working-copy file show -r 'commit_id("<commit>")' 'root:"<path>"'""" in p
+    assert "--ignore-working-copy is required" in p and '"Read-only file system"' in flat(p) and "never @" in p
+    assert "jj -R" in p and p.count("jj -R") == 1 and "diff --git --from" not in p
     assert agy["agent"] == "antigravity" and "jj -R" not in agy["prompt"] and "git -C" not in agy["prompt"]
     no_doubled_braces(p)
 
@@ -424,7 +428,7 @@ def test_a_confirmation_pass_leads_with_the_open_findings(env, no_spawn, monkeyp
     # The snapshot's path first, then the commands by name with the pinned ids.
     assert f"(read-only git commands, with base\n{base} and head {h2}" in p
     assert "git -C" not in p and "git -C" in first
-    assert "--no-replace-objects show" not in p and "For history and the other pinned commits:" in first
+    assert "--no-replace-objects show" not in p and prompts.FIRST_HISTORY.format(commands="") in first
 
 
 def test_a_review_only_review_asks_for_findings_the_author_can_read_on_github(env, no_spawn, monkeypatch):

@@ -1024,8 +1024,11 @@ pinned head (issue #17). It is off unless a `repos` entry covering the repo sets
   check`, which the author and CI already run; then the commands' `PATH` (with a test example),
   their network (or, brokered, how to call `run_in_copy`), the time limit and progress notes, and
   a compact example verdict. A read-only first pass gets the same block with its read-only copy
-  (marked partial when it is) or a pointer to the reading notes. Codex is also told there's no
-  need to clean up: Codex's own command
+  (marked partial when it is) or a pointer to the reading notes. The block says what the copy
+  holds, and a shell's output limit with how to read within it, so the reading notes after it
+  don't describe the copy again: with a full copy they keep only one read-only lookup of a file
+  at another commit, with git (and jj), while a partial copy or none keeps the full git and jj
+  commands, its way to read (#353). The block also says there is nothing to clean up: Codex's own command
   policy refuses `rm -f` style commands under `approval_policy="never"`, in the copy too
   (codex 0.174.0: "rm -f style commands are not permitted"). agent-bus leaves that refusal as it
   is rather than loosen codex's policy (the turn loads no execpolicy rules, `--ignore-rules`,
@@ -1095,7 +1098,10 @@ pinned head (issue #17). It is off unless a `repos` entry covering the repo sets
   localhost, the machine's LAN address, 169.254.169.254) are refused, and the host's own local
   services can't be reached by skipping the proxy: commands run in a network namespace of their
   own. A test that starts its own server on that namespace's 127.0.0.1 can reach it, with a client
-  that skips the proxy (`NO_PROXY=127.0.0.1,localhost`); through the proxy it gets 403. With
+  that skips the proxy (`NO_PROXY=127.0.0.1,localhost`); through the proxy it gets 403, and then
+  codex fails the whole command and replaces its output with "Network access to "127.0.0.1" was
+  blocked", even when the command's direct connections worked (`codex exec`, 2026-12-12, #353).
+  So such a test runs only if every connection it makes skips the proxy. With
   network off, commands can't open any TCP socket, so such a test can't run. Unix sockets are
   refused either way (codex 0.175.0, checked 2026-12-10 with `codex sandbox`; the prompt says so). A peer with a shell and network can send what it reads, private code included,
   to any public host, so turn web search off for a repo where that matters.

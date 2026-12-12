@@ -22,9 +22,10 @@ def test_a_command_turn_calls_its_copy_writable_and_a_read_only_turn_read_only(e
     opt_in(env)
     _, by = run_review(env, monkeypatch)
     codex, claude = by["codex"]["prompt"], by["claude"]["prompt"]
-    assert "Working directory: a writable copy of the head, made for this pass and deleted when it ends" \
-        in flat(codex) and "read-only copy" not in codex
-    assert "made a read-only copy of the head commit" in claude and "writable" not in claude
+    assert "Working directory: a writable copy of the head (its files at the same relative paths, with no " \
+        "untracked or ignored files), made for this pass and deleted when it ends" in flat(codex) \
+        and "read-only copy" not in codex
+    assert "the head's read-only copy" in claude and "writable" not in claude
 
 
 def test_a_command_turn_is_told_what_it_cannot_run():

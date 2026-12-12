@@ -73,7 +73,7 @@ def test_a_command_turn_gets_the_directories_on_its_commands_path(env, no_spawn,
     tid, by = run_review(env, monkeypatch)
     codex, claude = by["codex"], by["claude"]
     block = prompts.FIRST_COPY_COMMANDS.format(path=codex["cwd"], network=prompts.PEER_COMMANDS_NET,
-                                               output=prompts.FIRST_OUTPUT_CLAUSE,
+                                               output=prompts.FIRST_OUTPUT.format(file="<path>"),
                                                tools=prompts.COMMANDS_TOOLS.format(example="pytest -q tests/test_x.py"))
     assert block in codex["prompt"] and "PATH=" not in codex["prompt"]
     path = policy_path(codex["argv"])

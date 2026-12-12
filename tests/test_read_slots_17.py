@@ -154,9 +154,14 @@ def test_a_head_build_handoff_gives_the_slot_back(env):
 def test_the_network_line_says_whether_a_loopback_test_can_run():
     # codex 0.175.0, live probe 2026-12-10: with network on, a server on the sandbox's own
     # 127.0.0.1 is reachable by a client that skips the proxy; with it off, no socket at all.
+    # And (#353, codex exec 2026-12-12) one proxied request to it fails the whole command.
     from agent_bus import prompts
     on = " ".join(prompts.PEER_COMMANDS_NET.split())
-    assert "start its own server on 127.0.0.1 if its client skips the proxy" in on and "Unix sockets" in on
+    assert "a test's own server on 127.0.0.1 works only if every connection to it skips the proxy" in on
+    assert "NO_PROXY=127.0.0.1,localhost" in on and "fails the whole command and loses its output" in on
+    assert "Unix sockets" in on
+    brief = " ".join(prompts.PEER_COMMANDS_NET_BRIEF.split())
+    assert "only if every connection to it skips the proxy" in brief and "fails the whole command" in brief
     assert "a test that starts its own server can't run here" in " ".join(prompts.PEER_COMMANDS_NO_NET.split())
 
 

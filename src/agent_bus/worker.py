@@ -2753,6 +2753,10 @@ class Worker:
             notes = ("Your earlier verdicts on this change (from a session that could not be resumed):\n\n"
                      + "\n\n".join(prompts.render_message(m) for m in trim_carried(earlier))
                      + ("\n\n" + notes if notes else ""))
+        overview = self.review_overview(t, refs, diff, "change")
+        reading = self.reading_note(refs, snap, diff=diff, mention=mention)
+        if not reading and overview.endswith("\n"):  # a full copy's note can be empty (#353): one blank line
+            overview = overview[:-1]
         return prompts.REVIEW.format(
             agent=refs["reviewer"], requester=t["initiator"], thread=t["id"], repo=refs["repo"],
             change_id=refs.get("change_id") or "-", head=refs["head_commit_id"],
@@ -2772,8 +2776,7 @@ class Worker:
                             for m in [*replies, *(earlier or [])]) else "")
                   if refs.get("reviewers") else "") + self.first_top(refs, snap, prior),
             focus=self.review_notes(t, refs, notes, focus),
-            overview=self.review_overview(t, refs, diff, "change"),
-            reading=self.reading_note(refs, snap, diff=diff, mention=mention),
+            overview=overview, reading=reading,
             time_limit="",  # in first_top
             access=self.access_rule(refs["reviewer"], snap, refs["repo"]),
             severity=prompts.SEVERITY, converge=converge,
@@ -2869,16 +2872,17 @@ class Worker:
         inside = self.in_snapshot(reviewer, snap, refs["repo"])
         if inside and self.commands_on(reviewer, snap, refs["repo"]):
             copy = prompts.FIRST_COPY_COMMANDS.format(path=snap.path,
-                                                      output=prompts.FIRST_OUTPUT_CLAUSE if shell else "",
+                                                      output=prompts.FIRST_OUTPUT.format(file="<path>") if shell else "",
                                                       tools=self.commands_tools(reviewer),
                                                       network=self.commands_network(reviewer))
         elif snap is not None and snap.path:
+            cwd = inside and (ad is None or ad.lists_files)
             copy = prompts.FIRST_COPY_READ.format(
                 path=snap.path, partial=prompts.FIRST_PARTIAL if snap.mode == "sparse" else "",
-                where=prompts.FIRST_WHERE_CWD if inside and (ad is None or ad.lists_files)
-                else prompts.FIRST_WHERE_PATHS, output=prompts.FIRST_OUTPUT if shell else "")
+                where=prompts.FIRST_WHERE_CWD if cwd else prompts.FIRST_WHERE_PATHS,
+                output=prompts.FIRST_OUTPUT.format(file="<path>" if cwd else "<copy>/<path>") if shell else "")
         else:
-            copy = prompts.FIRST_COPY_NONE.format(output=prompts.FIRST_OUTPUT if shell else "")
+            copy = prompts.FIRST_COPY_NONE.format(output=prompts.FIRST_OUTPUT.format(file="<file>") if shell else "")
         return prompts.FIRST_TOP.format(copy=copy, limit=self.time_limit(clock=True),
                                         example=verdict_skeleton(list(prior or {})),
                                         earlier=prompts.SHORT_EARLIER if prior else "")
@@ -2960,8 +2964,8 @@ class Worker:
             ad = None
         if refs.get("read_repos") or refs.get("upstream_sources"):  # other repos (#118), upstream files (#300)
             out += self.read_note(self.thread(), ad is None or ad.lists_files)
-        if ad is not None and ad.shell and not brief:  # a resumed session had it (#212)
-            out += prompts.READ_TIP_SHELL
+        # READ_TIP_SHELL is the first pass's Output line since #353 (FIRST_OUTPUT), and a resumed
+        # session had it (#212).
         # A pushback (no listing, no new diff) still searches the names its replies give (codex-5).
         if ad is not None and not ad.lists_files and ((diff and listing) or mention
                                                       or any("/" in n for n in getattr(self, "named_files", ()))):
@@ -3148,13 +3152,12 @@ class Worker:
             # diff (#304).
             out = self.cwd_note(reviewer, snap, refs["repo"], moved=moved, resumed=True)
         else:
-            # One description of the copy (#304): a turn that may run commands has a writable one.
-            text = (prompts.SNAPSHOT_WRITABLE if self.commands_on(reviewer, snap, refs["repo"])
-                    else prompts.SNAPSHOT)
-            out = text.format(path=snap.path, head=snap.head) + self.cwd_note(reviewer, snap, refs["repo"])
-        if shell and not brief:
-            out += prompts.SNAPSHOT_SHELL.format(path=shlex.quote(snap.path))
-        elif ad and lists and not ad.numbered_reads and not brief:
+            # A first pass (the one prompt with brief False): its short block names the copy, what it
+            # holds and where to read it, with the line-numbered read in its Output line (#353:
+            # codex in t-236a55, t-a634de and t-a5672c), so SNAPSHOT, SNAPSHOT_SHELL and the cwd
+            # notes would only repeat it.
+            out = ""
+        if not shell and ad and lists and not ad.numbered_reads and not brief:
             out += prompts.SEARCH_LINES
         if snap.mode == "sparse":
             out += prompts.SNAPSHOT_SPARSE.format(n=len(snap.files), total=snap.tree_files)
@@ -3181,7 +3184,13 @@ class Worker:
                     if ids["base"] == snapshot.ROOT_COMMIT and git_readable(refs["repo"], kind) else ids["base"])
             out += (prompts.HISTORY_POINTER if pointer else prompts.HISTORY_BRIEF).format(
                 tools=tools, base=base, head=ids["head"])
-        elif shell and commands:
+        elif shell and commands and snap.mode == "full":
+            # The head's files, its diff and its commit messages are all in the prompt: only a file
+            # at another commit is left (#353), one lookup per tool, for HISTORY_BRIEF to point at.
+            out += prompts.FIRST_HISTORY.format(commands="".join(
+                c.format(repo=ids["repo"]) for c, ok in ((prompts.FIRST_HISTORY_GIT, git_readable(refs["repo"], kind)),
+                                                        (prompts.FIRST_HISTORY_JJ, kind == "jj")) if ok))
+        elif shell and commands:  # a partial copy: files outside it are read at the head
             out += prompts.SNAPSHOT_HISTORY.format(commands=commands.format(**ids))
         return out
 
@@ -3198,10 +3207,9 @@ class Worker:
             return ""
         if self.commands_on(reviewer, snap, repo):
             # A resumed prompt has its Commands block under the new head instead (snapshot_brief,
-            # #311): what may run there, in short (#297), and that the earlier pass's paths are gone.
-            # Codex's rm -f note only for a harness with a shell of its own (#343).
-            shell = ADAPTERS[self.config.harness_of(reviewer)].shell
-            return "" if moved or resumed or not shell else prompts.PEER_COMMANDS
+            # #311): what may run there, in short (#297), and that the earlier pass's paths are gone;
+            # a first pass, FIRST_COPY_COMMANDS (#343, #353).
+            return ""
         ad = ADAPTERS[self.config.harness_of(reviewer)]
         if not ad.lists_files:
             return prompts.SNAPSHOT_CWD_PATHS.format(path=snap.path) + (prompts.SNAPSHOT_CWD_EARLIER if resumed else "")
