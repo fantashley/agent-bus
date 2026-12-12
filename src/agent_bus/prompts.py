@@ -281,7 +281,7 @@ pre_existing finding keeps its severity but never blocks; a low one is a non-blo
 # The verdict format's version (#161): bump it whenever VERDICT_FORMAT, VERDICT_FOLLOWUP or
 # how the worker reads a verdict changes, so a reviewer of a change to them can tell which
 # format the running worker expects (worker.verdict_format names it, with the build).
-VERDICT_FORMAT_VERSION = 9  # v9 (#313): prior low findings need no entry (v8, #298/#294: one compact schema)
+VERDICT_FORMAT_VERSION = 10  # v10 (#367): a moved location gives "file" with "line"; v9 (#313): prior low findings need no entry (v8, #298/#294: one compact schema)
 FORMAT_LABEL = """\
 (Verdict format v{version}, as the agent-bus worker running this review parses it (agent-bus \
 {build}). If the change under review edits this format, answer in this one: the change takes \
@@ -346,8 +346,8 @@ The same object settles your open blocking findings ({ids}) in an "earlier" list
   you now judge it pre-existing or wrong (say why in "note"; to keep a pre-existing one as a
   non-blocking note, also list it in "findings" with its "id" and "pre_existing": true).
 - "still_blocking": it stays open (the verdict is then "request_changes"), with no "findings" entry.
-  If its wording or location changed on this head, put the new "comment", "file", "line" ("line"
-  alone keeps the file) or "also" (null drops it) on the entry: {kept}
+  If its wording or location changed on this head, put the new "comment", "file" and "line" (always
+  both: a "line" without its "file" is ignored) or "also" (null drops it) on the entry: {kept}
 - If its severity changed (a blocker downgraded to low, say), list it in "findings" with its "id"
   and the new "severity" instead of an "earlier" entry: "findings": [{regraded}]
 - A new finding has no "id". Prior low findings need no entry, whether fixed or still present.
@@ -362,7 +362,7 @@ without "pre_existing"."""
 VERDICT_FOLLOWUP_BRIEF = """
 The same object settles your open blocking findings ({ids}) in an "earlier" list, as your last
 verdict did: {template}
-"still_blocking" takes any new "comment", "file", "line" or "also" on the entry; a changed
+"still_blocking" takes any new "comment", "file" with "line", or "also" on the entry; a changed
 severity goes in "findings" with the "id" instead: "findings": [{regraded}]
 Prior low findings need no entry, whether fixed or still present.
 Approve only when every entry is "fixed" or "withdrawn" and nothing in "findings" blocks."""
@@ -621,12 +621,12 @@ FOLLOWUP_SETTLE = """
   "withdrawn" (removed, or you now judge it pre-existing or wrong: say why in "note"; to keep a
   pre-existing one as a note, also list it in "findings" with its "id" and "pre_existing": true);
   or "still_blocking" (the verdict is then "request_changes"; no "findings" entry; any new
-  "comment", "file", "line" or "also" on it). A changed severity goes in "findings" with its "id" instead: {regraded}
+  "comment", "file" with "line", or "also" on it). A changed severity goes in "findings" with its "id" instead: {regraded}
   Approve only when each is "fixed" or "withdrawn"; prior low findings need no entry."""
 FOLLOWUP_SETTLE_BRIEF = """
 - Settle each open finding ({ids}) by its "earlier" entry, as your last verdict did: "fixed",
-  "withdrawn" (say why) or "still_blocking" (then "request_changes"; any new "comment", "file",
-  "line" or "also" on it). A changed severity goes in "findings" with its "id" instead. Approve
+  "withdrawn" (say why) or "still_blocking" (then "request_changes"; any new "comment", "file"
+  with "line", or "also" on it). A changed severity goes in "findings" with its "id" instead. Approve
   only when each is "fixed" or "withdrawn"; prior low findings need no entry."""
 FOLLOWUP_APPROVED = """
 - You approved this change at {prev}, so you have no blocking findings of your own to settle.
@@ -889,7 +889,7 @@ CHECKIN_LATE = """ Leave yourself time to write the verdict: start wrapping up n
 # since #361 (codex's debrief on t-8e4068) one example for both, worker.lead_example: {case} is
 # LEAD_CASE_SOME, or with a single open finding LEAD_CASE_ONE.
 LEAD_VERDICT = """Your verdict settles each in "earlier" ("fixed", "withdrawn" or "still_blocking"; one still \
-blocking may update its "comment" and "line", and has no "findings" entry), e.g. {case}:
+blocking may update its "comment", and its "file" with its "line", and has no "findings" entry), e.g. {case}:
 {example}"""
 LEAD_CASE_SOME = 'with {kept} still blocking (with each "fixed" or "withdrawn", the verdict is "approve")'
 LEAD_CASE_ONE = 'approving (still blocking, the verdict is "request_changes" and the entry {kept})'

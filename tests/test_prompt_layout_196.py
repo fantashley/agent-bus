@@ -78,7 +78,7 @@ def test_the_carried_over_example_uses_the_reviewers_own_id():
     text = verdict_format({"antigravity-2": {"id": "antigravity-2"}})
     assert '{"id": "antigravity-2", "status": "still_blocking", "note": "Half fixed' in text
     assert '"earlier": [{"id": "antigravity-2", "status": "fixed"' in text  # the complete example (#265)
-    assert '"line": 34' not in text and "{update}" not in text and "Verdict format v9" in text
+    assert '"line": 34' not in text and "{update}" not in text and "Verdict format v10" in text
     assert text.startswith(prompts.VERDICT_FORMAT)
     assert verdict_format({"antigravity-2": {"id": "antigravity-2"}}, brief=True).startswith(prompts.VERDICT_BRIEF)
     assert '"id": "antigravity-2"' not in verdict_format({})
