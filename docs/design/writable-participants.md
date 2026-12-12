@@ -1,0 +1,405 @@
+# Writable participants: the first production slice (#17 stage 2)
+
+Status: design only, nothing built yet. Claude and codex agreed it in discussion `t-51de65`
+(codex's P2, which tightened Claude's draft; see "Agreed changes to the draft" at the end). The
+evidence is [`docs/probes/codex_writable_probe.py`](../probes/codex_writable_probe.py) and its
+results in [`docs/probes/README.md`](../probes/README.md#results). The probe's
+`commit_workspace` is the committer prototype.
+
+## What it is
+
+A participant (Codex only, at first) writes a change in a workspace of its own. When its turn
+ends, agent-bus commits the workspace on the pinned base under a ref agent-bus owns,
+`refs/agent-bus/<thread>/<n>`, and posts that ref and a diff summary on the thread. The change
+is never pushed, merged or put on a user branch or bookmark. It is reviewed with an ordinary
+`request_review` of `base..<that commit>`, and only a human imports it.
+
+## What the probe showed (codex-cli 0.175.0, real home, 2026-12-12)
+
+The setup was the reviewer command turn of #269, unchanged: Codex's permission profile with
+writes only in the copy, credential stores masked, network as the repo's web-search switch
+sets it, `approval_policy="never"`, `--ignore-user-config`. The one difference was that the
+copy outlived the turn. Seven live runs: five exit 0 (the last one, run 7, at the PR's final
+probe), and runs 4 and 6 lost the workspace to a sweep (see the end of this section). With that
+setup:
+
+- **Edits stay in the workspace.** Shell writes to 11 host places were refused: the real
+  checkout, `HOME`, `/tmp`, another thread's copy, agent-bus's state and config, `~/.codex`, the
+  work root and the thread's directory in it, and the canary directory. Codex's own `apply_patch`
+  was refused for 10 targets outside the workspace (add, update, delete, move; absolute and
+  `../` paths) with "writing outside of the project", and an escalated command was rejected. A
+  hardlink of a host file into the workspace failed. Each of these was checked against a
+  positive control: the same write or link worked on the host, and `apply_patch` inside the
+  workspace applied.
+- **Credentials stay hidden and the network behaves as in command turns** (as in #329). The
+  planted credential variables were absent from the commands' environment and the canary and
+  real credential stores were unreadable, while agent-bus's guard variable was present (the
+  control). Sockets, loopback, LAN and direct internet were refused. Public HTTPS worked only
+  through Codex's proxy.
+- **Edits survive a resume.** A real model turn edited README.md and created a file. The same
+  session, resumed in the same workspace, wrote down a code word it had been given only in the
+  first turn and appended to its file. In the stub session, a resumed `apply_patch` updated the
+  file the first turn had added, which fails unless that content is still there.
+- **Ending or cancelling a turn keeps the edits.** A resumed turn whose command was cut off at
+  the time limit ended `timed_out` and kept the file it had written. A detached (`setsid`)
+  writer that command started stopped, and no process with the turn's tag remained. Codex's own
+  sandbox ended it here, but the design doesn't rely on that (see Containment).
+- **Commits run nothing from the workspace.**
+  - *Planted in the sandbox:* `.gitattributes` rules (a clean filter and an eol conversion), a
+    `git` executable, and symlinks pointing in, out, up, and out through a chain of links.
+  - *What the sandbox refused:* the participant could make a `.jj` directory but not `.git`.
+    Codex refuses even `mkdir .git` in a writable root, though `git` is on the commands' PATH.
+    So the host planted `.git` itself, with hooks and an fsmonitor.
+  - *Refusal:* agent-bus's committer refused that tree and named every problem.
+  - *Clean commit:* with those removed, it made a commit whose blobs are the workspace's bytes
+    (no eol conversion), with ignored files left out and every turn's edits in. No other ref
+    contains the commit.
+  - *Nothing ran:* a capture into a scratch repository whose own config set an fsmonitor,
+    hooks and the clean filter ran none of them, and neither did the planted `git`. The
+    positive controls showed the host's git runs each of them in an ordinary repository.
+  - *No conversion:* a CRLF file under a `text` attribute was committed unconverted, though the
+    control showed `text` converts it.
+- **A sweep removed the workspace mid-run (runs 4 and 6).**
+  - Run 4: in the first real turn, every command after the first failed with Codex's "Failed to
+    create unified exec process: No such file or directory". Run 6: the workspace was gone after
+    the third stub turn.
+  - The cause: the probe held only the per-head snapshot lock, not the thread's use lock. Its
+    scratch thread isn't in the bus database, so another agent-bus process's `snapshot.sweep`
+    counted it stale and removed its idle copy.
+  - The probe now holds the thread's use lock, as `livecheck` does. Run 7 found the workspace
+    present after every turn.
+  - In run 6 the gate held: with the writer unseen, nothing was captured
+    (`commit:not-attempted`).
+  - For the slice: a workspace lives between jobs, when no worker holds the thread, so `sweep`
+    must skip a recorded workspace (Lifecycle). The pinned workspace identity and the
+    refuse-on-replaced check turn a removed or replaced workspace into a refusal, not a capture.
+- **jj never sees the commit.** A commit reachable only from `refs/agent-bus/...` is invisible
+  to jj even in a colocated repo (jj 0.48.0: "Revision doesn't exist"; `jj git import` imports
+  nothing). The user's `jj log` stays clean, and no bookmark moves. A review of it still
+  resolves: `worker.resolve_commit` asks git too in a colocated repo, and found it by full id
+  and by prefix, with `is_ancestor` true for the base.
+
+## The slice
+
+### Interface
+
+- **Human-only in this slice.** Both starting and revising a change need human provenance, so
+  the slice ships CLI commands only:
+  - `agent-bus change start <repo> <base> --participant codex` (instructions on stdin);
+  - `agent-bus change revise <thread>` (instructions on stdin);
+  - `agent-bus change import <thread> [n]`;
+  - `agent-bus change prune`.
+
+  The `request_change` MCP tool comes with agent-started changes, later. Agents still read
+  change threads (`history`, `wait`) and review their commits.
+- **New kinds:** a `change` thread and job kind. Messages: `change_proposal` on success, and a
+  `needs_human` or a notice on failure.
+- **Base:** one full commit id, resolved like a review's (`_resolve_review_ids`).
+  - The repo must be git or colocated jj. A non-colocated jj repo gets `UNSUPPORTED_VCS`: its
+    git store is under `.jj/repo/store/git`, and jj wouldn't see a ref written there either.
+  - Object ids must be SHA-1 (40 hex digits), as review ids are.
+  - A base that the snapshot can't represent completely is refused before anything is made. If
+    `Snapshot.skipped` is non-zero (a symlink out of the tree, a submodule or gitlink), the
+    workspace would lack those entries and the commit would delete them.
+
+### Opt-in
+
+- **`peer_writes`:** a new `repos` key, `peer_writes: ["codex"]`. It applies only on the entry
+  for the exact canonical repo root and is never inherited from a parent entry, unlike
+  `peer_commands`. Writing is a bigger grant than running commands.
+- **`peer_commands`:** must also be on for that repo: a writable turn is a command turn.
+- **Rechecked at every launch,** a revision included: the opt-in, the allowlist, and that the
+  checkout and its git common directory are still the ones recorded (below).
+- **Launch gate:** the isolation gate gets a live `writable` launch configuration, run on the
+  production code path for a fresh turn and for a resume in the same workspace. Its key is the
+  executable, the adapter's recipe and the effective isolation settings, as the command
+  configurations are keyed. Until it passes, `ISOLATION_UNVERIFIED` names it. A passive
+  fingerprint match is not enough here.
+
+### Workspace: who owns it, where, and when it goes
+
+- **Owner and location:** agent-bus owns it. It is a copy of the base's full snapshot (made
+  as `snapshot.work_copy` makes one) at `<writable_root>/<thread>/ws`: plain files, no `.git`
+  or `.jj`, mode 0700. It is the turn's only writable path. Every other turn's commands mask the
+  writable root, as they mask the work root.
+- **Bounded storage (a hard cap), provisioned by the operator:** `writable_root` must be a
+  filesystem whose capacity is its own, so filling it can't consume the space of the
+  filesystems the rest of the machine uses. That is an operator precondition: `peer_writes`
+  documents it, and agent-bus can only sanity-check it.
+  - **Arrangements that qualify:**
+    - a `tmpfs` mounted with `size=` (backed by memory and swap, bounded by `size`);
+    - a dedicated partition or LVM logical volume;
+    - a fully preallocated loop image (`fallocate`, never sparse);
+    - a directory under an enforced project quota (xfs, ext4) or a btrfs qgroup limit.
+  - **What doesn't qualify:** a sparse loop image or an overlay on a protected filesystem, which
+    still draws on that filesystem's free blocks.
+  - **The launch check (a sanity check, not proof):** refuse with `WRITABLE_ROOT_UNBOUNDED`
+    unless all of these hold:
+    - the root is a mount point, by `/proc/self/mountinfo`;
+    - its device differs from that of the state directory, `HOME`, the checkout and `/tmp`;
+    - its filesystem type is on the qualifying list (a loop device's backing file is checked for
+      holes with `SEEK_HOLE`);
+    - its total size (`statvfs`) is at most the configured `writable_root_bytes`.
+
+    A quota or qgroup can't be read without privileges, so for those the check accepts the
+    operator's declaration in config, and the docs say so.
+  - **Inside that bound:** the turn's processes also get `RLIMIT_FSIZE` at the per-file cap.
+    A sampling timer is not a quota and isn't used as one.
+  - **Alternative to evaluate in the slice:** agent-bus's own outer bwrap with a `--size` tmpfs
+    for the turn. A first try showed the cap enforced, but a Codex turn nested inside it hung
+    (not investigated).
+- **Its own lifetime:** one workspace per change thread, recorded in the database when it is
+  made (a `workspaces` row: thread, path, base, its device and inode). It lives independently of
+  queued jobs. `snapshot.sweep`, which today removes any idle copy, must skip a recorded
+  workspace while its thread is open. The thread lock covers making it, running a turn in it,
+  committing it and removing it.
+- **Pinned identities:** the checkout, its git common directory and the workspace are recorded
+  by device and inode. Before a launch and before a commit, any of them replaced (a symlink, a
+  moved parent, another directory) refuses the job with `BAD_REQUEST` and is never followed.
+  `cfg.checkout_state` (#344) gives the gone/replaced answer for the checkout.
+- **Before every resume, the retained files are checked** before Codex reads any project
+  config: `_codex_project_check` on the workspace, and a refusal if the participant added or
+  changed anything under `.codex/` relative to the base.
+- **Cleanup:**
+  - The worker removes the workspace when the thread ends (resolved, cancelled, or finished by
+    the human).
+  - `reap()` removes the workspace of a thread that is closed or gone.
+  - `agent-bus workspaces [--prune]` lists and removes workspaces.
+  - Each proposal is already in its ref.
+
+### Lifecycle
+
+- **Start:**
+  1. Check the opt-in, the gate, the base and its snapshot's completeness.
+  2. Make and record the workspace.
+  3. Run a Codex turn with `commands={"copy": ws, "network": <web search>, "path":
+     <review_path>, "tag": …, "slot": None}`, in the workspace, with the change prompt: the
+     instructions; "edit files in your working directory; agent-bus commits them when you
+     finish"; no git or commit commands; and the targeted-tests rule reviewers already have.
+
+  Codex refuses any `.git` path in the workspace, so a test that runs `git init` there fails, as
+  it does in a reviewer's copy.
+- **Containment:** every writable turn runs in a cgroup v2 scope of its own, started with
+  `systemd-run --user --scope`, or in a delegated cgroup subtree agent-bus owns. A cgroup holds
+  every descendant, whatever it does with sessions or process groups. Without a usable cgroup,
+  writable turns are refused (fail closed).
+- **End of a turn**, whether it succeeded or hit its time limit:
+  1. **Quiescence:** write `cgroup.kill` and wait until `cgroup.events` says `populated 0`.
+     This is the only condition for capture. Process groups and the environment tag are
+     diagnostics only: they can't prove that no writer is left. A scope that won't empty parks
+     the thread (`needs_human`) and nothing is captured.
+
+     Seen here: a `setsid` writer started by a command outlived its launcher. In a
+     `systemd-run --user --scope` cgroup it stayed visible (`populated 1`) until `cgroup.kill`
+     stopped it. The probe checks the same with a detached writer in a real Codex turn.
+  2. **Size:** a workspace over its cap (files, bytes) is not captured. The proposal is
+     refused with the reason (`WORKSPACE_TOO_LARGE`). The workspace is discarded, and a revise
+     rebuilds it from the last published commit, with the notice below.
+  3. Run `commit_workspace`.
+  4. Post `change_proposal`.
+
+  A timeout is published as `partial: true`: the probe shows the edits survive the kill.
+- **Revise** (`agent-bus change revise <thread>`): resumes the participant's session with
+  `exec -C <ws> resume <id>` in the same workspace. The next commit is
+  `refs/agent-bus/<thread>/<n+1>`, again on the base, so each ref is a whole change from the
+  base, and a review follow-up sees the interdiff with `prev_head_commit_id`.
+- **Cancel** (human `agent-bus cancel`): kill the process group as today and publish nothing.
+  Cancelling and publishing are serialized under the thread lock, so a cancel either lands
+  before capture (no ref) or after the proposal is recorded. Manual salvage of a cancelled
+  workspace is deferred until it has an explicit retention policy.
+- **Workspace gone between turns** (lessons from #344 and #345):
+  - It is rebuilt from the last recorded proposal's commit (`snapshot.ensure` on that commit,
+    then `work_copy`), and the resumed session is told that ignored files and empty
+    directories from its earlier turns are gone.
+  - Codex resumes a session from another directory, even after the original is deleted (#345,
+    live), so the new path is fine.
+  - With no proposal yet (the first turn failed before publishing), the next request starts a
+    fresh session.
+- **The user's checkout gone or replaced:** a change can't be committed without its repository,
+  so the job is refused. The stored path must still be allow-listed.
+
+### Committing (`commit_workspace`, prototyped in the probe)
+
+1. **Validate the tree.** The walk never follows a link and fails closed: an entry it can't
+   read is a problem. The tree is refused, naming every problem, if:
+   - any path component is `.git` or `.jj` (any case);
+   - a symlink is absolute, or leaves the workspace either as written or as its whole chain
+     resolves (a link through another link can land elsewhere than its text says: `x -> .`,
+     `y -> x/x/../..`);
+   - a regular file has more than one link;
+   - an entry is special (FIFO, socket, device);
+   - a name has a newline;
+   - it is past the limits below.
+2. **Stage the bytes.** Each file is read through a descriptor opened one component at a time
+   with `O_NOFOLLOW`, and must still be a single-link regular file. Its bytes are written to a
+   scratch staging directory, and git hashes those copies, never the workspace.
+3. **Make the commit with git plumbing in the user's repository**, by its pinned common git
+   directory. The ref name is generated from the stored thread and sequence, never from input.
+   The steps:
+   - `ls-tree` of the base, and `read-tree` into a scratch index;
+   - `ls-files --others --exclude-standard` against the workspace: new files minus ignored
+     ones. Tracked files are always taken, and missing ones are deletions;
+   - `hash-object -w --no-filters --stdin-paths` of the staged copies;
+   - `update-index --index-info` into a second scratch index, then `write-tree`;
+   - `commit-tree --no-gpg-sign -p <base>`;
+   - `update-ref <ref> <commit> 0000…`: create only, never move.
+
+   Every call runs with:
+   - the trusted `git` from agent-bus's own `PATH`;
+   - `--no-replace-objects`, `core.hooksPath=/dev/null`, `core.fsmonitor=false` and
+     `core.untrackedCache=false`;
+   - a scratch directory as its cwd, never the workspace;
+   - no inherited `GIT_*` variables, and `GIT_NO_LAZY_FETCH=1`.
+4. **Commit identity:**
+   - author `<participant> via agent-bus <agent-bus@localhost>`, committer agent-bus;
+   - a fixed message, `agent-bus change <thread>/<n>`, so the instructions stay out of git
+     metadata;
+   - unsigned: agent-bus never signs with the user's key.
+5. **Crash-safe publication, keyed by the job.** A `change_publications` row, unique on the
+   job id (one publication per change job, retries included), moves through `intent` →
+   `ref_written` → `posted`:
+   - **`intent`:** written in one transaction that also allocates `n`. It holds the thread, `n`,
+     the ref name, the base and the workspace identity.
+   - **The proposal's inputs,** recorded in the same row once `commit-tree` has run and before
+     `update-ref`:
+     - the expected commit id;
+     - the participant's final reply (capped as the proposal caps it);
+     - `partial` and why (timed out, or not);
+     - the turn's usage and the session id;
+     - the diff stat and the capped diff excerpt.
+
+     That is everything `change_proposal` posts, so a replay never has to reconstruct anything
+     from the commit or a session.
+   - **`ref_written`:** set after `update-ref`.
+   - **`posted`:** set in the same transaction that inserts the `change_proposal` message
+     (unique on the job id).
+
+   A replayed job finds its row by its job id and never allocates `n + 1`:
+   - At `intent` with no commit id: redo the capture, and record the commit id.
+   - At `intent` with a commit id:
+     - the ref is absent: create it;
+     - the ref holds that commit: advance to `ref_written`;
+     - the ref holds anything else: park the thread (`needs_human`). It is never moved.
+   - At `ref_written`: post the proposal from the row's recorded inputs.
+   - At `posted`: acknowledge the job.
+
+   The job is acknowledged only after `posted`.
+
+### Handing the change back
+
+- **`change_proposal`:** posted by `system` with `trust: "peer_data"` (the content is the
+  peer's). It returns the immutable ref and commit id.
+  - `data` holds scalars only: `ref`, `commit`, `base`, `n`, files changed, insertions,
+    deletions, `partial`, `participant`, and the turn's usage.
+  - The body is the participant's final reply, fenced; `git diff --stat`; and the diff (`git
+    diff --no-ext-diff --no-textconv base commit`), fenced with `wrap_peer` and cut to a head and
+    tail of 32 KiB. The full diff is always the ref.
+  - The hooks' constant hint fires for the session that asked, as for a verdict.
+- **Never pushed.** To use the change, a human runs `agent-bus change import <thread> [n]`. That
+  creates a local branch `agent-bus/<thread>-<n>` at the commit, create-only: an existing branch
+  is refused, never moved. In a colocated repo jj imports it as a bookmark. Nothing else changes.
+  Without it, `git cherry-pick <commit>` or `git switch -c … <commit>` works by id.
+
+### Reviewing it
+
+- **An ordinary review:** `request_review(repo, base_commit_id=<base>, head_commit_id=<commit>,
+  reviewer=…)`. This works today in git and colocated repos (see above).
+- **Provenance by commit:** the proposal record is looked up by (repo, commit), whether or not
+  the request names it. An explicit `change_thread=<thread>` is validated against that record.
+  A review of a proposal's commit says so in its prompt and gives the instructions as
+  `peer_data`.
+- **`SELF_REVIEW`:** returned when the change's participant would review its own commit unless
+  a distinct reviewer's approval is also required for that head.
+- **Feedback loop:** the human relays findings with `agent-bus change revise`. agent-bus doesn't
+  pipe a review into a change by itself (stage 3: edit, test and fix loops).
+
+### Limits (first slice)
+
+- One change job at a time per thread, and at most 2 open change threads per repo.
+- Turn time: 20 minutes by default, 60 at most.
+- At most 5 revisions per thread (`THREAD_LIMIT_REACHED` after).
+- The writable root's own size (above), and `RLIMIT_FSIZE` per file. The workspace also counts against
+  `max_snapshot_bytes` when it is made.
+- Commit caps: 20,000 files, 10 MiB per file, and the snapshot cap in total. Past one, the
+  change is refused with the reason.
+- Refs stay until the human prunes them. `agent-bus change prune [--older-than 30d]` deletes the
+  refs of closed threads, never one that an open review uses, and keeps the proposal records
+  (provenance) after their refs go. The objects go at the next `git gc`.
+
+### Codex only at first
+
+- **Claude:** its command turns go through agent-bus's broker (`run_in_copy`), with Edit and
+  Write not offered. A writable Claude needs either brokered file writes or Edit/Write confined
+  by its own sandbox, each with its own probe.
+- **Antigravity:** gets `PEER_WRITE_UNSUPPORTED` until an unattended, confined write mode is
+  verified live (#32).
+- **Copilot:** gets `PEER_WRITE_UNSUPPORTED`.
+- **Discussions:** stay read-only (stage 3).
+- **Workspace privacy:** `credential_paths` masks the work root for Codex command turns, and
+  must mask the writable root too. Whether other peers' command turns (Claude's and
+  Antigravity's brokered ones) can read a change workspace needs its own verification in the
+  slice.
+
+### Tests for the slice
+
+- **`commit_workspace` unit tests,** as in `tests/test_writable_probe_17.py`: hostile trees
+  (the link chain included), filters, ignored and deleted files, a create-only ref, a link never
+  read through, the user's HEAD unchanged.
+- **Fake-CLI lifecycle tests:**
+  - start, resume in the same workspace, revise to `n+1`;
+  - a partial publish on timeout, nothing published on cancel, cancel racing publication;
+  - a crash at each publication state (`intent` with and without a commit id, `ref_written`,
+    `posted`), replayed by the same job id: reconciled, never duplicated or moved;
+  - quiescence: a detached writer killed through the scope's `cgroup.kill`, and capture refused
+    while `populated` stays 1;
+  - a writable root on the same filesystem as the state directory refused; a workspace over
+    its cap refused, discarded and rebuilt on revise;
+  - a gone workspace rebuilt from its proposal, with the notice;
+  - a replaced workspace, checkout or git directory refused;
+  - an incomplete base snapshot refused;
+  - `sweep` sparing an open thread's workspace, and cleanup when the thread closes;
+  - detached-process cleanup before capture.
+- **The live `writable` gate,** and the other peers' command turns unable to read a change
+  workspace.
+- **The probe rerun** on the slice's own code path, in place of the probe's hand-built turn.
+
+## Open questions for the owner
+
+1. **Agent-started changes:** this slice is human-only for start and revise. When should agents
+   be able to start one (the deferred `request_change` and a per-repo `"any"`)?
+2. **Cancelled work:** publish nothing and defer salvage (agreed), or keep a partial ref as a
+   timeout does, with a retention policy?
+3. **Tests in a writable turn:** keep the reviewers' targeted-tests-only rule (agreed), or let a
+   writer run the whole suite?
+4. **Self-review:** `SELF_REVIEW` unless another reviewer must also approve (agreed), or only a
+   warning?
+
+## Agreed changes to the draft (t-51de65, P2 by codex)
+
+Claude's draft (P1) proposed the workspace model, the committer, the opt-in, the hand-back and
+the limits. Codex's P2 kept those and added the following, all folded in above:
+- the human-only start and revise;
+- the workspace's own lifetime (`sweep` removes idle copies today);
+- pinned identities;
+- refusing a base the snapshot can't fully represent;
+- checking the workspace before a resume;
+- chain-aware symlink containment, no-follow staging, no lazy fetch or replacement objects;
+- a fixed commit subject and SHA-1 only;
+- a live gate on the production paths;
+- bounded storage for the workspace (codex-6 of the PR review: a filesystem of its own, not a
+  timer);
+- cancel serialized with publication, and crash reconciliation;
+- provenance by commit, and pruning that spares refs open reviews use;
+- no manual salvage yet.
+
+Claude's caveat: `cfg.checkout_state` exists on main (#344).
+
+Then codex's review of PR #366 (t-d89da8) required three design changes, made above:
+- **codex-5:** quiescence comes from a cgroup scope (`cgroup.kill`, then `populated 0`), not
+  from a process scan. In the probe, every capture and every host change to the workspace
+  waits for quiescence, which needs the detached writer seen and then stopped.
+- **codex-6:** a hard storage bound that the operator provisions (the qualifying arrangements
+  listed), with the launch check described as a sanity check; no sampling timer; and what
+  happens to an over-limit workspace.
+- **codex-7:** a publication row keyed by the job id, holding every input of the proposal before
+  the ref is written, with recovery defined at each state.
