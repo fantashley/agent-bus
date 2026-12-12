@@ -49,7 +49,7 @@ def test_the_short_block_holds_the_copy_commands_time_and_verdict(env, no_spawn,
              "- Working directory: this pass's writable copy", c["cwd"], "- Commands: only targeted checks",
              "- PATH:", "- Network:", "- Time: about", "- Verdict: one JSON object at the end"]
     assert [top.index(s) for s in order] == sorted(top.index(s) for s in order)
-    assert 'an example\n  is under your open findings' in top
+    assert 'its rules\n  and an example are in the checklist at the end' in top
     # Nothing of it is repeated after the diff; the first pass's rules are one pointer line.
     for gone in ("- PATH:", "- Network:", "Time limit:", "Commands for this pass", "whole test suite"):
         assert gone not in tail, gone
@@ -63,10 +63,10 @@ def test_the_short_block_holds_the_copy_commands_time_and_verdict(env, no_spawn,
     assert prompts.FIRST_OUTPUT.format(file="<path>") in first
 
 
-def test_the_lead_shows_a_still_blocking_entry_with_its_text_and_line(env, no_spawn, monkeypatch):
+def test_the_checklist_shows_a_still_blocking_entry_with_its_text_and_line(env, no_spawn, monkeypatch):
     _, c, _, _ = two_passes(env, monkeypatch)
     p = c["prompt"]
-    lead = p[p.index("Awaiting your decision"):p.index("```diff")]
+    lead = p[p.index("Before your verdict:"):]  # since #371 at the end, not in the lead
     # One example (#361): the first fixed, the last still blocking with its text and line.
     line = lead.split("the verdict is \"approve\"):\n", 1)[1].split("\n", 1)[0]
     example = json.loads(line)
@@ -75,7 +75,7 @@ def test_the_lead_shows_a_still_blocking_entry_with_its_text_and_line(env, no_sp
     assert fixed == {"id": "codex-1", "status": "fixed", "note": "How it was fixed."}
     assert entry["id"] == "codex-2" and entry["status"] == "still_blocking"
     assert {"note", "comment", "line"} <= set(entry) and "severity" not in entry
-    assert "e.g. with codex-2 still blocking" in lead
+    assert "For example, with codex-2 still blocking" in lead
 
 
 def test_with_no_open_findings_the_verdict_line_leaves_out_earlier(env, no_spawn, monkeypatch):
@@ -155,5 +155,5 @@ def test_the_head_supplied_templates_keep_their_fields():
     # HISTORY_BRIEF and REVIEW_FOLLOWUP are in NAMES: an older head's text still loads (same fields).
     assert {"HISTORY_BRIEF", "REVIEW_FOLLOWUP"} <= set(headprompts.NAMES)
     assert set(headprompts.fields(prompts.HISTORY_BRIEF)) == {"tools", "base", "head"}
-    for name in ("FOLLOWUP_TOP", "FOLLOWUP_COPY_COMMANDS", "LEAD_VERDICT", "HISTORY_POINTER"):
+    for name in ("FOLLOWUP_TOP", "FOLLOWUP_COPY_COMMANDS", "FOLLOWUP_EXAMPLE", "HISTORY_POINTER"):
         assert name not in headprompts.NAMES  # installed only

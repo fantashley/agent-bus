@@ -595,8 +595,12 @@ FOLLOWUP_COPY_GONE = """
 # without a shell can't read the head by its ids (codex-1 of t-9c5e65).
 FOLLOWUP_COPY_NONE = """
 - Copy: none on this pass; how to read the head is in the note below the diff."""
-FOLLOWUP_VERDICT = """one JSON object at the end ("verdict", "summary", "findings", "earlier"): an example
-  is under your open findings, a checklist at the end."""
+FOLLOWUP_VERDICT = """one JSON object at the end ("verdict", "summary", "findings", "earlier"): its rules
+  and an example are in the checklist at the end."""
+# FOLLOWUP_VERDICT when the tail is the full verdict format, not the checklist (worker.checklist_ok
+# false: the head edits the rules; codex-1 of t-2fc8a0).
+FOLLOWUP_VERDICT_FORMAT = """one JSON object at the end ("verdict", "summary", "findings", "earlier"): its
+  rules and an example are in the verdict format at the end."""
 FOLLOWUP_VERDICT_NONE_OPEN = """one JSON object at the end ("verdict", "summary", "findings"), with no "earlier":
   you have no open blocking findings."""
 
@@ -605,7 +609,10 @@ FOLLOWUP_VERDICT_NONE_OPEN = """one JSON object at the end ("verdict", "summary"
 # place of all three: one checklist.  Its session had them on its first pass; what it can't have had
 # stays: how to settle its open findings ({settle}: FOLLOWUP_SETTLE on the first pass that settles
 # them, which had no follow-up format before, else FOLLOWUP_SETTLE_BRIEF) or, after an approval,
-# what moved the head ({settle}: FOLLOWUP_APPROVED).  The examples are in the lead (LEAD_VERDICT).
+# what moved the head ({settle}: FOLLOWUP_APPROVED).  Since #371 (codex in t-994787 and t-4483e1:
+# the rules were split between the lead's example and this checklist) the example is here too, on
+# the Verdict line ({example}: FOLLOWUP_EXAMPLE, or "" with nothing open), so the schema, the
+# example and the rules sit together once; the lead keeps only the open findings and the notes.
 # The long-review warning (BUDGET_SPENT), REVIEW_ONLY and the format label follow it.  Installed
 # only: a head that edits the rules it stands for gets the full tail (worker.checklist_ok).
 FOLLOWUP_CHECKLIST = """
@@ -615,9 +622,9 @@ Before your verdict:{settle}
   on the earlier head; anything else is low.
 - Severity: "request_changes" if and only if a high or medium finding isn't pre_existing.
 - Verdict: one JSON object at the end, as on your first pass, and nothing after it:
-  {fields}."""
+  {fields}.{example}"""
 FOLLOWUP_SETTLE = """
-- Settle each open finding ({ids}) by its "earlier" entry, as in the example above: "fixed";
+- Settle each open finding ({ids}) by its "earlier" entry, as in the example below: "fixed";
   "withdrawn" (removed, or you now judge it pre-existing or wrong: say why in "note"; to keep a
   pre-existing one as a note, also list it in "findings" with its "id" and "pre_existing": true);
   or "still_blocking" (the verdict is then "request_changes"; no "findings" entry; any new
@@ -880,19 +887,16 @@ CHECKIN_PAUSED = """ agent-bus paused your turn for this check-in, between tool 
 it: if the result of your last tool call is missing, run it again."""
 CHECKIN_LATE = """ Leave yourself time to write the verdict: start wrapping up now."""
 
-# After the lead's entries (#325: codex in t-e353de and t-156d70 wanted a compact example next to
-# the open findings): the verdict that closes them all, valid JSON with every open id
-# (worker.verdict_skeleton).  The full format stays once, at the end, where CONFIRM_LEAD's last
-# line points.  Installed only, and CONFIRM_LEAD (which a head may supply) doesn't name it, so an
-# installed worker without it never points at a missing example (codex-1 of t-2089e7).
-# Since #339 (codex in t-457ead and t-cff1bc) with a still_blocking entry whose text and line change;
-# since #361 (codex's debrief on t-8e4068) one example for both, worker.lead_example: {case} is
-# LEAD_CASE_SOME, or with a single open finding LEAD_CASE_ONE.
-LEAD_VERDICT = """Your verdict settles each in "earlier" ("fixed", "withdrawn" or "still_blocking"; one still \
-blocking may update its "comment", and its "file" with its "line", and has no "findings" entry), e.g. {case}:
-{example}"""
-LEAD_CASE_SOME = 'with {kept} still blocking (with each "fixed" or "withdrawn", the verdict is "approve")'
-LEAD_CASE_ONE = 'approving (still blocking, the verdict is "request_changes" and the entry {kept})'
+# The checklist's verdict example (#325: codex in t-e353de and t-156d70 wanted a compact example;
+# in the lead until #371, now on FOLLOWUP_CHECKLIST's Verdict line, after the rules it shows): the
+# verdict that closes them all, valid JSON with every open id (worker.followup_example).  Since #339
+# with a still_blocking entry whose text and line change; since #361 one example for both: {case} is
+# FOLLOWUP_CASE_SOME, or with a single open finding FOLLOWUP_CASE_ONE.  Installed only, like the
+# checklist: CONFIRM_LEAD (which a head may supply) doesn't name it (codex-1 of t-2089e7).
+FOLLOWUP_EXAMPLE = """ For example, {case}:
+  {example}"""
+FOLLOWUP_CASE_SOME = 'with {kept} still blocking (with each "fixed" or "withdrawn", the verdict is "approve")'
+FOLLOWUP_CASE_ONE = 'approving (still blocking, the verdict is "request_changes" and the entry {kept})'
 
 # The order (#159): a short block with the head's copy (#186), the time limit and the verdict's
 # shape (#339), then the open findings to settle (together at the top: #212), the interdiff, then

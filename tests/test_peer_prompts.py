@@ -417,9 +417,9 @@ def test_a_confirmation_pass_leads_with_the_open_findings(env, no_spawn, monkeyp
     # The copy's path goes with the findings, before the interdiff (#186), and since #212 above
     # them; the note is labelled with the head it was sent for, and so is the testing note.
     order = ["its read-only copy (exactly head", "Your open blocking findings", "Awaiting your decision: codex-1.",
-             "Your verdict settles each in \"earlier\"", "settle it in your verdict (the format is at the end)", "```diff", prompts.REPLIES_IN_LEAD,
+             "settle it in your verdict (the format is at the end)", "```diff", prompts.REPLIES_IN_LEAD,
              f"Testing done on head {h2[:12]}", "pytest: 12 passed",
-             "Settle each open finding (codex-1)", "as on your first pass, and nothing after it"]
+             "Settle each open finding (codex-1)", "as on your first pass, and nothing after it", "For example,"]
     assert [p.index(s) for s in order] == sorted(p.index(s) for s in order)
     assert p.count("its read-only copy (exactly head") == 1
     # The note isn't repeated below the diff (#234).

@@ -2573,7 +2573,8 @@ class Worker:
                 # the time limit is in the block at the top (#339).
                 converge = "\n" + (prompts.CONFIRM if prior else framing)
                 severity = "\n" + severity_brief()
-                verdict = verdict_format(prior, review_only, brief=True, settled=settled_before(mine))
+                # With the complete example the lead had before #371 (codex-1 of t-2fc8a0).
+                verdict = verdict_format(prior, review_only, brief=True, settled=settled_before(mine), example=True)
             if (overview + reading).endswith("\n"):  # a blank line already (no reading note): one only
                 converge = converge[1:]
             prompt = prompts.REVIEW_FOLLOWUP.format(
@@ -3359,7 +3360,8 @@ class Worker:
             copy = prompts.FOLLOWUP_COPY_NONE
         return prompts.FOLLOWUP_TOP.format(
             copy=copy, limit=self.time_limit(clock=True),
-            verdict=prompts.FOLLOWUP_VERDICT if open_findings else prompts.FOLLOWUP_VERDICT_NONE_OPEN)
+            verdict=prompts.FOLLOWUP_VERDICT_NONE_OPEN if not open_findings
+            else prompts.FOLLOWUP_VERDICT if checklist_ok() else prompts.FOLLOWUP_VERDICT_FORMAT)
 
     def cwd_moved(self, reviewer: str, snap: snapshot.Snapshot | None, repo: str) -> str:
         """prompts.SNAPSHOT_CWD_MOVED for a resumed turn of ``reviewer`` that may run commands,
@@ -4642,7 +4644,6 @@ def confirm_lead(reviewer: str, prev: str, prior: dict[str, dict], notes: list[d
     unsaid = [fid for fid in prior if not parts[fid] and fid not in mentioned]
     if unsaid:
         text += "\n" + prompts.LEAD_NO_NOTE.format(ids=", ".join(unsaid))
-    text += "\n" + lead_example(list(prior))
     return prompts.CONFIRM_LEAD.format(prev=prev, findings=text)
 
 
@@ -4713,7 +4714,8 @@ def checklist_ok() -> bool:
 
 def followup_checklist(mine: dict, prior: dict[str, dict], prev: str | None, others_asked: bool) -> str:
     """A resumed follow-up's checklist after the diff (#348): settling its open findings (in full
-    on the first pass that settles them, else in short), or after an approval what moved the head."""
+    on the first pass that settles them, else in short), or after an approval what moved the head;
+    with open findings, the verdict example that settles them (#371: no longer in the lead)."""
     if prior:
         ids = ", ".join(prior)
         if settled_before(mine):
@@ -4729,7 +4731,8 @@ def followup_checklist(mine: dict, prior: dict[str, dict], prev: str | None, oth
     else:
         settle = ""
     return prompts.FOLLOWUP_CHECKLIST.format(
-        settle=settle, fields=prompts.FOLLOWUP_FIELDS if prior else prompts.FOLLOWUP_FIELDS_NONE_OPEN)
+        settle=settle, fields=prompts.FOLLOWUP_FIELDS if prior else prompts.FOLLOWUP_FIELDS_NONE_OPEN,
+        example=followup_example(list(prior)) if prior else "")
 
 
 def settled_before(mine: dict | None) -> bool:
@@ -4790,18 +4793,18 @@ def verdict_skeleton(ids: list[str]) -> str:
     return json.dumps({**out, "findings": []})
 
 
-def lead_example(ids: list[str]) -> str:
-    """The lead's verdict example (LEAD_VERDICT), valid JSON with every open id in ``ids``: one
+def followup_example(ids: list[str]) -> str:
+    """The checklist's verdict example (FOLLOWUP_EXAMPLE, #371; the lead's before), valid JSON with every open id in ``ids``: one
     verdict that settles all but the last as fixed and keeps the last blocking, with its text
     and line updated (#361: codex asked for one example of both, not an approval and a separate
     still_blocking entry); with a single id, the approval, and the entry that would keep it."""
     kept = {"id": ids[-1], "status": "still_blocking", "note": "Why it still blocks.",
             "comment": "What is still wrong.", "file": "src/app.py", "line": 48}
     if len(ids) == 1:
-        return prompts.LEAD_VERDICT.format(case=prompts.LEAD_CASE_ONE.format(kept=json.dumps(kept)),
-                                           example=verdict_skeleton(ids))
+        return prompts.FOLLOWUP_EXAMPLE.format(case=prompts.FOLLOWUP_CASE_ONE.format(kept=json.dumps(kept)),
+                                               example=verdict_skeleton(ids))
     earlier = [{"id": i, "status": "fixed", "note": "How it was fixed."} for i in ids[:-1]] + [kept]
-    return prompts.LEAD_VERDICT.format(case=prompts.LEAD_CASE_SOME.format(kept=ids[-1]), example=json.dumps(
+    return prompts.FOLLOWUP_EXAMPLE.format(case=prompts.FOLLOWUP_CASE_SOME.format(kept=ids[-1]), example=json.dumps(
         {"verdict": "request_changes", "summary": "One paragraph.", "earlier": earlier, "findings": []}))
 
 
@@ -4815,7 +4818,7 @@ def verdict_tail(review_only: bool) -> str:
 
 
 def verdict_format(prior: dict[str, dict], review_only: bool = False, brief: bool = False,
-                   followup: bool = False, settled: bool = False) -> str:
+                   followup: bool = False, settled: bool = False, example: bool = False) -> str:
     """How the verdict ends (#93), with a complete follow-up example when it has earlier
     blocking findings to settle (#126): "earlier" entries and a finding reused by "id".  A
     review-only review adds how to write findings its author can read on GitHub (#151).
@@ -4823,7 +4826,8 @@ def verdict_format(prior: dict[str, dict], review_only: bool = False, brief: boo
     ``followup``: a pass after a verdict of this reviewer's, which says "earlier" is left out
     when nothing of its own is open (#294); a resumed one always is.  ``settled``: a resumed
     session that settled earlier findings before (settled_before) gets the follow-up rules in
-    short (#304)."""
+    short (#304), with ``example`` the complete example (followup_example) after them, since that
+    short form has none (#371: a resumed pass whose tail isn't the checklist)."""
     tail = verdict_tail(review_only)
     base = prompts.VERDICT_BRIEF if brief else prompts.VERDICT_FORMAT
     if not prior:
@@ -4842,7 +4846,8 @@ def verdict_format(prior: dict[str, dict], review_only: bool = False, brief: boo
                            "comment": "Now a non-blocking note."})
     if brief and settled:
         return base + prompts.VERDICT_FOLLOWUP_BRIEF.format(ids=", ".join(ids), template=template,
-                                                            regraded=regraded) + tail
+                                                            regraded=regraded) + (
+            "\n" + followup_example(ids).lstrip() if example else "") + tail
     # Just the entry of one whose text and location change (codex in #272, #276, #282: when "note"
     # alone is enough); its "file" with its "line", always (#367).
     kept = json.dumps({"id": first, "status": "still_blocking", "note": "Half fixed: why it still blocks.",
