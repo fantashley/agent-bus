@@ -86,6 +86,9 @@ class Participant:
     harness: str
     # Launch settings: the harness's ``peers`` entry with the participant's own on top.
     settings: dict = field(default_factory=dict, compare=False, hash=False)
+    # The ``hosts`` alias of the machine that runs it (#18): None for one of this machine's.  A
+    # remote participant has no launch settings here: its own machine's config decides them.
+    host: str | None = None
 
     @property
     def default(self) -> bool:
@@ -118,6 +121,91 @@ def check_peer_settings(harness: str, settings: dict | None, who: str | None = N
             raise ValueError(f"invalid effort for {who}: {effort!r}; expected one of {', '.join(allowed)}")
         out["effort"] = effort
     return out
+
+
+# Another machine whose agents can take turns in this machine's discussions (#18, agreed on
+# agent-bus threads t-2f0477 P5 and t-77e421 P2): an alias in ``hosts``.  ``agent@alias`` names
+# an agent there; a bare name is always one of this machine's.
+HOST_ALIAS = re.compile(r"[a-z0-9][a-z0-9._-]{0,62}")
+RESERVED_HOSTS = frozenset({"local"})
+HOST_KEYS = frozenset({"transport", "target", "agent_bus", "identity_file", "ssh_args", "participants", "command"})
+TRANSPORTS = ("ssh", "subprocess")
+# What `ssh` is given as the machine to reach: [user@]host, never something it could take for an
+# option.  And the remote agent-bus executable, which a remote shell parses: a plain path.
+_SSH_TARGET = re.compile(r"(?:[A-Za-z0-9_][A-Za-z0-9._-]{0,63}@)?[A-Za-z0-9][A-Za-z0-9._-]{0,252}")
+_REMOTE_EXE = re.compile(r"[A-Za-z0-9_./~][A-Za-z0-9_./+-]{0,1023}")
+
+
+# What a host's ``ssh_args`` may hold.  ssh keeps the first value it is given for an `-o` option,
+# but a short flag sets its option outright (`-A` after `-o ForwardAgent=no` forwards the agent;
+# `-tt` asks for a PTY), so only flags and options that can't undo what agent-bus pins are taken:
+# where the machine is, how its host key is checked, and the transport's algorithms.  Nothing
+# that forwards, runs a command, sends environment, adds an identity or shares a connection.
+SSH_FLAGS = frozenset({"-4", "-6"})
+SSH_OPTION_KEYS = frozenset({
+    "hostname", "port", "user", "hostkeyalias", "userknownhostsfile", "globalknownhostsfile",
+    "stricthostkeychecking", "checkhostip", "addressfamily", "compression", "hostkeyalgorithms", "kexalgorithms",
+    "ciphers", "macs", "pubkeyacceptedalgorithms", "ipqos", "tcpkeepalive"})
+_SSH_VALUE = re.compile(r"[^\x00-\x1f\x7f]{1,1024}")
+
+
+def check_ssh_args(args: tuple[str, ...], where: str = "ssh_args") -> tuple[str, ...]:
+    """``args`` if every one is an allowed flag or option, else ValueError naming the first that
+    isn't.  Forms: `-4`, `-6`, `-p <port>`, and `-o Key=Value` (two arguments) for a key in
+    SSH_OPTION_KEYS; StrictHostKeyChecking may only be `yes` or `accept-new`."""
+    allowed = (f"`-4`, `-6`, `-p <port>` and `-o Key=Value` for {', '.join(sorted(SSH_OPTION_KEYS))}")
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in SSH_FLAGS:
+            i += 1
+            continue
+        value = args[i + 1] if i + 1 < len(args) else None
+        if a == "-p" and value is not None and value.isascii() and value.isdigit() and 0 < int(value) < 65536:
+            i += 2
+            continue
+        if a == "-o" and value is not None:
+            key, eq, v = value.partition("=")
+            key = key.strip().lower()
+            if eq and key in SSH_OPTION_KEYS and _SSH_VALUE.fullmatch(v):
+                if key == "stricthostkeychecking" and v.strip().lower() not in ("yes", "accept-new"):
+                    raise ValueError(f"{where}: StrictHostKeyChecking may only be `yes` or `accept-new` (the pipe "
+                                     "never connects to a machine whose host key changed or can't be checked)")
+                i += 2
+                continue
+            raise ValueError(f"{where}: `-o {value}` isn't taken; allowed: {allowed}")
+        raise ValueError(f"{where}: {a!r} isn't taken (a short flag can turn forwarding or a terminal back on); "
+                         f"allowed: {allowed}")
+    return args
+
+
+@dataclass(frozen=True)
+class Host:
+    """One ``hosts`` entry (#18): how this machine reaches another's `agent-bus remote-turn`."""
+    alias: str
+    transport: str
+    target: str | None = None          # ssh: [user@]host
+    agent_bus: str = "agent-bus"       # ssh: the remote executable (an absolute path where a
+    #                                    non-interactive SSH PATH lacks it)
+    identity_file: str | None = None   # ssh: the dedicated key
+    ssh_args: tuple[str, ...] = ()     # ssh: more options, before the target
+    # Names of that machine's named participants, and the harness each runs on there: what
+    # lets ``codex-work@alias`` resolve without a network call.  Its built-in ones need none.
+    participants: tuple[tuple[str, str], ...] = ()
+    command: tuple[str, ...] = ()      # subprocess (tests, another account on this machine): the argv
+
+
+def split_address(name: object) -> tuple[str, str | None]:
+    """``agent@host`` as (agent, host); a bare name as (name, None)."""
+    if not isinstance(name, str) or "@" not in name:
+        return name, None  # type: ignore[return-value]
+    agent, _, host = name.partition("@")
+    return agent, host
+
+
+def is_remote(name: object) -> bool:
+    """Whether ``name`` is written as an address on another machine (``agent@host``)."""
+    return isinstance(name, str) and "@" in name
 
 
 # The harnesses whose reviewers' commands agent-bus runs itself (broker.py), when opted in (#17).
@@ -236,6 +324,7 @@ DEFAULTS = {
     "peers": {},
     "participants": {},
     "agents": None,
+    "hosts": {},
 }
 
 
@@ -311,6 +400,9 @@ class Config:
     participants: dict = field(default_factory=dict)
     # Participants available on this machine.  None means detect them (see availability).
     agents: list | None = None
+    # Other machines whose agents may be named as ``agent@alias`` (#18): {"air": {"transport":
+    # "ssh", "target": "me@air", ...}}; see ``Host``.
+    hosts: dict = field(default_factory=dict)
 
     @classmethod
     def load(cls) -> "Config":
@@ -352,6 +444,7 @@ class Config:
             if agent in HARNESS_INFO and isinstance(entry, dict):
                 _check_launch(f"peers.{agent}", agent, entry, agent)
         named = conf._resolve_participants()
+        conf.host_map()  # reject a malformed hosts entry when loading
         conf._check_codex_homes(named)
         conf._check_claude_credentials(named)
         for key in conf.peers:
@@ -478,22 +571,131 @@ class Config:
         # ``peers`` after loading.
         return self._resolve_participants()
 
+    def host_map(self) -> dict[str, Host]:
+        """The configured ``hosts`` (#18), validated as a whole."""
+        raw = self.hosts if self.hosts is not None else {}
+        if not isinstance(raw, dict):
+            raise ValueError("config `hosts` must be an object keyed by host alias")
+        return {alias: self._host(alias, raw[alias]) for alias in sorted(raw, key=str)}
+
+    def _host(self, alias: object, entry: object) -> Host:
+        where = f"hosts.{alias}"
+        if not isinstance(alias, str) or not HOST_ALIAS.fullmatch(alias) or alias in RESERVED_HOSTS:
+            raise ValueError(f"invalid host alias {alias!r}: use 1-63 lowercase letters, digits, dots, hyphens and "
+                             "underscores, starting with a letter or digit (not `local`)")
+        if not isinstance(entry, dict):
+            raise ValueError(f"{where} must be an object")
+        extra = set(entry) - HOST_KEYS
+        if extra:
+            raise ValueError(f"unknown key(s) in {where}: {', '.join(sorted(extra))} "
+                             f"(expected {', '.join(sorted(HOST_KEYS))})")
+        transport = entry.get("transport", "ssh")
+        if transport not in TRANSPORTS:
+            raise ValueError(f"{where}.transport must be one of {', '.join(TRANSPORTS)}, got {transport!r}")
+
+        def strings(key: str) -> tuple[str, ...]:
+            value = entry.get(key, [])
+            if not isinstance(value, list) or not all(isinstance(v, str) and v and "\0" not in v for v in value):
+                raise ValueError(f"{where}.{key} must be a list of non-empty strings")
+            return tuple(value)
+
+        names = entry.get("participants", {})
+        if not isinstance(names, dict):
+            raise ValueError(f"{where}.participants must be an object of participant name to harness")
+        for name, harness in names.items():
+            if not isinstance(name, str) or not PARTICIPANT_NAME.fullmatch(name) or name in RESERVED_NAMES:
+                raise ValueError(f"invalid participant name {name!r} in {where}.participants")
+            if harness not in HARNESS_INFO:
+                raise ValueError(f"{where}.participants.{name} must be one of {', '.join(HARNESSES)}, got {harness!r}")
+            if name in HARNESS_INFO and harness != name:
+                raise ValueError(f"{where}.participants.{name}: {name} is the {name} harness's own name")
+        if transport == "subprocess":
+            for key in ("target", "agent_bus", "identity_file", "ssh_args"):
+                if key in entry:
+                    raise ValueError(f"{where}.{key} applies only to the ssh transport")
+            command = strings("command")
+            if not command:
+                raise ValueError(f"{where}.command must be the argv that runs `agent-bus remote-turn`")
+            return Host(alias, transport, command=command, participants=tuple(sorted(names.items())))
+        if "command" in entry:
+            raise ValueError(f"{where}.command applies only to the subprocess transport")
+        target = entry.get("target")
+        if not isinstance(target, str) or not _SSH_TARGET.fullmatch(target):
+            raise ValueError(f"{where}.target must be the machine to reach as [user@]host, got {target!r}")
+        exe = entry.get("agent_bus", "agent-bus")
+        if not isinstance(exe, str) or not _REMOTE_EXE.fullmatch(exe):
+            raise ValueError(f"{where}.agent_bus must be the remote agent-bus executable: a plain name or path "
+                             f"(letters, digits and ./_+-, `~` first for the home directory), got {exe!r}")
+        ident = entry.get("identity_file")
+        if ident is not None and (not isinstance(ident, str) or "\0" in ident
+                                  or not (ident.startswith("/") or ident.startswith("~/"))):
+            # ssh runs elsewhere than this process (and skips a key it can't find, falling
+            # back to the user's own keys): a relative path would name a different file there.
+            raise ValueError(f"{where}.identity_file must be the absolute path of a private key (or start with "
+                             f"`~/`), got {ident!r}")
+        return Host(alias, transport, target=target, agent_bus=exe, identity_file=ident,
+                    ssh_args=check_ssh_args(strings("ssh_args"), f"{where}.ssh_args"),
+                    participants=tuple(sorted(names.items())))
+
+    def host(self, alias: str) -> Host:
+        found = self.host_map().get(alias) if isinstance(alias, str) else None
+        if found is None:
+            known = ", ".join(self.host_map()) or "none"
+            raise ValueError(f"unknown host {alias!r}: configure it under `hosts` (configured: {known})")
+        return found
+
+    def remote_participant(self, name: str, role: str = "participant") -> Participant:
+        """``agent@host`` (#18) as a participant, with no network call: its host must be a
+        ``hosts`` alias, and its agent one of that machine's built-in participants or a name
+        that host's ``participants`` gives a harness.  That machine decides its availability
+        and launch settings (``remote.probe``)."""
+        agent, alias = split_address(name)
+        host = self.host(alias or "")
+        harness = dict(host.participants).get(agent, agent if agent in HARNESS_INFO else None)
+        if harness is None:
+            raise ValueError(f"unknown {role} {name!r}: {agent!r} is neither a built-in agent "
+                             f"({', '.join(HARNESSES)}) nor named in hosts.{alias}.participants")
+        return Participant(name, harness, {}, host=host.alias)
+
     def participant(self, name: str, role: str = "participant") -> Participant:
-        """The participant called ``name``; ValueError for a name nobody configured."""
+        """One of **this machine's** participants; ValueError for a name nobody configured.
+        Never an ``agent@host`` address: what identifies a local session, builds a local
+        adapter or reads launch settings asks this, so an address can't stand in for a
+        participant here.  ``peer`` is for the few places that take one on another machine."""
+        if is_remote(name):
+            raise ValueError(f"{name!r} is an agent on another machine, not a {role} of this one")
         found = self.participant_map().get(name) if isinstance(name, str) else None
         if found is None:
             raise ValueError(f"unknown {role} {name!r}; expected one of {', '.join(self.participant_map())}")
         return found
 
+    def peer(self, name: str, role: str = "participant") -> Participant:
+        """A participant here, or ``agent@host`` on a configured host (#18,
+        ``remote_participant``): who may be a discussion's headless peer."""
+        return self.remote_participant(name, role) if is_remote(name) else self.participant(name, role)
+
     def is_participant(self, name: object) -> bool:
+        """Whether ``name`` is one of this machine's participants.  Never an ``agent@host``
+        address: only what takes remote peers asks ``is_peer`` instead."""
         return isinstance(name, str) and name in self.participant_map()
 
+    def is_peer(self, name: object) -> bool:
+        """A participant here, or a well-formed address of one on a configured host (#18)."""
+        if not is_remote(name):
+            return self.is_participant(name)
+        try:
+            self.remote_participant(name)  # type: ignore[arg-type]
+        except ValueError:
+            return False
+        return True
+
     def harness_of(self, name: str) -> str:
-        return self.participant(name).harness
+        return self.peer(name).harness
 
     def launch(self, name: str) -> dict:
         """``name``'s launch settings (command, args, model, effort, web_search, ...)."""
-        return self.participant(name).settings
+        # An address has none here: its own machine's config decides them (#18).
+        return self.peer(name).settings
 
     def peer_command(self, agent: str, default: str | None = None) -> str:
         p = self.participant(agent)
@@ -532,6 +734,11 @@ class Config:
         return [a for a, v in self.availability().items() if v["available"]]
 
     def require_available(self, agent: str, role: str = "agent") -> None:
+        if is_remote(agent):
+            # Its own machine says whether it is available: the admission probe and every turn
+            # ask it (``remote``).  Here only the address has to resolve.
+            self.remote_participant(agent, role)
+            return
         info = self.availability().get(agent) if isinstance(agent, str) else None
         if info is None:
             raise ValueError(f"unknown {role} {agent!r}; expected one of {', '.join(self.participant_map())}")
@@ -587,6 +794,8 @@ class Config:
 
     def bedrock(self, agent: str) -> bool:
         """Whether ``agent`` runs Claude Code on Amazon Bedrock, as far as agent-bus can tell."""
+        if is_remote(agent):
+            return False  # its own machine's environment decides, which isn't read from here (#18)
         return self.harness_of(agent) == "claude" and _truthy(self.effective_env(agent, "CLAUDE_CODE_USE_BEDROCK"))
 
     def aws_region(self, agent: str) -> str | None:

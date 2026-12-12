@@ -83,6 +83,12 @@ def model_key(model: str | None) -> str:
 def subject(config: cfg.Config, agent: str) -> str:
     """Whose usage participant ``agent`` spends: its harness, plus ``@account`` when the
     participant names an account other than the harness's default."""
+    if cfg.is_remote(agent):
+        # An agent on another machine (#18): that machine knows its account, so what this one
+        # remembers of its limits is kept under its own address, apart from any local
+        # ``harness@account`` (an account may be named like a host).
+        name, host = cfg.split_address(agent)
+        return f"host:{host}:{name}"
     account = config.account(agent)
     harness = config.harness_of(agent)
     return f"{harness}@{account}" if account else harness
@@ -90,6 +96,9 @@ def subject(config: cfg.Config, agent: str) -> str:
 
 def sharing(config: cfg.Config, subj: str) -> list[str]:
     """The participants whose usage counts against ``subj``."""
+    if subj.startswith("host:"):
+        _, host, name = subj.split(":", 2)
+        return [f"{name}@{host}"]
     return [p for p in config.participant_map() if subject(config, p) == subj]
 
 
@@ -131,6 +140,31 @@ def clear_for(bus, config: cfg.Config, agent: str, model: str | None) -> int:
     return bus.clear_quota(subj, model_scope(config, agent, model), waiting=sharing(config, subj))
 
 
+def record(bus, config: cfg.Config, agent: str, model: str | None, found: dict) -> dict:
+    """Remember that ``agent``'s CLI said it was out of usage (``found``: a TurnResult's
+    ``quota``), and return the block.  ``found["resets_at"]`` becomes when the block ends: the
+    CLI's own reset time when it gave one in the future, else an estimate.  The caller holds
+    whatever lets it write the shared cache (a worker: its lease)."""
+    now = time.time()
+    reset = found.get("resets_at")
+    source = found.get("source") if found.get("source") in REASONS else "heuristic"
+    estimated = not (isinstance(reset, (int, float)) and not isinstance(reset, bool) and reset > now)
+    if source == "auth":
+        # Credentials don't come back by themselves: until the human clears it (#36).
+        until, estimated = now + AUTH_BLOCK_S, True
+    elif estimated:
+        until = now + (THROTTLE_COOLDOWN_S if source == "throttle" else config.quota_cooldown_s)
+    else:
+        until = min(max(reset, now + 60), now + 7 * 86400)
+    subj = subject(config, agent)  # shared by every participant on it
+    block = bus.set_quota_block(subj, until, source, reason(agent if cfg.is_remote(agent) else subj, source),
+                                scope=scope_for(config, agent, model, source,
+                                                per_model=found.get("scope") == "model"),
+                                estimated=estimated)
+    found.update(resets_at=until)
+    return block
+
+
 def is_auth(block: dict | None) -> bool:
     return bool(block) and block.get("source") == "auth"
 
@@ -143,6 +177,12 @@ def code(block: dict) -> str:
 def auth_hint(config: cfg.Config, agent: str) -> str:
     """What the human runs to sign ``agent`` in again: fixed wording, plus the AWS profile
     from configuration (never anything from the CLI's output)."""
+    if cfg.is_remote(agent):
+        # That machine remembers the failure too, and is asked before every turn: lifting it
+        # is done there.
+        name, host = cfg.split_address(agent)
+        return (f"sign its CLI in again on its own machine ({host}) and run `agent-bus agents --clear-quota "
+                f"{name}` there")
     if config.is_participant(agent) and config.bedrock(agent):
         profile = config.aws_profile(agent)
         if profile and cfg.ENV_SAFE.fullmatch(profile):
@@ -178,13 +218,26 @@ def describe(agent: str, block: dict) -> str:
     return f"{agent} is out of usage{model} until about {when(block['until'])}{est}"
 
 
+def clear_hint(agent: str) -> str:
+    """The command(s) that lift ``agent``'s block.  For an agent on another machine (#18) there
+    are two records: that machine's own, which it checks before every turn, and this one's."""
+    if cfg.is_remote(agent):
+        name, host = cfg.split_address(agent)
+        return (f"`agent-bus agents --clear-quota {name}` on {host} and `agent-bus agents --clear-quota {agent}` "
+                "on this machine")
+    return f"`agent-bus agents --clear-quota {agent}`"
+
+
 def message(agent: str, role: str, block: dict, config: cfg.Config | None = None) -> str:
     if is_auth(block):
         hint = auth_hint(config, agent) if config is not None else "sign its CLI in again on this machine"
+        if cfg.is_remote(agent):  # the hint names the command for its machine
+            return (f"{role} {describe(agent, block)}. To fix it, {hint}; then retry, or clear this machine's "
+                    f"record with `agent-bus agents --clear-quota {agent}`.")
         return (f"{role} {describe(agent, block)}. To fix it, {hint}; then retry, or clear it with "
-                f"`agent-bus agents --clear-quota {agent}`.")
+                f"{clear_hint(agent)}.")
     return (f"{role} {describe(agent, block)}. Pick another agent, or retry after that; the human can clear "
-            f"it with `agent-bus agents --clear-quota {agent}`.")
+            f"it with {clear_hint(agent)}.")
 
 
 def thread_settings(config: cfg.Config, t: dict, agent: str) -> dict:
@@ -199,7 +252,7 @@ def peer_model(config: cfg.Config, t: dict, agent: str) -> str | None:
 def thread_block(bus, config: cfg.Config, t: dict, agent: str) -> dict | None:
     """The block that stops ``agent`` on thread ``t`` (with its model settings), if any.
     A participant no longer configured has no known account: nothing to report."""
-    if not config.is_participant(agent):
+    if not config.is_peer(agent):
         return None
     return block_for(bus, config, agent, thread_settings(config, t, agent))
 

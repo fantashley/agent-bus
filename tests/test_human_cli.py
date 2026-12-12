@@ -9,7 +9,8 @@ from agent_bus.db import SYSTEM
 
 HUMAN_CMDS = ("ask", "threads", "history", "tail", "reply", "resume", "cancel", "finish", "debrief", "pr", "change",
               "agents", "usage", "doctor", "watch")
-PLUMBING = ("mcp", "hook", "setup-codex", "setup-copilot", "run-job", "auto-resume", "stream", "rex-check")
+PLUMBING = ("mcp", "hook", "setup-codex", "setup-copilot", "run-job", "auto-resume", "stream", "rex-check",
+            "remote-turn")
 
 
 def _help(capsys, *argv) -> str:

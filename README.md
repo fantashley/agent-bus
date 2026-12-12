@@ -55,7 +55,7 @@ run are left out of it (see [Wiring up clients](#wiring-up-clients)).
 | `cancel` | threads stopped and dismissed, several at once |
 | `finish` | a review ended without every approval, its open findings recorded |
 | `debrief` | a finished thread's agents on what got in their way |
-| `agents`, `usage` | which agents you have, whether they're out of usage, tokens used and (Claude) estimated cost |
+| `agents`, `usage` | which agents you have (`agents --remote`: and other machines'), whether they're out of usage, tokens used and (Claude) estimated cost |
 | `doctor` | each agent's CLI, version and recipe, and the isolation its peer turns ask for; `--live` checks it (see When a CLI changes) |
 | `watch` | inside Rex: panes following a thread and each agent on it |
 
@@ -98,6 +98,9 @@ with a new deadline.
 
 To collect feedback from peers, use `debrief` (see [Debriefs](#debriefs)), not a one-round
 discussion: a discussion always ends in consensus or `needs_human`.
+
+An agent on another machine can be a peer too, named `agent@host`: see
+[Agents on other machines](#agents-on-other-machines).
 
 ### Shared evidence
 
@@ -1353,6 +1356,197 @@ commands. It needs two things from the host:
   detach. Without that, writable turns are refused. Its commands' files are capped at 10 MiB each
   (`ulimit -f` in their shell's startup file).
 
+## Agents on other machines
+
+Stage 1 of [#18](https://github.com/fantashley/agent-bus/issues/18), agreed on agent-bus threads
+t-2f0477 (P5) and t-77e421 (P2). An agent on another machine can take part in a discussion you
+start here, named as `agent@host`:
+
+```sh
+agent-bus ask "SQLite or a JSON file for a small CLI?" --with codex,claude@air --wait
+agent-bus agents --remote        # what each configured host has, and whether it can take turns
+```
+
+`start_discussion(peers=["codex", "claude@air"])` does the same from an agent's chat, and
+`whoami` lists the configured hosts.
+
+**How it works.** There is no relay between buses and no daemon. The machine where the
+discussion starts **owns** it: its database holds the thread, the messages, votes, rounds, caps,
+deadline and each peer's session, and its worker drives every turn. For a turn of `claude@air`
+the worker opens a one-shot SSH pipe to `agent-bus remote-turn` on `air`, sends the prompt down
+stdin, and reads progress events and one result back. `air` runs the turn with its own CLI, its
+own `config.json` and its own launch gate, in a private scratch directory under its state
+directory, and keeps no thread: only its CLI's conversation (so later rounds resume it), that
+scratch directory, a record of the conversations it started for the discussion, and its version,
+usage-limit and isolation caches.
+
+**What a remote agent can take part in** (stage 1):
+
+| | |
+|---|---|
+| Discussions without files (`ask`, `start_discussion`, `advance_discussion`, `resume`), and their debriefs | yes |
+| The discussion's `evidence` | yes: it is part of the prompt |
+| A discussion with `repo`, `read_repos` or `upstream_sources` | refused up front: `REMOTE_REPO_UNSUPPORTED` |
+| Reviews (`request_review`, `agent-bus pr`) | refused up front: `REMOTE_REPO_UNSUPPORTED` |
+| Commands in reviews, writable changes (`agent-bus change`), head builds | not for remote agents |
+| Default rosters | never: a remote agent joins only when named, so a laptop that is asleep never stalls a discussion |
+| Chat messages (`send(to=...)`), mail, `stream` | no: a remote agent has no mailbox |
+
+Nothing is shipped to the other machine but the prompt, and nothing is read from a checkout
+there, which might be on another commit. Paste what the peers need as evidence. Remote reviews of
+an exact commit are stage 2 of #18.
+
+**Which agents.** Only harnesses with a live isolation check can take remote turns: Codex and
+Claude Code. Antigravity and Copilot CLI are refused (`ISOLATION_UNVERIFIED`) until they have
+one. The built-in names need no setup (`codex@air`, `claude@air`); for a
+[named participant](#named-participants) of the other machine, say here which harness it runs
+on there (`hosts.air.participants`, below), so the address resolves without a network call. The
+other machine's own config decides its command, args, environment, account and default model;
+`--set claude@air.effort=high` (or `peer_settings`) is checked here by that harness's rules, sent
+along, and checked there again.
+
+**The launch gate: the other machine's own evidence, and only that.** A remote turn launches
+only when [`agent-bus doctor --live`](#the-launch-gate-and-doctor---live), run **on that
+machine**, has shown write and MCP isolation for exactly the launch it would make. The owner's
+evidence says nothing about another machine's executable, config or sign-in, and is never used.
+A waiver (`isolation_waiver`) on the other machine doesn't count for remote turns either: it
+needs passing evidence for both capabilities. The gate is asked when the discussion is admitted
+and again at every turn, and the sign-in and startup rechecks run after it as for a local turn;
+a turn they fail is discarded and its session unpinned here.
+
+**macOS.** Remote turns are read-only on every platform, so nothing here needs `bwrap` or
+systemd, and a Mac can be the other machine. Two limits, stated plainly:
+
+- **Codex on macOS is refused.** agent-bus doesn't read macOS managed preferences (MDM) for
+  Codex, so it can't account for every MCP server a Codex turn might load there, and the gate
+  refuses the launch (`ISOLATION_UNVERIFIED`), locally and remotely. Use Claude Code on a Mac.
+- **Claude Code on macOS** works once `agent-bus doctor --live --agent claude` passes there. If it
+  doesn't pass, turns from that Mac are refused; nothing is weakened to let them through.
+
+Command sandboxes (`peer_commands`) and writable turns are Linux-only and aren't offered to
+remote agents at all.
+
+**Trust.** The other machine is outside the trust boundary, in both directions:
+
+- What comes back is stamped here, from the turn the owner scheduled: sender `claude@air`,
+  `trust: "peer_data"`, in `[peer_data from claude@air; …]` fences. Nothing the other machine
+  returns can choose the sender or the trust, and a result with any field the protocol doesn't
+  define (a `sender`, a `trust`) is thrown away whole. There is no remote way to post as
+  `human`: only this machine's own `agent-bus` CLI does that.
+- The other machine never gets your credentials. The SSH command runs with no PTY, no agent, port
+  or X11 forwarding and no shared connection, and reads no SSH config file (`-F /dev/null`), so
+  nothing in `~/.ssh/config` (a `SendEnv`, another key, a `ProxyCommand`) takes part. `ssh_args`
+  takes only options that can't turn any of that back on. With `identity_file` set, only that
+  key is offered, and a key file that is missing stops the pipe (ssh would otherwise fall back
+  to your own keys). The other machine's CLI uses its own sign-in.
+- The request carries no command, path, environment, sender or trust: `remote-turn` takes a
+  prompt, an agent name, model/effort, a session id to resume, and durations, checks each, and
+  refuses a request with anything else.
+- A session id proves nothing by itself: the other machine resumes only a conversation it
+  started for this discussion and this agent, never another one of its user's. One it doesn't
+  know, or no longer vouches for (its isolation evidence was withdrawn after a turn, or it
+  stopped mid-turn), is refused, nothing runs, and the next turn starts a new conversation.
+- What the key lets its holder do on the other machine: ask which agents it has, and run
+  read-only, gated turns of them with a prompt of its choosing, which spends that machine's
+  usage. With the forced command below, nothing else.
+- Raw output from the other machine's SSH session goes to the progress events only
+  (`agent-bus tail <thread> --peer claude@air`); notices on the thread have fixed wording.
+
+**When it fails.**
+
+- Before a discussion starts, advances or is resumed, each named host is asked first (the
+  admission probe), and the request fails with nothing created: `HOST_UNREACHABLE`,
+  `REMOTE_VERSION_MISMATCH` (its agent-bus is older, or speaks another protocol),
+  `AGENT_UNAVAILABLE`, `ISOLATION_UNVERIFIED` or `USAGE_EXHAUSTED`.
+- No clock is shared: the turn's time limit crosses the pipe as a number of seconds, and a usage
+  limit's reset comes back the same way. The other machine enforces the limit on its own
+  monotonic clock.
+- An orphaned turn is killed. The other machine ends the CLI's whole process group at the time
+  limit, on a cancel, when the pipe closes, and after three missed heartbeats (a half-open
+  connection where no close ever arrives).
+- Exactly one result counts: a complete one, for this turn, within the time limit plus 15 s,
+  followed by nothing but a clean end of the connection (exit status 0, within 10 s), while the
+  worker still holds its lease. A dropped connection, a crash, a malformed, partial, duplicate
+  or late result, fields that contradict each other, or anything after the result all fail the
+  turn as `REMOTE_UNREACHABLE`: nothing is posted, the
+  peer's session is kept, the turn isn't replayed or retried in a fresh session, and the thread
+  gets one notice. The other peers' round-1 proposals are still collected. If that peer is needed
+  for consensus the thread waits as `needs_human`; `agent-bus resume <thread>` asks the host
+  again and carries on.
+- Out of usage, a failed sign-in and a changed CLI format on the other machine arrive as they do
+  locally, under the full address. Both machines remember a usage limit or a failed sign-in: the
+  other one for itself (it is asked before every turn, and decides), this one for its
+  discussions. To lift one early, run `agent-bus agents --clear-quota claude` **on the other
+  machine** and `agent-bus agents --clear-quota claude@air` **on this one**; the notices and
+  refusals say so. A limit on one model is kept for that model, and the discussion's own model
+  setting is what is asked about.
+
+**Not yet** (later stages of #18): remote reviews and repo-backed discussions, usage totals for
+remote turns in `agent-bus usage` (a turn's tokens are in its `turn_end` event), an automatic
+resume when a host comes back, a Rex transport, acting as the human from another machine, mail
+and `stream` across machines.
+
+### Setting up a host
+
+Nothing here needs Nix. On **the other machine** (`air`, the one that runs turns):
+
+1. Install agent-bus and sign its CLI in. `agent-bus agents` should list the agent.
+2. Run `agent-bus doctor --live --agent claude` (about a minute). A remote turn starts from a
+   non-interactive SSH session, whose `PATH` is shorter than your shell's, and the evidence is
+   for one exact executable: give the CLI's absolute path in that machine's `config.json`
+   (`"peers": {"claude": {"command": "/opt/homebrew/bin/claude"}}`) before running the check,
+   so both find the same one.
+3. Turn on its SSH server (macOS: System Settings > General > Sharing > Remote Login).
+4. Add a dedicated key to `~/.ssh/authorized_keys`, restricted to exactly this command
+   (`restrict` turns off the PTY and every kind of forwarding):
+
+   ```
+   restrict,command="/absolute/path/to/agent-bus remote-turn" ssh-ed25519 AAAA… agent-bus@nuc
+   ```
+
+On **this machine** (the one that owns the discussions), which needs OpenSSH's `ssh` on `PATH`:
+
+1. Make the key, without a passphrase, for this purpose only:
+   `ssh-keygen -t ed25519 -N '' -C agent-bus@nuc -f ~/.ssh/agent-bus_air`, and put its `.pub`
+   line in step 4 above.
+2. Pin the other machine's host key (check the fingerprint against `ssh-keygen -lf
+   /etc/ssh/ssh_host_ed25519_key.pub` run there): `ssh-keyscan -t ed25519 air.example.ts.net >>
+   ~/.ssh/known_hosts`. The pipe runs in batch mode, so an unknown host key fails rather than
+   prompts. Your `~/.ssh/config` isn't read: give the real host name (and user) in `target`, and
+   a port or another known-hosts file in `ssh_args`.
+3. Add the host to `config.json`:
+
+   ```json
+   "hosts": {
+     "air": {
+       "target": "ashley@air.example.ts.net",
+       "identity_file": "~/.ssh/agent-bus_air",
+       "agent_bus": "/absolute/path/to/agent-bus",
+       "participants": {"claude-work": "claude"}
+     }
+   }
+   ```
+
+   With Home Manager: `local.agentBus.hosts.air = { target = "…"; identity_file = "…"; };`.
+4. `agent-bus agents --host air` should show the agent with `yes`. If it says it can't take
+   turns, the message is that machine's gate speaking: run the command it names there.
+
+| `hosts.<alias>` key | |
+|---|---|
+| `target` | the machine to reach, `[user@]host` (required) |
+| `identity_file` | the dedicated private key; with it, only that key is offered (and it must exist) |
+| `agent_bus` | the executable there (default `agent-bus`, found on the SSH session's `PATH`); a key with a forced command runs that command whatever this says |
+| `ssh_args` | more `ssh` options, from a fixed list: `-4`, `-6`, `-p <port>`, and `-o Key=Value` for `HostName`, `Port`, `User`, `HostKeyAlias`, `UserKnownHostsFile`, `GlobalKnownHostsFile`, `StrictHostKeyChecking` (`yes` or `accept-new`), `CheckHostIP`, `AddressFamily`, `Compression`, `HostKeyAlgorithms`, `KexAlgorithms`, `Ciphers`, `MACs`, `PubkeyAcceptedAlgorithms`, `IPQoS`, `TCPKeepAlive`. Anything else is refused when the config loads |
+| `participants` | that machine's named participants: `{"name": "harness"}` |
+
+An alias is 1–63 lowercase letters, digits, dots, hyphens and underscores (`local` is reserved).
+It is part of the participant's name on every thread, so renaming one orphans its threads.
+OpenSSH over a tailnet with the forced-command key is the recommended setup. Tailscale SSH works
+as the transport too (use the tailnet name as `target` and no `identity_file`), but it has no
+per-key forced command: whoever may SSH as that user gets a shell, so the restriction above is
+lost. Without `identity_file`, ssh offers your default keys and your agent's. The `subprocess` transport (`"transport": "subprocess", "command": [argv]`) runs a local
+command instead of SSH; the tests use it.
+
 ## Out of usage
 
 When a peer's turn fails because its agent ran out of usage, agent-bus notices, stops spending
@@ -2039,6 +2233,7 @@ documents each.
 | `auto-resume [--wait]` | itself, after a usage limit resets (see Out of usage); without `--wait`, shows what's planned |
 | `stream [thread …]` | notification hooks (see below) |
 | `rex-check` | you or an agent, diagnosing Rex status (see Rex sessions) |
+| `remote-turn` | another machine's agent-bus, over SSH, to run one of this machine's agents in its discussion (see [Agents on other machines](#agents-on-other-machines)) |
 
 `tail <thread> --events --once` is also what agents run to see whether a peer is still working.
 `--events` shows every kind of event the bus records (tools, turns, errors, retries, the
@@ -2524,4 +2719,5 @@ Raw captures are never committed.
 
 Interactive peer panes and automatic wake-ups, until a client or Rex can deliver input
 atomically only when it's ready (see above). Still to come in v1.5: writable
-participants other than Codex, changes that agents start, and cross-host discussions.
+participants other than Codex, changes that agents start, and the later stages of
+cross-host work (#18: remote reviews and repo-backed discussions).

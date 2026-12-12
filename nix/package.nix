@@ -1,4 +1,4 @@
-{ lib, python3Packages, git, jujutsu, ps, withJujutsu ? true }:
+{ lib, python3Packages, git, jujutsu, ps, openssh, withJujutsu ? true }:
 
 python3Packages.buildPythonApplication {
   pname = "agent-bus";
@@ -42,7 +42,9 @@ python3Packages.buildPythonApplication {
   # (--numprocesses=$NIX_BUILD_CORES; dontUsePytestXdist turns that off). The suite is mostly
   # waiting on subprocesses and timeouts, so ~30 s instead of ~5 min serially, which every
   # review's head build waits for.
-  nativeCheckInputs = [ python3Packages.pytestCheckHook python3Packages.pytest-xdist python3Packages.pyyaml git ps ]
+  # openssh: one test asks `ssh -G` what it makes of the argv a remote turn's pipe is opened
+  # with (#18); it never connects anywhere.
+  nativeCheckInputs = [ python3Packages.pytestCheckHook python3Packages.pytest-xdist python3Packages.pyyaml git ps openssh ]
     ++ lib.optional withJujutsu jujutsu;
   # The review tests make throwaway git (and jj) repos, which want a user and a writable home.
   preCheck = ''

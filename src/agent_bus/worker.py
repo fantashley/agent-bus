@@ -35,6 +35,7 @@ from . import evidence as ev
 from . import (autoresume, broker, doctor, headbuild, headprompts, isolation, procinfo, provenance, quota, snapshot,
                unvotable, upstream, usages, writable)
 from . import changes
+from . import remote
 from .headprompts import view as prompts  # the head's review prompt text, when opted in (#138)
 from .db import HUMAN, PR_ACTORS, PR_RELAY, SYSTEM, Bus, BusError, format_dissent, over_followup_limit, review_progress
 from .peers import (ADAPTERS, Adapter, CheckIns, TurnResult, adapter, cli_version, credential_paths, extract_reply,
@@ -1176,6 +1177,9 @@ class Worker:
         """
         self.check()
         self.config.require_available(agent, "peer")
+        if cfg.is_remote(agent):  # an agent on another machine (#18): its own machine runs the turn
+            return self.remote_turn(agent, prompt, resume=resume, fresh_prompt=fresh_prompt,
+                                    resume_only=resume_only, purpose=purpose, stage=stage, timeout=timeout)
         t = self.thread()
         cwd, add_dirs = self.workdir(t)
         launch_dir = cwd  # where the CLI is found: never the reviewed copy (#249)
@@ -1377,6 +1381,200 @@ class Worker:
             self.set_peer_session(agent, res.external_id)
         return res
 
+    def remote_turn(self, agent: str, prompt: str, resume: bool = True, fresh_prompt: str | None = None,
+                    resume_only: bool = False, purpose: str = "pass", stage: str | None = None,
+                    timeout: float | None = None) -> TurnResult:
+        """``turn`` for an agent on another machine (#18; t-2f0477 P5, t-77e421 P2): the turn runs
+        there, through ``remote.run``, with that machine's adapter, config and launch gate.  This
+        machine keeps everything about the thread: the session to resume, the delivery cursor,
+        and who said what (the address it scheduled, as peer data, whatever comes back).
+
+        Only a discussion without files, or its debrief: anything else is refused before the
+        pipe opens (REMOTE_REPO_UNSUPPORTED), as the request was.  A turn that gave no acceptable
+        result (REMOTE_UNREACHABLE) posts nothing, keeps the pinned session, is never retried in
+        a fresh session, and keeps the peer out of this discussion's later rounds until
+        `agent-bus resume`, like format drift."""
+        t = self.thread()
+        refs = t["refs"] or {}
+        if t["kind"] != "discussion" or t["repo"] or refs.get("read_repos") or refs.get("upstream_sources"):
+            self.event("error", f"REMOTE_REPO_UNSUPPORTED: {agent} can't take this turn", agent)
+            return TurnResult(ok=False, refused=True, launched=False,
+                              error=f"REMOTE_REPO_UNSUPPORTED: {agent} is on another machine, which takes part only "
+                                    "in discussions without a repo, read repos or upstream files")
+        settings = self.config.peer_settings(agent, (refs.get("peer_settings") or {}).get(agent))
+        model = quota.effective_model(self.config, agent, settings)
+        block = quota.block_for(self.bus, self.config, agent, settings)
+        if block:
+            return self.blocked(agent, block)
+        drift = None if self.debriefing else self.bus.peer_drift(self.thread_id).get(agent)
+        if drift:
+            return self.drifted(agent, drift)
+        resume_id = self.bus.peer_session(self.thread_id, agent) if resume else None
+        if resume_only and resume_id is None:
+            return TurnResult(ok=False, error=f"{agent} has no stored session on this thread to resume")
+        if self.debriefing:
+            label, purpose = "debrief", "debrief"
+        else:
+            label = f"round {t['round']}" + (f" {stage}" if stage else "")
+        if purpose == "pass" and self.ran_before(agent, label):
+            purpose = "retry"
+        if purpose in ("repair", "retry", "wrapup"):
+            label += f" {purpose}"
+        host = cfg.split_address(agent)[1]
+        shown = "".join(f" · {k} {v}" for k, v in settings.items())
+        self.event("turn_start", label + (" (resumed)" if resume_id else "") + shown + f" · on {host}", agent,
+                   purpose=purpose)
+        limit = self.config.turn_timeout_s if timeout is None else timeout
+        started: dict = {}
+        scope = remote.scope_for(self.thread_id, agent)
+        emit = lambda kind, text: (None if kind == "progress_note"  # noqa: E731
+                                   else self.event(kind, text, agent))
+
+        def on_start(info: dict) -> None:
+            started.update(info)
+            # Which build, CLI and recipe ran it, there (#32).
+            self.event("remote", f"{host}: agent-bus {info['agent_bus']} ({info['platform']}) · {info['version']} · "
+                                 f"recipe {info['harness']}/{info['recipe']}", agent)
+
+        def go(text: str, session: str | None, attempt: int) -> TurnResult | None:
+            # Checked last, just before the hand-off: only a turn started in time may post past
+            # a discussion's deadline (#74).  The time limit crosses the pipe as a duration.
+            left = self.deadline_left()
+            if left <= 0:
+                return None
+            budget = max(30.0, min(limit, left))
+            self.event("turn_limit", f"{round(budget)} s", agent)
+            return remote.run(self.config, agent, turn_id=f"{self.job['id']}.{secrets.token_hex(6)}.{attempt}",
+                              prompt=text, scope=scope, timeout_s=budget, resume_id=session, settings=settings,
+                              emit=emit, cancelled=self.cancelled, on_start=on_start)
+
+        res = go(prompt, resume_id, 1)
+        if res is None:
+            self.event("turn_end", "failed: the discussion's deadline passed before the turn started", agent)
+            return TurnResult(ok=False, error="the discussion's deadline passed before the turn started")
+        fresh = False
+        if resume_only and not res.ok and not res.quota:
+            self.event("error", f"resume failed ({res.error}); not starting a fresh session", agent)
+        elif (not res.ok and resume_id and not res.unreachable and not res.timed_out and not res.quota
+                and not res.format_changed and not res.incomplete and not res.config_error and not res.refused
+                and not self.cancelled()):
+            # An ordinary resume failure, as for a local turn: once more in a fresh session, with
+            # the self-contained prompt.  Never after a disconnect, a usage limit or format drift.
+            self.event("error", f"resume failed ({res.error}); starting a fresh session" + tokens(res), agent)
+            again = go(fresh_prompt or prompt, None, 2)
+            if again is not None:
+                res, fresh = again, True
+        self.turn_fresh = fresh or not resume_id
+        self.event("turn_end", ("ok" if res.ok else f"failed: {res.error}") + tokens(res), agent)
+        self.check()  # a worker that lost its lease records nothing: a late result never posts
+        # What the other machine said about a failure stays in the events above.  The callers
+        # put a turn's error in a system notice, which must be this machine's own words.
+        reason = drift_reason(res.error or "")
+        res.error = self.remote_error(agent, res, reason)
+        if res.unreachable:
+            if not self.debriefing:
+                with self.fenced():
+                    self.bus.set_peer_drift(self.thread_id, agent, unvotable.REMOTE_MARK, "couldn't be reached")
+            self.remote_notice(agent)
+            return res  # the pinned session stays, for the resume once the host is back
+        if fresh and res.launched:
+            self.set_peer_session(agent, None)
+        if res.discard_session:
+            # Its machine withdrew its isolation evidence after the turn ran, or no longer
+            # vouches for the session this one pinned: that session must not be resumed.
+            if self.bus.peer_session(self.thread_id, agent) in {resume_id, res.external_id} - {None}:
+                self.set_peer_session(agent, None)
+            if res.remote_code == "SESSION_UNKNOWN":
+                self.system(f"{agent}'s conversation on {host} can't be resumed: {host} has no record that it "
+                            "started it for this thread, or no longer vouches for it. Nothing was run; its next "
+                            "turn here starts a new conversation.")
+            else:
+                self.system(f"{agent}'s turn was failed before its output was used: its machine withdrew its "
+                            f"isolation evidence after the turn ran. Its turns are refused until `agent-bus doctor "
+                            f"--live` passes on {host}.")
+            return res
+        if res.quota:
+            self.record_quota(agent, model, res.quota)
+            if resume_id:
+                self.set_peer_session(agent, resume_id)
+            return res
+        # The version its machine reported is that machine's word (it is in the `remote` event
+        # above): the drift row and the notice, which are this machine's, don't quote it.
+        version = f"its CLI on {host}"
+        if res.format_changed:
+            if not self.debriefing:
+                with self.fenced():
+                    self.bus.set_peer_drift(self.thread_id, agent, version, reason)
+            self.format_notice(agent, version, reason)
+            if resume_id:
+                self.set_peer_session(agent, resume_id)
+            return res
+        if res.config_error:
+            if not self.debriefing:
+                with self.fenced():
+                    self.bus.set_peer_drift(self.thread_id, agent, unvotable.CONFIG_MARK, "refused its model")
+            self.config_notice(agent, model)
+            if resume_id:
+                self.set_peer_session(agent, resume_id)
+            return res
+        if res.refused or res.incomplete:
+            return res  # the callers report it; any pinned conversation stays
+        if res.ok:
+            with self.fenced():
+                quota.clear_for(self.bus, self.config, agent, model)
+        if res.external_id:
+            self.set_peer_session(agent, res.external_id)
+        return res
+
+    @staticmethod
+    def remote_error(agent: str, res: TurnResult, drift: str) -> str | None:
+        """A failed remote turn's error in fixed wording, by what kind of failure it was: never
+        the other machine's own text, which could say anything (#18, "Thread notices use fixed
+        wording")."""
+        if res.ok:
+            return None
+        name, host = cfg.split_address(agent)
+        if res.unreachable:
+            return f"REMOTE_UNREACHABLE: {host} gave no usable result for {agent}'s turn"
+        if res.quota:
+            return f"{agent} is out of usage on {host}"
+        if res.format_changed:
+            return f"PEER_FORMAT_CHANGED: {agent} exited normally {drift}"
+        if res.config_error:
+            return f"PEER_MISCONFIGURED: {agent}'s model provider refused its model or region"
+        if res.remote_code == "SESSION_UNKNOWN":
+            return f"{host} has no conversation of {agent}'s to resume for this thread"
+        if res.discard_session or res.remote_code == "ISOLATION_UNVERIFIED":
+            return (f"ISOLATION_UNVERIFIED: {host}'s launch gate refused {agent}'s turn; run `agent-bus doctor --live "
+                    f"--agent {name}` on {host}")
+        if res.remote_code == "AGENT_UNAVAILABLE":
+            return f"AGENT_UNAVAILABLE: {agent} isn't available on {host} any more"
+        if res.remote_code == "BAD_REQUEST":
+            return f"{host} refused the request for {agent}'s turn (is its agent-bus the same version?)"
+        if res.remote_code == remote.PROMPT_TOO_LARGE:  # this machine's own refusal, before the pipe opened
+            return f"{agent}'s turn wasn't sent: its prompt is over the size a remote request may hold"
+        if res.timed_out:
+            return "turn timed out"
+        if res.incomplete:
+            return f"PEER_TURN_INCOMPLETE: {agent}'s turn stopped before its reply"
+        if res.refused:
+            return f"{agent}'s turn was refused on {host}, to keep it isolated"
+        if res.error in ("cancelled", "the discussion's deadline passed before the turn started"):
+            return res.error
+        return f"{agent}'s turn failed on {host}"
+
+    def remote_notice(self, agent: str) -> None:
+        """One notice per agent per job, in fixed wording, when a turn on another machine gave
+        no acceptable result.  What the pipe said stays in the progress events."""
+        with self._quota_lock:
+            if ("remote", agent) in self.quota_noticed:
+                return
+            self.quota_noticed.add(("remote", agent))
+        host = cfg.split_address(agent)[1]
+        self.system(f"REMOTE_UNREACHABLE: {agent}'s turn got no result from {host} (it couldn't be reached, the "
+                    "connection dropped, or its answer wasn't usable). Nothing of that turn was posted and its "
+                    f"conversation is kept. Once {host} is back, {self.retry_hint()}.")
+
     def settle_usage(self, ad: Adapter, model: str | None, res: TurnResult, resumed: bool,
                      row: int | None) -> None:
         """Record a CLI run's tokens, or drop its started row when the CLI never launched (#129)."""
@@ -1447,24 +1645,8 @@ class Worker:
         return res
 
     def record_quota(self, agent: str, model: str | None, found: dict) -> None:
-        now = time.time()
-        reset = found.get("resets_at")
-        source = found.get("source") if found.get("source") in quota.REASONS else "heuristic"
-        estimated = not (isinstance(reset, (int, float)) and reset > now)
-        if source == "auth":
-            # Credentials don't come back by themselves: until the human clears it (#36).
-            until, estimated = now + quota.AUTH_BLOCK_S, True
-        elif estimated:
-            until = now + (quota.THROTTLE_COOLDOWN_S if source == "throttle" else self.config.quota_cooldown_s)
-        else:
-            until = min(max(reset, now + 60), now + 7 * 86400)
         with self.fenced():  # the cache is shared: only a worker that still holds its lease writes it
-            subj = quota.subject(self.config, agent)  # shared by every participant on it
-            block = self.bus.set_quota_block(subj, until, source, quota.reason(subj, source),
-                                             scope=quota.scope_for(self.config, agent, model, source,
-                                                                   per_model=found.get("scope") == "model"),
-                                             estimated=estimated)
-        found.update(resets_at=until)
+            block = quota.record(self.bus, self.config, agent, model, found)
         self.quota_notice(agent, block)
 
     def config_notice(self, agent: str, model: str | None) -> None:
@@ -1492,6 +1674,10 @@ class Worker:
     def drifted(self, agent: str, drift: dict) -> TurnResult:
         """The result of a turn skipped because ``agent``'s format drift (or a refused model)
         is on record here."""
+        if drift["version"] == unvotable.REMOTE_MARK:
+            self.remote_notice(agent)
+            return TurnResult(ok=False, unreachable=True, launched=False,
+                              error=f"REMOTE_UNREACHABLE: {agent}'s machine gave no result earlier in this discussion")
         if drift["version"] == unvotable.CONFIG_MARK:
             self.config_notice(agent, quota.peer_model(self.config, self.thread(), agent))
             return TurnResult(ok=False, config_error=True,
@@ -1520,6 +1706,8 @@ class Worker:
             self.quota_notice(agent, reason["block"])
         elif reason["why"] == "config":
             self.config_notice(agent, quota.peer_model(self.config, self.thread(), agent))
+        elif reason["why"] == "remote":
+            self.remote_notice(agent)
         else:
             self.format_notice(agent, reason["version"], reason["reason"])
 
@@ -1540,6 +1728,14 @@ class Worker:
 
     def preamble(self, agent: str, t: dict) -> str:
         repo_note = f" in {t['repo']}" if t["repo"] else ""
+        if cfg.is_remote(agent):
+            # No local adapter stands in for an agent on another machine (#18): whether its
+            # turns may search the web is that machine's setting, which this one doesn't know,
+            # so the prompt says nothing about it.  Such a thread has no repo or read repos.
+            return prompts.PREAMBLE.format(
+                agent=agent, thread=t["id"], participants=", ".join(t["participants"]),
+                initiator="the human user" if t["initiator"] == HUMAN else t["initiator"], repo_note="",
+                web_note="")
         # Web search as the turn itself resolves it.
         peer = adapter(agent, self.config, repo=t["repo"], read_repos=self.read_repo_paths(t))
         return prompts.PREAMBLE.format(
@@ -1832,7 +2028,7 @@ class Worker:
         """Run one turn for ``agent`` and post its proposal or vote (only a vote on ``target``,
         when given: the reconcile turn, #234)."""
         res = self.turn(agent, prompt, resume=resume, fresh_prompt=fresh_prompt, stage=stage)
-        if res.quota or res.format_changed or res.config_error:
+        if res.quota or res.format_changed or res.config_error or res.unreachable or res.discard_session:
             return  # noticed in turn(); no cursor move, no repair, no partial vote
         if res.incomplete:
             # Stopped partway with no reply: report it, and never repair or post a move.
@@ -1860,7 +2056,7 @@ class Worker:
                       else prompts.REPAIR)
             res2 = self.turn(agent, repair, fresh_prompt=(fresh_prompt or prompt) + "\n\n" + repair, purpose="repair",
                              stage=stage)
-            if res2.quota or res2.format_changed or res2.config_error:
+            if res2.quota or res2.format_changed or res2.config_error or res2.unreachable or res2.discard_session:
                 return  # out of usage or format drift mid-repair: post nothing from either attempt
             if res2.incomplete:
                 self.system(f"{agent} could not repair its reply: {res2.error}")
@@ -3813,7 +4009,7 @@ class Worker:
         asker = self.job["params"].get("asker") or t["initiator"]
         to = None if asker == HUMAN else asker  # the human user reads the whole thread
         res = self.turn(agent, self.debrief_prompt(agent, t), resume_only=True)
-        if res.quota or res.format_changed or res.config_error:
+        if res.quota or res.format_changed or res.config_error or res.unreachable or res.discard_session:
             return  # noticed in turn(), with how to retry
         text = (res.text or "").strip()
         if not res.ok or not text:
