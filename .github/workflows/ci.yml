@@ -15,8 +15,15 @@ concurrency:
 
 jobs:
   check:
-    name: nix flake check
-    runs-on: ubuntu-latest
+    # Linux and macOS: the package build runs the test suite, and a Mac owns
+    # the bus in the owner's own setup (#18), so a Linux-only name at import
+    # time (#377) or a slow Mac build host (#381) breaks a real install.
+    name: nix flake check (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: cachix/install-nix-action@v32
@@ -37,3 +44,27 @@ jobs:
           authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
       - name: Run flake checks (build + pytest + hm-module)
         run: nix flake check -L
+
+  pip:
+    # Without Nix: agent-bus must install and pass its tests from PyPI-style
+    # packaging alone, on Linux and macOS.
+    name: pip install + pytest (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Install
+        run: python -m pip install . pytest pytest-xdist pyyaml
+      # pytest imports the checkout (pythonpath = src), so check the installed
+      # package itself imports, from outside the checkout (codex-1 on #382).
+      - name: Import the installed package
+        working-directory: ${{ runner.temp }}
+        run: python -I -c 'import agent_bus.cli, agent_bus.db, agent_bus.writable, agent_bus.worker' && agent-bus --help >/dev/null
+      - name: Test
+        run: python -m pytest -q -n auto

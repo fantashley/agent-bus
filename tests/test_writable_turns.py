@@ -506,9 +506,16 @@ def test_a_head_build_must_know_writable_turns(wc):
 # ---------------------------------------------------------------- real scopes (this host)
 
 def _scopes_here() -> bool:
+    """A real contained run works here: systemd user scopes, and the unprivileged user and cgroup
+    namespaces inside them (Ubuntu 24.04's AppArmor default refuses those, as on GitHub's runners)."""
     real = Path(writable.__file__)  # noqa: F841 - the module under test, unpatched here
-    return not writable.cgroup_problems() and subprocess.run(
-        ["systemd-run", "--user", "--scope", "--quiet", "--collect", "true"], capture_output=True).returncode == 0
+    if sys.platform != "linux" or writable.cgroup_problems():
+        return False
+    try:
+        return subprocess.run(writable.contained_command(writable.scope_unit("test-probe"), ["true"]),
+                              capture_output=True, timeout=30).returncode == 0
+    except Exception:  # no unshare (BusError), no systemd-run, a hang
+        return False
 
 
 @pytest.mark.skipif(not _scopes_here(), reason="no systemd user scopes on this host")
