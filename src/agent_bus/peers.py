@@ -27,7 +27,7 @@ from typing import Callable
 from . import config as cfg
 from . import broker, snapshot
 from .config import Config
-from .db import new_uuid
+from .db import BusError, new_uuid
 from .prompts import (AGY_HEADLESS, AGY_HEADLESS_COMMANDS, AGY_HEADLESS_COMMANDS_NO_WEB, AGY_HEADLESS_NO_WEB,
                       COPILOT_HEADLESS, HEADLESS)
 
@@ -521,12 +521,39 @@ class Adapter:
                  cancelled: Callable[[], bool], plan: _CheckInPlan | None) -> tuple[int, bool, list[str]] | TurnResult:
         """One run of the CLI process, until it exits, ``end`` passes, the turn is cancelled, or
         ``plan`` stops it for a check-in: (exit code, timed out, stderr's tail)."""
+        argv = [self.executable(), *inv.argv[1:]] if self.launch_dir else inv.argv
+        contain = (self.commands or {}).get("contain")
+        unit = None
+        if contain is not None:
+            # A writable turn (#17 stage 2): the CLI and everything it starts in a scope and a
+            # cgroup namespace of their own, which the caller empties (writable.quiesce) once the
+            # run ends, before anything reads the workspace.
+            from . import writable
+            try:
+                unit = writable.scope_unit(str(self.commands.get("tag") or "turn"))
+                argv = writable.contained_command(unit, argv)
+            except (BusError, ValueError) as e:
+                return TurnResult(ok=False, error=f"PEER_SETUP: the turn can't be contained: {e}", refused=True,
+                                  launched=False)
         try:
             proc = subprocess.Popen(
-                [self.executable(), *inv.argv[1:]] if self.launch_dir else inv.argv, cwd=cwd, stdin=subprocess.PIPE if inv.stdin is not None else subprocess.DEVNULL,
+                argv, cwd=cwd, stdin=subprocess.PIPE if inv.stdin is not None else subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True, env=env)
         except OSError as e:
             return TurnResult(ok=False, error=f"could not start {inv.argv[0]}: {e}", launched=False)
+        if contain is not None:
+            try:
+                ok = contain(proc.pid, unit)
+            except Exception as e:  # noqa: BLE001
+                ok, why = False, repr(e)
+            else:
+                why = "it never got into its own scope and cgroup namespace"
+            if not ok:
+                # Ended at once, and its scope emptied by the caller: nothing the CLI could have
+                # started is left, and the turn is refused (fail closed).
+                _killpg(proc)
+                return TurnResult(ok=False, error=f"PEER_SETUP: the turn couldn't be contained ({why}); it was "
+                                                  "ended", refused=True, external_id=st.external_id)
         spawned = (self.commands or {}).get("on_spawn")
         if spawned is not None:  # a command turn's read slot stays taken while it runs (#17, codex-1)
             try:
@@ -1435,12 +1462,21 @@ def credential_paths(env: dict[str, str] | None = None, extra: tuple[str, ...] =
     paths += _linked_targets(paths)
     db = cfg.db_path()
     paths += [str(cfg.state_dir()), str(cfg.config_path()), str(db), f"{db}-wal", f"{db}-shm", f"{db}-journal",
-              str(cfg.state_dir().with_name(cfg.state_dir().name + "-work")), *extra]
+              str(cfg.state_dir().with_name(cfg.state_dir().name + "-work")), *writable_root_mask(), *extra]
     # Each by its real location only: `a/link/..` isn't `a` when `link` is a symlink, and bwrap
     # can't mask a symlink itself ("Can't mount on symlink destination", codex 0.173.0, e.g. a
     # Home Manager ~/.bash_profile), while masking its target makes it unreadable too.
     paths = list(dict.fromkeys(os.path.realpath(p) for p in paths))
     return [p for p in paths if not any(q != p and _within_path(p, q) for q in paths)]
+
+
+def writable_root_mask() -> list[str]:
+    """The configured ``writable_root`` (#17 stage 2): every change workspace is under it, and no
+    command turn may read another thread's (a writable turn is granted its own workspace inside
+    it).  Read from the config as it is now; a config that can't be loaded fails the turn rather
+    than leaving the root readable."""
+    root = cfg.Config.load().writable_root
+    return [root] if root else []
 
 
 def _linked_targets(paths: list[str], depth: int = 3, limit: int = 2000) -> list[str]:
@@ -2128,6 +2164,21 @@ CODEX_PROFILE = "agent_bus_review"
 LOOPBACK_NO_PROXY = "localhost,127.0.0.1,::1"
 # Package data (pyproject.toml): read-only where agent-bus is installed, outside any copy.
 PEER_SHELL_STARTUP = Path(__file__).resolve().parent / "peer_shell" / ".zshenv"
+# A writable turn's commands' startup file (PR 2 of #17 stage 2): the same NO_PROXY, and the
+# per-file size cap (``ulimit -f``, soft and hard, which an unprivileged command can't raise).
+WRITABLE_SHELL_STARTUP = Path(__file__).resolve().parent / "peer_shell_writable" / ".zshenv"
+
+
+def writable_shell_startup() -> tuple[str, str]:
+    """BASH_ENV and ZDOTDIR for a writable turn's commands, whatever its network: WRITABLE_SHELL_STARTUP,
+    which caps the size of every file they write (``writable.MAX_FILE_BYTES``) and sets NO_PROXY as
+    PEER_SHELL_STARTUP does.  The cap can't go on the CLI itself: Codex's own state files (its
+    sqlite logs) are far larger.  A turn is refused if the file is missing (a broken install)."""
+    path = WRITABLE_SHELL_STARTUP
+    if not path.is_file():
+        raise PeerSetupError(f"PEER_SETUP: agent-bus's startup file for a writable turn's commands is missing "
+                             f"({path}): reinstall agent-bus.")
+    return str(path), str(path.parent)
 
 
 def peer_shell_startup() -> tuple[str, str]:
@@ -2254,7 +2305,10 @@ class CodexAdapter(Adapter):
     # 7: a review turn in a repo with peer_commands runs commands in a writable copy, under a
     # permission profile of agent-bus's own and without ~/.codex/config.toml; every resume
     # names its directory (`exec -C <dir> resume`: 0.173.0 resumed in the old one) (#17).
-    recipe = "7"
+    # 8: a writable turn (#17 stage 2, PR 2) runs in a change workspace under writable_root, in a
+    # systemd scope and a cgroup namespace of its own, its commands' files capped in size; every
+    # command turn masks writable_root.
+    recipe = "8"
     known_events = frozenset({"thread.started", "turn.started", "item.started", "item.updated", "item.completed",
                               "turn.completed", "turn.failed", "error"})
     default_command = cfg.AGENT_INFO["codex"]["cli"]
@@ -2565,6 +2619,8 @@ class CodexAdapter(Adapter):
             # its proxy also lets a request reach the host's own 127.0.0.1 (a listener there
             # answered through it).
             guard["BASH_ENV"], guard["ZDOTDIR"] = peer_shell_startup()
+        if c.get("writable"):
+            guard["BASH_ENV"], guard["ZDOTDIR"] = writable_shell_startup()
         return args + ["-c", "allow_login_shell=false", "-c", "features.shell_snapshot=false",
                        "-c", 'shell_environment_policy.inherit="core"',
                        "-c", f"shell_environment_policy.set={_toml_table(guard)}"]

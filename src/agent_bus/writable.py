@@ -256,6 +256,8 @@ def cgroup_problems() -> list[str]:
         problems.append("this kernel's cgroups have no cgroup.kill (Linux 5.14 or later is needed)")
     if not shutil.which("systemd-run"):
         problems.append("systemd-run isn't on PATH")
+    if not _unshare():
+        problems.append("unshare (util-linux) isn't on PATH: a turn runs in a cgroup namespace of its own")
     runtime = os.environ.get("XDG_RUNTIME_DIR")
     if not runtime or not os.path.exists(os.path.join(runtime, "systemd", "private")) \
             and not os.path.exists(os.path.join(runtime, "bus")):
@@ -277,6 +279,52 @@ def scope_command(unit: str, argv: list[str]) -> list[str]:
     if not UNIT.fullmatch(unit):
         raise ValueError(f"bad scope name {unit!r}")
     return ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--unit={unit}", "--", *argv]
+
+
+def _unshare() -> str | None:
+    found = shutil.which("unshare")
+    return os.path.realpath(found) if found and os.path.isabs(found) else None
+
+
+def contained_command(unit: str, argv: list[str]) -> list[str]:
+    """``argv`` as a writable turn launches it (PR 2, docs/design/writable-participants.md
+    "Containment"): in a transient scope of its own (``scope_command``), and there in a cgroup
+    namespace rooted at that scope (``unshare --user --map-current-user --cgroup``: no mount or
+    pid namespace, so the CLI's own sandbox nests as it runs unwrapped).  Step 0 found that a
+    same-user process outside a cgroup namespace can move itself into a sibling scope; inside
+    one, with nsdelegate, the move is refused, so nothing the turn starts can leave the scope
+    that ``quiesce`` empties.  The uid inside stays the user's, and an exec drops the namespace's
+    capabilities (a non-root uid)."""
+    unshare = _unshare()
+    if not unshare:
+        raise BusError("CGROUP_UNAVAILABLE", "unshare (util-linux) isn't on agent-bus's PATH")
+    return scope_command(unit, [unshare, "--user", "--map-current-user", "--cgroup", "--", *argv])
+
+
+def _cgroup_ns(pid: int) -> str | None:
+    try:
+        return os.readlink(f"/proc/{pid}/ns/cgroup")
+    except OSError:
+        return None
+
+
+def contained(pid: int, unit: str, wait_s: float = 10.0) -> str | None:
+    """The scope's cgroup once ``pid`` (started with contained_command) is in it and in a cgroup
+    namespace of its own (systemd-run has exec'd unshare, and unshare has unshared); None if that
+    never happened in time (the caller ends the process group and the turn: fail closed)."""
+    cgdir = scope_dir(pid, unit, wait_s)
+    if cgdir is None:
+        return None
+    own = _cgroup_ns(os.getpid())
+    deadline = time.monotonic() + wait_s
+    while time.monotonic() < deadline:
+        ns = _cgroup_ns(pid)
+        if ns is None or cgroup_of(pid) != cgdir:
+            return None
+        if ns != own:
+            return cgdir
+        time.sleep(0.01)
+    return None
 
 
 def cgroup_of(pid: int) -> str | None:
@@ -500,7 +548,7 @@ def _remove_entry(parent: int, name: str) -> None:
 
 
 def make_workspace(bus: Bus, conf: cfg.Config, thread_id: str, repo: str, base: str,
-                   snap: snapshot.Snapshot) -> dict:
+                   snap: snapshot.Snapshot, content: str | None = None) -> dict:
     """Make and record the change thread's workspace, ``<writable_root>/<bus>/<thread>/ws``: a
     plain-file, owner-only copy of the base's full snapshot (no .git or .jj), pinned by device and
     inode with the checkout and its git directory.  Refused unless the root passes check_root and
@@ -511,14 +559,18 @@ def make_workspace(bus: Bus, conf: cfg.Config, thread_id: str, repo: str, base: 
     anything is made, then its thread directory is made by agent-bus alone (an existing one, or a
     link, is refused and never touched) and pinned; everything in that directory is the thread's.
     Every directory on the way is opened without following a link, and the copy goes through the
-    thread directory's descriptor."""
+    thread directory's descriptor.
+
+    ``content``: the commit whose tree the workspace holds, when not the base's (PR 2: a workspace
+    gone or discarded between turns is rebuilt from the thread's last published proposal, still on
+    its base)."""
     if not snapshot._ID.fullmatch(thread_id):
         raise BusError("BAD_REQUEST", f"bad thread id {thread_id!r}")
-    if not SHA1.fullmatch(base):
+    if not SHA1.fullmatch(base) or (content is not None and not SHA1.fullmatch(content)):
         raise BusError("BAD_REQUEST", "the base must be a full SHA-1 commit id")
-    if not snap.path or snap.mode != "full" or snap.skipped or snap.head != base:
+    if not snap.path or snap.mode != "full" or snap.skipped or snap.head != (content or base):
         why = snap.reason or (f"{snap.skipped} entries (symlinks out of the tree, submodules) can't be copied"
-                              if snap.skipped else "it isn't a full copy of the base")
+                              if snap.skipped else "it isn't a full copy of the commit")
         raise BusError("SNAPSHOT_INCOMPLETE", f"the base's snapshot can't make a workspace: {why}")
     real_root = check_root(conf, checkout=repo)
     ident = repo_identity(repo)
@@ -569,11 +621,24 @@ def make_workspace(bus: Bus, conf: cfg.Config, thread_id: str, repo: str, base: 
     return bus.workspace(thread_id)
 
 
+def _gone_with_parents(path: str) -> bool:
+    """Whether nothing is at ``path`` and its nearest existing ancestor is a directory reached
+    without a link: gone with some of its parents, never replaced through a symlink."""
+    p = path
+    while not os.path.lexists(p):
+        if p == os.path.dirname(p):
+            return False
+        p = os.path.dirname(p)
+    return p != path and pin(p) is not None
+
+
 def verify_workspace(rec: dict) -> None:
     """Refuse a workspace whose pinned workspace, checkout or git directory is gone or replaced
     (BAD_REQUEST, or WORKSPACE_GONE when only the workspace is missing or was never finished).
     Nothing is followed."""
     ws = "gone" if rec["dev"] is None else pin_state(rec["path"], rec["dev"], rec["ino"])
+    if ws == "replaced" and _gone_with_parents(rec["path"]):
+        ws = "gone"  # its thread directory went too (a sweep, a tmpfs emptied by a reboot)
     states = {"workspace": ws,
               "checkout": pin_state(rec["repo"], rec["repo_dev"], rec["repo_ino"]),
               "git directory": pin_state(rec["gitdir"], rec["gitdir_dev"], rec["gitdir_ino"])}
@@ -583,6 +648,68 @@ def verify_workspace(rec: dict) -> None:
     if set(bad) == {"workspace"} and bad["workspace"] == "gone":
         raise BusError("WORKSPACE_GONE", f"{rec['thread_id']}'s workspace is gone")
     raise BusError("BAD_REQUEST", f"{rec['thread_id']}: " + ", ".join(f"the {k} is {v}" for k, v in bad.items()))
+
+
+def _blob_id(data: bytes) -> str:
+    import hashlib
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def codex_config_changes(rec: dict) -> list[str]:
+    """What the participant added, changed or removed under ``.codex/`` in its workspace, relative
+    to the base (docs/design/writable-participants.md: checked before every resume, before Codex
+    reads any project config there).  Each entry as git sees it (mode and blob), read without
+    following a link; anything that can't be read counts as a change (fail closed)."""
+    top = os.path.join(rec["path"], ".codex")
+    with tempfile.TemporaryDirectory(prefix="agent-bus-ref-") as scratch:
+        out = _git(rec["gitdir"], ["ls-tree", "-r", "-z", rec["base"], "--", ".codex"], scratch, _git_env()).stdout
+    base: dict[str, tuple[str, str]] = {}
+    for item in [x for x in out.split(b"\0") if x]:
+        meta, _, path = item.partition(b"\t")
+        mode, _, sha = meta.decode().split(" ")
+        base[os.fsdecode(path)] = (mode, sha)
+    now: dict[str, tuple[str, str]] = {}
+    problems: list[str] = []
+    try:
+        st = os.lstat(top)
+    except FileNotFoundError:
+        st = None
+    except OSError:
+        return [".codex: unreadable"]
+    if st is not None and not stat.S_ISDIR(st.st_mode):
+        if stat.S_ISLNK(st.st_mode):
+            now[".codex"] = ("120000", _blob_id(os.fsencode(os.readlink(top))))
+        else:
+            problems.append(".codex: not a directory")
+    elif st is not None:
+        def unreadable(e: OSError) -> None:
+            problems.append(f"{os.path.relpath(e.filename or top, rec['path'])}: unreadable")
+        for root, dirs, names in os.walk(top, followlinks=False, onerror=unreadable):
+            for name in dirs + names:
+                path = os.path.join(root, name)
+                rel = os.path.relpath(path, rec["path"])
+                try:
+                    lst = os.lstat(path)
+                    if stat.S_ISLNK(lst.st_mode):
+                        now[rel] = ("120000", _blob_id(os.fsencode(os.readlink(path))))
+                    elif stat.S_ISREG(lst.st_mode):
+                        data = _read_nofollow(rec["path"], rel)
+                        if data is None:
+                            problems.append(f"{rel}: unreadable")
+                            continue
+                        now[rel] = ("100755" if lst.st_mode & 0o100 else "100644", _blob_id(data))
+                    elif not stat.S_ISDIR(lst.st_mode):
+                        problems.append(f"{rel}: special file")
+                except OSError:
+                    problems.append(f"{rel}: unreadable")
+    for rel in sorted(set(base) | set(now)):
+        if rel not in now:
+            problems.append(f"{rel}: removed")
+        elif rel not in base:
+            problems.append(f"{rel}: added")
+        elif base[rel] != now[rel]:
+            problems.append(f"{rel}: changed")
+    return problems
 
 
 def _verify_gitdir(pub: dict) -> None:
@@ -1024,6 +1151,11 @@ class TurnOutcome:
     session_id: str | None = None
 
 
+@contextmanager
+def _held() -> Iterator[bool]:
+    yield True
+
+
 def _checkpoint(stage: str) -> None:
     """Called after each durable publication step (tests crash here)."""
 
@@ -1055,7 +1187,7 @@ def proposal_message(pub: dict) -> tuple[str, dict]:
 
 
 def publish(bus: Bus, job_id: str, thread_id: str, participant: str, outcome: TurnOutcome,
-            max_total: int) -> dict:
+            max_total: int, locked: bool = False) -> dict:
     """Publish a finished (quiescent) change turn: commit the thread's workspace, create
     ``refs/agent-bus/<thread>/<n>`` and post change_proposal, through a ``change_publications``
     row keyed by the job, so the same job replayed after a crash at any point reconciles instead
@@ -1065,7 +1197,13 @@ def publish(bus: Bus, job_id: str, thread_id: str, participant: str, outcome: Tu
     is never moved.  Returns the row, at ``posted``.  The job is to be acknowledged only after.
     A job that already published (or was refused) gets that answer whatever became of the thread
     and its workspace since (codex-7 on #373); every ref change first checks the git directory
-    pinned when the publication began."""
+    pinned when the publication began.
+
+    A new publication's ``intent`` is recorded only while neither its job nor its thread is
+    cancelled, in one transaction (``Bus.begin_publication``), and ``Bus.cancel_thread`` cancels
+    both in one too: a cancel lands either before the capture (CANCELLED, nothing published) or
+    after the intent is recorded, and the proposal then goes out.  ``locked``: the caller already
+    holds the thread's workspace lock (a change job holds it from its turn through publication)."""
     pub = bus.publication(job_id)
     if pub is None:
         rec = bus.workspace(thread_id)
@@ -1080,7 +1218,7 @@ def publish(bus: Bus, job_id: str, thread_id: str, participant: str, outcome: Tu
     if pub["state"] == "refused":
         raise BusError("WORKSPACE_REFUSED", pub["refusal"] or "the capture was refused")
     gitdir = pub["gitdir"]
-    with ws_lock(thread_id) as mine:
+    with (_held() if locked else ws_lock(thread_id)) as mine:
         if not mine:
             raise BusError("THREAD_BUSY", f"{thread_id}'s workspace is in use")
         pub = bus.publication(job_id)  # prune marks only under this lock: what it says now holds

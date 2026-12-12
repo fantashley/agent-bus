@@ -33,7 +33,8 @@ from . import __version__
 from . import config as cfg
 from . import evidence as ev
 from . import (autoresume, broker, doctor, headbuild, headprompts, isolation, procinfo, provenance, quota, snapshot,
-               unvotable, upstream, usages)
+               unvotable, upstream, usages, writable)
+from . import changes
 from .headprompts import view as prompts  # the head's review prompt text, when opted in (#138)
 from .db import HUMAN, PR_ACTORS, PR_RELAY, SYSTEM, Bus, BusError, format_dissent, over_followup_limit, review_progress
 from .peers import (ADAPTERS, Adapter, CheckIns, TurnResult, adapter, cli_version, credential_paths, extract_reply,
@@ -294,6 +295,11 @@ class Worker:
         # Each reviewer's review_path plan (#319, tools_plan), once a job.
         self._tools_plans: dict[str, tuple[list[str], bool, str | None]] = {}
         self._broker_why: dict[str, str | None] = {}  # why a brokered reviewer can't run commands (#17), once a job
+        # A change job's workspace while its turn runs (#17 stage 2, changes.run): the turn's working
+        # directory, written in a contained run (``run_writable``); and the scopes of its runs that
+        # didn't empty (nothing is captured then).
+        self.change_ws: str | None = None
+        self.unquiet: list[str] = []
 
     # ------------------------------------------------------------------ plumbing
 
@@ -346,6 +352,11 @@ class Worker:
                 self.run_review()
             elif self.job["kind"] == "debrief":
                 self.run_debrief()
+            elif self.job["kind"] == "change":
+                try:
+                    changes.run(self)
+                except changes.Refused:
+                    return 1  # refused: the job is failed and the thread told
             else:
                 raise ValueError(f"unknown job kind {self.job['kind']}")
         except LeaseLost:
@@ -952,6 +963,8 @@ class Worker:
         with a passing live check of this launch configuration (``isolation.gate``).  After the
         run, before its output is used or it is retried, the sign-in the gate relied on is read
         again (``recheck_sign_in``, #337)."""
+        if self.change_ws is not None:
+            return self.run_writable(ad, prompt, timeout, emit, **kw)
         if not commands:
             refused, g = self.isolation_gate(ad, False, cwd)
             return refused or self.recheck_sign_in(ad, g, ad.run(prompt, cwd, timeout, emit, **kw), **kw)
@@ -1000,13 +1013,32 @@ class Worker:
                 self.event("error", f"could not remove the writable copy {copy}; the next sweep tries again",
                            ad.participant)
 
-    def isolation_gate(self, ad, commands: bool, cwd: str) -> tuple[TurnResult | None, dict]:
+    def run_writable(self, ad, prompt: str, timeout: float, emit, **kw) -> TurnResult:
+        """One run of a change turn's CLI (#17 stage 2, PR 2) in its workspace (``change_ws``), the
+        only path it may write: gated as a "writable" launch, contained in a systemd scope and a
+        cgroup namespace of its own (``writable.contained_command``), and that scope emptied
+        (``writable.quiesce``: cgroup.kill, then populated 0) as soon as the run returns, whatever
+        happened, before anything else reads or changes the workspace.  A scope that won't empty,
+        or a run that never got contained, is noted in ``unquiet``: nothing is then captured."""
+        refused, g = self.isolation_gate(ad, "writable", self.change_ws)
+        if refused:
+            return refused
+        before = len(self.unquiet)
+        res = changes.contained_run(ad, self.change_ws, prompt, timeout, emit, tag=kw.pop("peer_tag", None),
+                                    path=self.tools_plan(ad.participant)[2], unquiet=self.unquiet,
+                                    note=lambda text: self.event("scope", text, ad.participant), **kw)
+        for d in self.unquiet[before:]:
+            self.event("error", f"the turn's scope {d} didn't empty after cgroup.kill", ad.participant)
+        return self.recheck_sign_in(ad, g, res, **kw)
+
+    def isolation_gate(self, ad, commands: bool | str, cwd: str) -> tuple[TurnResult | None, dict]:
         """The isolation gate (#32, t-b8903b) for a run of ``ad`` in ``cwd``: (a refusal, or None
         to launch; the gate's answer, ``isolation.gate``).  The CLI is found from the checkout
-        (``launch_dir``), never the reviewed tree."""
-        plan = self.tools_plan(ad.participant) if commands else ([], False, None)
-        g = isolation.gate(self.bus, self.config, ad, "commands" if commands else "read-only", ad.launch_dir or cwd,
-                           cwd, plan[2], plan[0])
+        (``launch_dir``), never the reviewed tree.  ``commands``: whether the run may run commands
+        in a copy, or a mode by name ("writable", a change turn's)."""
+        mode = commands if isinstance(commands, str) else ("commands" if commands else "read-only")
+        plan = self.tools_plan(ad.participant) if mode != "read-only" else ([], False, None)
+        g = isolation.gate(self.bus, self.config, ad, mode, ad.launch_dir or cwd, cwd, plan[2], plan[0])
         if g["waived"]:
             self.event("error", f"{ad.participant}'s turn runs without a passing live check of its "
                        f"{' and '.join(g['waived'])} isolation, on the waiver in participants.{ad.participant}."
@@ -1152,7 +1184,11 @@ class Worker:
         read = self.read_copies(t)
         ad = adapter(agent, self.config, settings, repo=t["repo"], read_repos=self.read_repo_paths(t))
         commands = not read_only and self.commands_on(agent, snap, launch_dir)
-        if self.in_snapshot(agent, snap, launch_dir):
+        if self.change_ws is not None:
+            # A change turn (#17 stage 2) runs in its thread's workspace, the CLI still found from
+            # the checkout; it adds no directory.
+            ad.launch_dir, cwd, add_dirs = launch_dir, self.change_ws, []
+        elif self.in_snapshot(agent, snap, launch_dir):
             # The CLI, and what it runs by a relative path, are still found from the checkout.
             # The scratch directory stays the first added one, for agy's spilled prompt parts.
             ad.launch_dir, cwd = launch_dir, snap.path
@@ -1208,6 +1244,8 @@ class Worker:
             done = self.bus._one("SELECT COUNT(*) AS n FROM messages WHERE thread_id=? AND sender=?"
                                  " AND kind='review_verdict'", self.thread_id, agent)["n"]
             label = f"pass {done + 1}"
+        elif t["kind"] == "change":
+            label = f"change {len(self.bus.publications(self.thread_id)) + 1}"
         else:
             label = f"round {t['round']}" + (f" {stage}" if stage else "")
         if purpose == "pass" and t["kind"] != "review" and self.ran_before(agent, label):
@@ -2076,6 +2114,7 @@ class Worker:
                 # A command turn of a head from before the read slots wouldn't mask them (codex-4).
                 ("read_slots",) if self.config.uses_peer_commands() else ()) + (
                 ("review_path",) if self.config.uses_review_path() else ()) + (
+                ("writable",) if self.config.uses_peer_writes() else ()) + (
                 ("agy_commands",) if self.config.uses_offline_commands() else ()) + (
                 ("claude_commands",) if self.config.uses_offline_commands("claude") else ()) + (
                 ("evidence_amends",) if any("round" in it for it in ev.of(t)) else ()) + (

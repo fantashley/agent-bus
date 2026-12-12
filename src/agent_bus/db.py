@@ -966,11 +966,18 @@ class Bus:
     def begin_publication(self, job_id: str, thread_id: str, participant: str, base: str,
                           ws_dev: int, ws_ino: int, repo: str, gitdir: str, gitdir_dev: int, gitdir_ino: int) -> dict:
         """The job's publication row: the one it already has (a replay never allocates n + 1), or
-        a new ``intent`` row with the thread's next n, allocated in the same transaction."""
+        a new ``intent`` row with the thread's next n, allocated in the same transaction.  A new
+        one only while neither the job nor the thread is cancelled (CANCELLED otherwise), checked
+        in that transaction: ``cancel_thread`` cancels both in one of its own, so a cancel lands
+        either before the intent (nothing is published) or after it (PR 2 of #17 stage 2)."""
         with self.tx():
             row = self.publication(job_id)
             if row:
                 return row
+            job = self._one("SELECT status FROM jobs WHERE id=?", job_id)
+            t = self._one("SELECT status FROM threads WHERE id=?", thread_id)
+            if (job is not None and job["status"] == "cancelled") or (t is not None and t["status"] == "cancelled"):
+                raise BusError("CANCELLED", f"{thread_id} was cancelled before its change was captured")
             n = self._one("SELECT COALESCE(MAX(n), 0) + 1 AS n FROM change_publications WHERE thread_id=?",
                           thread_id)["n"]
             now = _now()
