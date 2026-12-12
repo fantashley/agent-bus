@@ -524,6 +524,7 @@ class Adapter:
         argv = [self.executable(), *inv.argv[1:]] if self.launch_dir else inv.argv
         contain = (self.commands or {}).get("contain")
         unit = None
+        fence: tuple[int, int] | None = None
         if contain is not None:
             # A writable turn (#17 stage 2): the CLI and everything it starts in a scope and a
             # cgroup namespace of their own, which the caller empties (writable.quiesce) once the
@@ -531,31 +532,41 @@ class Adapter:
             from . import writable
             try:
                 unit = writable.scope_unit(str(self.commands.get("tag") or "turn"))
-                argv = writable.contained_command(unit, argv)
+                fence = os.pipe()
+                argv = writable.contained_command(unit, argv, fence_fd=fence[0])
                 record = self.commands.get("record_scope")
                 if record is not None:
                     record(unit)  # before the launch: a worker that dies mid-turn leaves it to settle
             except (BusError, ValueError) as e:
+                _close_fence(fence)
                 return TurnResult(ok=False, error=f"PEER_SETUP: the turn can't be contained: {e}", refused=True,
                                   launched=False)
         try:
             proc = subprocess.Popen(
                 argv, cwd=cwd, stdin=subprocess.PIPE if inv.stdin is not None else subprocess.DEVNULL,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True, env=env)
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True, env=env,
+                pass_fds=(fence[0],) if fence else ())
         except OSError as e:
+            _close_fence(fence)
             return TurnResult(ok=False, error=f"could not start {inv.argv[0]}: {e}", launched=False)
+        finally:
+            if fence:
+                os.close(fence[0])  # the child's now (or no one's)
         stop_scope = (self.commands or {}).get("stop_scope")
+        abandon = threading.Event()
 
         def end_turn() -> None:
             # The process group, and for a writable turn its whole scope (codex-1 on #375): a
             # descendant that left the group may hold the CLI's stdout open, and the read below
-            # only ends at EOF.
+            # only ends at EOF.  A scope that won't empty stops the read anyway (``abandon``):
+            # the caller then finds it still populated, keeps its record and captures nothing.
             _killpg(proc)
             if stop_scope is not None:
                 try:
-                    stop_scope()
+                    if not stop_scope():
+                        abandon.set()
                 except Exception:  # noqa: BLE001 - judged again once the run returns (contained_run)
-                    pass
+                    abandon.set()
         if contain is not None:
             try:
                 ok = contain(proc.pid, unit)
@@ -563,6 +574,12 @@ class Adapter:
                 ok, why = False, repr(e)
             else:
                 why = "it never got into its own scope and cgroup namespace"
+            if ok:
+                try:
+                    os.write(fence[1], b"go\n")  # contained: the CLI may start now
+                except OSError:
+                    ok, why = False, "the launch fence couldn't be opened"
+            _close_fence((None, fence[1]))
             if not ok:
                 # Ended at once, and its scope emptied by the caller: nothing the CLI could have
                 # started is left, and the turn is refused (fail closed).
@@ -675,7 +692,8 @@ class Adapter:
             threading.Thread(target=feed_stdin, daemon=True).start()
         assert proc.stdout
         try:
-            rc = self._read_stream(proc, st, emit, plan, stdin_lock if inv.keep_stdin else None)
+            rc = self._read_stream(proc, st, emit, plan, stdin_lock if inv.keep_stdin else None,
+                                   source=_lines_until(proc, abandon) if stop_scope is not None else None)
         except BaseException:
             # Nothing of the turn may outlive a failed read: the worker removes a writable copy
             # once this returns (#17).
@@ -701,10 +719,11 @@ class Adapter:
         return rc, timed_out, stderr_tail
 
     def _read_stream(self, proc: subprocess.Popen, st: StreamState, emit: Emit, plan: _CheckInPlan | None = None,
-                     stdin_lock: threading.Lock | None = None) -> int:
+                     stdin_lock: threading.Lock | None = None, source=None) -> int:
         """Parse the CLI's stdout until it ends (or the stream aborts the turn, or ``plan`` stops
-        it for a check-in); its exit code."""
-        for line in proc.stdout:
+        it for a check-in); its exit code.  ``source``: its lines, when not read from
+        ``proc.stdout`` directly (a writable turn's, ``_lines_until``)."""
+        for line in (proc.stdout if source is None else source):
             line = line.strip()
             if not line:
                 continue
@@ -953,6 +972,40 @@ def probe_version(launch: str, cwd: str | None = None) -> str | None:
 
 # How long _killpg gives a stopped turn's process group to exit after SIGTERM.
 KILL_GRACE_S = 5.0
+
+
+def _close_fence(fence: tuple[int | None, int | None] | None) -> None:
+    for fd in fence or ():
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _lines_until(proc: subprocess.Popen, abandon: threading.Event):
+    """The lines of ``proc``'s stdout, read from its descriptor so that the read can stop without
+    an EOF: once ``abandon`` is set (a writable turn whose scope wouldn't empty, codex-1 on #375,
+    where whatever is left may hold the pipe open for good)."""
+    import codecs
+    import select
+    fd = proc.stdout.fileno()
+    dec = codecs.getincrementaldecoder("utf-8")("replace")
+    buf = ""
+    while not abandon.is_set():
+        ready, _, _ = select.select([fd], [], [], 0.2)
+        if not ready:
+            continue
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            buf += dec.decode(b"", final=True)
+            if buf:
+                yield buf
+            return
+        buf += dec.decode(chunk)
+        while "\n" in buf:
+            line, buf = buf.split("\n", 1)
+            yield line + "\n"
 
 
 def _killpg(proc: subprocess.Popen) -> None:

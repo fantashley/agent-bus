@@ -64,7 +64,8 @@ PROTOCOL = 2
 # "claude_commands": the worker runs a Claude reviewer's commands through that tool too (#17); an
 # older build refuses a config that sets offline_commands on a Claude participant.
 # "writable": the repos key peer_writes, and every command turn masks writable_root, where change
-# workspaces are (#17 stage 2); an older worker's command turns could read another thread's.
+# workspaces are, and every recorded workspace wherever it is (#17 stage 2); an older worker's
+# command turns could read another thread's.
 FEATURES = ("read_repos", "peer_commands", "evidence_amends", "root_base", "review_path", "upstream_sources",
             "read_slots", "agy_commands", "claude_commands", "writable")
 ENV = "AGENT_BUS_HANDOFF"

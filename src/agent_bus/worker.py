@@ -1014,6 +1014,12 @@ class Worker:
                 self.event("error", f"could not remove the writable copy {copy}; the next sweep tries again",
                            ad.participant)
 
+    def needs_writable_build(self) -> bool:
+        """Whether a head build running this job's turns must have the "writable" feature: the
+        config uses writable turns, or any change workspace is recorded, wherever (a build with
+        it masks every recorded one in its command turns; codex-4 on #375)."""
+        return self.config.uses_peer_writes() or bool(writable.recorded_paths(self.bus))
+
     def run_writable(self, ad, prompt: str, timeout: float, emit, **kw) -> TurnResult:
         """One run of a change turn's CLI (#17 stage 2, PR 2) in its workspace (``change_ws``), the
         only path it may write: gated as a "writable" launch, contained in a systemd scope and a
@@ -2118,7 +2124,7 @@ class Worker:
                 # A command turn of a head from before the read slots wouldn't mask them (codex-4).
                 ("read_slots",) if self.config.uses_peer_commands() else ()) + (
                 ("review_path",) if self.config.uses_review_path() else ()) + (
-                ("writable",) if self.config.uses_peer_writes() else ()) + (
+                ("writable",) if self.needs_writable_build() else ()) + (
                 ("agy_commands",) if self.config.uses_offline_commands() else ()) + (
                 ("claude_commands",) if self.config.uses_offline_commands("claude") else ()) + (
                 ("evidence_amends",) if any("round" in it for it in ev.of(t)) else ()) + (

@@ -226,7 +226,11 @@ def _containment(bus) -> dict:
     why = writable.cgroup_problems()
     if why:
         return {"contained": False, "why": "; ".join(why)}
-    out: dict = {"contained": True, "file_cap": writable.MAX_FILE_BYTES}
+    import hashlib
+    import sys
+    out: dict = {"contained": True, "file_cap": writable.MAX_FILE_BYTES,
+                 "fence": {"python": os.path.realpath(sys.executable),
+                           "sha256": hashlib.sha256(writable.FENCE.encode()).hexdigest()}}
     for name, found in (("systemd-run", writable.systemd_run()), ("unshare", writable._unshare())):
         # The very files a writable turn is launched with (codex-6 on #375).
         ident = peers.cli_identity(found, "/") if found else None

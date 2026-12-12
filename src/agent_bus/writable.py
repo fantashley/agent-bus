@@ -32,6 +32,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -300,7 +301,32 @@ def _unshare() -> str | None:
     return _absolute("unshare")
 
 
-def contained_command(unit: str, argv: list[str]) -> list[str]:
+# The launch fence (codex-2 on #375): the contained command execs the CLI only once the worker,
+# having seen it in its scope and cgroup namespace, writes "go" on the pipe at fd argv[1].  A
+# launcher whose worker died before that reads EOF (the kernel closes the write end) and exits,
+# so a scope that appears after recovery gave up on it can hold nothing that writes.
+FENCE = (
+    "import os, sys\n"
+    "fd = int(sys.argv[1])\n"
+    "got = b''\n"
+    "while len(got) < 3:\n"
+    "    part = os.read(fd, 3 - len(got))\n"
+    "    if not part:\n"
+    "        break\n"
+    "    got += part\n"
+    "os.close(fd)\n"
+    "if got != b'go\\n':\n"
+    "    sys.exit(97)\n"
+    "os.execv(sys.argv[2], sys.argv[2:]) if os.path.isabs(sys.argv[2]) else os.execvp(sys.argv[2], sys.argv[2:])\n"
+)
+
+
+def fence_command(fd: int, argv: list[str]) -> list[str]:
+    """``argv`` behind the launch fence (FENCE), reading "go" from inherited fd ``fd``."""
+    return [os.path.realpath(sys.executable), "-I", "-S", "-c", FENCE, str(fd), *argv]
+
+
+def contained_command(unit: str, argv: list[str], fence_fd: int | None = None) -> list[str]:
     """``argv`` as a writable turn launches it (PR 2, docs/design/writable-participants.md
     "Containment"): in a transient scope of its own (``scope_command``), and there in a cgroup
     namespace rooted at that scope (``unshare --user --map-current-user --cgroup``: no mount or
@@ -312,6 +338,8 @@ def contained_command(unit: str, argv: list[str]) -> list[str]:
     unshare = _unshare()
     if not unshare:
         raise BusError("CGROUP_UNAVAILABLE", "unshare (util-linux) isn't on agent-bus's PATH")
+    if fence_fd is not None:
+        argv = fence_command(fence_fd, argv)
     return scope_command(unit, [unshare, "--user", "--map-current-user", "--cgroup", "--", *argv])
 
 
@@ -421,7 +449,9 @@ def scope_cgroup(unit: str) -> tuple[bool, str | None]:
 
 def settle_scopes(bus: Bus, thread_id: str, wait_s: float = 30.0) -> list[str]:
     """Empty every scope recorded for the thread's writable turns (``Bus.add_scope``, before each
-    launch) and forget those seen empty.  Returns the ones still running, or that can't be told
+    launch) and forget those seen empty.  One never seen, and not loaded now, is forgotten: its
+    launcher either never made it, or is behind the launch fence (FENCE), which its dead worker
+    never opened, so nothing in it ever runs the CLI.  Returns the ones still running, or that can't be told
     apart from running: while any is left, the workspace may still be written to, so it is neither
     reused, captured nor removed (codex-2 on #375).  A worker that died mid-turn, or a scope that
     wouldn't empty, leaves its record for this."""
@@ -803,7 +833,8 @@ def _remove_locked(bus: Bus, thread_id: str) -> bool:
         max_total = cfg.Config.load().max_snapshot_bytes
     except Exception:  # noqa: BLE001 - an unreadable config: kept for the next sweep
         return False
-    recover_publications(bus, thread_id, max_total)
+    if recover_publications(bus, thread_id, max_total):
+        return False  # its only copy of an unpublished turn's work: kept for the next try
     try:
         parent = _open_dir(os.path.dirname(rec["tdir"]))
     except FileNotFoundError:
@@ -901,6 +932,13 @@ def prune(bus: Bus, older_than_s: float = 0.0) -> dict:
             except BusError:
                 closed = True
             if closed:
+                # An intent a dead worker left before capturing anything is refused here, under the
+                # lock: never captured (and its ref created) by the workspace's removal after this
+                # scan (codex-10 on #375).
+                for pub in bus.publications(tid):
+                    if pub["state"] == "intent" and pub["commit_id"] is None and not pub["pruned_at"]:
+                        bus.advance_publication(pub["job_id"], "intent", "refused",
+                                                refusal="CHANGE_PRUNED: its thread was pruned before it was captured")
                 with bus.tx():
                     in_use = bus.open_review_commits()
                     for pub in bus.publications(tid):

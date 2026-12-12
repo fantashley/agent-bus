@@ -39,7 +39,9 @@ class FakeScopes:
     def __init__(self, monkeypatch):
         self.contained, self.quiesced, self.quiet, self.seen = True, [], True, True
         monkeypatch.setattr(writable, "cgroup_problems", lambda: [])
-        monkeypatch.setattr(writable, "contained_command", lambda unit, argv: argv)
+        # No scope, but the real launch fence: the CLI starts only once the worker says "go".
+        monkeypatch.setattr(writable, "contained_command", lambda unit, argv, fence_fd=None:
+                            argv if fence_fd is None else writable.fence_command(fence_fd, argv))
         monkeypatch.setattr(writable, "scope_dir",
                             lambda pid, unit, wait_s=10.0: f"/sys/fs/cgroup/fake/{unit}.scope" if self.seen else None)
         monkeypatch.setattr(writable, "contained",
@@ -730,3 +732,90 @@ def test_a_detached_process_holding_the_clis_stdout_is_ended_with_the_scope(wc, 
 
 REAL = {name: getattr(writable, name) for name in
         ("cgroup_problems", "contained_command", "scope_dir", "contained", "populated", "quiesce")}
+
+
+# ---------------------------------------------------------------- review t-42a795, pass 2
+
+def test_the_launch_fence_runs_the_cli_only_on_go(tmp_path):
+    """codex-2: a launcher whose worker died (the pipe closed without "go") never runs the CLI."""
+    for word, ran in ((b"go\n", True), (b"", False), (b"no\n", False)):
+        r, w = os.pipe()
+        out = tmp_path / "ran"
+        proc = subprocess.Popen(writable.fence_command(r, ["sh", "-c", f"echo yes > {out}"]), pass_fds=(r,))
+        os.close(r)
+        if word:
+            os.write(w, word)
+        os.close(w)
+        assert proc.wait(30) == (0 if ran else 97) and out.exists() is ran
+        out.unlink(missing_ok=True)
+
+
+def test_a_scope_that_wont_empty_doesnt_hold_the_read_open(wc, monkeypatch):
+    """codex-1: a detached process holds the CLI's stdout and its scope won't empty: the read
+    stops anyway, nothing is captured, the scope's record stays."""
+    bus = wc["bus"]
+    wc["scopes"].quiet = False
+    marker = f"sleep 301.{os.getpid()}{time.time_ns() % 100000}"
+    monkeypatch.setenv("FAKE_CODEX_EDIT", f"echo first > notes.txt; setsid {marker} &")
+    t, _ = changes.start(bus, wc["conf"], str(wc["repo"]), wc["base"], "codex", "x")
+    done = threading.Event()
+    threading.Thread(target=lambda: (run_job(bus, t["id"]), done.set()), daemon=True).start()
+    try:
+        assert done.wait(60), "the turn's read never ended"
+    finally:
+        subprocess.run(["pkill", "-f", marker], check=False)
+    assert bus.thread(t["id"])["status"] == "needs_human" and not bus.publications(t["id"])
+    assert len(bus.scopes(t["id"])) == 1
+
+
+def test_removal_keeps_a_workspace_whose_publication_couldnt_be_finished(wc, monkeypatch):
+    """codex-3: the only copy of an unpublished turn's work isn't deleted."""
+    bus = wc["bus"]
+    monkeypatch.setenv("FAKE_CODEX_EDIT", EDIT)
+    monkeypatch.setattr(writable, "build_commit", lambda *a, **k: (_ for _ in ()).throw(Crash()))
+    t, job = changes.start(bus, wc["conf"], str(wc["repo"]), wc["base"], "codex", "x")
+    with pytest.raises(Crash):
+        Worker(bus, job["id"]).run()
+    from agent_bus.service import Service
+    Service(bus, HUMAN).cancel(t["id"])
+
+    def failing(*a, **k):
+        raise BusError("COMMIT_FAILED", "git commit-tree failed")
+    monkeypatch.setattr(writable, "build_commit", failing)
+    writable.sweep_workspaces(bus)
+    assert bus.workspace(t["id"]) is not None and bus.publication(job["id"])["state"] == "intent"
+    monkeypatch.undo()
+    writable.sweep_workspaces(bus)
+    assert bus.workspace(t["id"]) is None and len(proposals(bus, t["id"])) == 1
+
+
+def test_prune_refuses_an_uncaptured_intent_before_its_scan(wc, monkeypatch):
+    """codex-10: removing the workspace after the scan can't create a ref prune missed."""
+    bus, repo = wc["bus"], wc["repo"]
+    monkeypatch.setenv("FAKE_CODEX_EDIT", EDIT)
+    monkeypatch.setattr(writable, "build_commit", lambda *a, **k: (_ for _ in ()).throw(Crash()))
+    t, job = changes.start(bus, wc["conf"], str(repo), wc["base"], "codex", "x")
+    with pytest.raises(Crash):
+        Worker(bus, job["id"]).run()
+    monkeypatch.undo()
+    from agent_bus.service import Service
+    Service(bus, HUMAN).cancel(t["id"])
+    out = writable.prune(bus)
+    assert out["removed_workspaces"] == [t["id"]] and not git(repo, "for-each-ref", "refs/agent-bus/")
+    assert bus.publication(job["id"])["state"] == "refused" and not proposals(bus, t["id"])
+
+
+def test_a_recorded_workspace_needs_a_head_build_that_masks_it(wc, env):
+    """codex-4: with writable_root and peer_writes gone from the config, a recorded workspace still
+    asks a self-hosted review's head build for the "writable" feature."""
+    bus = wc["bus"]
+    t, _ = changes.start(bus, wc["conf"], str(wc["repo"]), wc["base"], "codex", "x")
+    run_job(bus, t["id"])
+    conf = set_conf(env, writable_root=None, repos=[{"path": str(wc["repo"]), "peer_commands": True}])
+    assert not conf.uses_peer_writes()
+    w = Worker(bus, bus.jobs(t["id"])[-1]["id"])
+    assert w.needs_writable_build()
+    from agent_bus.service import Service
+    Service(bus, HUMAN).cancel(t["id"])
+    writable.sweep_workspaces(bus)
+    assert not Worker(bus, bus.jobs(t["id"])[-1]["id"]).needs_writable_build()

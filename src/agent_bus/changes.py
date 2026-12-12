@@ -175,13 +175,16 @@ def contained_run(ad, ws: str, prompt: str, timeout: float, emit, *, tag: str, p
         note(f"{ad.participant}'s CLI runs in {unit}.scope, in a cgroup namespace of its own")
         return True
 
-    def stop_scope() -> None:
+    def stop_scope() -> bool:
         # From the turn's watchdog, as soon as it ends the turn (time limit, cancel, the CLI gone):
-        # nothing left in the scope may hold the CLI's stdout open (codex-1 on #375).
+        # nothing left in the scope may hold the CLI's stdout open (codex-1 on #375).  False: one
+        # didn't empty, and the read stops without waiting for EOF.
+        quiet = True
         for sc in list(seen):
             if sc["populated"] is None:
                 sc["populated"] = writable.populated(sc["cgroup"])
-            writable.quiesce(sc["cgroup"], QUIESCE_S)
+            quiet = writable.quiesce(sc["cgroup"], QUIESCE_S) and quiet
+        return quiet
 
     ad.commands = {"copy": ws, "network": ad.web_search, "tag": tag, "path": path, "slot": None, "on_spawn": None,
                    "writable": True, "contain": contain, "record_scope": record, "stop_scope": stop_scope}

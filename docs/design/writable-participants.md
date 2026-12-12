@@ -578,10 +578,20 @@ check, and `tests/test_writable_turns.py`.
     seen empty. Every job, and every workspace removal, first empties what is recorded
     (`writable.settle_scopes`). A scope still running refuses the job (it doesn't use a
     revision) and keeps the workspace.
+  - A launch fence: the contained command execs the CLI only once the worker, having seen it in
+    its scope and cgroup namespace, writes "go" on an inherited pipe (`writable.FENCE`). A
+    launcher whose worker died reads EOF and exits, so a recorded scope that was never seen and
+    isn't loaded can be forgotten.
   - Once one run's scope didn't empty, no other run starts in that job, the fresh-session
     fallback included.
   - The watchdog empties the scope as soon as it ends a turn (time limit, cancel, the CLI gone),
-    so a detached process holding the CLI's stdout can't keep the read open.
+    so a detached process holding the CLI's stdout can't keep the read open. If the scope won't
+    empty, the read stops anyway (it is read by descriptor, with a stop flag): the thread parks
+    with the scope's record kept.
+  - Removal keeps a workspace whose unfinished publication couldn't be finished. Prune refuses an
+    uncaptured intent of a closed thread under the lock, before its scan.
+  - A self-hosted review's head build needs the `writable` feature while any change workspace is
+    recorded, not only while the config uses writable turns.
   - A publication a dead worker left unfinished is finished by its own job's row
     (`writable.recover_publications`) before any further turn, and by the sweep before a closed
     thread's workspace goes. A reclaimed job only finishes its publication. An `intent` captured
