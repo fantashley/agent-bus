@@ -55,10 +55,10 @@ def test_long_lines_are_scanned_quickly():
     import time
     for run in ("a" * 65536, "a+" * 32768, "a." * 32768, "/" * 65536, "a:" * 32768, "../" * 20000):
         diff = f"diff --git a/m.py b/m.py\n--- a/m.py\n+++ b/m.py\n@@ -1 +1,2 @@\n x = 1\n+s = \"{run}\"\n"
-        started = time.monotonic()
+        started = time.process_time()  # the work's own time: a busy build host stretches the clock's
         usages._added(diff)
         usages.terms(diff)
-        assert time.monotonic() - started < 0.5, run[:4]
+        assert time.process_time() - started < 0.5, run[:4]
 
 
 def test_words_backticked_as_words_are_not_searched():

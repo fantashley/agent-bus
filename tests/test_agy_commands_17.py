@@ -590,6 +590,8 @@ def test_a_host_that_cant_set_up_namespaces_gets_no_commands(env, monkeypatch, t
     fake.chmod(0o755)
     monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
     monkeypatch.setattr(broker, "_PROBE", {})
+    # Wherever the tests run, a host that gets as far as the setup.
+    monkeypatch.setattr(broker.platform, "system", lambda: "Linux")
     why = broker.unavailable()
     assert why and "NETLINK_ROUTE" in why
 
@@ -713,7 +715,8 @@ def test_a_failed_start_leaves_no_descriptor_open(env, monkeypatch):
     """codex-6, t-6daba8: Popen failing (an oversized argument, say) closes every pipe end."""
     copy, path = grant()
     spec = broker.load_spec(spec_env(path))
-    before = len(os.listdir("/proc/self/fd"))
+    fds = "/dev/fd"  # this process's descriptors, on Linux and macOS alike
+    before = len(os.listdir(fds))
 
     def boom(*a, **k):
         raise OSError(7, "Argument list too long")
@@ -721,7 +724,7 @@ def test_a_failed_start_leaves_no_descriptor_open(env, monkeypatch):
     for _ in range(5):
         with pytest.raises(OSError):
             broker._start(spec, fake_bwrap(), "x", {"PATH": os.environ["PATH"]})
-    assert len(os.listdir("/proc/self/fd")) == before
+    assert len(os.listdir(fds)) == before
 
 
 def test_a_sandbox_that_doesnt_end_fails_the_call_and_ends_the_grant(env, monkeypatch):

@@ -4,6 +4,7 @@ agent-bus builds and installs nothing, and the CLI's own environment (where code
 sandbox launcher) is unchanged.  Since #319 they are on the commands' PATH behind a pinned bwrap
 (test_review_path_on_path_319.py); the tests here are of the prefix a turn gets when no bwrap
 can be pinned (``no_pin``)."""
+import errno
 import json
 import os
 import re
@@ -198,7 +199,12 @@ def test_a_symlink_to_a_directory_whose_name_is_not_utf8_is_left_out(env, no_spa
     # Its real location comes back from os with surrogate escapes, which pass the other checks
     # but which SQLite can't encode when the event is recorded (codex's low finding on #308).
     odd = os.path.join(os.fsencode(env["tmp"]), b"odd\xffname")
-    os.mkdir(odd)
+    try:
+        os.mkdir(odd)
+    except OSError as e:
+        if e.errno != errno.EILSEQ:
+            raise
+        pytest.skip("this filesystem takes only UTF-8 names (APFS), so no directory has such a location")
     link = env["tmp"] / "tools"
     link.symlink_to(os.fsdecode(odd))
     opt_in(env, review_path=[str(link)])

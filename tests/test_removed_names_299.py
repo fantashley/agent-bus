@@ -276,9 +276,9 @@ def test_long_changed_dotted_bindings_stay_linear():
     old = ".".join(f"a{i}" for i in range(20_000))
     new = ".".join(f"a{i}" for i in range(19_999)) + ".b"
     diff = _diff("m.nix", [f"  {old} = 1;"], [f"  {new} = 1;"])
-    start = time.monotonic()
+    start = time.process_time()  # the work's own time: a busy build host stretches the clock's
     usages.terms(diff)
-    assert time.monotonic() - start < 2
+    assert time.process_time() - start < 2
 
 
 def test_what_a_scope_reads_in_its_enclosing_scope_is_the_enclosing_scopes(tmp_path):

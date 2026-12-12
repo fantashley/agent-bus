@@ -26,6 +26,10 @@ from test_head_prompts import INSTALLED, NEW_LINE, changed, write_config
 from test_review_rounds import calls, git_repo, run_job
 
 SRC = Path(__file__).resolve().parent.parent / "src"
+# `python -m agent_bus` with the gate's inventory that of a Linux host, as conftest's
+# ``not_this_machines_platform`` makes it in this process: the build's worker is another one.
+AS_ON_LINUX = ("import sys; from agent_bus import cli, doctor; doctor.MACOS = False; "
+               "sys.exit(cli.main(sys.argv[1:]))")
 DB_SOURCE = (SRC / "agent_bus" / "db.py").read_text()
 
 
@@ -327,7 +331,7 @@ def fake_build(tmp_path, script: str | None = None) -> Path:
     out = tmp_path / "fake-build"
     (out / "bin").mkdir(parents=True, exist_ok=True)
     exe = out / "bin" / "agent-bus"
-    exe.write_text(script or f"#!/bin/sh\nPYTHONPATH={SRC} exec {sys.executable} -m agent_bus \"$@\"\n")
+    exe.write_text(script or f"#!/bin/sh\nPYTHONPATH={SRC} exec {sys.executable} -c '{AS_ON_LINUX}' \"$@\"\n")
     exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
     pkg = out / "lib" / "python3" / "site-packages" / "agent_bus"  # what check_package reads (codex-2)
     pkg.mkdir(parents=True, exist_ok=True)
