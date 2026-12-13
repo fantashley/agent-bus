@@ -111,6 +111,17 @@ def who(t: dict) -> str:
     return "the human user" if t["initiator"] == HUMAN else t["initiator"]
 
 
+def index(t: dict, limit: int) -> str:
+    """The items' titles (each cut to ``limit`` characters) with their texts' line counts, one
+    numbered line each, fenced like the items: for a long prompt's index (#387).  "" for none."""
+    rows = []
+    for i, it in enumerate(of(t), 1):
+        title = it["title"] if len(it["title"]) <= limit else it["title"][:limit - 1].rstrip() + "…"
+        n = len(it["text"].splitlines())
+        rows.append(f"{i}. {title} ({n} line{'' if n == 1 else 's'})")
+    return wrap_peer("human" if t["initiator"] == HUMAN else t["initiator"], "\n".join(rows)) if rows else ""
+
+
 def amend(items: list[dict], more: list[dict] | None, head: str, round_: int) -> list[dict] | None:
     """``items`` with ``more`` (checked items, from a later request of a review) merged in (#265):
     one with an item's title replaces every item of that title (in the first one's place), unless

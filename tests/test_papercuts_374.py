@@ -38,7 +38,7 @@ def env_set(argv) -> dict:
 
 def test_a_work_copy_has_a_temporary_directory_of_its_own(env):
     copy = work_copy(env)
-    tmp = os.path.join(copy, snapshot.TMP_NAMES[0])
+    tmp = os.path.join(copy, snapshot.tmp_names(copy)[0])
     assert os.path.isdir(tmp) and not os.path.islink(tmp) and os.stat(tmp).st_mode & 0o777 == 0o700
     assert snapshot.copy_tmp(copy) == tmp == snapshot.copy_tmp(copy, make=False)
     # Made again when a command removed it, unless only asked where it is.
@@ -49,27 +49,30 @@ def test_a_work_copy_has_a_temporary_directory_of_its_own(env):
 
 
 def test_a_file_or_link_of_that_name_is_never_the_temporary_directory(env, tmp_path):
-    # The head's own file of that name: the next name.
-    name = snapshot.TMP_NAMES[0]
-    copy = work_copy(env, "t-374b", **{name: "tracked"})
-    second = os.path.join(copy, snapshot.TMP_NAMES[1])
+    # A file a command put in its place: the next name.
+    copy = work_copy(env, "t-374b")
+    first, second = (os.path.join(copy, n) for n in snapshot.tmp_names(copy)[:2])
+    os.rmdir(first)
+    with open(first, "w") as f:
+        f.write("mine")
     assert snapshot.copy_tmp(copy) == second == snapshot.copy_tmp(copy, make=False) and os.path.isdir(second)
-    assert open(os.path.join(copy, name)).read() == "tracked"
+    assert open(first).read() == "mine"
     # A link a command put there, to a directory outside the copy: not followed, nothing made there.
     copy = work_copy(env, "t-374c")
-    os.rmdir(os.path.join(copy, name))
+    first, second = (os.path.join(copy, n) for n in snapshot.tmp_names(copy)[:2])
+    os.rmdir(first)
     outside = tmp_path / "outside"
     outside.mkdir()
-    os.symlink(outside, os.path.join(copy, name))
+    os.symlink(outside, first)
     for make in (True, False):
         got = snapshot.copy_tmp(copy, make=make)
-        assert got == os.path.join(copy, snapshot.TMP_NAMES[1]) and os.path.realpath(got).startswith(copy + os.sep)
+        assert got == second and os.path.realpath(got).startswith(copy + os.sep)
     assert os.listdir(outside) == []
 
 
 def test_codex_commands_get_the_copys_temporary_directory_and_no_wider_grant(env):
     copy = work_copy(env, "t-374d")
-    tmp = os.path.join(copy, snapshot.TMP_NAMES[0])
+    tmp = os.path.join(copy, snapshot.tmp_names(copy)[0])
     for network in (False, True):
         a = codex_argv(env, {"copy": copy, "network": network, "tag": "j-1"}, args=[])
         got = env_set(a)
@@ -101,7 +104,7 @@ def shells():
 
 
 def test_the_startup_file_exports_it_in_the_commands_shell(tmp_path):
-    tmp = tmp_path / "copy" / ".agent-bus-tmp"
+    tmp = tmp_path / "copy" / snapshot.tmp_names("copy")[0]
     (tmp_path / "copy").mkdir()
     show = 'printf "%s|%s|%s|%s\n" "$TMPDIR" "$TMP" "$TEMP" "${AGENT_BUS_TMPDIR-unset}"'
     ran = []
@@ -136,13 +139,13 @@ def test_a_change_workspace_gets_no_temporary_directory_in_it(env, tmp_path):
 def test_the_brokers_commands_get_the_copys_temporary_directory(env):
     copy, path = grant()
     spec = broker.load_spec(spec_env(path))
-    tmp = os.path.join(copy, snapshot.TMP_NAMES[0])
+    tmp = os.path.join(copy, snapshot.tmp_names(copy)[0])
     assert not os.path.lexists(tmp)
     got = broker.command_env(spec, "/usr/bin:/bin", "/home/x")
     assert [got[k] for k in TMP_VARS] == [tmp] * 3 and os.path.isdir(tmp)
     # A copy that can't hold one (every name taken by a file): the sandbox's own /tmp, as before.
     os.rmdir(tmp)
-    for name in snapshot.TMP_NAMES:
+    for name in snapshot.tmp_names(copy):
         open(os.path.join(copy, name), "w").close()
     assert [broker.command_env(spec, "/usr/bin:/bin", "/home/x")[k] for k in TMP_VARS] == ["/tmp"] * 3
 
@@ -151,7 +154,7 @@ def test_the_brokers_commands_get_the_copys_temporary_directory(env):
 def test_live_a_commands_child_process_finds_its_temporary_directory_in_the_copy(env):
     copy, path = grant()
     spec = broker.load_spec(spec_env(path))
-    tmp = os.path.join(copy, snapshot.TMP_NAMES[0])
+    tmp = os.path.join(copy, snapshot.tmp_names(copy)[0])
     # A child process (the papercut's failing case) inherits it; a file there lasts between calls.
     child = "import tempfile; f = tempfile.NamedTemporaryFile(delete=False, suffix='.keep'); print(f.name)"
     r = broker.run(spec, f"echo $TMPDIR $TMP $TEMP; {sys.executable} -c \"import subprocess, sys; "
@@ -178,7 +181,7 @@ def test_a_first_pass_has_one_ad_hoc_check_example(env, no_spawn, monkeypatch, h
     assert ADHOC + prompts.ADHOC_NO_RM + "\n- Output:" in top and p.count("- Ad hoc check:") == 1
     assert top.index("- Commands: only targeted checks") < top.index("- Ad hoc check:")
     # The turn itself has what the prompt says: its commands' TMPDIR is in its copy.
-    assert env_set(c["argv"])[PEER_TMP_ENV] == os.path.join(c["cwd"], snapshot.TMP_NAMES[0])
+    assert env_set(c["argv"])[PEER_TMP_ENV] == os.path.join(c["cwd"], snapshot.tmp_names(c["cwd"])[0])
     env["log"].unlink()
     # The broker's sh runs rm: no such note for a brokered reviewer.
     for agent in ("claude", "antigravity"):

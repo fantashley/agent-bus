@@ -1042,7 +1042,10 @@ pinned head (issue #17). It is off unless a `repos` entry covering the repo sets
   is rather than loosen codex's policy (the turn loads no execpolicy rules, `--ignore-rules`,
   #98): nothing in the copy needs removing, since the copy goes after the pass. It also has one
   example of an ad hoc check, a script written under `$TMPDIR` (a folder in the copy) and run
-  with the project's `PYTHONPATH`, and for Codex the note to leave it there (#374). Wherever the
+  with the project's `PYTHONPATH`, and for Codex the note to leave it there (#374). When the
+  diff starts 100 lines or more below the block (long evidence, usually), a short index follows
+  it (#387): the evidence items by title, and how many lines below the diff and the verdict
+  format start, with nothing else repeated; a shorter prompt has no index. Wherever the
   prompt first names the copy, it calls it writable, never read-only (#304). A resumed pushback
   gets the copy's path, the limits, `PATH` and network in a short Commands block under
   its head, so it needn't look for them again (#311); a resumed follow-up gets one short block
@@ -1071,7 +1074,8 @@ pinned head (issue #17). It is off unless a `repos` entry covering the repo sets
   no shell snapshot (`features.shell_snapshot`, which sources `~/.bashrc` into commands), an
   empty `ENV`, and `BASH_ENV` and `ZDOTDIR` naming agent-bus's own read-only startup file, which
   only sets `NO_PROXY` to the loopback names (see Network below, #356) and `TMPDIR`, `TMP` and
-  `TEMP` to a directory inside the copy (`.agent-bus-tmp`, #374), so a test's temporary files
+  `TEMP` to a directory inside the copy (`.agent-bus-tmp-<start of the copy's own random name>`, which
+  the reviewed head can't hold, #374, #387), so a test's temporary files
   have somewhere to go and nothing more is writable. The file sets them in the confined shell
   (bash or zsh; `sh` reads no startup file), not Codex's environment policy: Codex's sandbox
   launcher keeps its own registry of mount targets under the `TMPDIR` that policy gives it
@@ -1184,7 +1188,7 @@ tool of the agent-bus MCP server agy already loads, in a sandbox of its own:
   bound directory; it also refuses io_uring and other syscall ABIs (EPERM). The
   network namespace is the sandbox's own: nothing outside it is reachable, the host's 127.0.0.1
   included, though a test may start its own server on the sandbox's loopback. The environment is
-  a fixed list (`PATH`, `HOME`, `TMPDIR`, `TMP` and `TEMP` (the copy's `.agent-bus-tmp`, as
+  a fixed list (`PATH`, `HOME`, `TMPDIR`, `TMP` and `TEMP` (the copy's `.agent-bus-tmp-…` directory, as
   for Codex, so its files last between calls), `LANG`, `USER`, `AGENT_BUS_PEER`,
   `GIT_TERMINAL_PROMPT=0`, a `ZDOTDIR` that doesn't exist, empty `BASH_ENV`/`ENV`): no
   credential, and none of agy's tokens. agy itself also starts with the scrubbed environment

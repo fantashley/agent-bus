@@ -534,9 +534,20 @@ def work_copy(snap: Snapshot, thread_id: str) -> str:
     return real
 
 
-# The commands' temporary directory in a work copy (#374), by the first name the head doesn't
-# hold as something else.
-TMP_NAMES = (".agent-bus-tmp", ".agent-bus-tmp-1", ".agent-bus-tmp-2")
+# The commands' temporary directory in a work copy (#374) starts with this, then the start of the
+# copy's own name (``tmp_names``).
+TMP_PREFIX = ".agent-bus-tmp-"
+
+
+def tmp_names(copy: str) -> tuple[str, ...]:
+    """The names ``copy_tmp`` tries in the work copy ``copy``, in order.  Each carries the start
+    of the copy's own directory name, which ``work_copy`` draws at random after the head is
+    pinned (48 random bits of it), so the head can't hold a directory of that name for the
+    commands' scratch files to land in (#387, codex-1 of #386's review: a tracked
+    ``.agent-bus-tmp`` was reused).  The later names are for one a command replaced with a file
+    or a symlink."""
+    first = TMP_PREFIX + os.path.basename(os.path.normpath(copy))[:12]
+    return (first, first + "-1", first + "-2")
 
 
 def copy_tmp(copy: str, make: bool = True) -> str | None:
@@ -544,9 +555,9 @@ def copy_tmp(copy: str, make: bool = True) -> str | None:
     (#374: /tmp isn't writable for Codex's commands, and a test's subprocess found "No usable
     temporary directory"), made if it isn't there (unless ``make`` is false).  Inside the copy, so
     nothing more is writable than before, and it goes with the copy.  Never a symlink or a file of
-    that name (the head's own, or one a command put there): the next name then.  None if there
+    that name (one a command put there): the next name then (``tmp_names``).  None if there
     is none."""
-    for name in TMP_NAMES:
+    for name in tmp_names(copy):
         path = os.path.join(copy, name)
         try:
             if make:
