@@ -31,7 +31,7 @@ def test_a_first_pass_has_the_example_and_the_limits_in_its_short_block(env, no_
     for agent in ("codex", "antigravity"):
         p = by[agent]["prompt"]
         short = p[p.index("This pass, in short:"):p.index("Severity, and what blocks")]
-        assert verdict_skeleton([]) in short and "The full format and its\n  rules are at the end." in short
+        assert verdict_skeleton([]) in short and 'Its rules are the last\n  section, "=== VERDICT FORMAT ===".' in short
         assert '"earlier"' not in short
         # The full format (and its example) once, after the diff.
         assert p.count("for a whole file") == 1 and p.index("for a whole file") > p.index("```diff")

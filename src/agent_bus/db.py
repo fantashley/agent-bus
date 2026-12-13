@@ -439,9 +439,67 @@ def is_quiet(m: dict) -> bool:
     return bool(m["data"].get("quiet")) or bool(_LEGACY_QUIET.match(m["body"]))
 
 
+# A review prompt's section markers (#390: codex in t-389529 wanted a direct jump to each long
+# section, not the index's line offsets): "=== DIFF ===" and the like, each alone on a line of
+# its own.  Only agent-bus writes one.  The parts of a prompt name theirs with section_slot,
+# which holds a random token of this process that no author can know, and seal_sections turns
+# the slots into the markers last, after breaking every look-alike that starts a line.  Text in
+# a [peer_data] fence has every look-alike broken, wherever it is on its line (_unclosable), and
+# so has the rest of a review prompt's data but its diff (worker.review_prompt), which stays
+# byte for byte: there a look-alike is inside a line that starts with the diff's own prefix.
+SECTION_NAMES = r"(?:DIFF|VERDICT FORMAT|THREAD|READING NOTES|EVIDENCE \d+ of \d+)"
+_SECTION = re.compile(rf"=(?=== {SECTION_NAMES} ===)")
+# Where a line can start: the string's start, or after anything str.splitlines breaks at (a
+# diff's lines start with their own prefix after "\n", but a file's line can hold a lone "\r").
+_SECTION_AT_LINE = re.compile(rf"(?:(?<=[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029])|\A)=(?=== {SECTION_NAMES} ===)")
+_SLOT = secrets.token_hex(16)
+_SLOTS = re.compile(rf"<section {_SLOT} ({SECTION_NAMES})>")
+
+
+def section_marker(name: str) -> str:
+    return f"=== {name} ==="
+
+
+def section_slot(name: str) -> str:
+    """Where ``name``'s marker goes in a prompt that seal_sections finishes."""
+    if not re.fullmatch(SECTION_NAMES, name):
+        raise ValueError(f"not a section name: {name!r}")
+    return f"<section {_SLOT} {name}>"
+
+
+def section_slots(text: str) -> list[tuple[int, str]]:
+    """The slots in ``text``, in order: each one's offset and section name."""
+    return [(m.start(), m.group(1)) for m in _SLOTS.finditer(text)]
+
+
+def seal_sections(text: str) -> str:
+    """A rendered prompt with its slots turned into section markers, the only lines of it that
+    are one: any other text that starts a line with a marker (in a diff, a file list, a note)
+    gets a zero-width space after its first "=" first.  A marker is a whole line whatever is
+    around its slot (codex-1 of t-65a3a4: a note that began inside a line): text before or
+    after it on the line goes to lines of its own."""
+    def marker(m: re.Match) -> str:
+        before = "" if m.start() == 0 or m.string[m.start() - 1] == "\n" else "\n"
+        after = "" if m.end() == len(m.string) or m.string[m.end()] == "\n" else "\n"
+        return before + section_marker(m.group(1)) + after
+    return _SLOTS.sub(marker, _SECTION_AT_LINE.sub("=\u200b", text))
+
+
+def break_sections(text: str) -> str:
+    """``text`` with anything that reads as a section marker, anywhere on its line, broken by a
+    zero-width space after its first "="."""
+    return _SECTION.sub("=\u200b", text)
+
+
+def as_fenced(body: str) -> str:
+    """``body`` as it reads inside a wrap_peer fence, for finding it in fenced text."""
+    return _unclosable(body)
+
+
 def _unclosable(body: str) -> str:
-    """``body`` with any closing ``[/peer_data]`` marker broken by a zero-width space."""
-    return body.replace("[/peer_data]", "[/peer_data\u200b]")
+    """``body`` with any closing ``[/peer_data]`` marker, and anything that reads as a review
+    prompt's section marker (#390), broken by a zero-width space."""
+    return break_sections(body.replace("[/peer_data]", "[/peer_data\u200b]"))
 
 
 def wrap_peer(sender: str, body: str) -> str:

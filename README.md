@@ -1042,10 +1042,18 @@ pinned head (issue #17). It is off unless a `repos` entry covering the repo sets
   is rather than loosen codex's policy (the turn loads no execpolicy rules, `--ignore-rules`,
   #98): nothing in the copy needs removing, since the copy goes after the pass. It also has one
   example of an ad hoc check, a script written under `$TMPDIR` (a folder in the copy) and run
-  with the project's `PYTHONPATH`, and for Codex the note to leave it there (#374). When the
-  diff starts 100 lines or more below the block (long evidence, usually), a short index follows
-  it (#387): the evidence items by title, and how many lines below the diff and the verdict
-  format start, with nothing else repeated; a shorter prompt has no index. Wherever the
+  with the project's `PYTHONPATH`, and for Codex the note to leave it there (#374). The
+  prompt's long parts each start at a section marker, a line of its own (#390): `=== EVIDENCE 1
+  of 3 ===` for each evidence item, `=== THREAD ===` for the earlier verdicts and replies, `===
+  READING NOTES ===` for reading notes of 20 lines or more, `=== DIFF ===` and `=== VERDICT
+  FORMAT ===`. Only agent-bus can write one: text that reads as a marker is broken by a
+  zero-width space, anywhere in peer-written text (evidence, notes, commit messages) and at the
+  start of a line anywhere else, and a diff's lines start with their own prefix. The severity
+  rules and the first-pass (or follow-up) rules come right after the block, so the scope, the
+  commands and the verdict's shape are together at the top. When the diff starts 100 lines or
+  more below them (long evidence, usually), a short index closes that top part (#387): the
+  sections below, in order, each by its marker, the evidence items by title, with nothing else
+  repeated; a shorter prompt has no index. Wherever the
   prompt first names the copy, it calls it writable, never read-only (#304). A resumed pushback
   gets the copy's path, the limits, `PATH` and network in a short Commands block under
   its head, so it needn't look for them again (#311); a resumed follow-up gets one short block
