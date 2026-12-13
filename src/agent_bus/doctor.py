@@ -1008,7 +1008,8 @@ def format_report(rep: dict) -> str:
             when = time.strftime("%Y-%m-%d %H:%M", time.localtime(g["checked_at"])) if g["checked_at"] else None
             state = ("launches" + (f" (on a waiver of its {' and '.join(g['waived'])} evidence: unsafe)"
                                    if g["waived"] else f": passed its live check {when}")
-                     if g["ok"] else "REFUSED: " + g["error"].removeprefix("ISOLATION_UNVERIFIED: "))
+                     if g["ok"] else "OFF (its turns stay read-only): " + g["off"] if g.get("off")
+                     else "REFUSED: " + g["error"].removeprefix("ISOLATION_UNVERIFIED: "))
             if g.get("changed"):  # each change on its own line, then the command (#32, t-e886b1)
                 cut = state.find("; changed since")
                 state = state[:state.find("): ", cut) + 1] + ":"
@@ -1034,6 +1035,8 @@ def gate_report(bus, conf: Config, participant: str, repo: str) -> list[dict]:
     allowed = conf.repo_allowed(repo)
     modes = [("read-only", None, None)]
     ad = peers.adapter(participant, conf, repo=repo if allowed else None)
+    from . import livecheck
+    off = livecheck.commands_off(conf, participant, [repo]) if allowed else []
     if allowed and ad.runs_commands and conf.peer_commands(repo) and not ad.commands_unavailable():
         dirs = usable_review_dirs(conf, repo)[0]
         modes.append(("commands", ad.commands_path(dirs), dirs))
@@ -1044,6 +1047,9 @@ def gate_report(bus, conf: Config, participant: str, repo: str) -> list[dict]:
         g = isolation.gate(bus, conf, ad, mode, repo, repo, path, dirs)
         out.append({"mode": mode, "ok": g["ok"], "error": g["error"], "waived": g["waived"],
                     "checked_at": g["check"]["checked_at"] if g["check"] else None, "changed": g["changed"]})
+    for _, why in off:  # asked for, and can't run here (#378): its turns stay read-only
+        out.append({"mode": "commands", "ok": False, "error": None, "off": why, "waived": [], "checked_at": None,
+                    "changed": []})
     return out
 
 
@@ -1074,6 +1080,9 @@ def live(bus, conf: Config, participant: str, repos: list[str] | None = None, re
         + (", then one short real turn pair (paid)" if real else ""))
     if claude and not real:
         say("  --no-real: without the real sign-in's startup, Claude's evidence stays inconclusive")
+    for where, why in livecheck.commands_off(conf, participant, repos):
+        # Nothing to check, and nothing a turn could do about it: say so, with the remedy (#378).
+        say(printable(f"  NOTE         no commands turns in {where} (its turns stay read-only): {why}"))
     for i, prof in enumerate(profiles):
         say("")
         say(f"{participant} · {prof['label']}")

@@ -321,6 +321,7 @@ DEFAULTS = {
     "self_hosted_build_timeout_s": 600,
     "writable_root": None,
     "writable_root_bytes": 0,
+    "bwrap_path": None,
     "peers": {},
     "participants": {},
     "agents": None,
@@ -393,6 +394,9 @@ class Config:
     # most that storage may hold; the launch check refuses a bigger one.  Unset: no writable turns.
     writable_root: str | None = None
     writable_root_bytes: int = 0
+    # The bwrap command turns are sandboxed with (#378, ``launcher``): an absolute path.  Unset:
+    # the one in a fixed system place, or for Codex its own; never one found on PATH.
+    bwrap_path: str | None = None
     # Per-agent overrides: {"claude": {"command": "/path/claude", "args": [...]}}
     peers: dict = field(default_factory=dict)
     # Named participants (#43): {"codex-mini": {"harness": "codex", "model": "...", ...}}.
@@ -438,6 +442,9 @@ class Config:
             raise ValueError("self_hosted_build_timeout_s must be a whole number of seconds, 0 or more "
                              "(0 turns the head builds off)")
         conf._check_writable_root()
+        b = conf.bwrap_path
+        if b is not None and (not isinstance(b, str) or not os.path.isabs(b)):
+            raise ValueError("bwrap_path must be the absolute path of a bwrap (bubblewrap) executable, or null")
         if not isinstance(conf.peers, dict):
             raise ValueError("config `peers` must be an object keyed by harness")
         for agent, entry in conf.peers.items():  # reject a bad model/effort when loading

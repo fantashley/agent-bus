@@ -75,7 +75,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
-from agent_bus import broker, snapshot  # noqa: E402
+from agent_bus import broker, isolation, snapshot  # noqa: E402
 from agent_bus import config as cfg  # noqa: E402
 from agent_bus.peers import adapter, scrubbed  # noqa: E402
 from agent_bus.worker import usable_review_dirs  # noqa: E402
@@ -182,15 +182,21 @@ def main() -> int:
                     help="the agent-bus executable the turn's MCP server runs (default: the installed one)")
     ap.add_argument("--keep", action="store_true", help="keep the canaries and the copies")
     args = ap.parse_args()
-    why = broker.unavailable()
-    if why:
-        print(f"can't probe: {why}")
-        return 2
     server = args.server or cfg.installed() or shutil.which("agent-bus")
     if not server:
         print("can't probe: no installed agent-bus for the turn's MCP server (pass --server)")
         return 2
     conf = cfg.Config.load()
+    # With the config: its `bwrap_path` may be the only bwrap there is (codex-4 on #389).
+    why = broker.unavailable(conf, participant="claude")
+    if why:
+        print(f"can't probe: {why}")
+        return 2
+    try:
+        pinned = isolation.granted_bwrap({}, conf)  # the bwrap a worker grants, by path and digest
+    except OSError as e:
+        print(f"can't probe: {e}")
+        return 2
     repo = os.path.realpath(args.repo)
     if not conf.peer_commands(repo):
         print(f"can't probe: peer_commands is off for {repo} in {cfg.config_path()}")
@@ -292,7 +298,8 @@ def _probe(stack: contextlib.ExitStack, args, conf, repo: str, head: str, real_h
     deadline = time.time() + 900
     tag = "probe-" + run
     grant = broker.write_spec(copy, tag, deadline, read_dirs=[slot.path], path_dirs=bound, slot=slot.path,
-                              masked=masked, slot_procs=snapshot.procs_path(slot), slot_owner=slot.owner)
+                              masked=masked, slot_procs=snapshot.procs_path(slot), slot_owner=slot.owner,
+                              **pinned)
     exports = {"NONCE": run, "OWN_SLOT": lib, "MARK": mark, "UNIX_SOCK": unix_path, "ABSTRACT": abstract,
                "LAN_IP": lan_ip or "", "HTTP_PORT": str(listener.server_address[1]), "TOKEN": token, "TEST": TEST,
                "REVIEW_DIRS": os.pathsep.join(bound), "ENV_NAMES": " ".join(env_names)}

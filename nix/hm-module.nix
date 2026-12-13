@@ -354,6 +354,19 @@ in
       '';
     };
 
+    bwrapPath = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = if pkgs.stdenv.hostPlatform.isLinux then "${pkgs.bubblewrap}/bin/bwrap" else null;
+      defaultText = lib.literalExpression ''if pkgs.stdenv.hostPlatform.isLinux then "''${pkgs.bubblewrap}/bin/bwrap" else null'';
+      description = ''
+        The bwrap (bubblewrap) reviewers' commands are sandboxed with on Linux (`bwrap_path`
+        in config.json), an absolute path. agent-bus never looks one up on PATH, which differs
+        with whatever started a worker; null leaves the key out, and agent-bus then uses the
+        one in a fixed system place (/run/current-system/sw/bin, /usr/bin, /bin), or for Codex
+        its own. See "Which bwrap" in the README.
+      '';
+    };
+
     settings = lib.mkOption {
       type = json.type;
       default = { };
@@ -484,7 +497,8 @@ in
             // lib.optionalAttrs (cfg.agents != null) { inherit (cfg) agents; }
             // lib.optionalAttrs (peerSettings != { }) { peers = peerSettings; }
             // lib.optionalAttrs (participants != { }) { inherit participants; }
-            // lib.optionalAttrs (hosts != { }) { inherit hosts; })
+            // lib.optionalAttrs (hosts != { }) { inherit hosts; }
+            // lib.optionalAttrs (cfg.bwrapPath != null) { bwrap_path = cfg.bwrapPath; })
           cfg.settings);
     }
 

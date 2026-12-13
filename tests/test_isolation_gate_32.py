@@ -139,6 +139,8 @@ def fp(env, mode="read-only", path=None, participant="codex", repo=None, web=Non
     ad = adapter(participant, conf, repo=repo)
     if web is not None:
         ad.web_search = web
+    if path is None and mode in isolation.COMMAND_MODES:
+        path = ad.commands_path([])  # as a worker gives it: the pinned bwrap's guard first (#378)
     desc, problems = isolation.describe(env["bus"], ad, mode, "/", repo or "/", path)
     assert not problems, problems
     return isolation.fingerprint(desc)
@@ -149,7 +151,8 @@ def test_the_fingerprint_follows_what_changes_isolation(env, gated):
     base = fp(env)
     assert fp(env) == base  # stable
     assert fp(env, web=False) != base
-    assert fp(env, mode="commands", path="/a") != fp(env, mode="commands", path="/b") != base
+    guard = adapter("codex", cfg.Config.load()).commands_path([]).split(os.pathsep)[0]
+    assert fp(env, mode="commands", path=f"{guard}:/a") != fp(env, mode="commands", path=f"{guard}:/b") != base
     path = env["tmp"] / "config" / "agent-bus" / "config.json"
     conf = json.loads(path.read_text())
     conf["participants"] = {"codex-mini": {"harness": "codex", "model": "m", "effort": "low"},
@@ -242,9 +245,10 @@ def test_a_version_bump_is_never_a_pass(env, gated, monkeypatch):
 def test_modes_need_their_own_evidence(env, gated):
     pass_isolation(env)
     assert gate(env)["ok"]
-    assert not gate(env, mode="commands", path="/p")["ok"]
-    pass_isolation(env, mode="commands", path="/p")
-    assert gate(env, mode="commands", path="/p")["ok"]
+    p = adapter("codex", cfg.Config.load()).commands_path([])  # the pinned bwrap's guard first (#378)
+    assert not gate(env, mode="commands", path=p)["ok"]
+    pass_isolation(env, mode="commands", path=p)
+    assert gate(env, mode="commands", path=p)["ok"]
 
 
 def test_a_waiver_lets_its_capability_through_and_says_so(env, gated):
@@ -450,21 +454,35 @@ def test_the_inventory_is_of_the_directory_codex_runs_in(env, gated, tmp_path):
     assert not clean and dirty and "cli_auth_credentials_store" in dirty[0]
 
 
-def test_the_sandbox_launcher_is_in_the_fingerprint(env, gated, tmp_path):
-    # codex-7: with no review_path, the bwrap the commands' inherited PATH finds counts too.
+def test_the_sandbox_launcher_is_in_the_fingerprint(env, gated, tmp_path, monkeypatch):
+    # codex-7: the bwrap the commands' sandbox is launched with counts, by its content (#378:
+    # the one agent-bus picks and pins first on their PATH, never one the PATH holds).
+    from agent_bus import launcher
     sign_in(env)
+    base = fp(env, mode="commands")
+    ad = adapter("codex", cfg.Config.load())
+    desc, _ = isolation.describe(env["bus"], ad, "commands", "/", "/", ad.commands_path([]))
+    guard = ad.commands_path([]).split(os.pathsep)[0]
+    assert desc["sandbox_launcher"] == {"bwrap": os.path.join(guard, "bwrap"),
+                                        "sha256": desc["sandbox_launcher"]["sha256"]}
+    assert desc["commands_path"] == {"guard": guard, "review_path": []}
     tools = tmp_path / "tools"
     tools.mkdir()
-    base = fp(env, mode="commands", path=str(tools))
-    desc, _ = isolation.describe(env["bus"], adapter("codex", cfg.Config.load()), "commands", "/", "/", str(tools))
-    assert desc["sandbox_launcher"] == {"bwrap": "bundled"} or "bwrap" in desc["sandbox_launcher"]
     bwrap = tools / "bwrap"
-    bwrap.write_text("#!/bin/sh\n")
+    bwrap.write_bytes(b"\x7fELF\x02\x01\x01" + bytes(57) + b"another")
     bwrap.chmod(0o755)
-    with_bwrap = fp(env, mode="commands", path=str(tools))
-    assert with_bwrap != base
-    bwrap.write_text("#!/bin/sh\n# another\n")
-    assert fp(env, mode="commands", path=str(tools)) != with_bwrap
+    monkeypatch.setenv("PATH", f"{tools}{os.pathsep}{os.environ['PATH']}")
+    assert fp(env, mode="commands") == base  # on the PATH: not the one
+    monkeypatch.setattr(launcher, "FIXED", (str(bwrap),))
+    with_other = fp(env, mode="commands")
+    assert with_other != base
+    bwrap.write_bytes(bwrap.read_bytes() + b"again")
+    assert fp(env, mode="commands") != with_other
+    # A commands PATH that doesn't start with the pinned copy is never let through.
+    _, problems = isolation.describe(env["bus"], ad, "commands", "/", "/", str(tools))
+    assert any("doesn't start with the pinned bwrap" in p for p in problems)
+    _, problems = isolation.describe(env["bus"], ad, "commands", "/", "/", None)
+    assert any("doesn't start with the pinned bwrap" in p for p in problems)
 
 
 def test_the_stub_takes_only_this_turns_result_by_call_id():
@@ -565,15 +583,16 @@ def test_review_preflight_leaves_the_checkouts_project_config_to_the_worker(env,
     assert claude.request_review("codex", str(env["repo"]), base, head)["thread"]["id"]
 
 
-def test_an_unreadable_sandbox_launcher_refuses(env, gated, tmp_path):
-    # codex-7: a bwrap with no digest can't be told from another at the same path.
+def test_an_unreadable_sandbox_launcher_refuses(env, gated, tmp_path, monkeypatch):
+    # codex-7: a bwrap that can't be read can't be pinned or fingerprinted: no commands launch.
+    from agent_bus import launcher
     sign_in(env)
-    tools = tmp_path / "tools"
-    tools.mkdir()
-    bwrap = tools / "bwrap"
-    bwrap.write_text("#!/bin/sh\n")
-    bwrap.chmod(0o711)
+    bwrap = tmp_path / "bwrap"
+    bwrap.write_bytes(b"\x7fELF\x02\x01\x01" + bytes(57))
+    bwrap.chmod(0o755)
+    monkeypatch.setattr(launcher, "FIXED", (str(bwrap),))
     ad = adapter("codex", cfg.Config.load())
+    path = ad.commands_path([])
     real_open = open
 
     def no_read(f, *a, **k):
@@ -583,11 +602,13 @@ def test_an_unreadable_sandbox_launcher_refuses(env, gated, tmp_path):
     import builtins
     builtins.open, saved = no_read, builtins.open
     try:
-        desc, problems = isolation.describe(env["bus"], ad, "commands", "/", "/", str(tools))
+        desc, problems = isolation.describe(env["bus"], ad, "commands", "/", "/", path)
+        assert ad.commands_path([]) is None and "can't be pinned" in ad.commands_unavailable()
     finally:
         builtins.open = saved
-    assert desc["sandbox_launcher"]["sha256"] is None
-    assert any("sandbox launcher" in p for p in problems)
+    assert desc["sandbox_launcher"] == {"bwrap": None}
+    assert any("can't be fingerprinted" in p and "can't be pinned" in p and "doctor --live --agent codex" in p
+               for p in problems), problems
 
 
 def test_the_participants_own_ignore_user_config_skips_the_user_layer(env):

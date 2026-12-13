@@ -1,5 +1,6 @@
 """Telling the human when an interactive session has mail (issue #20)."""
 import os
+import time
 
 import pytest
 
@@ -130,14 +131,24 @@ def test_tail_notify_writes_one_desktop_notification(env, no_spawn, monkeypatch,
     me, codex = sessions(bus)
     tid = codex.send("hi", to="claude")["thread"]["id"]
     monkeypatch.setattr(rex, "stdout_is_tty", lambda: True)
-    loops = iter(range(2))
+    # Polls until the notification is out, then twice more (#385): never a fixed number of polls.
+    # A poll tells a live session by its client's start time, which without /proc is a `ps` run
+    # with a time limit (``procinfo.start_time``); on a loaded Mac one can miss, and that poll
+    # then sees no session to tell.
+    real_sleep, give_up = time.sleep, time.monotonic() + 300
+    out, after = [], iter(range(2))
 
     def tick(_s):
-        if next(loops, None) is None:
+        out.append(capsys.readouterr().out)
+        if "\x1b]9;" not in "".join(out):
+            if time.monotonic() > give_up:
+                raise KeyboardInterrupt
+            real_sleep(0.05)
+        elif next(after, None) is None:
             raise KeyboardInterrupt
     monkeypatch.setattr(cli.time, "sleep", tick)
     assert cli.main(["tail", tid, "--notify", "--no-status", "--no-color"]) == 0
-    out = capsys.readouterr().out
+    out = "".join(out) + capsys.readouterr().out
     assert out.count("\x1b]777;notify;agent-bus;") == 1 and out.count("\x1b]9;") == 1
 
 

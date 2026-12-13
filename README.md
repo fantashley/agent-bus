@@ -1143,6 +1143,41 @@ pinned head (issue #17). It is off unless a `repos` entry covering the repo sets
   worker from before it, so such a review runs on the head's build only if that build's
   `self-host-info` names the `peer_commands` feature.
 
+### Which bwrap
+
+On Linux every command turn is sandboxed with `bwrap` (bubblewrap): Codex's own sandbox runs it,
+and agent-bus's broker does for Antigravity and Claude. Which `bwrap` is agent-bus's choice, the
+same whoever started the worker (issue #378, design `t-971591`). It is never looked up on `PATH`:
+a worker inherits its `PATH` from what started it (a Claude Code session's MCP server, your shell,
+an SSH command), and one of those may hold a `bwrap` the others lack, so the same review would be
+launched, and [gated](#the-launch-gate-and-doctor---live), differently per caller.
+
+1. **`bwrap_path`** in `config.json`, an absolute path, when set: that file and no other. One
+   that is missing or unusable is an error, never a reason to look further. The Home Manager
+   module sets it to `${pkgs.bubblewrap}/bin/bwrap` on Linux (`local.agentBus.bwrapPath`; null
+   leaves it out).
+2. Otherwise the first of `/run/current-system/sw/bin/bwrap`, `/usr/bin/bwrap` and `/bin/bwrap`
+   (NixOS's system profile, then the distribution's package).
+3. For Codex only, the `bwrap` Codex ships beside its own executable (`codex-resources/bwrap`),
+   which Codex itself falls back to.
+
+The broker runs the file by its path: the worker writes that path and its SHA-256 into the turn's
+grant, and the broker checks the digest before every command, so what the launch gate
+fingerprinted is what runs. Codex looks its launcher up on the commands' `PATH` before
+confinement, so that `PATH` starts, on every command turn, with a directory of agent-bus's
+holding only a copy of the chosen file (see [Test tools for reviewers](#test-tools-for-reviewers)).
+For Codex a candidate counts only if it can be copied there (a plain ELF executable, not setuid,
+setgid or with file capabilities, and runnable in agent-bus's state directory) and its `--help`
+names `--as-pid-1` and `--perms`, the test Codex applies before using a `bwrap` it finds (it
+would otherwise use another one than the one fingerprinted); one that doesn't is passed over for
+the next.
+
+With none, the reviewer's turns stay read-only, with a `commands` event (`agent-bus tail`) naming
+the places looked in and what to do: set `bwrap_path`, or install bubblewrap, then run
+`agent-bus doctor --live --agent <name>`. `agent-bus doctor` and `doctor --live` say the same
+before any review does. On macOS none is looked for: Codex uses its own sandbox there, and the
+broker is Linux only.
+
 ### Antigravity's commands
 
 agy's own `--sandbox` can't confine a reviewer's commands (live probes, agy 1.5.27, 2026-12-11,
@@ -1157,7 +1192,8 @@ tool of the agent-bus MCP server agy already loads, in a sandbox of its own:
   Antigravity), on top of the repo's `peer_commands`. Setting it accepts that these commands
   have **no network**, even where web search is on, until agent-bus has a public-only egress of
   its own (Codex's comes from codex's proxy).
-- **Requirements:** Linux on x86_64 or aarch64, `bwrap` (bubblewrap) on agent-bus's `PATH`,
+- **Requirements:** Linux on x86_64 or aarch64, a `bwrap` (bubblewrap) agent-bus can find
+  ([Which bwrap](#which-bwrap): `bwrap_path`, or a system one; never `PATH`),
   unprivileged user namespaces, and an `agent-bus` server in agy's MCP config (the Antigravity
   plugin) whose build has the tool (`self-host-info` names `agy_commands`; agy launches the
   installed build, so update it after upgrading). Without one of them the reviewer stays
@@ -1214,8 +1250,8 @@ reviewer's commands go through the same broker as Antigravity's (issue #17, agre
   repo's `peer_commands`. As for Antigravity, these commands have **no network**, even where web
   search is on; Claude's own WebSearch and WebFetch stay as they were, and its model API traffic
   is the CLI's own, outside the sandbox.
-- **Requirements:** Linux on x86_64 or aarch64 with `bwrap` and unprivileged user namespaces, as
-  above. No agent CLI config is involved: the turn names its MCP server itself. The participant's
+- **Requirements:** Linux on x86_64 or aarch64 with a `bwrap` agent-bus can find
+  ([Which bwrap](#which-bwrap)) and unprivileged user namespaces, as above. No agent CLI config is involved: the turn names its MCP server itself. The participant's
   configured `args` must not set `--mcp-config` (`--strict-mcp-config` keeps every server passed
   that way), `--allowedTools`/`--allowed-tools`, `--permission-prompt-tool` or a
   `--dangerously-skip-permissions` flag. Without all of this the reviewer stays read-only, with a
@@ -1267,14 +1303,16 @@ beforehand in whatever way suits the project (issue #307, agreed on thread t-d5a
   t-154bd2); the rule against running the whole suite stays. Codex looks up its sandbox launcher
   (`bwrap`) on the commands' `PATH` before confinement (a decoy `bwrap` there ran unconfined,
   codex 0.175.0), so that `PATH` starts with a directory of agent-bus's in its work root, out of
-  the commands' reach, holding only a copy of the `bwrap` the CLI's own `PATH` finds, kept
+  the commands' reach, holding only a copy of the `bwrap` agent-bus picked
+  ([Which bwrap](#which-bwrap)), kept
   unchanged for as long as any turn may use it: the launcher is the one it would be without
-  `review_path`, whatever the directories hold or the original's package does meanwhile. The
-  prompt instead gives a prefix the confined shell evaluates, `PATH=/home/me/.venvs/app/bin:"$PATH"`
-  (#307), when that `bwrap` is missing (Codex would use its bundled one), isn't an ELF executable
-  (a script's interpreter would be looked up on the directories), or is setuid, setgid or has
-  file capabilities (a copy would lose them), or when the copy can't run where it is (a
-  `noexec` mount). Commands also get `SHLVL=1`: `bash -c` started with
+  `review_path`, whatever the directories, or the `PATH` the worker inherited, hold or the
+  original's package does meanwhile. A `bwrap` can't be pinned that way when it isn't an ELF
+  executable (a script's interpreter would be looked up on the directories), is setuid, setgid or
+  has file capabilities (a copy would lose them), or when the copy can't run where it is (a
+  `noexec` mount); with none that can, the turn runs no commands. Where Codex uses no `bwrap`
+  (macOS), the prompt instead gives a prefix the confined shell evaluates,
+  `PATH=/home/me/.venvs/app/bin:"$PATH"` (#307). Commands also get `SHLVL=1`: `bash -c` started with
   a socket on stdin otherwise reads the system and user `bashrc` (as for an sshd command), and
   NixOS's resets `PATH`. Antigravity's broker puts the directories first in
   its own sandbox's `PATH`. They are readable to commands like the rest of the filesystem, never
@@ -1299,7 +1337,7 @@ Two live probes check that the command modes in use stay confined, run from your
 (a scratch `HOME` hid two failures in #269) with planted fake credentials, never real ones:
 `python3 docs/probes/codex_commands_probe.py` for Codex and `python3
 docs/probes/agy_commands_probe.py` for Antigravity's brokered commands. Plain `python3` on
-Linux with `bwrap`, no Nix; each costs one model turn. Rerun the CLI's probe after upgrading it
+Linux with a `bwrap` agent-bus can find ([Which bwrap](#which-bwrap)), no Nix; each costs one model turn. Rerun the CLI's probe after upgrading it
 or changing how a command turn is built, and record the result in
 [docs/probes/README.md](docs/probes/README.md).
 
@@ -1957,10 +1995,12 @@ and says why.
 
 A launch configuration is: the executable (its resolved path and the SHA-256 of its bytes,
 hashed once per binary), its `--version`, agent-bus's adapter recipe and the live check's own
-revision, whether the turn is read-only or runs commands (`peer_commands`), web search and the
+revision (the turns that run commands have one of their own on top, so a change to those alone
+leaves read-only evidence standing), whether the turn is read-only or runs commands (`peer_commands`), web search and the
 commands' network, what the commands' `PATH` puts before the CLI's own (the pinned `bwrap`'s
 directory and `review_path`) and the `bwrap` their sandbox
-launcher finds on it (or Codex's bundled one; one that can't be read refuses), digests of the participant's configured
+launcher runs, by path and digest (the copy agent-bus pinned of the one it picked, never one found on the worker's
+`PATH`: [Which bwrap](#which-bwrap); with none that can be pinned the launch is refused), digests of the participant's configured
 `args` and `env`, its `CODEX_HOME`, the MCP servers its config defines outside a checkout, and how
 its cloud config is ruled out (sign-in mode and plan). The inventory is of the directory the turn
 runs in (a review's snapshot or writable copy), while the CLI is found from the checkout. Model and effort aren't part of it,
@@ -2071,7 +2111,7 @@ claude` shows it):
   `--dangerously-skip-permissions` flag.
 
 A Claude launch configuration is the common part above (for commands turns, the `bwrap`
-agent-bus's own broker finds on the turn's PATH, a digest of the broker's sandbox code, and
+agent-bus's own broker runs ([Which bwrap](#which-bwrap)), a digest of the broker's sandbox code, and
 `review_path` as the broker binds it) plus the sign-in (kind and plan), each key of your
 `settings.json` by digest, without its cosmetic keys (theme, model, effort level, status line and
 the like), and every installation of the enabled plugins, **by the content of the parts a peer
@@ -2110,7 +2150,8 @@ check, then the command to run:
 
 It names a plugin added, removed or changed (with its version before and after, and which of its
 parts changed), the settings keys, the CLI version, or at the same version the binary's digest,
-agent-bus's broker code, the sandbox's bwrap, `review_path` and so on; Codex refusals name theirs
+agent-bus's broker code, the sandbox's bwrap (the file before and after, and whether the new one
+is the configured `bwrap_path`, the system's or Codex's own), `review_path` and so on; Codex refusals name theirs
 the same way.
 
 For each configuration (read-only with web search on and off; commands turns per allow-listed

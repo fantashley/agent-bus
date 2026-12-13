@@ -6,7 +6,9 @@ A launch configuration is described by ``describe``: the executable (its resolve
 SHA-256 of its bytes), its version, the adapter recipe and the live check's own revision, and the
 launch settings that change how the CLI is isolated (read-only turn or a turn that runs commands,
 web search and the commands' network, what the commands' PATH puts before the CLI's own (the
-pinned bwrap and review_path) and the bwrap it finds, the participant's args and environment
+pinned bwrap and review_path) and the bwrap their sandbox runs (agent-bus's pick, ``launcher``:
+the config's or a fixed place's, never one found on the PATH this process inherited, #378), the
+participant's args and environment
 by digest, the MCP servers its config defines and how its cloud config is ruled out).  Model and
 effort don't change isolation and aren't part of it; neither are a turn's own copy, read slot or
 tag, whose boundaries the turn checks at launch; nor is anything of the agent-bus process that
@@ -16,8 +18,8 @@ code is covered by its adapter recipe and ``CHECK_RECIPE``.  The descriptor's ha
 check's result is stored under; any change to it leaves the launch without evidence until the
 check runs again.
 
-A Claude launch is described by the same common part (no sandbox launcher: its commands run in
-agent-bus's own sandbox) and what else could change its tools, MCP servers or hooks
+A Claude launch is described by the same common part (its commands run in agent-bus's own
+sandbox, whose bwrap and code are its sandbox launcher) and what else could change its tools, MCP servers or hooks
 (``doctor.claude_policy``: its sign-in, its user settings key by key, and the plugins it loads by
 the content of the parts a turn can use); a managed or server-managed source, or any sign-in but
 a personal claude.ai plan, refuses it outright (t-3d0f71, P4).  A descriptor's ``about`` part
@@ -67,6 +69,12 @@ REMOTE_HARNESSES = GATED
 # (``livecheck.check_profile``'s writable lines).
 CHECK_RECIPES = {"codex": "5", "claude": "3"}
 CHECK_RECIPE = CHECK_RECIPES["codex"]
+# A revision of their own for the modes that run commands (``COMMAND_MODES``), added to the
+# harness's as "5.1": bump one when only those launches change, so read-only evidence (a
+# discussion's turns, a remote turn's) stands (t-971591).  1: the sandbox's bwrap is agent-bus's
+# pick (``launcher``: the config's, a fixed place's or Codex's own), never one found on the PATH
+# the worker inherited, and Codex's commands' PATH starts with its guard on every command turn (#378).
+COMMAND_CHECK_RECIPES = {"codex": "1", "claude": "1"}
 CAPABILITIES = ("write", "mcp")
 # "writable" (#17 stage 2, PR 2): a change turn, in its workspace, contained (writable.contained_command).
 MODES = ("read-only", "commands", "writable")
@@ -113,6 +121,13 @@ def exe_digest(bus, ident: tuple[str, str]) -> str | None:
     return h.hexdigest()
 
 
+def check_revision(agent: str, mode: str) -> str:
+    """The live check revision a launch of ``agent`` in ``mode`` is fingerprinted with."""
+    base = CHECK_RECIPES.get(agent, "0")
+    extra = COMMAND_CHECK_RECIPES.get(agent) if mode in COMMAND_MODES else None
+    return f"{base}.{extra}" if extra else base
+
+
 def _identity(real: str) -> str | None:
     """The file part of a ``cli_identity`` (real path, device, inode, size, mtime, ctime) now."""
     try:
@@ -140,18 +155,20 @@ def describe(bus, ad, mode: str, launch_dir: str, cwd: str, path: str | None = N
     sha = exe_digest(bus, ident)
     if sha is None:
         problems.append(f"its executable {ident[0]} can't be read to fingerprint it")
-    desc: dict = {"harness": ad.agent, "recipe": f"{ad.agent}/{ad.recipe}", "check": CHECK_RECIPES.get(ad.agent, "0"),
+    desc: dict = {"harness": ad.agent, "recipe": f"{ad.agent}/{ad.recipe}", "check": check_revision(ad.agent, mode),
                   "mode": mode,
                   "executable": {"path": ident[0], "real": os.path.realpath(ident[0]), "sha256": sha},
                   "version": peers.cli_version(bus, ad.agent, ad.command, cwd=launch_dir, run_in=ad.probe_dir),
                   "web_search": bool(ad.web_search),
                   "network": bool(ad.web_search) if mode in COMMAND_MODES else None,
                   "commands_path": commands_path_key(ad, path, dirs) if mode in COMMAND_MODES else None,
-                  # A brokered harness's commands run in agent-bus's own sandbox, whose bwrap is
-                  # agent-bus's (``broker.bwrap_path``), never one the CLI finds.
+                  # A brokered harness's commands run in agent-bus's own sandbox, under the bwrap
+                  # agent-bus picks (``broker.bwrap_path``); Codex's under a copy of the one
+                  # agent-bus picks for it, first on their PATH.  Never one found on the PATH
+                  # this process inherited (#378).
                   "sandbox_launcher": (None if mode not in COMMAND_MODES
-                                       else _broker_launcher(bus, ad, launch_dir) if ad.brokered
-                                       else _launcher(bus, ad, launch_dir, path)),
+                                       else _broker_launcher(bus, ad) if ad.brokered
+                                       else _launcher(bus, ad, path)),
                   # As configured: how the recipe filters them is the recipe's (and per-thread
                   # model settings, which drop a configured -m, don't change isolation).
                   "args": _digest(ad.extra),
@@ -161,11 +178,15 @@ def describe(bus, ad, mode: str, launch_dir: str, cwd: str, path: str | None = N
         if not desc["containment"]["contained"]:
             problems.append("its containment can't be fingerprinted: " + desc["containment"]["why"])
     launcher = desc["sandbox_launcher"]
-    if launcher and "broker" in launcher and not (launcher["broker"] and launcher["bwrap"]):
-        problems.append("its commands' sandbox can't be fingerprinted: "
-                        + ("agent-bus's broker code can't be read" if not launcher["broker"]
-                           else launcher.get("why") or "no bwrap on the PATH the broker gets"))
-    elif launcher and launcher.get("bwrap") != "bundled" and not launcher.get("sha256"):
+    if launcher:
+        # Where the bwrap came from: shown in a refusal, never part of the fingerprint.
+        desc[ABOUT] = {"bwrap": launcher.pop("from", None)}
+    if launcher and "broker" in launcher and not launcher["broker"]:
+        problems.append("its commands' sandbox can't be fingerprinted: agent-bus's broker code can't be read")
+    elif launcher and launcher.get("bwrap") is None:
+        fix = f": {_remedy(ad.participant)}" if launcher.pop("remedy", True) else ""
+        problems.append(f"its commands' sandbox can't be fingerprinted: {launcher.pop('why', None) or 'no bwrap'}{fix}")
+    elif launcher and launcher.get("bwrap") != NATIVE and not launcher.get("sha256"):
         problems.append(f"its sandbox launcher {launcher['bwrap']} can't be read to fingerprint it")
     if ad.agent == "codex":
         desc["codex_home"] = doctor.codex_home(ad)
@@ -188,7 +209,7 @@ def describe(bus, ad, mode: str, launch_dir: str, cwd: str, path: str | None = N
         desc["claude_auth"] = pol["basis"]
         desc["claude_settings"] = pol["settings"]
         desc["plugins"] = pol["plugins"]
-        desc[ABOUT] = {"plugins": pol["plugin_about"]}
+        desc[ABOUT] = {**desc.get(ABOUT, {}), "plugins": pol["plugin_about"]}
         if mode in COMMAND_MODES:
             # The review_path directories the broker binds first on the commands' PATH (#319), as
             # ``Worker.tools_plan`` keeps them, whichever caller gives them.
@@ -245,13 +266,32 @@ def _containment(bus) -> dict:
     return out
 
 
-def _broker_launcher(bus, ad, launch_dir: str) -> dict:
-    """The sandbox of a brokered harness's commands (codex-8 on PR #347): the bwrap agent-bus's
-    broker finds on the PATH the turn's MCP server inherits (``broker.bwrap_path``), by identity
+# A Codex command turn's launcher where no bwrap is used: Codex's own sandbox for the platform
+# (macOS: Seatbelt).
+NATIVE = "native"
+
+
+def _remedy(participant: str) -> str:
+    from . import launcher
+    return launcher.remedy(participant)
+
+
+def _pinned(bus, path: str, found) -> dict:
+    """A launcher by identity and digest, and where it came from ("from": ``describe`` moves it
+    to the descriptor's ``about`` part)."""
+    ident = peers.cli_identity(path, "/")
+    return {"bwrap": os.path.realpath(path), "sha256": exe_digest(bus, ident) if ident else None,
+            "from": {"source": found.source, "path": found.path}}
+
+
+def _broker_launcher(bus, ad) -> dict:
+    """The sandbox of a brokered harness's commands (codex-8 on PR #347): the bwrap agent-bus
+    picks (``broker.bwrap_path``: the configured ``bwrap_path``, else a fixed system place, #378;
+    the worker grants the turn that very file, ``granted_bwrap``), by identity
     and digest, and a digest of the broker's own sandbox code, which is this build's
     (``ClaudeAdapter.broker_command``)."""
     import hashlib
-    import shutil
+    from . import launcher
     h = hashlib.sha256()
     here = os.path.dirname(os.path.realpath(__file__))
     for name in BROKER_MODULES:
@@ -259,39 +299,49 @@ def _broker_launcher(bus, ad, launch_dir: str) -> dict:
             h.update(name.encode() + b"\0" + Path(here, name).read_bytes() + b"\0")
         except OSError:
             return {"bwrap": None, "broker": None}
-    # The PATH the turn's CLI gets, and its MCP server with it: anchored to the turn's launch
-    # directory as ``Adapter.anchored`` does it (codex-8 on PR #347).  Unanchored, a relative entry
-    # would be searched from the server's own directory, the reviewed copy: refused.
-    raw = {**os.environ, **ad.child_env()}.get("PATH")
-    if raw is None:
-        search = os.defpath
-    elif ad.launch_dir:
-        search = os.pathsep.join(peers.path_dirs(raw, ad.launch_dir))
-    elif all(os.path.isabs(e) for e in raw.split(os.pathsep)):
-        search = raw
-    else:
-        return {"bwrap": None, "broker": h.hexdigest(),
-                "why": "its PATH has relative entries, which the broker would search from the reviewed copy"}
-    found = shutil.which("bwrap", path=search)
-    ident = peers.cli_identity(found, launch_dir) if found else None
-    if ident is None:
-        return {"bwrap": None, "broker": h.hexdigest()}
-    return {"bwrap": os.path.realpath(ident[0]), "sha256": exe_digest(bus, ident), "broker": h.hexdigest()}
+    found = launcher.find(ad.config)
+    if found.path is None:
+        return {"bwrap": None, "broker": h.hexdigest(), "why": found.why}
+    return {**_pinned(bus, found.path, found), "broker": h.hexdigest()}
 
 
-def _launcher(bus, ad, launch_dir: str, path: str | None) -> dict:
-    """The bwrap a commands turn's sandbox launcher finds (codex looks it up on the commands'
-    PATH, else the CLI's own, before confinement: ``CodexAdapter.commands_path``), by identity
-    and digest; "bundled" when there's none, and codex uses its own (codex-7 on #331)."""
-    import shutil
-    search = path or {**os.environ, **ad.child_env()}.get("PATH") or os.defpath
-    search = os.pathsep.join(e if os.path.isabs(e) else os.path.join(launch_dir, e or ".")
-                             for e in search.split(os.pathsep))
-    found = shutil.which("bwrap", path=search)
-    ident = peers.cli_identity(found, launch_dir) if found else None
-    if ident is None:
-        return {"bwrap": "bundled"}
-    return {"bwrap": os.path.realpath(ident[0]), "sha256": exe_digest(bus, ident)}
+def _launcher(bus, ad, path: str | None) -> dict:
+    """The bwrap a Codex commands turn's sandbox launcher runs: Codex looks it up on the commands'
+    PATH before confinement, where the first entry is agent-bus's guard holding a copy of the
+    one agent-bus picked (``CodexAdapter.pinned_bwrap``, ``commands_path``), by identity and
+    digest.  No bwrap to pin, or a PATH that doesn't start with its guard: none, and why (the
+    launch is refused).  Off Linux Codex uses no bwrap (``NATIVE``)."""
+    from . import launcher
+    if not launcher.supported():
+        return {"bwrap": NATIVE}
+    guard, found = ad.pinned_bwrap()
+    if guard is None:
+        return {"bwrap": None, "why": found.why}
+    if not path or path.split(os.pathsep)[0] != guard:
+        # Nothing the operator set up: a launch made without ``commands_path``.
+        return {"bwrap": None, "why": "its commands' PATH doesn't start with the pinned bwrap's directory",
+                "remedy": False}
+    return _pinned(bus, os.path.join(guard, "bwrap"), found)
+
+
+def granted_bwrap(g: dict, config=None) -> dict:
+    """What a brokered turn's grant says of its bwrap (``broker.write_spec``), from the gate's
+    answer ``g``: the file its launch was fingerprinted with, by path and SHA-256, so the broker
+    runs that one and no other (#378).  For a launch that isn't gated (Antigravity's), the one
+    ``config`` picks now.  Raises OSError when there is none, or it can't be read to pin it
+    (codex-3 on #389): a grant written now always names its bwrap, and one that names none is
+    an older build's."""
+    from . import broker, launcher
+    found = ((g or {}).get("descriptor") or {}).get("sandbox_launcher") or {}
+    if found.get("bwrap") and found.get("sha256") and "broker" in found:
+        return {"bwrap": found["bwrap"], "bwrap_sha256": found["sha256"]}
+    picked = launcher.find(config)
+    if picked.path is None:
+        raise OSError(f"{picked.why}: {launcher.remedy()}")
+    sha = broker.file_sha256(picked.path)
+    if sha is None:
+        raise OSError(f"the sandbox's bwrap ({picked.path}) can't be read to pin it: {launcher.remedy()}")
+    return {"bwrap": picked.path, "bwrap_sha256": sha}
 
 
 # A descriptor's part that is shown but doesn't count in its fingerprint: what a refusal names
@@ -385,6 +435,17 @@ def _plugin_changes(old: dict, new: dict) -> list[str]:
     return out
 
 
+_SOURCES = {"config": "the configured bwrap_path", "system": "the system's", "bundled": "Codex's own"}
+
+
+def _bwrap_from(desc: dict) -> str:
+    """Where a descriptor's bwrap came from (its ``about`` part), for a refusal."""
+    src = (desc.get(ABOUT) or {}).get("bwrap")
+    if not isinstance(src, dict) or not src.get("path"):
+        return ""
+    return f", {_SOURCES.get(src.get('source'), 'from')} {_short(src['path'], 200)}"
+
+
 def _change(k: str, a: object, b: object, old: dict, new: dict) -> list[str]:
     """What changed in part ``k`` of a launch descriptor, as specifically as it can say."""
     name = _NAMES.get(k, k)
@@ -410,7 +471,7 @@ def _change(k: str, a: object, b: object, old: dict, new: dict) -> list[str]:
         if a.get("broker") != b.get("broker"):
             out.append("agent-bus's broker code (" + ", ".join(BROKER_MODULES) + ")")
         if a.get("bwrap") != b.get("bwrap"):
-            out.append(f"{name} ({_was(a.get('bwrap'), b.get('bwrap'))})")
+            out.append(f"{name} ({_was(a.get('bwrap'), b.get('bwrap'))}{_bwrap_from(new)})")
         elif a.get("sha256") != b.get("sha256"):
             out.append(f"{name}'s contents ({_short(b.get('bwrap'))})")
         return out or [name]

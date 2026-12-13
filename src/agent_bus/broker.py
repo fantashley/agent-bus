@@ -28,6 +28,7 @@ deadline, may use it.  Linux only, with bwrap; not dependent on Nix.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import platform
@@ -42,7 +43,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import config as cfg
-from . import procinfo, snapshot
+from . import launcher, procinfo, snapshot
 
 # The variable a command turn's CLI environment names its spec file in (worker -> agy -> server).
 SPEC_ENV = "AGENT_BUS_COMMANDS"
@@ -71,31 +72,48 @@ SYMLINKS = ("/run/current-system",)
 _PROBE: dict[str, tuple[float, str | None]] = {}
 
 
-def bwrap_path() -> str | None:
-    """The bwrap both the setup test and every command use (codex-9): found on agent-bus's own
-    PATH, by its real location."""
-    found = shutil.which("bwrap")
-    return os.path.realpath(found) if found else None
+def bwrap_path(config: cfg.Config | None = None) -> str | None:
+    """The bwrap the setup test and every command use (codex-9), by its real location: the
+    configured ``bwrap_path``, else one in a fixed system place (``launcher.find``); never one
+    found on PATH, which is whatever started this process's (#378)."""
+    return launcher.find(config).path
+
+
 PROBE_TTL_S = 600
 
 
-def unavailable() -> str | None:
+def unavailable(config: cfg.Config | None = None, bwrap: str | None = None,
+                participant: str | None = None) -> str | None:
     """Why this host can't run broker commands, or None: Linux on x86_64 or aarch64 (the seccomp
-    filter's architectures), with a bwrap on PATH that can set up the sandbox's namespaces here
-    (a host or container may refuse user or network namespaces: codex-4).  The setup is tried for
-    real, at most every ``PROBE_TTL_S``."""
+    filter's architectures), with a bwrap (``bwrap``: a turn's granted one; else ``bwrap_path``)
+    that can set up the sandbox's namespaces here (a host or container may refuse user or
+    network namespaces: codex-4).  The setup is tried for real, at most every ``PROBE_TTL_S``."""
     if platform.system() != "Linux":
         return f"agent-bus runs a reviewer's brokered commands only on Linux (this is {platform.system()})"
     if _arch() is None:
         return f"agent-bus's seccomp filter has no build for {platform.machine()}"
-    bwrap = bwrap_path()
     if bwrap is None:
-        return "bwrap (bubblewrap) is not on agent-bus's PATH"
+        found = launcher.find(config)
+        if found.path is None:
+            return f"{found.why}: {launcher.remedy(participant)}"
+        bwrap = found.path
     cached = _PROBE.get(bwrap)
     if cached is None or time.time() - cached[0] > PROBE_TTL_S:
         cached = (time.time(), _probe(bwrap))
         _PROBE[bwrap] = cached
     return cached[1]
+
+
+def file_sha256(path: str) -> str | None:
+    """The SHA-256 of ``path``'s bytes, or None if it can't be read."""
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+    except OSError:
+        return None
+    return h.hexdigest()
 
 
 def _probe(bwrap: str) -> str | None:
@@ -218,6 +236,11 @@ class Spec:
     slot_procs: str | None = None  # the worker's busy record for that slot, which gets each command
     slot_owner: str | None = None  # the worker's allocation of that slot (snapshot.take_slot)
     dir: str = ""             # the spec's own directory (pids, lock)
+    # The bwrap the turn's launch gate fingerprinted (#378), by real path and SHA-256: every
+    # command runs that file, checked against the digest first.  None (a grant from a build
+    # before this): the one ``bwrap_path`` finds.
+    bwrap: str | None = None
+    bwrap_sha256: str | None = None
 
 
 def work_top() -> str:
@@ -227,7 +250,7 @@ def work_top() -> str:
 
 def write_spec(copy: str, tag: str, deadline: float, read_dirs: list[str] = (), path_dirs: list[str] = (),
                slot: str | None = None, masked: list[str] = (), slot_procs: str | None = None,
-               slot_owner: str | None = None) -> str:
+               slot_owner: str | None = None, bwrap: str | None = None, bwrap_sha256: str | None = None) -> str:
     """Write a turn's spec beside its copy (``<copy>.cmd/spec.json``, never inside it: the commands
     can write only the copy) and return its path.  Raises OSError if it can't."""
     d = Path(copy + ".cmd")
@@ -235,6 +258,10 @@ def write_spec(copy: str, tag: str, deadline: float, read_dirs: list[str] = (), 
     data = {"version": 1, "tag": tag, "copy": copy, "deadline": deadline, "read_dirs": list(read_dirs),
             "path_dirs": list(path_dirs), "masked": list(masked), "slot": slot,
             "slot_procs": slot_procs, "slot_owner": slot_owner}
+    if bwrap:
+        if not bwrap_sha256:
+            raise OSError(f"the sandbox's bwrap ({bwrap}) has no digest to pin it by")
+        data.update(bwrap=bwrap, bwrap_sha256=bwrap_sha256)
     path = d / SPEC_NAME
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "w") as f:
@@ -295,7 +322,9 @@ def load_spec(env: dict[str, str] | os._Environ | None = None, now: float | None
             or not all(data.get(k) is None or (isinstance(data.get(k), str) and os.path.isabs(data[k]))
                        for k in ("slot", "slot_procs"))
             or not (data.get("slot_owner") is None or isinstance(data.get("slot_owner"), str))
-            or (data.get("slot") is not None and not (data.get("slot_procs") and data.get("slot_owner")))):
+            or (data.get("slot") is not None and not (data.get("slot_procs") and data.get("slot_owner")))
+            or not (data.get("bwrap") is None or (isinstance(data["bwrap"], str) and os.path.isabs(data["bwrap"])
+                                                  and isinstance(data.get("bwrap_sha256"), str)))):
         raise SpecError("the command grant is malformed")
     if data.get("tag") != tag:
         raise SpecError("the command grant belongs to another turn")
@@ -305,7 +334,8 @@ def load_spec(env: dict[str, str] | os._Environ | None = None, now: float | None
         raise SpecError("this turn's time for commands is up")
     return Spec(tag=tag, copy=copy, deadline=float(deadline), read_dirs=lists[0], path_dirs=lists[1],
                 masked=lists[2], slot=data.get("slot"), slot_procs=data.get("slot_procs"),
-                slot_owner=data.get("slot_owner"), dir=os.path.dirname(real))
+                slot_owner=data.get("slot_owner"), dir=os.path.dirname(real),
+                bwrap=data.get("bwrap"), bwrap_sha256=data.get("bwrap_sha256"))
 
 
 def _inside(path: str, top: str) -> bool:
@@ -357,7 +387,7 @@ def sandbox_path(path: str, extra: list[str], masked: list[str]) -> tuple[str, l
     review_path directories, first so a host tool can't shadow them, #319), then each entry of
     ``path``, by its real location, kept when a fixed mount already holds it or it is
     ``usable_dir``, in order and once each; relative entries dropped.  The broker's own bwrap
-    comes from agent-bus's PATH (``bwrap_path``), never this one."""
+    comes from ``bwrap_path`` (the config, or a fixed place), never this one."""
     fixed = [p for kind, p in _fixed_binds(masked) if kind == "dir"]
     keep: list[str] = []
     bind: list[str] = []
@@ -379,12 +409,13 @@ def sandbox_path(path: str, extra: list[str], masked: list[str]) -> tuple[str, l
     return os.pathsep.join(keep), bind
 
 
-def bwrap_argv(spec: Spec, path: str, home: str, masked: list[str], seccomp_fd: int) -> list[str]:
+def bwrap_argv(spec: Spec, path: str, home: str, masked: list[str], seccomp_fd: int,
+               bwrap: str | None = None) -> list[str]:
     """The bwrap command line one command runs under (see the module docstring), before its
     ``sh -c``.  ``path``: the agent-bus PATH, whose directories are bound read-only where they
     aren't already (and usable)."""
     # The tmpfs mounts first: a bind under $HOME (a PATH directory, the copy) goes on top of it.
-    argv = [bwrap_path() or "bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--seccomp", str(seccomp_fd),
+    argv = [bwrap or spec.bwrap or bwrap_path() or "bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--seccomp", str(seccomp_fd),
             "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", home]
     bound: list[str] = []
     for kind, p in _fixed_binds(masked):
@@ -450,11 +481,28 @@ class Result:
     omitted: int = 0  # bytes of output left out of the middle
 
 
+def granted_bwrap(spec: Spec, config: cfg.Config | None = None) -> str:
+    """The bwrap ``spec``'s commands run under: the one its grant names, when its bytes are still
+    the ones the turn's launch gate fingerprinted (#378: what was gated is what runs, never a
+    second lookup); a grant without one (an older build's) gets ``bwrap_path``'s.  Raises
+    SpecError when that file changed or there is none."""
+    if spec.bwrap:
+        if file_sha256(spec.bwrap) != spec.bwrap_sha256:
+            raise SpecError(f"the sandbox's bwrap ({spec.bwrap}) changed or went away since this turn started: "
+                            "no commands this turn")
+        return spec.bwrap
+    found = launcher.find(config)
+    if found.path is None:
+        raise SpecError(f"{found.why}: {launcher.remedy()}")
+    return found.path
+
+
 def run(spec: Spec, command: str, timeout_s: float | None = None, config: cfg.Config | None = None) -> Result:
     """Run ``command`` with ``sh -c`` in ``spec``'s sandbox; its exit code and output (head and
     tail).  Returns once the sandbox is gone, every process in it included.  Raises SpecError when
     it can't run (no time left, the grant revoked, no sandbox here)."""
-    why = unavailable()
+    bwrap = granted_bwrap(spec, config)
+    why = unavailable(config, bwrap)
     if why:
         raise SpecError(why)
     if spec.dir in _REVOKED:
@@ -467,7 +515,7 @@ def run(spec: Spec, command: str, timeout_s: float | None = None, config: cfg.Co
         home = "/home/agent-bus"
     masked = sorted(set(masked_paths(config)) | set(spec.masked))
     path, _ = sandbox_path(os.environ.get("PATH", "/usr/bin:/bin"), spec.path_dirs, masked)
-    proc, recs = _start(spec, bwrap_argv(spec, os.environ.get("PATH", "/usr/bin:/bin"), home, masked, -1),
+    proc, recs = _start(spec, bwrap_argv(spec, os.environ.get("PATH", "/usr/bin:/bin"), home, masked, -1, bwrap),
                         command, command_env(spec, path, home))
     # The time left counted from when the gate opened (codex-1, t-80e0fb: setup takes time too).
     limit = max(0.0, min(asked, MAX_TIMEOUT_S, spec.deadline - DEADLINE_MARGIN_S - time.time()))

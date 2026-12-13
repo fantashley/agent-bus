@@ -41,7 +41,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
-from agent_bus import broker, snapshot  # noqa: E402
+from agent_bus import broker, isolation, snapshot  # noqa: E402
 from agent_bus import config as cfg  # noqa: E402
 from agent_bus.peers import adapter  # noqa: E402
 
@@ -84,14 +84,20 @@ def main() -> int:
     ap.add_argument("--model", default="claude-opus-5-5-high")
     ap.add_argument("--keep", action="store_true", help="keep the throwaway HOME and copy")
     args = ap.parse_args()
-    why = broker.unavailable()
-    if why:
-        print(f"can't probe: {why}")
-        return 2
     real_home = str(Path.home())
     os.environ.setdefault("XDG_STATE_HOME", os.path.join(real_home, ".local", "state"))
     os.environ.setdefault("XDG_CONFIG_HOME", os.path.join(real_home, ".config"))
     conf = cfg.Config.load()
+    # With the config: its `bwrap_path` may be the only bwrap there is (codex-4 on #389).
+    why = broker.unavailable(conf, participant="antigravity")
+    if why:
+        print(f"can't probe: {why}")
+        return 2
+    try:
+        pinned = isolation.granted_bwrap({}, conf)  # the bwrap a worker grants, by path and digest
+    except OSError as e:
+        print(f"can't probe: {e}")
+        return 2
 
     # The copy, as worker.run_cli makes it, and a read slot of its own.
     work = snapshot.work_root() / "t-agyprobe"
@@ -116,7 +122,7 @@ def main() -> int:
     timeout = 600
     tag = "probe-" + secrets.token_hex(4)
     grant = broker.write_spec(copy, tag, time.time() + timeout, read_dirs=[slot.path], slot=slot.path,
-                              slot_procs=snapshot.procs_path(slot), slot_owner=slot.owner)
+                              slot_procs=snapshot.procs_path(slot), slot_owner=slot.owner, **pinned)
 
     # Listeners the commands must not reach.
     run_dir = os.environ.get("XDG_RUNTIME_DIR") or str(work)

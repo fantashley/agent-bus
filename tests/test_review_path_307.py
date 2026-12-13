@@ -2,8 +2,8 @@
 toolchain, a Nix package's bin), that a review turn running commands (#17) puts first on PATH.
 agent-bus builds and installs nothing, and the CLI's own environment (where codex looks up its
 sandbox launcher) is unchanged.  Since #319 they are on the commands' PATH behind a pinned bwrap
-(test_review_path_on_path_319.py); the tests here are of the prefix a turn gets when no bwrap
-can be pinned (``no_pin``)."""
+(test_review_path_on_path_319.py); the tests here are of the prefix a turn gets where Codex uses
+no bwrap (``no_pin``: macOS)."""
 import errno
 import json
 import os
@@ -24,8 +24,10 @@ from test_review_rounds import git_repo
 
 @pytest.fixture
 def no_pin(monkeypatch):
-    """No bwrap to pin on the commands' PATH: codex's turn gets the prompt's prefix (#307)."""
-    monkeypatch.setattr(peers, "bwrap_guard", lambda path: None)
+    """Where Codex sandboxes commands without bwrap (macOS), nothing is pinned on their PATH:
+    codex's turn gets the prompt's prefix (#307)."""
+    from agent_bus import launcher
+    monkeypatch.setattr(launcher, "supported", lambda: False)
 
 
 def flat(text: str) -> str:

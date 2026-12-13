@@ -560,24 +560,30 @@ def test_organization_type_of_another_type_is_refused_not_raised(claude_gated):
 
 
 def test_commands_launches_fingerprint_the_brokers_sandbox(claude_gated, monkeypatch, tmp_path):
-    """codex-8: the bwrap the broker finds, and the broker's own code."""
+    """codex-8: the bwrap the broker runs, and the broker's own code."""
+    from agent_bus import launcher as lookup
     conf = cfg.Config.load()
     bin_ = tmp_path / "bwrap-bin"
     bin_.mkdir()
     bwrap = bin_ / "bwrap"
     bwrap.write_text("#!/bin/sh\n")
     bwrap.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{bin_}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(lookup, "FIXED", (str(bwrap),))
     desc, problems = isolation.describe(claude_gated["bus"], adapter("claude", conf), "commands", "/", "/")
     launcher = desc["sandbox_launcher"]
-    assert launcher["bwrap"] == str(bwrap) and launcher["sha256"] and launcher["broker"]
+    assert launcher == {"bwrap": str(bwrap), "sha256": launcher["sha256"], "broker": launcher["broker"]}
+    assert launcher["sha256"] and launcher["broker"]
+    assert desc["about"]["bwrap"] == {"source": "system", "path": str(bwrap)}  # shown, not fingerprinted
     fp = isolation.fingerprint(desc)
     bwrap.write_text("#!/bin/sh\n# another build\n")
     desc2 = isolation.describe(claude_gated["bus"], adapter("claude", conf), "commands", "/", "/")[0]
     assert isolation.fingerprint(desc2) != fp
-    monkeypatch.setenv("PATH", "/nonexistent")
-    assert any("no bwrap" in p for p in isolation.describe(claude_gated["bus"], adapter("claude", conf),
-                                                          "commands", "/", "/")[1])
+    # None in its fixed place: one on the PATH doesn't count (#378), and the refusal says what to do.
+    monkeypatch.setattr(lookup, "FIXED", (str(tmp_path / "none" / "bwrap"),))
+    monkeypatch.setenv("PATH", f"{bin_}{os.pathsep}{os.environ['PATH']}")
+    problems = isolation.describe(claude_gated["bus"], adapter("claude", conf), "commands", "/", "/")[1]
+    assert any("no usable bwrap" in p and "set `bwrap_path`" in p and "doctor --live --agent claude" in p
+               for p in problems), problems
 
 
 # ------------------------------------------------------------- codex-5: the prompt held until the startup checks out
@@ -663,23 +669,25 @@ def test_an_unjudgeable_answer_is_refused(claude_gated, monkeypatch):
     assert "can't read (ZeroDivisionError)" in st.abort
 
 
-def test_the_brokers_bwrap_is_found_on_the_anchored_path(claude_gated, monkeypatch, tmp_path):
-    """codex-8: a relative PATH entry is searched from the launch directory, as the turn's is."""
+def test_the_brokers_bwrap_is_never_one_on_the_path(claude_gated, monkeypatch, tmp_path, system_bwrap):
+    """#378 (was codex-8's anchored PATH lookup): whatever the worker's PATH holds, relative
+    entries included, the broker's bwrap is the one agent-bus picks, anchored launch or not."""
     conf = cfg.Config.load()
     checkout, fallback = tmp_path / "checkout", tmp_path / "fallback"
     for d in (checkout / "bin", fallback):
         d.mkdir(parents=True)
         (d / "bwrap").write_text(f"#!/bin/sh\n# {d}\n")
         (d / "bwrap").chmod(0o755)
-    monkeypatch.setenv("PATH", f"bin{os.pathsep}{fallback}")
     ad = adapter("claude", conf)
-    ad.launch_dir = str(checkout)
-    desc, problems = isolation.describe(claude_gated["bus"], ad, "commands", str(checkout), str(checkout))
-    assert desc["sandbox_launcher"]["bwrap"] == str(checkout / "bin" / "bwrap")
-    assert ad.anchored({"PATH": os.environ["PATH"]})["PATH"].split(os.pathsep)[0] == str(checkout / "bin")
-    ad.launch_dir = None  # unanchored: the broker would search the reviewed copy
-    problems = isolation.describe(claude_gated["bus"], ad, "commands", str(checkout), str(checkout))[1]
-    assert any("relative entries" in p for p in problems)
+    seen = set()
+    for path in (f"bin{os.pathsep}{fallback}", str(fallback), os.environ["PATH"]):
+        monkeypatch.setenv("PATH", path)
+        for launch_dir in (str(checkout), None):
+            ad.launch_dir = launch_dir
+            desc, problems = isolation.describe(claude_gated["bus"], ad, "commands", str(checkout), str(checkout))
+            assert desc["sandbox_launcher"]["bwrap"] == system_bwrap and not any("bwrap" in p for p in problems)
+            seen.add(isolation.fingerprint(desc))
+    assert len(seen) == 1
 
 
 def test_doctor_says_when_a_withdrawal_outlived_its_check(claude_gated, monkeypatch, capsys):
@@ -698,8 +706,8 @@ def test_doctor_says_when_a_withdrawal_outlived_its_check(claude_gated, monkeypa
     assert "withdrawn" in gate(claude_gated)["error"]
 
 
-def test_doctors_profiles_describe_the_anchored_launch(claude_gated, monkeypatch, tmp_path):
-    """codex-8: `doctor --live`'s profile descriptor finds the bwrap the worker's turn will."""
+def test_doctors_profiles_describe_the_launch_a_worker_makes(claude_gated, monkeypatch, tmp_path, system_bwrap):
+    """codex-8: `doctor --live`'s profile descriptor names the bwrap the worker's turn will run."""
     checkout, fallback = tmp_path / "co", tmp_path / "fb"
     for d in (checkout / "bin", fallback):
         d.mkdir(parents=True)
@@ -709,8 +717,8 @@ def test_doctors_profiles_describe_the_anchored_launch(claude_gated, monkeypatch
     prof = {"mode": "commands", "repo": str(checkout), "launch_dir": str(checkout), "cwd": str(checkout),
             "path": None, "web_search": True, "dirs": None}
     desc, problems = livecheck.describe_profile(claude_gated["bus"], cfg.Config.load(), "claude", prof)
-    assert desc["sandbox_launcher"]["bwrap"] == str(checkout / "bin" / "bwrap")
-    assert not any("relative entries" in p for p in problems)
+    assert desc["sandbox_launcher"]["bwrap"] == system_bwrap
+    assert not any("bwrap" in p for p in problems)
 
 
 def test_the_service_preflight_describes_the_anchored_commands_launch(claude_gated, monkeypatch, tmp_path):

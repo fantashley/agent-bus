@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import config as cfg
-from . import broker, snapshot
+from . import broker, launcher, snapshot
 from .config import Config
 from .db import BusError, new_uuid
 from .prompts import (AGY_HEADLESS, AGY_HEADLESS_COMMANDS, AGY_HEADLESS_COMMANDS_NO_WEB, AGY_HEADLESS_NO_WEB,
@@ -288,7 +288,8 @@ class Adapter:
     def commands_path(self, dirs: list[str]) -> str | None:
         """The PATH a command turn's commands get with ``dirs`` (the repo's usable ``review_path``)
         first (#319), when the harness's own sandbox can take it safely; None: the prompt gives a
-        prefix instead (#307).  A brokered harness's commands get them from the broker."""
+        prefix instead (#307).  A brokered harness's commands get them from the broker.  Codex's
+        is set on every command turn on Linux, with or without ``dirs`` (#378)."""
         return None
 
     # Set by the worker on a review turn that may run commands (#17): {"copy": the writable copy,
@@ -338,6 +339,7 @@ class Adapter:
         self.command = config.peer_command(self.participant, self.default_command)
         self.extra = config.peer_args(self.participant)
         self.settings = settings or {}  # validated {model, effort}; see Config.peer_settings
+        self.repo = repo
         # Off for the participant, or for the allow-listed repo the turn runs in (#46, #54), or
         # any other repo the thread's peers may read (#118).
         self.web_search = config.web_search(self.participant, repo, read_repos)
@@ -1442,8 +1444,9 @@ def scrubbed(env, keep: tuple[str, ...] = ()) -> dict[str, str]:
     return {k: v for k, v in env.items() if k in keep or not secret(k)}
 
 
-def bwrap_guard(path: str) -> str | None:
-    """A directory holding only ``bwrap``, a copy of the bwrap ``path`` finds (#319): put first on
+def bwrap_guard(bwrap: str) -> str | None:
+    """A directory holding only ``bwrap``, a copy of the file ``bwrap`` (#319; the one
+    ``launcher.find`` picks, never one found on PATH, #378): put first on
     a codex command turn's PATH, it pins the sandbox launcher codex looks up there before
     confinement.  A copy, not a link (codex-5 of #320): it stays whatever happens to the original
     during a turn (a Nix garbage collection, a package update), so codex's lookup never goes on
@@ -1451,16 +1454,13 @@ def bwrap_guard(path: str) -> str | None:
     can't read or write (``credential_paths``), named for the copy's content, published whole by a
     rename and never changed or removed after (codex-2 of #320: a turn may be using it; the sweep
     leaves names starting with "." alone); if one was tampered with, a new one beside it.
-    None: no bwrap on ``path``; one that isn't an ELF executable (codex-1 of #320: a script's
+    None: no such file; one that isn't an ELF executable (codex-1 of #320: a script's
     interpreter, or a helper it runs by name, would be looked up on the review directories,
     unconfined); one whose setuid, setgid or file capabilities a copy would lose; or no
     directory could be made, the copy can't be run there (a noexec mount), or its location has
     the PATH separator or a control character."""
-    found = shutil.which("bwrap", path=path)
-    if not found:
-        return None
     try:
-        with open(os.path.realpath(found), "rb") as f:
+        with open(os.path.realpath(bwrap), "rb") as f:
             st = os.fstat(f.fileno())
             data = f.read()
         if st.st_mode & (stat.S_ISUID | stat.S_ISGID) or _has_caps(f.name):
@@ -1795,7 +1795,7 @@ class ClaudeAdapter(Adapter):
         if given:
             return (f"its configured args set {', '.join(given)}, which would widen a command turn past agent-bus's "
                     "one MCP tool")
-        return broker.unavailable()
+        return broker.unavailable(self.config, participant=self.participant)
 
     def broker_command(self) -> list[str]:
         """The agent-bus MCP server a command turn starts: this very build (``cfg.own_command``),
@@ -2759,25 +2759,64 @@ class CodexAdapter(Adapter):
                        "-c", 'shell_environment_policy.inherit="core"',
                        "-c", f"shell_environment_policy.set={_toml_table(guard)}"]
 
+    # Why a bwrap can't be pinned for Codex (``bwrap_guard`` returned None).
+    GUARD_WHY = ("can't be pinned (not a plain ELF executable, or setuid, setgid or with file capabilities, or its "
+                 "copy can't run in agent-bus's state directory)")
+
+    def pinned_bwrap(self) -> tuple[str | None, launcher.Found]:
+        """(the guard directory, what it holds a copy of) for this participant's command turns
+        (#378, t-971591 P4): the first of ``launcher.candidates`` (the configured ``bwrap_path``;
+        else a fixed system place, then Codex's own bundled one) that a guard can hold
+        (``bwrap_guard``) and whose copy there Codex would run when it finds it
+        (``launcher.codex_takes``, asked of the copy itself: one that worked where it was may
+        not where it is now, say for a library it finds beside itself, codex-1 on #389),
+        so the launcher that runs is the one fingerprinted, whatever PATH this worker was
+        started with.  The guard returned is the very one that was tried.  (None, why) when
+        there is none: no command turns."""
+        ident = cli_identity(self.command, self.launch_dir or self.repo or "/")
+        tried: dict[str, str] = {}
+
+        def usable(real: str) -> str | None:
+            guard = bwrap_guard(real)
+            if guard is None:
+                return self.GUARD_WHY
+            why = launcher.codex_takes(os.path.join(guard, "bwrap"))
+            if why is None:
+                tried[real] = guard
+            return f"{why} (as copied to {guard})" if why else None
+        found = launcher.find(self.config, usable, codex_exe=ident[0] if ident else None)
+        return (tried[found.path] if found.path else None), found
+
+    def commands_unavailable(self) -> str | None:
+        """Why this participant's review turns can't run commands here, or None.  On Linux Codex
+        sandboxes them with a bwrap it looks up on PATH before confinement, so one must be
+        pinned first on that PATH (``pinned_bwrap``); elsewhere (macOS: Seatbelt) nothing is
+        looked up."""
+        if not launcher.supported():
+            return None
+        guard, found = self.pinned_bwrap()
+        return None if guard else f"{found.why}: {launcher.remedy(self.participant)}"
+
     def commands_path(self, dirs: list[str]) -> str | None:
-        """The commands' PATH with the repo's ``review_path`` directories first (#319): ``<guard>:
-        <dirs>:<the CLI's PATH>``, set in ``shell_environment_policy``.  Codex's sandbox launcher
+        """The PATH of every command turn (#319, #378): ``<guard>:<dirs>:<the CLI's PATH>``, set
+        in ``shell_environment_policy``, with ``dirs`` the repo's usable ``review_path`` (none: just
+        the guard first).  Codex's sandbox launcher
         looks up ``bwrap`` on that PATH before confinement (codex-linux-sandbox, codex 0.175.0:
         a decoy bwrap there ran unconfined; strace showed no other lookup on it before
         confinement), so ``<guard>`` comes first: a directory of agent-bus's holding only a copy
-        of the bwrap the CLI's own PATH finds (``bwrap_guard``), and the launcher runs that one
-        whatever the directories hold.  None (the prompt's prefix instead, #307): no directories,
-        no bwrap on the CLI's PATH (codex would use its bundled one), or none a guard can hold.
+        of the bwrap agent-bus picked (``pinned_bwrap``), and the launcher runs that one
+        whatever the directories, or the PATH this worker inherited, hold.  None: no bwrap to
+        pin (off Linux, where Codex uses none and ``dirs`` go in the prompt's prefix, #307; on
+        Linux the turn runs no commands, ``commands_unavailable``).
         Relative and empty PATH entries are left out, here and so in the commands' PATH: they
         would resolve in the reviewed copy.  The worker works this out once for a reviewer and
         passes it in ``commands["path"]`` (codex-4 of #320: the prompt and the turn agree)."""
-        if not dirs:
+        if not launcher.supported():
             return None
-        base = self.cli_path()
-        guard = bwrap_guard(os.pathsep.join(base))
+        guard = self.pinned_bwrap()[0]
         if guard is None:
             return None
-        return os.pathsep.join(dict.fromkeys([guard, *dirs, *base]))
+        return os.pathsep.join(dict.fromkeys([guard, *dirs, *self.cli_path()]))
 
     @staticmethod
     def slot_masks(own: str | None) -> tuple[str, ...]:
@@ -3236,15 +3275,21 @@ class AntigravityAdapter(Adapter):
         build without the run_in_copy tool."""
         if not self.config.offline_commands(self.participant):
             return f"peers.{self.agent}.offline_commands is not set for {self.participant}"
-        why = broker.unavailable()
+        why = broker.unavailable(self.config, participant=self.participant)
         if why:
             return why
         server = self.agent_bus_server()
         if server is None:
             return "Antigravity's MCP config has no agent-bus server to run the commands"
-        if "agy_commands" not in _server_features(server):
+        features = _server_features(server)
+        if "agy_commands" not in features:
             return ("the agent-bus MCP server Antigravity loads is a build without run_in_copy "
                     "(update the installed agent-bus)")
+        if "bwrap_lookup" not in features:
+            # It would ignore the bwrap this turn is granted and run whatever its own PATH
+            # holds (codex-2 on #389): agy starts its installed server, not this build's.
+            return ("the agent-bus MCP server Antigravity loads is a build that picks the sandbox's bwrap from "
+                    "its PATH, not the one a turn is granted (update the installed agent-bus)")
         return None
 
     def agent_bus_server(self) -> str | None:

@@ -690,11 +690,12 @@ def test_a_waiver_never_admits_a_writable_launch(wc, env, gated, monkeypatch):
     bus, repo = wc["bus"], str(wc["repo"])
     pass_isolation(wc["env"], mode="read-only", repo=repo)  # its sign-in, ruling out a cloud config
     ad = adapter("codex", conf, repo=repo)
-    gc = isolation.gate(bus, conf, ad, "commands", repo, repo); assert gc["ok"], gc  # waived, as before
-    g = isolation.gate(bus, conf, ad, "writable", repo, repo)
+    path = ad.commands_path([])
+    gc = isolation.gate(bus, conf, ad, "commands", repo, repo, path); assert gc["ok"], gc  # waived, as before
+    g = isolation.gate(bus, conf, ad, "writable", repo, repo, path)
     assert not g["ok"] and g["waived"] == [] and g["error"].startswith("ISOLATION_UNVERIFIED")
     pass_isolation(wc["env"], mode="writable", repo=repo, mcp="inconclusive")
-    g = isolation.gate(bus, conf, ad, "writable", repo, repo)
+    g = isolation.gate(bus, conf, ad, "writable", repo, repo, path)
     assert not g["ok"] and "inconclusive" in g["error"]
 
 

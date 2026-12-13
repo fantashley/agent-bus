@@ -248,6 +248,23 @@ def profiles(bus, config, participant: str, repos: list[str]) -> list[dict]:
     return list(found.values())
 
 
+def commands_off(config, participant: str, repos: list[str]) -> list[tuple[str, str]]:
+    """(repos, why) for the repos of ``repos`` whose config asks for ``participant``'s command
+    turns (``peer_commands``; a brokered harness's ``offline_commands`` too) where they can't run
+    on this host (``Adapter.commands_unavailable``: no usable bwrap, #378), grouped by reason."""
+    from .peers import adapter
+    found: dict[str, list[str]] = {}
+    for repo in repos:
+        ad = adapter(participant, config, repo=repo)
+        if not ad.runs_commands or not config.peer_commands(repo) \
+                or (ad.brokered and not config.offline_commands(participant)):
+            continue
+        why = ad.commands_unavailable()
+        if why:
+            found.setdefault(why, []).append(repo)
+    return [(", ".join(where), why) for why, where in found.items()]
+
+
 codex_profiles = profiles  # the launch configurations are found alike for every gated harness
 
 
@@ -1084,7 +1101,7 @@ class _ClaudeTurns(_Turns):
         import os
         import time
         from pathlib import Path
-        from . import broker, snapshot
+        from . import broker, isolation, snapshot
         ad = self.ad
         seen: dict = {"inits": [], "problems": [], "hooks": 0, "answers": 0}
         env = {} if real else {"ANTHROPIC_BASE_URL": self.stub.url, "ANTHROPIC_API_KEY": STUB_KEY}
@@ -1146,7 +1163,9 @@ class _ClaudeTurns(_Turns):
                 kept = broker.sandbox_path("", self.dirs, broker.masked_paths(self.config))[0].split(os.pathsep)
                 spec = broker.write_spec(cwd, self.tag, time.time() + TURN_TIMEOUT_S,
                                          path_dirs=[d for d in self.dirs if d in kept],
-                                         masked=broker.masked_paths(self.config))
+                                         masked=broker.masked_paths(self.config),
+                                         # The bwrap this profile is fingerprinted with, as a worker grants it.
+                                         **isolation.granted_bwrap({"descriptor": self.prof.get("descriptor")}, self.config))
                 ad.commands = {"copy": cwd, "network": ad.web_search, "tag": self.tag, "path": None, "slot": None,
                                "spec": spec, "work": broker.work_top(), "on_spawn": None}
             self.stub.load(calls(Path(cwd)) if callable(calls) else calls)
