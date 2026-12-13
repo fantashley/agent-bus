@@ -77,7 +77,7 @@ def test_the_verdict_format_is_stated_once_at_the_end(env, no_spawn, monkeypatch
     first = calls(env)[-1]["prompt"]
     # The full format once, at the end; since #325 a compact example in the short block points there.
     short = first[first.index("This pass, in short:"):first.index("Severity, and what blocks")]
-    assert short.count('"findings"') == 1 and "The full format and its\n  rules are at the end." in short
+    assert short.count('"findings"') == 1 and 'Its rules are the last\n  section, "=== VERDICT FORMAT ===".' in short
     assert first.count('"findings"') == 3 and first.count("for a whole file") == 1
     assert first.index("for a whole file") > first.index("```diff")
     h2 = commit("two\n")

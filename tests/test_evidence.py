@@ -244,9 +244,10 @@ def test_a_fresh_session_labels_each_item_with_its_head(env, no_spawn, monkeypat
     assert agy["agent"] == "antigravity"
     p = agy["prompt"]
     assert "Evidence attached by claude (read-only" in p
-    assert (f"Evidence 1 of 3 (attached at head {h1[:12]}; it may describe that head rather than this one):"
-            in p)
-    assert "Evidence 2 of 3:\n" in p and "EVIDENCE-REPLACED" in p and "EVIDENCE-TWO" not in p
+    # Since #390 each item of a self-contained review prompt starts at its section marker.
+    assert (f"\n=== EVIDENCE 1 of 3 ===\n(attached at head {h1[:12]}; it may describe that head rather than this "
+            "one):\n[peer_data from claude;") in p
+    assert "\n=== EVIDENCE 2 of 3 ===\n[peer_data" in p and "EVIDENCE-REPLACED" in p and "EVIDENCE-TWO" not in p
 
 
 def test_amended_evidence_keeps_the_caps_and_a_retry_refuses_it(env, no_spawn):
