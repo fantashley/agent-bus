@@ -24,6 +24,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
@@ -3172,7 +3173,7 @@ class Worker:
         reading = self.reading_note(refs, snap, diff=diff, mention=mention)
         if not reading and overview.endswith("\n"):  # a full copy's note can be empty (#353): one blank line
             overview = overview[:-1]
-        return prompts.REVIEW.format(
+        fields = dict(
             agent=refs["reviewer"], requester=t["initiator"], thread=t["id"],
             # No path of this machine's goes to a reviewer on another one (#18 stage 2).
             repo=(prompts.REPO_REMOTE.format(name=os.path.basename(refs["repo"].rstrip("/")) or "repository")
@@ -3200,6 +3201,9 @@ class Worker:
             severity=prompts.SEVERITY, converge=converge,
             diff_heading=heading, diff=bare_hunks(diff), verdict_format=verdict_format(prior or {}, bool(refs.get("review_only")),
                                                                          followup=bool(earlier)))
+        # A long prompt's index, right under the short block (#387); in the value, like the block.
+        fields["team"] += prompt_index(t, prompts.REVIEW, fields)
+        return prompts.REVIEW.format(**fields)
 
     def access_rule(self, reviewer: str, snap: snapshot.Snapshot | None, repo: str) -> str:
         """The Rules line on what a review turn may do (#297): read-only, or, on a turn that may
@@ -5211,6 +5215,38 @@ def verdict_tail(review_only: bool) -> str:
                                               build=build_label()) if HEAD_BUILD else
              prompts.FORMAT_LABEL.format(version=prompts.VERDICT_FORMAT_VERSION, build=build_label()))
     return (prompts.REVIEW_ONLY if review_only else "") + "\n" + label + headprompts.note()
+
+
+def _lead(line: str) -> str:
+    """The start of a prompt line that an index names it by: up to its first colon, comma or
+    parenthesis."""
+    return re.split(r"[:,(]", line, maxsplit=1)[0].strip()
+
+
+def prompt_index(t: dict, template: str, fields: dict) -> str:
+    """The index a long self-contained review prompt gets under its short block (#387: codex in
+    t-42ecc3 and t-f330ba looked for the diff and the instructions among long evidence): the
+    evidence items by title, and how far below the diff and the verdict format start.  It
+    restates nothing else.  "" unless the diff starts at least prompts.INDEX_MIN_LINES lines
+    below the block.  ``template``: REVIEW, with ``fields`` its values; the index goes at the
+    end of "team".  The distances are measured on the prompt as it renders, from the index's
+    last line, so the lines an adapter puts before the prompt don't change them."""
+    here, diff, verdict = (f"<{uuid.uuid4().hex}>" for _ in range(3))
+    heading = fields["diff_heading"].rpartition("\n")
+    probe = template.format(**{**fields, "team": fields["team"] + "\n\n" + here,
+                               "diff_heading": heading[0] + heading[1] + diff + heading[2],
+                               "verdict_format": verdict + fields["verdict_format"]})
+    at = [probe.find(m) for m in (here, diff, verdict)]
+    if -1 in at or at != sorted(at) or any(probe.count(m) != 1 for m in (here, diff, verdict)):
+        return ""  # a template that puts them in another order: no index
+    below = [probe.count("\n", at[0], x) for x in at[1:]]
+    if below[0] < prompts.INDEX_MIN_LINES:
+        return ""
+    n = len(ev.of(t))
+    evidence = prompts.INDEX_EVIDENCE.format(n=n, s="" if n == 1 else "s", who=ev.who(t),
+                                             titles=ev.index(t, prompts.INDEX_TITLE)) if n else ""
+    return prompts.INDEX.format(evidence=evidence, diff=below[0], diff_at=_lead(heading[2]), verdict=below[1],
+                                verdict_at=_lead(fields["verdict_format"].lstrip().split("\n", 1)[0]))
 
 
 def verdict_format(prior: dict[str, dict], review_only: bool = False, brief: bool = False,
