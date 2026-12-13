@@ -68,9 +68,9 @@ def test_commands_need_the_opt_in_and_the_host(env, monkeypatch):
     assert "offline_commands is not set" in ad.commands_unavailable()
     offline(env)
     ad = adapter("claude", cfg.Config.load())
-    monkeypatch.setattr(broker, "unavailable", lambda: "no bwrap")
+    monkeypatch.setattr(broker, "unavailable", lambda *a, **k: "no bwrap")
     assert ad.commands_unavailable() == "no bwrap"
-    monkeypatch.setattr(broker, "unavailable", lambda: None)
+    monkeypatch.setattr(broker, "unavailable", lambda *a, **k: None)
     assert ad.commands_unavailable() is None
 
 
@@ -161,7 +161,7 @@ def test_configured_args_that_widen_the_turn_keep_it_read_only(env, monkeypatch,
     data = conf_data(env)
     data["peers"]["claude"]["args"] = args
     write_conf(env, data)
-    monkeypatch.setattr(broker, "unavailable", lambda: None)
+    monkeypatch.setattr(broker, "unavailable", lambda *a, **k: None)
     why = adapter("claude", cfg.Config.load()).commands_unavailable()
     assert why and args[0].split("=")[0] in why
 
@@ -259,7 +259,7 @@ def test_without_the_opt_in_claude_stays_read_only_in_the_checkout(env, no_spawn
 def test_an_opted_in_claude_on_a_host_without_the_sandbox_stays_read_only(env, no_spawn, monkeypatch):
     opt_in(env)
     offline(env)
-    monkeypatch.setattr(broker, "unavailable", lambda: "bwrap (bubblewrap) is not on agent-bus's PATH")
+    monkeypatch.setattr(broker, "unavailable", lambda *a, **k: "bwrap (bubblewrap) is not on agent-bus's PATH")
     tid, by = run_review(env, monkeypatch)
     call = by["claude"]
     assert not call["cwd"].startswith(str(snapshot.work_root())) and "--mcp-config" not in call["argv"]

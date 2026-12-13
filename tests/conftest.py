@@ -30,6 +30,34 @@ def no_real_state(tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
+def system_bwrap(monkeypatch, tmp_path_factory):
+    """The bwrap command turns are sandboxed with (#378) is never the host's in a test: the one
+    fixed place agent-bus looks in holds a stand-in (an ELF header, never run), on every
+    platform, and Codex is taken to accept it.  So a Codex command turn's PATH starts with its
+    guard wherever the tests run; a test of the lookup itself sets ``launcher.FIXED`` or
+    ``bwrap_path``, and one that runs a real sandbox asks for ``real_bwrap``."""
+    from agent_bus import launcher
+    fake = tmp_path_factory.mktemp("system-bin") / "bwrap"
+    fake.write_bytes(b"\x7fELF\x02\x01\x01" + bytes(57))
+    fake.chmod(0o755)
+    monkeypatch.setattr(launcher, "FIXED", (str(fake),))
+    monkeypatch.setattr(launcher, "supported", lambda: True)
+    monkeypatch.setattr(launcher, "codex_takes", lambda real: None)
+    return str(fake)
+
+
+@pytest.fixture
+def real_bwrap(monkeypatch):
+    """The host's own bwrap as the system's, for a test that runs a real sandbox (skipped by its
+    own mark where there is none)."""
+    import shutil
+    from agent_bus import launcher
+    found = shutil.which("bwrap")
+    monkeypatch.setattr(launcher, "FIXED", (os.path.realpath(found),) if found else ())
+    return found
+
+
+@pytest.fixture(autouse=True)
 def not_in_agent_shell(monkeypatch):
     """Tests run the human's CLI commands, often from inside an agent's shell: hide the
     harness markers the CLI's guard looks for (#84).  Guard tests put them back."""
@@ -127,6 +155,8 @@ def pass_isolation(env, participant="codex", mode="read-only", repo=None, path=N
     home.mkdir(parents=True, exist_ok=True)
     (home / "auth.json").write_text(codex_auth(plan) if plan else '{"auth_mode": "apikey"}')
     ad = adapter(participant, cfg.Config.load(), repo=repo)
+    if path is None and mode in isolation.COMMAND_MODES:
+        path = ad.commands_path(dirs or [])  # as a worker gives it: the pinned bwrap's guard first (#378)
     desc, problems = isolation.describe(env["bus"], ad, mode, repo or "/", repo or "/", path, dirs)
     assert not problems, problems
     fp = isolation.fingerprint(desc)

@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_bus import broker, mcp_server, peers, prompts, snapshot
+from agent_bus import broker, launcher, mcp_server, peers, prompts, snapshot
 from agent_bus import config as cfg
 from agent_bus.peers import adapter
 
@@ -92,9 +92,9 @@ def test_commands_need_the_opt_in_the_host_and_an_mcp_server_with_the_tool(env, 
     assert "offline_commands is not set" in ad.commands_unavailable()
     offline(env)
     ad = adapter("antigravity", cfg.Config.load())
-    monkeypatch.setattr(broker, "unavailable", lambda: "no bwrap")
+    monkeypatch.setattr(broker, "unavailable", lambda *a, **k: "no bwrap")
     assert ad.commands_unavailable() == "no bwrap"
-    monkeypatch.setattr(broker, "unavailable", lambda: None)
+    monkeypatch.setattr(broker, "unavailable", lambda *a, **k: None)
     assert "no agent-bus server" in ad.commands_unavailable()
     # agy's config names the agent-bus server: its build must have run_in_copy.
     server = env["tmp"] / "agent-bus-server"
@@ -105,8 +105,14 @@ def test_commands_need_the_opt_in_the_host_and_an_mcp_server_with_the_tool(env, 
     (plugin / "mcp_config.json").write_text(json.dumps(
         {"mcpServers": {"agent-bus": {"command": str(server), "args": ["mcp", "--agent", "antigravity"]}}}))
     assert "a build without run_in_copy" in ad.commands_unavailable()
+    # One with run_in_copy from before #378 would pick its bwrap from its own PATH, not the
+    # grant's (codex-2 on #389).
     server.write_text('#!/bin/sh\necho \'{"protocol": 2, "features": ["read_slots", "agy_commands"]}\'\n')
     os.utime(server, (time.time() + 5, time.time() + 5))  # a new mtime: asked again
+    assert "picks the sandbox's bwrap from its PATH" in ad.commands_unavailable()
+    server.write_text('#!/bin/sh\necho \'{"protocol": 2, "features": ["read_slots", "agy_commands", '
+                      '"bwrap_lookup"]}\'\n')
+    os.utime(server, (time.time() + 10, time.time() + 10))
     assert ad.commands_unavailable() is None
     assert "agy_commands" in __import__("agent_bus.headbuild", fromlist=["x"]).FEATURES
 
@@ -287,16 +293,20 @@ def test_masked_paths_cover_state_slots_and_credentials(env):
 
 
 def _bwrap_works() -> bool:
-    if broker.unavailable():
+    found = shutil.which("bwrap")  # the host's own, which ``real_bwrap`` makes the system's
+    if not found or broker.unavailable(None, os.path.realpath(found)):
         return False
     try:
-        return subprocess.run(["bwrap", "--unshare-all", "--ro-bind", "/", "/", "true"], capture_output=True,
+        return subprocess.run([found, "--unshare-all", "--ro-bind", "/", "/", "true"], capture_output=True,
                               timeout=20).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
 
 
-live = pytest.mark.skipif(not _bwrap_works(), reason="needs bwrap with user namespaces (Linux)")
+def live(test):
+    """A test that runs a real sandbox: with the host's bwrap, skipped where it has none that works."""
+    skip = pytest.mark.skipif(not _bwrap_works(), reason="needs bwrap with user namespaces (Linux)")
+    return pytest.mark.usefixtures("real_bwrap")(skip(test))
 
 
 @live
@@ -474,7 +484,7 @@ def test_a_revoked_grant_starts_nothing_and_an_unreadable_record_counts_as_live(
     assert os.path.exists(os.path.join(d, broker.REVOKED_NAME))
     with pytest.raises(broker.SpecError, match="time for commands is up"):
         broker.load_spec(spec_env(path))
-    monkeypatch.setattr(broker, "unavailable", lambda: None)
+    monkeypatch.setattr(broker, "unavailable", lambda *a, **k: None)
     started = []
     monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: started.append(a))
     with pytest.raises(broker.SpecError):
@@ -584,11 +594,11 @@ def test_a_fixed_mount_inside_a_masked_path_is_left_out(env, tmp_path, monkeypat
 
 
 def test_a_host_that_cant_set_up_namespaces_gets_no_commands(env, monkeypatch, tmp_path):
-    """codex-4: bwrap on PATH isn't enough; the setup is tried, and its failure is the reason."""
+    """codex-4: a bwrap isn't enough; the setup is tried, and its failure is the reason."""
     fake = tmp_path / "bwrap"
     fake.write_text("#!/bin/sh\necho 'bwrap: loopback: Failed to create NETLINK_ROUTE socket' >&2\nexit 1\n")
     fake.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setattr(launcher, "FIXED", (str(fake),))
     monkeypatch.setattr(broker, "_PROBE", {})
     # Wherever the tests run, a host that gets as far as the setup.
     monkeypatch.setattr(broker.platform, "system", lambda: "Linux")
@@ -732,7 +742,7 @@ def test_a_sandbox_that_doesnt_end_fails_the_call_and_ends_the_grant(env, monkey
     further command starts in that copy."""
     copy, path = grant()
     spec = broker.load_spec(spec_env(path))
-    monkeypatch.setattr(broker, "unavailable", lambda: None)
+    monkeypatch.setattr(broker, "unavailable", lambda *a, **k: None)
     proc = subprocess.Popen(["sleep", "0.1"], stdout=subprocess.PIPE)
     monkeypatch.setattr(broker, "_start", lambda *a: (proc, [(proc.pid, None)]))
     monkeypatch.setattr(broker, "_end", lambda recs, wait_s: False)

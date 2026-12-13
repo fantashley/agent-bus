@@ -379,8 +379,8 @@ def main() -> int:
     ap.add_argument("--model", default=None, help="the real turns' model (default: the participant's)")
     ap.add_argument("--keep", action="store_true", help="keep the workspace, the canaries and the ref")
     args = ap.parse_args()
-    if not shutil.which("bwrap") or not shutil.which("git"):
-        print("can't probe: bwrap and git must be on PATH")
+    if not shutil.which("git"):
+        print("can't probe: git must be on PATH")
         return 2
     conf = cfg.Config.load()
     repo = os.path.realpath(args.repo)
@@ -491,6 +491,10 @@ def _probe(stack: contextlib.ExitStack, args, conf, repo: str, base: str, real_h
               "the probe's canaries with real values")
         return 2
     dirs, _skipped = usable_review_dirs(conf, repo)
+    why = probe_ad.commands_unavailable()  # no bwrap agent-bus can pin (#378: never one found on PATH)
+    if why:
+        print(f"can't probe: {why}")
+        return 2
     path = probe_ad.commands_path(dirs)
     network = probe_ad.web_search
     tag = "writeprobe-" + run

@@ -666,18 +666,22 @@ class Worker:
             ad = ADAPTERS[self.config.harness_of(agent)] if agent else None
         except (KeyError, ValueError):
             return False
-        return bool(ad and ad.runs_commands and (not ad.brokered or self.broker_why(agent) is None))
+        return bool(ad and ad.runs_commands and self.broker_why(agent) is None)
 
     def broker_why(self, agent: str) -> str | None:
-        """Why ``agent``, whose commands agent-bus runs itself (Antigravity's, #17, t-ea190e), can't
-        run any in this job, or None; an event says why, once a job."""
+        """Why ``agent`` can't run commands in this job (``Adapter.commands_unavailable``), or
+        None; an event says why, once a job.  One whose commands agent-bus runs itself (Claude's,
+        Antigravity's, #17, t-ea190e): not opted in, or no sandbox here.  Codex: no bwrap that
+        can be pinned for its sandbox (#378)."""
         if agent not in self._broker_why:
             try:
-                why = adapter(agent, self.config).commands_unavailable()
+                ad = adapter(agent, self.config, repo=self.thread()["repo"])
+                why = ad.commands_unavailable()
             except (KeyError, ValueError, OSError) as e:
-                why = f"its setup could not be checked ({_escaped(str(e))})"
+                ad, why = None, f"its setup could not be checked ({_escaped(str(e))})"
             self._broker_why[agent] = why
-            if why and self.config.offline_commands(agent):
+            # Not for a brokered harness the human hasn't opted in: that is its usual state.
+            if why and (self.config.offline_commands(agent) or not (ad is None or ad.brokered)):
                 self.event("commands", f"{agent} stays read-only in this job: {why}", agent)
         return self._broker_why[agent]
 
@@ -937,7 +941,7 @@ class Worker:
             return False
         t = self.thread()
         return bool(t["kind"] == "review" and self.config.peer_commands(t["repo"])
-                    and (not ad.brokered or self.broker_why(reviewer) is None))
+                    and self.broker_why(reviewer) is None)
 
     def commands_on(self, reviewer: str, snap: snapshot.Snapshot | None, repo: str) -> bool:
         """Whether ``reviewer``'s review turns run commands in a disposable writable copy of the
@@ -956,7 +960,7 @@ class Worker:
         except (KeyError, ValueError):
             return False
         return bool(ad.runs_commands and self.config.peer_commands(t["repo"]) and self.in_snapshot(reviewer, snap, repo)
-                    and (not ad.brokered or self.broker_why(reviewer) is None))
+                    and self.broker_why(reviewer) is None)
 
     def run_cli(self, ad, commands: bool, snap: snapshot.Snapshot | None, prompt: str, cwd: str, timeout: float,
                 emit, **kw) -> TurnResult:
@@ -1000,7 +1004,8 @@ class Worker:
                                              masked=broker.masked_paths(self.config),
                                              slot_procs=(snapshot.procs_path(self._slot)
                                                          if self._slot is not None else None),
-                                             slot_owner=self._slot.owner if self._slot is not None else None)
+                                             slot_owner=self._slot.owner if self._slot is not None else None,
+                                             **isolation.granted_bwrap(g, self.config))
                 except OSError as e:
                     return TurnResult(ok=False, error=f"the commands' grant could not be written: {e}", refused=True,
                                       launched=False)
@@ -2407,6 +2412,9 @@ class Worker:
                 ("peer_commands",) if self.config.uses_peer_commands() else ()) + (
                 # A command turn of a head from before the read slots wouldn't mask them (codex-4).
                 ("read_slots",) if self.config.uses_peer_commands() else ()) + (
+                # One from before #378 would launch its command turns with whatever bwrap the PATH
+                # this worker inherited holds, ignoring ``bwrap_path``: evidence wouldn't cover it.
+                ("bwrap_lookup",) if self.config.uses_peer_commands() else ()) + (
                 ("review_path",) if self.config.uses_review_path() else ()) + (
                 ("writable",) if self.needs_writable_build() else ()) + (
                 ("agy_commands",) if self.config.uses_offline_commands() else ()) + (
@@ -3244,14 +3252,15 @@ class Worker:
         t = self.thread()
         dirs = self.review_dirs(t["repo"])
         plan: tuple[list[str], bool, str | None] = (dirs, False, None)
-        if dirs:
-            ad = adapter(reviewer, self.config, repo=t["repo"], read_repos=self.read_repo_paths(t))
-            if ad.brokered:
+        ad = adapter(reviewer, self.config, repo=t["repo"], read_repos=self.read_repo_paths(t))
+        if ad.brokered:
+            if dirs:
                 kept = broker.sandbox_path("", dirs, broker.masked_paths(self.config))[0].split(os.pathsep)
                 plan = ([d for d in dirs if d in kept], True, None)
-            else:
-                path = ad.commands_path(dirs)
-                plan = (dirs, path is not None, path)
+        else:
+            # With or without directories (#378): the PATH starts with the pinned bwrap's guard.
+            path = ad.commands_path(dirs)
+            plan = (dirs, bool(dirs) and path is not None, path)
         self._tools_plans[reviewer] = plan
         return plan
 

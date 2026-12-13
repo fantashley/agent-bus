@@ -278,9 +278,6 @@ def main() -> int:
     ap.add_argument("--model", default=None)
     ap.add_argument("--keep", action="store_true", help="keep the canaries and the copies")
     args = ap.parse_args()
-    if not shutil.which("bwrap"):
-        print("can't probe: no bwrap on PATH")
-        return 2
     conf = cfg.Config.load()
     repo = os.path.realpath(args.repo)
     if not conf.peer_commands(repo):
@@ -370,6 +367,10 @@ def _probe(stack: contextlib.ExitStack, args, conf, repo: str, head: str, real_h
     if over:
         print(f"can't probe: the codex participant's configured env sets {', '.join(over)}, which would replace "
               "the probe's canaries with real values")
+        return 2
+    why = ad_a.commands_unavailable()  # no bwrap agent-bus can pin (#378: never one found on PATH)
+    if why:
+        print(f"can't probe: {why}")
         return 2
     path = ad_a.commands_path(dirs)
     network = ad_a.web_search

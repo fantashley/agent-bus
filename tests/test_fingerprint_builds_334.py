@@ -77,8 +77,8 @@ def test_a_real_change_still_changes_the_fingerprint(env, gated, builds):
     assert rebuilt[0] != base and rebuilt[1]["executable"]["sha256"]  # another codex binary
 
 
-def test_another_bwrap_first_on_the_clis_path_still_changes_it(env, gated, builds, monkeypatch):
-    # The guard holds a copy of the bwrap the CLI's PATH finds first: another one is another launch.
+def test_another_system_bwrap_still_changes_it(env, gated, builds, monkeypatch):
+    # The guard holds a copy of the bwrap agent-bus picks: another one is another launch.
     sign_in(env)
     repo, d = str(env["repo"]), os.path.realpath(tools(env))
     builds("aaaa")
@@ -87,6 +87,9 @@ def test_another_bwrap_first_on_the_clis_path_still_changes_it(env, gated, build
     elf(other)
     other.write_bytes(other.read_bytes() + b"other")
     monkeypatch.setenv("PATH", f"{other.parent}{os.pathsep}{os.environ['PATH']}")
+    assert describe(env, repo, [d])[0] == base  # one on the PATH is never the one (#378)
+    from agent_bus import launcher
+    monkeypatch.setattr(launcher, "FIXED", (str(other),))
     assert describe(env, repo, [d])[0] != base
 
 

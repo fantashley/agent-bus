@@ -150,6 +150,7 @@ def test_the_brokers_commands_get_the_copys_temporary_directory(env):
     assert [broker.command_env(spec, "/usr/bin:/bin", "/home/x")[k] for k in TMP_VARS] == ["/tmp"] * 3
 
 
+@pytest.mark.usefixtures("real_bwrap")
 @pytest.mark.skipif(sys.platform != "linux" or not _bwrap_works(), reason="needs bwrap with user namespaces (Linux)")
 def test_live_a_commands_child_process_finds_its_temporary_directory_in_the_copy(env):
     copy, path = grant()

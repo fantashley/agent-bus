@@ -19,7 +19,7 @@ library), on the machine and in the account whose reviews they vouch for.
 
 The command probes are release probes: rerun the CLI's probe after upgrading it, and after a
 change to how agent-bus builds a command turn (`CodexAdapter.command_args`, `credential_paths`,
-read slots, `review_path`, `broker.py`, `ClaudeAdapter.invocation`). Linux with `bwrap` on `PATH`.
+read slots, `review_path`, `broker.py`, `ClaudeAdapter.invocation`). Linux with a `bwrap` agent-bus can find (`bwrap_path`, or a system one: "Which bwrap" in the README).
 
 - **Real home.** Both run as you, with your real `HOME`, `~/.codex` or `~/.gemini` login and
   agent-bus config: a scratch `HOME` hid two failures in #269 (bwrap can't mask a symlink or a

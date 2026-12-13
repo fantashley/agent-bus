@@ -66,8 +66,11 @@ PROTOCOL = 2
 # "writable": the repos key peer_writes, and every command turn masks writable_root, where change
 # workspaces are, and every recorded workspace wherever it is (#17 stage 2); an older worker's
 # command turns could read another thread's.
+# "bwrap_lookup": a command turn's bwrap is agent-bus's pick (the config's ``bwrap_path``, a fixed
+# place's or Codex's own), never one on the worker's PATH (#378); an older worker's command turns
+# launch, and are fingerprinted, by the PATH of whatever started them.
 FEATURES = ("read_repos", "peer_commands", "evidence_amends", "root_base", "review_path", "upstream_sources",
-            "read_slots", "agy_commands", "claude_commands", "writable")
+            "read_slots", "agy_commands", "claude_commands", "writable", "bwrap_lookup")
 ENV = "AGENT_BUS_HANDOFF"
 # What the head's schema adds to the installed build's (#217), for its worker's database guard
 # to refuse whatever another build may have created under those names since check_live.
