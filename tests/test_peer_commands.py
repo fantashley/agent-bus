@@ -350,6 +350,7 @@ def test_an_opted_in_review_runs_codex_in_a_writable_copy(env, no_spawn, monkeyp
     assert "- " + prompts.ACCESS_COMMANDS in codex_call["prompt"] and "rm -f" not in codex_call["prompt"]
     # The copy, its limits, PATH and network in one block under the head commit (#17, #343).
     block = prompts.FIRST_COPY_COMMANDS.format(path=codex_call["cwd"], output=prompts.FIRST_OUTPUT.format(file="<path>"),
+                                               adhoc=prompts.FIRST_ADHOC.format(rm=prompts.ADHOC_NO_RM),
                                                tools=prompts.COMMANDS_TOOLS_NONE, network=prompts.PEER_COMMANDS_NET)
     assert block in codex_call["prompt"] and "- Copy:" not in codex_call["prompt"]
     assert codex_call["prompt"].index("Head commit:") < codex_call["prompt"].index("This pass, in short:") \

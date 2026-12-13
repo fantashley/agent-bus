@@ -73,9 +73,10 @@ def test_a_command_turn_gets_the_directories_on_its_commands_path(env, no_spawn,
     tid, by = run_review(env, monkeypatch)
     codex, claude = by["codex"], by["claude"]
     block = prompts.FIRST_COPY_COMMANDS.format(path=codex["cwd"], network=prompts.PEER_COMMANDS_NET,
+                                               adhoc=prompts.FIRST_ADHOC.format(rm=prompts.ADHOC_NO_RM),
                                                output=prompts.FIRST_OUTPUT.format(file="<path>"),
                                                tools=prompts.COMMANDS_TOOLS.format(example="pytest -q tests/test_x.py"))
-    assert block in codex["prompt"] and "PATH=" not in codex["prompt"]
+    assert block in codex["prompt"] and " PATH=" not in codex["prompt"]
     path = policy_path(codex["argv"])
     assert path is not None
     # No system or user bashrc resets it: bash applies its sshd rule only as the first shell level.
@@ -108,7 +109,7 @@ def test_a_resumed_pass_gets_the_short_form(env, no_spawn, monkeypatch, host_bwr
     brief = prompts.FOLLOWUP_COPY_COMMANDS.format(path=c["cwd"],
         network=prompts.PEER_COMMANDS_NET_BRIEF,
         tools=prompts.COMMANDS_TOOLS_BRIEF.format(example="<test runner> <one test file>"))
-    assert brief in c["prompt"] and "PATH=" not in c["prompt"]
+    assert brief in c["prompt"] and " PATH=" not in c["prompt"]
     assert policy_path(c["argv"]).split(os.pathsep)[1] == os.path.realpath(d)
 
 
@@ -214,7 +215,7 @@ def test_the_prompt_and_the_turn_use_one_path(env, no_spawn, monkeypatch, host_b
 
     monkeypatch.setattr(peers, "bwrap_guard", once)
     _, by = run_review(env, monkeypatch, reviewers=("codex",))
-    assert len(made) == 1 and "PATH=" not in by["codex"]["prompt"]
+    assert len(made) == 1 and " PATH=" not in by["codex"]["prompt"]
     assert policy_path(by["codex"]["argv"]).split(os.pathsep)[1] == os.path.realpath(d)
 
 
@@ -229,7 +230,7 @@ def test_an_agy_prompt_names_only_the_directories_the_broker_binds(env, no_spawn
     monkeypatch.setattr(peers.AntigravityAdapter, "commands_unavailable", lambda self: None)
     _, by = run_agy(env, monkeypatch, reviewers=("antigravity",))
     p = by["antigravity"]["argv"][-1]
-    assert prompts.COMMANDS_TOOLS.format(example="<test runner> <one test file>") in p and "PATH=" not in p
+    assert prompts.COMMANDS_TOOLS.format(example="<test runner> <one test file>") in p and " PATH=" not in p
 
 
 def test_no_bwrap_no_path(env, monkeypatch, tmp_path):

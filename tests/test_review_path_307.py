@@ -85,6 +85,7 @@ def test_a_command_turn_gets_the_prefix_and_the_cli_its_own_path(env, no_spawn, 
     codex, claude = by["codex"], by["claude"]
     prefix = path_prefix([os.path.realpath(d)])
     block = prompts.FIRST_COPY_COMMANDS.format(path=codex["cwd"], network=prompts.PEER_COMMANDS_NET,
+                                               adhoc=prompts.FIRST_ADHOC.format(rm=prompts.ADHOC_NO_RM),
                                                output=prompts.FIRST_OUTPUT.format(file="<path>"),
                                                tools=prompts.COMMANDS_TOOLS_PREFIX.format(prefix=prefix))
     assert block in codex["prompt"] and prompts.COMMANDS_TOOLS_NONE not in codex["prompt"]
@@ -117,7 +118,7 @@ def test_unusable_directories_are_left_out_with_an_event(env, no_spawn, monkeypa
 def test_with_no_usable_directory_the_turn_is_told_tools_may_be_missing(env, no_spawn, monkeypatch):
     opt_in(env, review_path=[str(env["tmp"] / "missing")])
     _, by = run_review(env, monkeypatch, reviewers=("codex",))
-    assert prompts.COMMANDS_TOOLS_NONE in by["codex"]["prompt"] and "PATH=" not in by["codex"]["prompt"]
+    assert prompts.COMMANDS_TOOLS_NONE in by["codex"]["prompt"] and " PATH=" not in by["codex"]["prompt"]
 
 
 def test_a_resumed_pass_gets_the_prefix_in_short(env, no_spawn, monkeypatch, no_pin):

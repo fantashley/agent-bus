@@ -529,7 +529,39 @@ def work_copy(snap: Snapshot, thread_id: str) -> str:
     dest = work / uuid.uuid4().hex
     copy_writable(snap.path, dest)
     # Its real location: the turn's masks are by real location too (#17).
-    return os.path.realpath(dest)
+    real = os.path.realpath(dest)
+    copy_tmp(real)
+    return real
+
+
+# The commands' temporary directory in a work copy (#374), by the first name the head doesn't
+# hold as something else.
+TMP_NAMES = (".agent-bus-tmp", ".agent-bus-tmp-1", ".agent-bus-tmp-2")
+
+
+def copy_tmp(copy: str, make: bool = True) -> str | None:
+    """The directory in the work copy ``copy`` that a turn's commands get as TMPDIR, TMP and TEMP
+    (#374: /tmp isn't writable for Codex's commands, and a test's subprocess found "No usable
+    temporary directory"), made if it isn't there (unless ``make`` is false).  Inside the copy, so
+    nothing more is writable than before, and it goes with the copy.  Never a symlink or a file of
+    that name (the head's own, or one a command put there): the next name then.  None if there
+    is none."""
+    for name in TMP_NAMES:
+        path = os.path.join(copy, name)
+        try:
+            if make:
+                os.mkdir(path, 0o700)
+                return path
+        except FileExistsError:
+            pass
+        except OSError:
+            return None
+        try:
+            if stat.S_ISDIR(os.lstat(path).st_mode):
+                return path
+        except OSError:
+            pass
+    return None
 
 
 def copy_writable(src: str | os.PathLike, dest: str | os.PathLike) -> None:
