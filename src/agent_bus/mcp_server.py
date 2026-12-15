@@ -308,7 +308,9 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
         evidence: optional read-only facts the peers can't reach themselves (command output, another
         repo's code, an issue's text), as [{"title": ..., "text": ...}]: at most 8 items, 20,000
         characters each and 60,000 in all (over that is refused, never cut). Every peer gets them
-        in full with the question, fenced as data from you. context_refs only point at things.
+        in full with the question, fenced as data from you. When the question names specific
+        functions, paste each one's lines (a function-sized excerpt with its path and line range),
+        not whole files. context_refs only point at things.
         read_repos: optional other allow-listed repos the peers may read, as "path" or "path@rev"
         (default: the checked-out commit), at most 4; see request_review.
         upstream_sources: optional third-party files for the peers to read verbatim, as
@@ -397,9 +399,13 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
         output, another repo's code, an issue's text), as [{"title": ..., "text": ...}]: at most
         8 items, 20,000 characters each and 60,000 in all (over that is refused, never cut). It
         is stored on the thread and every reviewer gets it in full on its first pass (and in any
-        fresh session), fenced as data from you. A follow-up request for a new head may amend it:
-        an item with an existing item's title replaces that one, any other is added (within the
-        same caps), and each reviewer gets those in full on its next pass.
+        fresh session), fenced as data from you, after the diff. A follow-up request for a new
+        head may amend it: an item with an existing item's title replaces that one, any other is
+        added (within the same caps), and each reviewer gets those in full on its next pass; an
+        item left from an earlier head is labelled with that head. For a change to prompt text,
+        attach the changed excerpts of each rendered prompt (a few lines around each change),
+        not whole renders, in one item per prompt path, titled with the head it was rendered
+        from; on a follow-up, replace each by its title with a render from the new head.
         `focus` says what to check (the acceptance criteria, one to three lines, and what the
         reviewer can't see); `evidence` holds the facts to check it against. Host facts a reviewer can't check without a shell (what a built binary
         defaults to, a unit's effective hardening, kernel config) belong in `evidence` as the

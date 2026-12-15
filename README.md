@@ -115,13 +115,16 @@ text only: the server reads no path for it, so it can't reach past the allowlist
 
 The evidence is stored once on the thread. Every self-contained prompt shows it in full, fenced
 as data from the initiator, title and text (`[peer_data from …]`, the human user's too): round 1 of a
-discussion, each reviewer's first pass, and any turn that starts a fresh session. A resumed
+discussion, each reviewer's first pass, and any turn that starts a fresh session. A review prompt
+puts it after the diff, and a line before the diff says so (and which item is the `Change
+description`, if one is) (#393). A resumed
 session, which already has it, gets a one-line "Evidence unchanged" note instead. `history`
 (and `agent-bus history`, `history --json` and `tail`) show it. A review's request for a new head
 may amend it: an item with the title of one already there replaces it (titles must be unique in
-the request), any other is added, within the same caps. Each such item is labelled with the head
-it came with, and a resumed session gets the ones added or replaced since its last verdict in
-full. A new head makes every approval stale, so every reviewer sees them before the review can
+the request), any other is added, within the same caps. An item from an earlier head than the one
+under review is labelled with its head as carried forward, in full and in a resumed session's
+"Evidence unchanged" note, and a resumed session gets the ones added or replaced since its last
+verdict in full. A new head makes every approval stale, so every reviewer sees them before the review can
 complete. Any other request (a pushback on the same head, a repeat, or a retry) refuses new
 evidence: no pass would show it to every reviewer.
 
@@ -140,6 +143,12 @@ repository's scrape interval or timeout (#393): paste the excerpt and say where 
 whole suite (by default they run no commands at all). `context_refs`
 (discussions) and `send(refs=...)` only point at things (a path, a branch, a PR URL) a peer may
 or may not be able to read; `evidence` carries the content itself.
+
+Keep items to the lines that matter (#393). When a discussion's question names specific
+functions, paste each one's lines with its path and line range, not whole files. For a change to
+prompt text, attach the changed excerpts of each rendered prompt (a few lines around each change),
+not whole renders, in one item per prompt path, titled with the head it was rendered from; on a
+follow-up, replace each by its title with a render from the new head.
 
 For a review of your own change, two items save reviewers guesswork (#313): one titled
 `Change description` (what the commit messages don't say: why the change is made, an issue

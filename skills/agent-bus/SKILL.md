@@ -107,6 +107,9 @@ Peers start cold: they know only what you give them and what they find in the re
   locked input's store path (`nix flake archive --json --dry-run` lists it). If that repo is
   allow-listed, `read_repos` works instead; if it is on GitHub, `upstream_sources` (below) fetches
   the files for every peer. Web search gives peers summaries, not the lines.
+- **Excerpts, not whole files.** When the question names specific functions, paste each one's
+  lines (a function-sized excerpt, with its path and line range) rather than whole files; peers
+  read the rest themselves.
 - **`evidence` vs `focus` vs refs.** `focus` says what to check (the acceptance criteria);
   `evidence` holds the facts. `context_refs` and `send(refs=...)` only point at things a peer may
   not be able to read. A follow-up request for a new head may amend a review's
@@ -219,7 +222,12 @@ review_only?, change_thread?)`
   description` for the why, if the commit messages lack it), and, when the diff relies on
   something reviewers can't fetch (a private repo, CI action or build module), one titled
   `References reviewers may not be able to access`: each exact ref or URL, with a short excerpt
-  where it matters. Amend an item by title on a follow-up.
+  where it matters. Amend an item by title on a follow-up. Reviewers get the evidence after the
+  diff; an item left from an earlier head is labelled with that head.
+- **Rendered prompts: the changed excerpts.** For a change to prompt text, attach the changed
+  excerpts of each rendered prompt (a few lines around each change), not whole renders, in one
+  item per prompt path, titled with the head it was rendered from. On a follow-up, replace each
+  by its title with a render from the new head, so no earlier wording stays current-looking.
 - **`testing`**: commands run on this head and their results, nothing else: the runner's own
   result lines (`2410 passed, 2 skipped in 68s`), not only "tests pass". Reviewers can't run
   tests, so they see it as your unchecked claim.

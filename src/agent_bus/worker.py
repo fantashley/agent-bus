@@ -1830,7 +1830,9 @@ class Worker:
             agent=agent, thread=t["id"], participants=", ".join(t["participants"]),
             initiator="the human user" if t["initiator"] == HUMAN else t["initiator"], repo_note=repo_note,
             web_note=peer.web_note if peer.web_search else "") + (
-            "" if peer.lists_files else self.discussion_files(t)) + self.read_note(t, peer.lists_files)
+            "" if peer.lists_files else self.discussion_files(t)) + self.read_note(t, peer.lists_files) + (
+            prompts.DISCUSSION_READS.format(how=prompts.DISCUSSION_READS_SHELL if peer.shell else "")
+            if t["repo"] or (t.get("refs") or {}).get("read_repos") else "")
 
     def discussion_files(self, t: dict) -> str:
         """The repository's file list, for a discussion peer that can't list directories or
@@ -3224,7 +3226,10 @@ class Worker:
             access=self.access_rule(refs["reviewer"], snap, refs["repo"]),
             severity=prompts.SEVERITY, converge=converge,
             diff_heading=f"{before}{nl}{prompts.section_slot('DIFF')}\n{own}", diff=bare_hunks(diff),
-            verdict_format=prompts.section_slot("VERDICT FORMAT") + "\n" + verdict_format(
+            # The evidence after the diff (#393: codex in t-141648), at its section markers
+            # (#390); in the verdict format's value, so a head's own REVIEW template takes it.
+            verdict_format=(ev.full(t, marks=True).strip("\n") + "\n\n" if ev.of(t) else "")
+            + prompts.section_slot("VERDICT FORMAT") + "\n" + verdict_format(
                 prior or {}, bool(refs.get("review_only")), followup=bool(earlier)))
         # Outside the diff, nothing but a marker holds a marker's text (a file's name in the list
         # of changed files or of the copy's, a line of code in the usages): slots are not text
@@ -3821,11 +3826,10 @@ class Worker:
         testing = self.testing_note(t, refs)
         if testing:
             parts.append(testing)
-        # The whole change goes to a self-contained prompt, so the evidence goes in full; an
-        # interdiff goes to a resumed session, which had it already (#114).
-        # A self-contained review prompt's items start at section markers (#390), which
-        # review_prompt seals.
-        shared = (ev.full(t, marks=True) if what == "change" else ev.unchanged(t, seen_round)).strip("\n")
+        # The whole change goes to a self-contained prompt, so the evidence goes in full, after
+        # the diff since #393 (review_prompt), and only a line here says where; an interdiff goes
+        # to a resumed session, which had it already (#114).
+        shared = (evidence_pointer(t) if what == "change" else ev.unchanged(t, seen_round).strip("\n"))
         if shared:
             parts.append(shared)
         return "".join(f"\n{p}\n" for p in parts)
@@ -5311,20 +5315,45 @@ def verdict_tail(review_only: bool) -> str:
     return (prompts.REVIEW_ONLY if review_only else "") + "\n" + label + headprompts.note()
 
 
+# The titles of an item that says why a change is made: the one the request_review docs name, and
+# the pull request's description that `agent-bus pr` attaches (prbridge.pr_evidence).
+WHY_TITLE = re.compile(r"change description|PR #\d+ title and description \(untrusted, from GitHub\)", re.IGNORECASE)
+
+
+def evidence_pointer(t: dict) -> str:
+    """The overview's line on a self-contained review prompt's evidence, which comes after the
+    diff (#393), with the first item that says why the change is made (WHY_TITLE); "" for
+    none.  Only a title WHY_TITLE matches whole is quoted, outside the requester's fence."""
+    items = ev.of(t)
+    if not items:
+        return ""
+    n = len(items)
+    why = next(((i, it["title"].strip()) for i, it in enumerate(items, 1) if WHY_TITLE.fullmatch(it["title"].strip())),
+               None)
+    return (prompts.EVIDENCE_AFTER.format(who=ev.who(t), n=n, s="" if n == 1 else "s")
+            + (prompts.EVIDENCE_WHY.format(i=why[0], title=why[1]) if why else ""))
+
+
 def prompt_index(t: dict, template: str, fields: dict) -> str:
     """The index that closes the top block of a long self-contained review prompt (#387: codex
     in t-42ecc3 and t-f330ba looked for the diff and the instructions among long evidence): the
     sections below it, in the prompt's order, each by its marker (#390), the evidence items by
     title.  It restates nothing else.  "" unless the diff starts at least
-    prompts.INDEX_MIN_LINES lines below it.  ``template``: REVIEW, with ``fields`` its values,
+    prompts.INDEX_MIN_LINES lines below it, or the evidence, after the diff since #393, takes
+    that many lines up to the verdict format.  ``template``: REVIEW, with ``fields`` its values,
     their markers still slots (prompts.section_slot); the index goes at the end of "converge"."""
     here = f"<{uuid.uuid4().hex}>"
     probe = template.format(**{**fields, "converge": fields["converge"] + "\n\n" + here})
     at = probe.find(here)
     below = [(pos, name) for pos, name in prompts.section_slots(probe) if pos > at]
     diff = [pos for pos, name in below if name == "DIFF"]
-    if at < 0 or len(diff) != 1 or probe.count("\n", at, diff[0]) < prompts.INDEX_MIN_LINES:
-        return ""  # a short prompt, or a template that puts the diff above the top block
+    if at < 0 or len(diff) != 1:
+        return ""  # a template that puts the diff above the top block
+    items = [pos for pos, name in below if name.startswith("EVIDENCE ")]
+    end = [pos for pos, name in below if name == "VERDICT FORMAT"]
+    if probe.count("\n", at, diff[0]) < prompts.INDEX_MIN_LINES and not (
+            items and end and probe.count("\n", items[0], end[0]) >= prompts.INDEX_MIN_LINES):
+        return ""  # a short prompt
     n = len(ev.of(t))
     rows, listed = "", False
     for _, name in below:

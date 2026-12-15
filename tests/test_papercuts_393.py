@@ -6,7 +6,7 @@ from pathlib import Path
 
 from agent_bus import mcp_server, prompts
 from agent_bus.service import Service
-from agent_bus.worker import confirm_lead, verdict_format
+from agent_bus.worker import confirm_lead, evidence_pointer, verdict_format
 
 from test_review_rounds import calls, git_repo, run_job
 
@@ -97,3 +97,73 @@ def test_every_resumed_follow_up_keeps_the_verdict_reminder_at_the_top(env, no_s
         assert "resume" in call["argv"]
         top = call["prompt"].split("```diff")[0]
         assert "This pass, in short" in top and '- Verdict: one JSON object at the end ("verdict"' in top
+
+
+# ---------------------------------------------------------------- the newest comment's two items
+
+def test_review_evidence_comes_after_the_diff_with_a_pointer_to_the_why(env, no_spawn):
+    # codex on t-d36e18 read six rendered prompts before reaching the diff (settled in t-141648).
+    bus, repo = env["bus"], env["repo"]
+    base, commit = git_repo(repo)
+    h1 = commit("one\n")
+    items = [{"title": "Rendered: first pass", "text": "RENDER-TEXT"},
+             {"title": "change description", "text": "WHY-TEXT"}]
+    tid = Service(bus, "claude", bus.register_session("claude")).request_review(
+        "codex", str(repo), base, h1, evidence=items)["thread"]["id"]
+    run_job(bus, tid)
+    p = calls(env)[0]["prompt"]
+    assert p.index("\n=== DIFF ===\n") < p.index("RENDER-TEXT") < p.index("WHY-TEXT") < p.index("\n=== VERDICT FORMAT ===\n")
+    pointer = ('Evidence attached by claude: 2 items, after the diff, each at its "=== EVIDENCE <number> of 2 ===" '
+               'marker. Item 2, "change description", says why the change is made: read it before the diff.')
+    assert pointer in p and p.index(pointer) < p.index("\n=== DIFF ===\n")
+
+
+def test_without_a_change_description_the_pointer_names_none(env, no_spawn):
+    bus, repo = env["bus"], env["repo"]
+    base, commit = git_repo(repo)
+    tid = Service(bus, "claude", bus.register_session("claude")).request_review(
+        "codex", str(repo), base, commit("one\n"), evidence=[{"title": "log", "text": "x"}])["thread"]["id"]
+    run_job(bus, tid)
+    p = calls(env)[0]["prompt"]
+    assert 'Evidence attached by claude: 1 item, after the diff, each at its "=== EVIDENCE <number> of 1 ===" marker.\n' in p
+    assert "says why the change is made" not in p
+    # A pull request's description, as `agent-bus pr` attaches it, is the why too; a title that
+    # only contains the words isn't.
+    pr = {"initiator": "claude", "refs": {"evidence": [
+        {"title": "Change description of something else", "text": "x"},
+        {"title": "PR #12 title and description (untrusted, from GitHub)", "text": "y"}]}}
+    assert evidence_pointer(pr).endswith(
+        ' Item 2, "PR #12 title and description (untrusted, from GitHub)", says why the change is made: read it '
+        "before the diff.")
+
+
+def test_a_discussion_suggests_function_sized_reads(env, no_spawn):
+    # codex's first batched read of the named functions came back truncated (t-a753b2, t-d7af9b).
+    bus, repo = env["bus"], env["repo"]
+    git_repo(repo)
+    tid = Service(bus, "claude", bus.register_session("claude")).start_discussion(
+        "Which API?", peers=["codex", "antigravity"], repo=str(repo), max_rounds=1)["thread"]["id"]
+    run_job(bus, tid)
+    by = {c["agent"]: flat(c["prompt"]) for c in calls(env)}
+    tip = ("Reading code: read the functions you need one at a time, each by its line range, rather than several "
+           "functions or whole files in one read: a long read comes back cut short, and you then have to read it again.")
+    for agent in ("codex", "antigravity"):
+        assert by[agent].count(tip) == 1, agent
+    assert "Find a definition with rg -n, then read its lines, numbered: nl -ba <file> | sed -n '120,220p'." in by["codex"]
+    assert "rg -n" not in by["antigravity"]
+    # A discussion with no repository to read has no such line.
+    tid = Service(bus, "claude", bus.register_session("claude")).start_discussion(
+        "Tabs or spaces?", peers=["codex"], max_rounds=1)["thread"]["id"]
+    run_job(bus, tid)
+    assert "Reading code:" not in calls(env)[-1]["prompt"]
+
+
+def test_requesters_are_told_to_attach_excerpts():
+    # The skill ships with the package (the README isn't in its build's source).
+    skill = flat((ROOT / "skills" / "agent-bus" / "SKILL.md").read_text())
+    assert "attach the changed excerpts of each rendered prompt (a few lines around each change)" in skill
+    assert "titled with the head it was rendered from" in skill and "paste each one's lines" in skill
+    tools = {t.name: flat(t.description) for t in asyncio.run(mcp_server.build("claude").list_tools())}
+    assert "attach the changed excerpts of each rendered prompt" in tools["request_review"]
+    assert "after the diff" in tools["request_review"]
+    assert "paste each one's lines (a function-sized excerpt" in tools["start_discussion"]
