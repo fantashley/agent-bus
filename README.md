@@ -368,7 +368,11 @@ pass is running (`THREAD_BUSY` otherwise). The thread becomes `resolved` with a 
 who, the reason (fenced as peer data when an agent wrote it; a human reason whose provenance is
 flagged carries `reason_provenance`), the head, the blocking finding ids left open at that head,
 a count of those a reviewer left unsettled at an earlier head (`earlier_unsettled`), and
-any required reviewer that hadn't reviewed the head. `threads`, `history`, `tail` and `wait`'s
+any required reviewer that hadn't reviewed the head. Findings left open on purpose go in
+`accepted_risk` (`--accept-risk ID`, #393): ids of blocking findings open at the head, recorded
+apart from `open_findings` as left open with the risk accepted by whoever finished it (no
+approval; an id not open there is refused), and the ids of open findings that wait on another
+change are listed in `waiting_on`. `threads`, `history`, `tail` and `wait`'s
 `next_action` (`done: finished by … without every approval; blocking findings left open:
 codex-2`) all show it. A finished review is terminal: it takes no more follow-ups (one naming
 it with `thread` is refused with `THREAD_CLOSED`; one without starts a new review), `agent-bus
@@ -555,7 +559,14 @@ the inline comment at the first location and names the second in its text. On a 
 still-blocking finding needs only its `earlier` entry, which may update its `comment`, `file` and
 `line` (a `line` alone keeps the file) and `also` on the new head; the worker records the result
 under the finding's id in `data.findings`. The older form, the finding listed again in `findings`
-by its id, is still accepted (it wins over the entry's update), as are older verdicts.
+by its id, is still accepted (it wins over the entry's update), as are older verdicts. Since
+verdict format v12 (#393) the entry may also name, in `depends_on`, another change the fix lives in
+that must land first (a merge-order dependency): the finding still blocks, and carries
+`depends_on` in `data.findings`, so the verdict text, the next pass's list and `agent-bus pr`
+drafts ("waiting on PR #12: land it before this PR", its GitHub thread left open) name it.
+`next_action` and a finished review's record name only the finding's id as waiting on another
+change (the change is the reviewer's text, which stays in its fenced verdict); with nothing else
+open, the fix is to land it, merge it in or rebase onto it, then request the next head.
 
 After a reviewer's first verdict, its later passes converge: they settle each earlier blocking
 finding (fixed, withdrawn or still blocking: `withdrawn` when the feature that introduced it was

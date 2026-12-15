@@ -23,7 +23,7 @@ def test_a_still_blocking_entry_alone_requests_changes_with_findings_empty():
     for text in (verdict_format(prior), verdict_format(prior, brief=True, settled=True),
                  prompts.FOLLOWUP_SETTLE, prompts.FOLLOWUP_SETTLE_BRIEF):
         assert re.search(r'"request_changes", even (when|with) "findings" (is )?empty', flat(text)), text
-    assert prompts.VERDICT_FORMAT_VERSION == 11
+    assert prompts.VERDICT_FORMAT_VERSION >= 11
 
 
 def test_no_note_names_an_id_says_a_note_may_answer_by_topic():

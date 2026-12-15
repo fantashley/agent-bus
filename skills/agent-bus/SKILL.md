@@ -284,7 +284,10 @@ listed apart and never blocks, whatever its severity.
 **Finding ids.** Every finding in a verdict gets a stable id such as `codex-1`. On a follow-up,
 the reviewer settles each of its earlier blocking findings by id (fixed, withdrawn or still
 blocking), and the verdict shows how. A still-blocking finding's entry can update its text and
-location; a finding that spans files can name a second location (`also`).
+location; a finding that spans files can name a second location (`also`). One whose fix is in
+another change that must land first stays still blocking, with that change in `depends_on`:
+`next_action` says it waits on another change (the verdict names which), and once that has landed
+you merge it in or rebase onto it and request the next head.
 
 **Reviewing a change to agent-bus itself.** Reviewers get the installed build, unless the user
 lists the repo in `self_hosted_reviews`: then the review job runs from the head's own Nix
@@ -343,7 +346,9 @@ To relay a GitHub pull request's review, use the `agent-bus-pr-review` skill.
 (who, the reason, the head, the blocking finding ids left open at it, a count of those left
 unsettled at an earlier head, and any reviewer that hadn't reviewed that head), shown by `threads`, `history` and `wait`. It takes no more follow-ups (a
 new head needs a new review), and you can debrief it. The human user can do the same with
-`agent-bus finish <thread> --reason ...`.
+`agent-bus finish <thread> --reason ...`. To leave a blocking finding open on purpose, accepting
+its risk, name it in `accepted_risk=["codex-2"]` (`--accept-risk codex-2`) and say why in
+`reason`: the record lists it apart from the findings simply left open. It is no approval.
 
 ## Debriefs
 

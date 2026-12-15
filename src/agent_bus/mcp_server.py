@@ -462,7 +462,7 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
                                change_thread=change_thread))
 
     @mcp.tool()
-    def finish_review(thread: str, reason: str) -> dict[str, Any]:
+    def finish_review(thread: str, reason: str, accepted_risk: list[str] | None = None) -> dict[str, Any]:
         """End a review you started without every reviewer's approval, e.g. a review_only review
         once the change has merged, or when you have the feedback you need.
 
@@ -471,8 +471,12 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
         `next_action` says done. A finished review takes no more follow-ups (a new head needs a
         new review) and can be debriefed. Refused with THREAD_BUSY while a pass is running: wait
         for its verdict first.
+
+        accepted_risk: ids of blocking findings open at the current head that you leave open on
+        purpose, accepting the risk (say why in `reason`); the record lists them apart from the
+        other open findings. It is no approval.
         """
-        return flag_stale(call(svc.finish_review, thread=thread, reason=reason))
+        return flag_stale(call(svc.finish_review, thread=thread, reason=reason, accepted_risk=accepted_risk))
 
     @mcp.tool()
     def debrief(thread: str, question: str | None = None, peers: list[str] | None = None) -> dict[str, Any]:

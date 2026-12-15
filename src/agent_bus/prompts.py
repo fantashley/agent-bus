@@ -304,7 +304,7 @@ pre_existing finding keeps its severity but never blocks; a low one is a non-blo
 # The verdict format's version (#161): bump it whenever VERDICT_FORMAT, VERDICT_FOLLOWUP or
 # how the worker reads a verdict changes, so a reviewer of a change to them can tell which
 # format the running worker expects (worker.verdict_format names it, with the build).
-VERDICT_FORMAT_VERSION = 11  # v11 (#393): a still_blocking entry alone requests changes, with "findings" empty, and who reads a finding's "comment"; v10 (#367): a moved location gives "file" with "line"; v9 (#313): prior low findings need no entry (v8, #298/#294: one compact schema)
+VERDICT_FORMAT_VERSION = 12  # v12 (#393): a still_blocking entry may name the change it waits on in "depends_on"; v11 (#393): a still_blocking entry alone requests changes, with "findings" empty, and who reads a finding's "comment"; v10 (#367): a moved location gives "file" with "line"; v9 (#313): prior low findings need no entry (v8, #298/#294: one compact schema)
 FORMAT_LABEL = """\
 (Verdict format v{version}, as the agent-bus worker running this review parses it (agent-bus \
 {build}). If the change under review edits this format, answer in this one: the change takes \
@@ -372,7 +372,9 @@ prior low findings need no entry, whether fixed or still present."""
 # (worker.verdict_format), so they are valid JSON with the reviewer's own ids.  Since v8 (#294) it
 # also says where an open finding goes when its wording, location or severity changed, and the
 # meaning of each status, which the lead and EARLIER_FINDINGS no longer repeat.  {regraded}: a
-# finding of theirs listed again with a new severity (#311: codex reread where it goes).
+# finding of theirs listed again with a new severity (#311: codex reread where it goes).  Since v12
+# (#393) a still_blocking entry may name the change it waits on ("depends_on"): a merge-order
+# dependency stays a blocker, named apart from a defect in this head (settled with codex in t-5b231a).
 VERDICT_FOLLOWUP = """
 The same object settles your open blocking findings ({ids}) in an "earlier" list, one entry each:
 {template}
@@ -383,6 +385,8 @@ The same object settles your open blocking findings ({ids}) in an "earlier" list
   even when "findings" is empty.
   If its wording or location changed on this head, put the new "comment", "file" and "line" (always
   both: a "line" without its "file" is ignored) or "also" (null drops it) on the entry: {kept}
+  If its fix is in another change that must land first (a merge-order dependency, not a defect to
+  fix in this head), name that change on the entry, as in "depends_on": "PR #12": it still blocks.
 - If its severity changed (a blocker downgraded to low, say), list it in "findings" with its "id"
   and the new "severity" instead of an "earlier" entry: "findings": [{regraded}]
 - A new finding has no "id". Prior low findings need no entry, whether fixed or still present.
@@ -398,8 +402,9 @@ VERDICT_FOLLOWUP_BRIEF = """
 The same object settles your open blocking findings ({ids}) in an "earlier" list, as your last
 verdict did: {template}
 "still_blocking" (the verdict is then "request_changes", even with "findings" empty) takes any new
-"comment", "file" with "line", or "also" on the entry; a changed severity goes in "findings" with
-the "id" instead: "findings": [{regraded}]
+"comment", "file" with "line", or "also" on the entry, and "depends_on" naming another change that
+must land first when the fix is there; a changed severity goes in "findings" with the "id" instead:
+"findings": [{regraded}]
 Prior low findings need no entry, whether fixed or still present.
 Approve only when every entry is "fixed" or "withdrawn" and nothing in "findings" blocks."""
 
@@ -714,14 +719,15 @@ FOLLOWUP_SETTLE = """
   "withdrawn" (removed, or you now judge it pre-existing or wrong: say why in "note"; to keep a
   pre-existing one as a note, also list it in "findings" with its "id" and "pre_existing": true);
   or "still_blocking" (the verdict is then "request_changes", even with "findings" empty: it has no
-  "findings" entry; any new "comment", "file" with "line", or "also" on it). A changed severity
-  goes in "findings" with its "id" instead: {regraded}
+  "findings" entry; any new "comment", "file" with "line", or "also" on it, and "depends_on":
+  "PR #12" when its fix is in another change that must land first). A changed severity goes in
+  "findings" with its "id" instead: {regraded}
   Approve only when each is "fixed" or "withdrawn"; prior low findings need no entry."""
 FOLLOWUP_SETTLE_BRIEF = """
 - Settle each open finding ({ids}) by its "earlier" entry, as your last verdict did: "fixed",
   "withdrawn" (say why) or "still_blocking" (then "request_changes", even with "findings" empty;
-  any new "comment", "file" with "line", or "also" on it). A changed severity goes in "findings"
-  with its "id" instead. Approve only when each is "fixed" or "withdrawn"; prior low findings need
+  any new "comment", "file" with "line", "also" or "depends_on" on it). A changed severity goes in
+  "findings" with its "id" instead. Approve only when each is "fixed" or "withdrawn"; prior low findings need
   no entry."""
 FOLLOWUP_APPROVED = """
 - You approved this change at {prev}, so you have no blocking findings of your own to settle.
