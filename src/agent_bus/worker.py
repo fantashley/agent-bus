@@ -2788,12 +2788,14 @@ class Worker:
                                                            base=refs["base_commit_id"][:12])
                 merge_notice = " " + prompts.MERGED_PARENT_NOTICE.format(
                     head12=refs["head_commit_id"][:12], prev12=frm[:12], merge12=merge[:12], tip=tip, commits=commits)
-        # Large new data files, readable in full in the copy, are summarized (#161).  Only now,
-        # so the interdiff checks above compared the diffs as git gave them (codex-3).
+        # Large new data files, readable in full in the copy, are summarized (#161), long
+        # one-line changes cut to the change, and on the interdiff long runs added to a changed
+        # data file collapsed (#393, t-170193 P4): each hidden line readable in the copy.  Only
+        # now, so the interdiff checks above compared the diffs as git gave them (codex-3).
         if not cfg.is_remote(reviewer):
             full_diff = self.summarize_data(full_diff, snap)
             if resume and not pushback:
-                inter = self.summarize_data(inter, snap)
+                inter = self.summarize_data(inter, snap, interdiff=True)
         else:
             # A reviewer on another machine has the diff in its prompt and the head's files,
             # and nothing else: no repository to read the rest of a clipped diff from, or files
@@ -3450,7 +3452,9 @@ class Worker:
         # A pushback (no listing, no new diff) still searches the names its replies give (codex-5).
         if ad is not None and not ad.lists_files and ((diff and listing) or mention
                                                       or any("/" in n for n in getattr(self, "named_files", ()))):
-            out += self.usages_note(refs, diff if listing and diff else "", snap, mention, outlines)
+            # The whole changed lines (#393): a line cut to its change hides names it reads.
+            whole = getattr(diff, "plain", None) or diff
+            out += self.usages_note(refs, whole if listing and diff else "", snap, mention, outlines)
         return out
 
     def usages_note(self, refs: dict, diff: str, snap: snapshot.Snapshot | None = None,
@@ -4167,14 +4171,22 @@ class Worker:
         # The file list comes from the whole diff, so a truncated one still names every file (#93).
         return Diff(self._cap_diff(diff), diff_overview(diff), raw=diff)
 
-    def summarize_data(self, diff, snap: snapshot.Snapshot):
+    def summarize_data(self, diff, snap: snapshot.Snapshot, interdiff: bool = False):
         """``diff`` (a Diff) with its large new data files summarized against ``snap`` (see
-        summarize_data_files), capped again from the uncapped text, so what the summary saves
-        goes to the files after it; anything else as it is."""
+        summarize_data_files), its long one-line changes cut to the change (compact_long_lines,
+        #393) and, on an ``interdiff``, its long runs of lines added to a changed data file
+        collapsed (collapse_data_runs, #393), capped again from the uncapped text, so what
+        that saves goes to the files after it; anything else as it is.  ``plain``: the diff
+        with only the data files summarized, capped, for the usage search (which looks at
+        the names on whole changed lines)."""
         if not isinstance(diff, Diff) or diff.raw is None or not snap.path:
             return diff
-        short = summarize_data_files(diff.raw, snap)
-        return diff if short == diff.raw else Diff(self._cap_diff(short), diff.overview, raw=diff.raw)
+        summed = summarize_data_files(diff.raw, snap)
+        short = compact_long_lines(collapse_data_runs(summed, snap) if interdiff else summed, snap)
+        if short == diff.raw:
+            return diff
+        return Diff(self._cap_diff(short), diff.overview, raw=diff.raw,
+                    plain=None if short == summed else self._cap_diff(summed))
 
     def _cap_diff(self, diff: str) -> str:
         limit = self.config.max_diff_bytes
@@ -4407,6 +4419,157 @@ def summarize_data_files(diff: str, snap: snapshot.Snapshot) -> str:
     return "".join(out)
 
 
+# Long one-line changes (#393, t-170193 P4): reviewers struggled to compare long rule
+# expressions changed on one line.  An isolated pair (one removed line, then one added line, with
+# no other removed or added line next to them) where either line is LONG_LINE bytes or more is
+# shown cut to the change: its exact common prefix and suffix, past LONG_LINE_CONTEXT characters
+# next to the change, are replaced by a count on both lines, and a note gives the line in the
+# head's copy (by its relative path: the copy's own can be longer than what the cut saves).
+# Only when that saves LONG_LINE_SAVES bytes, and the added line is one a reviewer can read from
+# the copy: at most HEAD_READABLE_LINE bytes, under Copilot's ~20 KB read limit (#393), as
+# Antigravity's read_file limit is above it (DATA_READABLE_LINE).
+LONG_LINE = 256
+LONG_LINE_CONTEXT = 40
+LONG_LINE_SAVES = 120
+HEAD_READABLE_LINE = 16_000
+_HUNK_START = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+
+def _sections(diff: str) -> list[tuple[str, list[str], tuple[str, str] | None]]:
+    """``diff``'s per-file sections: each one's text, its lines and its (old, new) paths."""
+    out = []
+    for section in re.split(r"(?m)^(?=diff --git )", diff):
+        first = section.split("\n", 1)[0]
+        paths = _header_paths(first[len("diff --git "):]) if first.startswith("diff --git ") else None
+        out.append((section, section.split("\n"), paths))
+    return out
+
+
+def _head_lines(lines: list[str]) -> list[int | None]:
+    """For each of a section's ``lines``, its line number at the head: an added or context
+    line in a hunk; None for any other (a header, a removed line, a note agent-bus added)."""
+    out: list[int | None] = []
+    at: int | None = None
+    for line in lines:
+        m = _HUNK_START.match(line)
+        if m:
+            at = int(m.group(1))
+            out.append(None)
+        elif at is not None and line[:1] in ("+", " "):
+            out.append(at)
+            at += 1
+        else:
+            out.append(None)
+    return out
+
+
+def _cut(text: str, keep_start: int, keep_end: int) -> str:
+    """``text`` with what lies before ``keep_start`` and after ``keep_end`` replaced by a count."""
+    def gap(n: int) -> str:
+        return f"[agent-bus: {n:,} unchanged characters]"
+    head = gap(keep_start) if keep_start else ""
+    tail = gap(len(text) - keep_end) if keep_end < len(text) else ""
+    return head + text[keep_start:keep_end] + tail
+
+
+def compact_long_lines(diff: str, snap: snapshot.Snapshot) -> str:
+    """``diff`` with each long isolated one-line change cut to the change (see LONG_LINE), in
+    any file the head's copy ``snap`` holds; every changed character stays."""
+    if not snap.path:
+        return diff
+    have = set(snap.files)
+    out: list[str] = []
+    for section, lines, paths in _sections(diff):
+        if not paths or paths[1] not in have:
+            out.append(section)
+            continue
+        nums = _head_lines(lines)
+        first = next((i for i, l in enumerate(lines) if _HUNK_START.match(l)), len(lines))
+        kept: list[str] = []
+        changed = False
+        i = 0
+        while i < len(lines):
+            line = lines[i]
+            pair = (i > first and line.startswith("-") and i + 1 < len(lines)
+                    and lines[i + 1].startswith("+") and nums[i + 1] is not None
+                    and lines[i - 1][:1] not in ("-", "+", "\\")
+                    and (i + 2 >= len(lines) or lines[i + 2][:1] not in ("-", "+", "\\")))
+            if pair:
+                old, new = line[1:], lines[i + 1][1:]
+                size = max(len(old.encode()), len(new.encode()))
+                if size >= LONG_LINE and len(new.encode()) <= HEAD_READABLE_LINE:
+                    p = 0
+                    while p < min(len(old), len(new)) and old[p] == new[p]:
+                        p += 1
+                    q = 0
+                    while q < min(len(old), len(new)) - p and old[-1 - q] == new[-1 - q]:
+                        q += 1
+                    start = max(0, p - LONG_LINE_CONTEXT)
+                    end = max(0, q - LONG_LINE_CONTEXT)  # unchanged characters cut at the end
+                    short = ["-" + _cut(old, start, len(old) - end), "+" + _cut(new, start, len(new) - end),
+                             f"[agent-bus: the two lines above are cut to their change; the added line is line "
+                             f"{nums[i + 1]} of {paths[1]} in the head's copy]"]
+                    if len(line.encode()) + len(lines[i + 1].encode()) - len("\n".join(short).encode()) \
+                            >= LONG_LINE_SAVES:
+                        kept += short
+                        changed = True
+                        i += 2
+                        continue
+            kept.append(line)
+            i += 1
+        out.append("\n".join(kept) if changed else section)
+    return "".join(out)
+
+
+def collapse_data_runs(diff: str, snap: snapshot.Snapshot) -> str:
+    """An interdiff's ``diff`` with each run of more than DATA_LINES added lines (or over
+    DATA_BYTES) in a changed data file the head's copy ``snap`` holds cut to its first
+    DATA_HEAD lines and a note with the rest's line range in the copy (#393, t-170193 P4):
+    a long JSON interdiff pushed a reviewer's session into compaction.  Headers, context and
+    every removed line stay (the previous head's text isn't in the copy); new files are
+    summarize_data_files', and code files, files the copy lacks and runs with a line over
+    HEAD_READABLE_LINE are never cut."""
+    if not snap.path:
+        return diff
+    have = set(snap.files)
+    out: list[str] = []
+    for section, lines, paths in _sections(diff):
+        start = next((i for i, l in enumerate(lines) if l.startswith("@@")), None)
+        if (not paths or start is None or not is_data_file(paths[1]) or paths[1] not in have
+                or any(l.startswith(("new file mode ", "deleted file mode ")) for l in lines[:start])):
+            out.append(section)
+            continue
+        nums = _head_lines(lines)
+        kept: list[str] = []
+        changed = False
+        i = start
+        kept += lines[:start]
+        while i < len(lines):
+            if not (lines[i].startswith("+") and nums[i] is not None):
+                kept.append(lines[i])
+                i += 1
+                continue
+            j = i
+            while j < len(lines) and lines[j].startswith("+") and nums[j] is not None:
+                j += 1
+            run = lines[i:j]
+            note = (f"[agent-bus: {len(run) - DATA_HEAD} more added lines not shown: lines "
+                    f"{nums[j - 1] if len(run) <= DATA_HEAD else nums[i + DATA_HEAD]}-{nums[j - 1]} "
+                    f"of {os.path.join(snap.path, paths[1])}]")
+            # Only when the note is shorter than what it replaces (codex-1 of t-682e0c): a
+            # longer diff could be cut at max_diff_bytes, losing removed lines the copy lacks.
+            if (len(run) > DATA_HEAD and (len(run) > DATA_LINES or len("\n".join(run).encode()) > DATA_BYTES)
+                    and all(len(l.encode()) <= HEAD_READABLE_LINE for l in run)
+                    and len(note.encode()) < len("\n".join(run[DATA_HEAD:]).encode())):
+                kept += run[:DATA_HEAD] + [note]
+                changed = True
+            else:
+                kept += run
+            i = j
+        out.append("\n".join(kept) if changed else section)
+    return "".join(out)
+
+
 # A unified diff's hunk header and the text git (and jj) put after it: the line its funcname
 # heuristic picked, or a .gitattributes driver's, which is often not the enclosing function or
 # echoes a changed line (#358).  In a diff, only a hunk header starts with "@@ -".
@@ -4441,10 +4604,13 @@ def bare_range_hunks(text: str, paths: set[str]) -> str:
 class Diff(str):
     """A diff as sent (maybe truncated), with the file list of the whole diff (#93)."""
 
-    def __new__(cls, text: str, overview: str, raw: str | None = None):
+    def __new__(cls, text: str, overview: str, raw: str | None = None, plain: str | None = None):
         obj = super().__new__(cls, text)
         obj.overview = overview
         obj.raw = raw  # the diff before any cap or summary
+        # With its long lines and data runs cut too (#393): the text with whole changed lines
+        # (only new data files summarized), capped, for the usage search.
+        obj.plain = plain
         return obj
 
 

@@ -427,7 +427,11 @@ same things in parallel:
   file even when the diff is cut short or a data file in it is summarized: a new data or fixture
   file adding over 150 lines or 24,000 bytes, by extension or under a `fixtures`/`tests/data`
   directory, shows only its headers and first 12 lines, with its path in the head's copy to
-  read it in full; only when the copy holds it and every line fits one `read_file` call), the commit messages of base..head, and an optional
+  read it in full; only when the copy holds it and every line fits one `read_file` call; on an
+  interdiff, a run of over 150 added lines in a changed data file likewise shows its first 12
+  and the rest's line range in the copy, removed lines kept; and a long one-line change, one
+  line of 256 bytes or more replaced by one, is cut to the change, its unchanged start and end
+  replaced by a count, with its line in the copy), the commit messages of base..head, and an optional
   `testing` note from `request_review` saying how you tested the head. Reviewers can't run
   tests, so they see it as your claim. The diff heading names the base and head, and says
   whether it is the whole change or an interdiff, and why. The checkout may have moved on since
