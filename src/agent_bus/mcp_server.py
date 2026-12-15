@@ -404,8 +404,9 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
         added (within the same caps), and each reviewer gets those in full on its next pass; an
         item left from an earlier head is labelled with that head. For a change to prompt text,
         attach the changed excerpts of each rendered prompt (a few lines around each change),
-        not whole renders, in one item per prompt path, titled with the head it was rendered
-        from; on a follow-up, replace each by its title with a render from the new head.
+        not whole renders: one item per prompt path, under a title that stays the same, with the
+        head it was rendered from in its text. On a follow-up, replace each (same title) with a
+        render from the new head.
         `focus` says what to check (the acceptance criteria, one to three lines, and what the
         reviewer can't see); `evidence` holds the facts to check it against. Host facts a reviewer can't check without a shell (what a built binary
         defaults to, a unit's effective hardening, kernel config) belong in `evidence` as the

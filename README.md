@@ -147,8 +147,9 @@ or may not be able to read; `evidence` carries the content itself.
 Keep items to the lines that matter (#393). When a discussion's question names specific
 functions, paste each one's lines with its path and line range, not whole files. For a change to
 prompt text, attach the changed excerpts of each rendered prompt (a few lines around each change),
-not whole renders, in one item per prompt path, titled with the head it was rendered from; on a
-follow-up, replace each by its title with a render from the new head.
+not whole renders: one item per prompt path, under a title that stays the same, with the head it
+was rendered from in its text. On a follow-up, replace each (same title) with a render from the
+new head.
 
 For a review of your own change, two items save reviewers guesswork (#313): one titled
 `Change description` (what the commit messages don't say: why the change is made, an issue

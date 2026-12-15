@@ -162,7 +162,9 @@ def test_requesters_are_told_to_attach_excerpts():
     # The skill ships with the package (the README isn't in its build's source).
     skill = flat((ROOT / "skills" / "agent-bus" / "SKILL.md").read_text())
     assert "attach the changed excerpts of each rendered prompt (a few lines around each change)" in skill
-    assert "titled with the head it was rendered from" in skill and "paste each one's lines" in skill
+    # A stable title, so a follow-up's render replaces it (codex-2 of t-c0b055): the head goes in the text.
+    assert "under a title that stays the same, with the head it was rendered from in its text" in skill
+    assert "paste each one's lines" in skill
     tools = {t.name: flat(t.description) for t in asyncio.run(mcp_server.build("claude").list_tools())}
     assert "attach the changed excerpts of each rendered prompt" in tools["request_review"]
     assert "after the diff" in tools["request_review"]

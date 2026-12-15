@@ -225,9 +225,10 @@ review_only?, change_thread?)`
   where it matters. Amend an item by title on a follow-up. Reviewers get the evidence after the
   diff; an item left from an earlier head is labelled with that head.
 - **Rendered prompts: the changed excerpts.** For a change to prompt text, attach the changed
-  excerpts of each rendered prompt (a few lines around each change), not whole renders, in one
-  item per prompt path, titled with the head it was rendered from. On a follow-up, replace each
-  by its title with a render from the new head, so no earlier wording stays current-looking.
+  excerpts of each rendered prompt (a few lines around each change), not whole renders: one item
+  per prompt path, under a title that stays the same, with the head it was rendered from in its
+  text. On a follow-up, replace each (same title) with a render from the new head, so no earlier
+  wording stays current-looking.
 - **`testing`**: commands run on this head and their results, nothing else: the runner's own
   result lines (`2410 passed, 2 skipped in 68s`), not only "tests pass". Reviewers can't run
   tests, so they see it as your unchecked claim.
