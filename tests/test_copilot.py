@@ -56,6 +56,8 @@ def test_turn_is_read_only_with_every_mcp_server_off(env):
     for resume_id in (None, "11111111-2222-3333-4444-555555555555"):
         a = argv(env, resume_id)
         assert a[1:3] == ["-p", ""]  # the prompt goes on stdin
+        # A resumed session runs where -C says, not where it started (#225).
+        assert a.count("-C") == 1 and a[a.index("-C") + 1] == str(env["repo"])
         assert value(a, "--available-tools") == ["view,grep,rg,glob,web_fetch"]
         assert value(a, "--deny-tool") == ["shell", "write", "memory"]
         assert "--disable-builtin-mcps" in a and "--no-auto-update" in a and "--sync-session=off" in a

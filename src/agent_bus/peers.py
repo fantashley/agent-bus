@@ -255,8 +255,8 @@ class Adapter:
     # A full snapshot of a review's head is the turn's working directory, not just an added one
     # (#249).  Only for a CLI that resumes a session by its id wherever it runs: each head has a
     # copy of its own (debriefs resume in the thread's scratch directory, see resumes_elsewhere).
-    # Claude Code keeps sessions per project directory; Copilot's resume from another directory
-    # is untested.
+    # Claude Code keeps sessions per project directory.  Copilot resumes in the directory it is
+    # told with -C (live probe, 1.0.125, #225).
     snapshot_cwd: bool = False
     # The harness's file reads come back with line numbers.  Copilot's don't (#313: copilot ran
     # a separate search to cite lines), so its first pass gets prompts.SEARCH_LINES.
@@ -271,8 +271,7 @@ class Adapter:
     keeps_workspaces: bool = False
     # The harness resumes a session by its id from a directory other than the one it ran in, even
     # once that one is deleted: its debriefs resume in the thread's scratch directory, never the
-    # checkout, which may be gone or replaced since (#344).  Copilot's is untested, so its debrief
-    # runs in the checkout, and is refused while that is gone.
+    # checkout, which may be gone or replaced since (#344).
     resumes_elsewhere: bool = False
     # The harness can run a review's commands confined to a disposable writable copy of its head,
     # with network to public hosts only (#17): a repo's ``peer_commands`` applies to it.
@@ -3741,6 +3740,13 @@ class CopilotAdapter(Adapter):
     web_note = " and fetch web pages"
     numbered_reads = False
     unlisted_add_dirs = True
+    # Its review turns run in the copy of the head, as codex's and agy's do, so reads and
+    # searches take short relative paths (#313).  A resumed session keeps the working directory
+    # it started in, whatever directory the process runs in, unless -C names another: with -C it
+    # moves there, keeps its history, and resumes even once its first directory is deleted
+    # (live probes, 1.0.125, 2026-12-15, #225).  So every turn passes -C (``invocation``).
+    snapshot_cwd = True
+    resumes_elsewhere = True
     # session.usage_checkpoint counts the whole session: a resumed probe's turn reported
     # requests 4 / cost 2 after a first turn's 2 / 1.
     session_usage = True
@@ -3773,10 +3779,12 @@ class CopilotAdapter(Adapter):
     def mcp_servers(self, cwd: str) -> list[str]:
         """Every MCP server copilot would load in ``cwd`` (user, workspace, plugin and
         built-in), so each can be switched off.  Raises if they can't be listed."""
-        argv = [self.command, "mcp", "list", "--json"]
+        # The CLI as the turn launches it: from the checkout, also when the turn runs in a
+        # review's copy of the head (#249).
+        argv = [self.executable(), "mcp", "list", "--json"]
         # With the turn's own environment: a participant's configured env (#36) can point
         # copilot at another config directory, and so at other MCP servers.
-        env = {k: v for k, v in {**os.environ, **self.child_env()}.items() if k not in self.drop_env}
+        env = self.anchored({k: v for k, v in {**os.environ, **self.child_env()}.items() if k not in self.drop_env})
         env["AGENT_BUS_PEER"] = "mcp-list"
         try:
             out = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=60,
@@ -3807,7 +3815,10 @@ class CopilotAdapter(Adapter):
         tools = self.tool_list()
         # The prompt is read from stdin when -p is empty (live probe).  --no-auto-update runs
         # the binary agent-bus fingerprinted, not a newer copy it downloaded earlier.
-        argv = [self.command, "-p", "", "--output-format", "json", "--stream", "on", "--no-ask-user",
+        # -C: a resumed session would otherwise run in the directory it started in, not ``cwd``
+        # (live probe, 1.0.125, #225): a review's earlier pass ran in another copy of the head,
+        # deleted since.
+        argv = [self.command, "-p", "", "-C", cwd, "--output-format", "json", "--stream", "on", "--no-ask-user",
                 "--no-auto-update", "--sync-session=off", "--disable-builtin-mcps",
                 f"--available-tools={','.join(tools)}"]
         for rule in COPILOT_DENY:
