@@ -286,6 +286,12 @@ and why it fell back; check that line before judging how a change reads to a rev
    `prev_head_commit_id` = the thread's current head. This continues the same thread and resumes
    each reviewer's own conversation, so it sees the interdiff (rebase-aware after a rebase) plus
    your notes.
+3. **If the base moved, pass the new `base_commit_id` too.** After a rebase that is the commit the
+   change now sits on. For a **stacked change** (one built on another change under review), after
+   you merge the parent's newer tip into the head, it is that tip: the reviewer then gets only
+   your change's own diff, and judges the parent's code as the base (a defect there is
+   `pre_existing`). Keep the old base and the interdiff carries the parent's fixes next to yours;
+   agent-bus then names the merged-in tip in the pass's notice, for the next request.
 
 **Pushing back** on a finding instead of changing the code: `send` your evidence on the thread
 (or pass it as `focus`), then request the **same** head again (`prev_head_commit_id` =

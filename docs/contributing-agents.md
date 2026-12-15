@@ -128,7 +128,9 @@ request_review(
   work to a follow-up issue), re-run the tests and push. Then `send` the thread a short note on
   how you addressed each finding by id (`codex-1: …`), and call `request_review` again with the
   same `reviewers`, `thread=<id>`, the new head and `prev_head_commit_id` = the thread's current
-  head. Any new head makes earlier approvals stale, so both reviewers see it again.
+  head. Any new head makes earlier approvals stale, so both reviewers see it again. If the base
+  moved (a rebase, or a stacked change that merged its parent's newer tip in), pass the new
+  `base_commit_id` too, so the reviewers get only your change's own diff.
 - **Pushing back.** If a finding is wrong, `send` your reasons and evidence on the thread and
   request the same head again (`prev_head_commit_id` = `head_commit_id`). Once per reviewer per
   head.

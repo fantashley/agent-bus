@@ -199,7 +199,7 @@ def test_conflicting_rebase_falls_back_to_the_full_diff(env, no_spawn, repo):
     assert f"Previous head (already reviewed): {f1}" in last["prompt"]
     # The commits still pair up, next to the full diff (codex-4).
     p = last["prompt"]
-    assert "The change was rebased since your last verdict.\nThe commits, old against new" in p
+    assert "The change's base moved since your last verdict.\nThe commits, old against new" in p
     assert re.search(r"-:  -+ > 1:  [0-9a-f]+ change, conflict resolved\n", p)
     assert p.index("git range-diff of") < p.index("Diff from base to head")
 
@@ -347,3 +347,102 @@ def test_range_diff_header_a_path_and_its_context_could_both_name_is_bare(env, n
     p = followup(env, claude, bus, tid, repo, m2, f2, f1)["prompt"]
     assert re.search(r"1:  [0-9a-f]+ ! 1:  [0-9a-f]+ change\n", p) and "-+A\n    ++C\n" in p
     assert "\n    @@\n" in p and "@@ f: line" not in p
+
+
+# --- #392: a stacked change whose head merged its parent's newer tip in ---
+
+class Stack:
+    """A parent change (p1 on main) with a stacked change on it (f1), reviewed as p1..f1; then
+    the parent gets a fix (p2), merged into the stacked change (merge), which adds its own (f2)."""
+
+    def __init__(self, env, repo, own_fix=True):
+        self.repo = repo
+        self.p1 = repo.commit({"parent.txt": "PARENT\n"}, "parent change", parent=repo.m1)
+        self.f1 = repo.commit({"b.txt": "FEATURE\n"}, "change", parent=self.p1)
+        self.p2 = repo.commit({"parent.txt": "PARENT-FIX\n"}, "parent fix", parent=self.p1)
+        self.bus = env["bus"]
+        self.claude = Service(self.bus, "claude", self.bus.register_session("claude"))
+        self.tid = self.claude.request_review("codex", str(repo.path), self.p1, self.f1)["thread"]["id"]
+        run_job(self.bus, self.tid)
+        self.merge = self.merged(self.f1, self.p2)
+        self.f2 = repo.commit({"b.txt": "FEATURE-V2\n"}, "own fix", parent=self.merge) if own_fix else self.merge
+
+    def merged(self, first, second):
+        self.repo.git("checkout", "-q", "--detach", first)
+        self.repo.git("merge", "-q", "--no-ff", "-m", "merge the parent", second)
+        return self.repo.git("rev-parse", "HEAD")
+
+    def notice(self):
+        return [m["body"] for m in self.bus.history(self.tid)["messages"]
+                if m["sender"] == "system" and m["body"].startswith("Review follow-up requested")][-1]
+
+
+def test_merged_parent_with_the_new_base_shows_only_the_changes_own_diff(env, no_spawn, repo):
+    s = Stack(env, repo)
+    p = followup(env, s.claude, s.bus, s.tid, repo, s.p2, s.f2, s.f1)["prompt"]
+    assert FOLLOWUP in p and f"base moved from {s.p1} to {s.p2}" in p and "rebase-aware" in p
+    assert "-FEATURE\n+FEATURE-V2" in p and "PARENT-FIX" not in p and "merged another history in" not in p
+    assert 'is "pre_existing"; one this change\'s own code' in p
+    assert "pass base_commit_id=" not in s.notice()
+
+
+def test_merge_of_the_new_base_alone_is_a_pure_base_update(env, no_spawn, repo):
+    s = Stack(env, repo, own_fix=False)
+    p = followup(env, s.claude, s.bus, s.tid, repo, s.p2, s.f2, s.f1)["prompt"]
+    assert "pure base update" in p and "(empty diff: a pure base update)" in p and "PARENT-FIX" not in p
+
+
+def test_merged_parent_on_the_old_base_is_named_to_reviewer_and_requester(env, no_spawn, repo):
+    s = Stack(env, repo)
+    last = followup(env, s.claude, s.bus, s.tid, repo, s.p1, s.f2, s.f1)
+    assert resumed(last["argv"]) is True
+    p = last["prompt"]
+    # Nothing is taken out: the parent's fix is still in the interdiff, with a note on it.
+    assert "same base" in p and "-FEATURE\n+FEATURE-V2" in p and "-PARENT\n+PARENT-FIX" in p
+    assert (f"merge commit {s.merge[:12]}\nbrought in 1 commit up to {s.p2}.\nThe review's base is still "
+            f"{s.p1[:12]}") in p
+    assert '"pre_existing"' in p and "they are part of this change like the rest" in p
+    assert p.index("merged another history in") < p.index("Interdiff since the head you last reviewed")
+    n = s.notice()
+    assert f"pass base_commit_id={s.p2} on the next request" in n and f"merge {s.merge[:12]}" in n
+    # The requester does: the next pass replays the last head onto that tip.
+    f3 = repo.commit({"b.txt": "FEATURE-V3\n"}, "own fix 2", parent=s.f2)
+    p = followup(env, s.claude, s.bus, s.tid, repo, s.p2, f3, s.f2)["prompt"]
+    assert "-FEATURE-V2\n+FEATURE-V3" in p and "PARENT-FIX" not in p and "merged another history in" not in p
+
+
+def no_merge_note(env, s, repo, head):
+    p = followup(env, s.claude, s.bus, s.tid, repo, s.p1, head, s.f1)["prompt"]
+    assert FOLLOWUP in p and "merged another history in" not in p
+    assert "pass base_commit_id=" not in s.notice()
+
+
+def test_no_merge_note_without_a_merge(env, no_spawn, repo):
+    s = Stack(env, repo)
+    no_merge_note(env, s, repo, repo.commit({"b.txt": "FEATURE-V2\n"}, "own fix", parent=s.f1))
+
+
+def test_no_merge_note_when_the_last_head_is_the_merged_in_side(env, no_spawn, repo):
+    """The parent's tip first, the reviewed head second: the first-parent chain misses it."""
+    s = Stack(env, repo)
+    no_merge_note(env, s, repo, s.merged(s.p2, s.f1))
+
+
+def test_no_merge_note_for_two_merges(env, no_spawn, repo):
+    s = Stack(env, repo)
+    p3 = repo.commit({"parent.txt": "PARENT-FIX-2\n"}, "parent fix 2", parent=s.p2)
+    no_merge_note(env, s, repo, s.merged(s.f2, p3))
+
+
+def test_no_merge_note_for_a_side_that_is_not_on_the_base(env, no_spawn, repo):
+    s = Stack(env, repo)
+    other = repo.commit({"c.txt": "OTHER\n"}, "elsewhere", parent=repo.m1)
+    no_merge_note(env, s, repo, s.merged(s.f1, other))
+
+
+def test_requester_hints_name_the_new_base(env, no_spawn, repo):
+    from agent_bus import worker
+    bus, claude, tid, _f1 = reviewed(env, repo, {"b.txt": "FEATURE\n"}, reviewers=BOTH)  # codex asks for changes
+    asked = [m["body"] for m in bus.history(tid)["messages"] if "requested changes at head" in m["body"]]
+    assert asked and asked[-1].endswith(worker.NEW_BASE_HINT)
+    assert claude.inbox(thread=tid)["next_action"].endswith(worker.NEW_BASE_HINT)

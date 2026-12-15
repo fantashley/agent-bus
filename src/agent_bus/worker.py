@@ -2580,7 +2580,7 @@ class Worker:
                         f"with the same reviewers, the new head_commit_id and prev_head_commit_id={head} (send "
                         "their replies here as a note first); a new head makes every earlier approval stale. To "
                         f"end the review now, call finish_review(\"{self.thread_id}\", reason)."
-                        + budget_warning(t), recipient=to)
+                        + NEW_BASE_HINT + budget_warning(t), recipient=to)
             return
         self.system(f"{who} requested changes at head "
                     f"{head[:12]}.\n{board}\nAddress the findings, `send` a note here on each by id, then call "
@@ -2589,7 +2589,7 @@ class Worker:
                     f"{after_fix}, which sees the findings and your notes. To push back on a finding instead, "
                     f"`send` your evidence here and request the same head again (prev_head_commit_id = "
                     f"head_commit_id): {who.split(', ')[0]} reconsiders, and approvals stand."
-                    + budget_warning(t), recipient=to)
+                    + NEW_BASE_HINT + budget_warning(t), recipient=to)
 
     def park_failed_pass(self, reviewer: str, why: str, retryable: bool = True) -> None:
         """Park a pass that gave no usable verdict (a timeout, a crash, an unusable reply) for
@@ -2753,7 +2753,7 @@ class Worker:
         # interdiff, or the full diff in a fresh session if that can't be trusted (#75).
         old_base = mine["data"]["base_commit_id"] if resume else None
         rebased = resume and old_base != refs["base_commit_id"]
-        rebase_note = fallback = fallback_why = range_note = ""
+        rebase_note = fallback = fallback_why = range_note = merge_notice = ""
         full_diff, full_heading = full  # computed by review_round, before the snapshot
         if pushback:
             pass  # no interdiff: the head is the one it last reviewed
@@ -2771,11 +2771,21 @@ class Worker:
                                  f"{refs['head_commit_id'][:12]}):")
                 rebase_note = prompts.REBASE_NOTE.format(old_base=old_base, base=refs["base_commit_id"])
                 if not inter:
-                    inter = "(empty diff: a pure rebase)"
+                    inter = "(empty diff: a pure base update)"
                     rebase_note += prompts.PURE_REBASE
                 rebase_note += range_note
         elif resume:
             inter, inter_heading = same_base_inter
+            # The head merged another history in on the same base (#392): the interdiff has
+            # it all, and the reviewer and the requester are told which commits those are.
+            merged = self.merged_parent(refs, frm)
+            if merged:
+                merge, tip, count = merged
+                commits = f"{count} commit{'s' if count != 1 else ''}"
+                rebase_note = prompts.MERGED_PARENT.format(merge=merge[:12], tip=tip, commits=commits,
+                                                           base=refs["base_commit_id"][:12])
+                merge_notice = " " + prompts.MERGED_PARENT_NOTICE.format(
+                    head12=refs["head_commit_id"][:12], prev12=frm[:12], merge12=merge[:12], tip=tip, commits=commits)
         # Large new data files, readable in full in the copy, are summarized (#161).  Only now,
         # so the interdiff checks above compared the diffs as git gave them (codex-3).
         if not cfg.is_remote(reviewer):
@@ -2834,7 +2844,7 @@ class Worker:
             why_full = "your earlier session can't be resumed, so this pass starts a fresh one"
         heading = f"{full_heading.rstrip(':')}, because {why_full}:"
         if range_note:
-            heading = f"The change was rebased since your last verdict.{range_note}\n\n{heading}"
+            heading = f"The change's base moved since your last verdict.{range_note}\n\n{heading}"
         # Which head each note was sent for (#186): after several heads they interleave.
         labels = note_heads(everything, refs["head_commit_id"])
         # The long files' outlines this reviewer's session was given, by head (#196): a resumed
@@ -2950,7 +2960,8 @@ class Worker:
         # plain request.  (The follow-up counts still count it as the author's: #89.)
         what = "pushback " if pushback else "follow-up " if (followup or mode == "followup") and earlier else ""
         self.system(f"Review {what}{'(retry) ' if mode == 'retry' else ''}"
-                    f"requested from {reviewer} at head {refs['head_commit_id'][:12]}.{fallback}", quiet=True)
+                    f"requested from {reviewer} at head {refs['head_commit_id'][:12]}.{fallback}{merge_notice}",
+                    quiet=True)
         self.turn_fresh = None
         res = self.turn(reviewer, prompt, resume=resume, fresh_prompt=fresh, snap=snap,
                         purpose="retry" if mode == "retry" else "pass")
@@ -3975,17 +3986,9 @@ class Worker:
         store), since jj has no merge that writes nothing.  The merge's objects go to a
         throwaway object directory, so the repository is never written."""
         repo, head = refs["repo"], refs["head_commit_id"]
-        env = dict(os.environ)
-        if not os.path.exists(os.path.join(repo, ".git")) and cfg.vcs(repo) == "jj":
-            # A jj repo that isn't colocated: git reads jj's own backing store.
-            try:
-                out = subprocess.run(["jj", "git", "root", "--ignore-working-copy"], cwd=repo,
-                                     capture_output=True, text=True, timeout=60)
-            except (OSError, subprocess.TimeoutExpired):
-                out = None
-            if out is None or out.returncode != 0 or not out.stdout.strip():
-                return None, "its git store could not be found to compute a rebase-aware interdiff"
-            env["GIT_DIR"] = out.stdout.strip()
+        env = git_store_env(repo)
+        if env is None:
+            return None, "its git store could not be found to compute a rebase-aware interdiff"
 
         def git(*argv: str) -> subprocess.CompletedProcess | None:
             try:
@@ -4034,6 +4037,54 @@ class Worker:
         if len(diff.encode()) > len(full_diff.encode()):
             return None, "the rebase-aware interdiff is bigger than the full diff"
         return self.cap_diff(diff), ""
+
+    def merged_parent(self, refs: dict, prev: str) -> tuple[str, str, int] | None:
+        """A possible parent update the requester didn't pin (#392): between ``prev`` (the head
+        of the reviewer's last verdict) and the new head, on the same base, the change merged
+        another history in.  Returns (the merge commit, the tip it merged in, how many commits
+        that brought), or None.
+
+        Only the plain case: ``prev`` is on the head's first-parent chain, that stretch has
+        exactly one merge, it has two parents, and its second parent descends from the review's
+        base and brings commits the first parent lacked.  That proves a side history entered
+        the change, not whose it is (a stacked change's parent, or a branch of the change's
+        own work), so nothing is taken out of the interdiff: the reviewer is told, and the
+        requester may pin the tip as the next request's base.  Anything else, or a git that
+        can't say, is None: the pass goes on as before.  Read-only."""
+        repo, head, base = refs["repo"], refs["head_commit_id"], refs["base_commit_id"]
+        if base == snapshot.ROOT_COMMIT or prev == head:
+            return None
+        env = git_store_env(repo)
+        if env is None:
+            return None
+
+        def git(*argv: str) -> subprocess.CompletedProcess | None:
+            try:
+                return subprocess.run(["git", "--no-replace-objects", *argv], cwd=repo, env=env,
+                                      capture_output=True, text=True, timeout=60)
+            except (OSError, subprocess.TimeoutExpired):
+                return None
+
+        chain = git("rev-list", "--first-parent", "--parents", f"--max-count={MERGE_SCAN_COMMITS + 1}",
+                    f"{prev}..{head}", "--")
+        if chain is None or chain.returncode != 0:
+            return None
+        rows = [line.split() for line in chain.stdout.splitlines() if line.strip()]
+        # The oldest commit of the stretch sits on ``prev`` itself, or ``prev`` came in some other way.
+        if not rows or len(rows) > MERGE_SCAN_COMMITS or len(rows[-1]) < 2 or rows[-1][1] != prev:
+            return None
+        merges = [row for row in rows if len(row) > 2]
+        if len(merges) != 1 or len(merges[0]) != 3:
+            return None
+        merge, first, tip = merges[0]
+        if tip == base:
+            return None
+        under = git("merge-base", "--is-ancestor", base, tip)
+        brought = git("rev-list", "--count", tip, f"^{first}", "--")
+        if under is None or under.returncode != 0 or brought is None or brought.returncode != 0 \
+                or not brought.stdout.strip().isdigit() or int(brought.stdout) < 1:
+            return None
+        return merge, tip, int(brought.stdout)
 
     def range_diff_note(self, refs: dict, old_base: str) -> str:
         """The rebased change's commits, old against new (#135): `git range-diff` of
@@ -4255,6 +4306,31 @@ def format_commits(out: str) -> str:
 # Every git diff agent-bus runs uses these prefixes, whatever diff.noprefix or
 # diff.mnemonicPrefix say, as jj's --git output does; diff_overview relies on them.
 DIFF_PREFIXES = ("--src-prefix=a/", "--dst-prefix=b/")
+# On the hints that say how to request the next head (#392): a follow-up takes a new base too.
+NEW_BASE_HINT = (" If the new head merged a parent change's newer tip in (a stacked change) or was rebased, "
+                 "pass the new base as base_commit_id too.")
+
+# How many commits since the reviewer's last head are looked through for a merged-in parent (#392).
+MERGE_SCAN_COMMITS = 200
+
+
+def git_store_env(repo: str) -> dict | None:
+    """The environment in which git reads ``repo``'s commits: the process's own, plus GIT_DIR
+    for a jj repo that isn't colocated (git reads jj's backing store).  None when that store
+    can't be found."""
+    env = dict(os.environ)
+    if not os.path.exists(os.path.join(repo, ".git")) and cfg.vcs(repo) == "jj":
+        try:
+            out = subprocess.run(["jj", "git", "root", "--ignore-working-copy"], cwd=repo,
+                                 capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired):
+            out = None
+        if out is None or out.returncode != 0 or not out.stdout.strip():
+            return None
+        env["GIT_DIR"] = out.stdout.strip()
+    return env
+
+
 # How much of a rebased change's `git range-diff` goes in a follow-up prompt (#135).
 RANGE_DIFF_MAX = 4_000
 # ...and the most commits either side may have for one to be computed.

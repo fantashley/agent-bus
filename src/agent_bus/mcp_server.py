@@ -348,6 +348,9 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
         pass, pass the thread's current head as prev_head_commit_id: the request
         continues the same review thread and resumes the reviewer's own conversation, so it keeps
         its earlier findings and sees only the interdiff plus any replies you posted on the thread.
+        If the base moved since (a rebase, or a stacked change whose head merged its parent
+        change's newer tip in), pass the new base_commit_id (that tip) too: the interdiff then
+        leaves out what the base brought.
         model/effort optionally set the reviewer's model and reasoning effort for this review
         thread (kept for follow-up passes unless given again).
 

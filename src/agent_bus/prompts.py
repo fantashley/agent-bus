@@ -271,7 +271,11 @@ Severity, and what blocks approval:
 - low (non-blocking): style or naming, minor cleanup, speculative hardening, rare edge cases,
   or ideas for a follow-up.
 Use "request_changes" if and only if at least one finding is high or medium and not
-pre_existing; otherwise "approve", listing any low or pre-existing findings as non-blocking notes."""
+pre_existing; otherwise "approve", listing any low or pre-existing findings as non-blocking notes.
+Code the change builds on (its base; for a stacked change, the parent change it sits on) is not
+the change's: a defect that is in the base by itself, which this change leaves as it is, is
+pre_existing. One this change's own code, its use of the base's code or its merge resolution
+introduces, worsens or exposes is the change's, at its usual severity."""
 
 # SEVERITY in a resumed session, which had it in full on its first pass (#196): codex asked for
 # shorter follow-ups, with the open findings and the interdiff first.
@@ -1007,12 +1011,42 @@ same head: they push back on your findings (see their replies above). Re-judge e
 finding against their evidence: withdraw it or downgrade it to low if the evidence holds, or
 explain concretely why it still blocks. Do not raise new findings on code already reviewed."""
 
-# Added to REVIEW_FOLLOWUP when the change was rebased since the reviewer's last verdict (#75).
+# Added to REVIEW_FOLLOWUP when the change's base moved since the reviewer's last verdict (#75): a
+# rebase, or the new base merged into the head (#392: a stacked change's parent), which reads the
+# same here.  With the rule for what the new base brought (#392, t-a753b2).
 REBASE_NOTE = """
-The change was also rebased: its base moved from {old_base} to {base}. The diff below
-is rebase-aware: it compares the head you last reviewed, replayed onto the new base, with the
-new head, so changes that landed on the base in between are left out and it shows only how
-the change itself differs."""
+The change's base was also updated (by a rebase, or by merging the new base into the head):
+its base moved from {old_base} to {base}.
+The diff below is rebase-aware: it compares the head you last reviewed, replayed onto the new
+base, with the new head, so changes that landed on the base in between are left out and it
+shows only how the change itself differs. A defect that is in the new base by itself, which
+this change leaves as it is, is "pre_existing"; one this change's own code, its use of the
+base's code or its merge resolution introduces, worsens or exposes is the change's, at its
+usual severity."""
+
+# In REBASE_NOTE's place when the base is the same but the head merged another history in since
+# the reviewer's last verdict (#392, t-a753b2): a stacked change's parent, most often, whose fixes
+# then sit in the interdiff next to the change's own.  Nothing is taken out (the merged-in commits
+# may be the change's own work on a side branch): the reviewer is told which they are, and how to
+# treat a defect in them.  Installed only (not in headprompts.NAMES): a head from before it has none.
+MERGED_PARENT = """
+Since the head you last reviewed, the change merged another history in: merge commit {merge}
+brought in {commits} up to {tip}.
+The review's base is still {base}, so the diff below has their changes next to the
+change's own (`git diff {merge}^1 {merge}` shows what the merge brought; the
+commits after it are the change's). If the notes below or the commit messages show they are a
+parent change reviewed on its own (a stacked change), judge them as the base: a defect that is
+in that tip by itself, which this change leaves as it is, is "pre_existing" (say that it came
+in with the merge); one this change's own code, its use of the merged-in code or its merge
+resolution introduces, worsens or exposes is the change's, at its usual severity. With nothing
+showing whose they are, they are part of this change like the rest."""
+
+# The same to the requester, on the notice of the pass (#392).  {tip} in full: it is what to pass.
+MERGED_PARENT_NOTICE = """\
+Head {head12} merged {commits} in since {prev12} (merge {merge12}, up to {tip}), and the base is \
+unchanged, so the reviewer's interdiff has them next to the change's own. If they are a parent \
+change reviewed on its own (a stacked change), pass base_commit_id={tip} on the next request, \
+with prev_head_commit_id as usual: the reviewer then gets only the change's own diff."""
 
 # Added to REBASE_NOTE in a repository git can read (#135): the commits, old against new.
 RANGE_DIFF = """
@@ -1024,9 +1058,9 @@ The commits, old against new (git range-diff of {old_base}..{prev} against {base
 {fence}"""
 
 PURE_REBASE = """
-This is a pure rebase: the change itself is the same as the head you last reviewed, with no
-changes of its own. Check that your earlier findings still apply and that nothing on the new
-base breaks it."""
+This is a pure base update (a pure rebase, or only a merge of the new base): the change itself
+is the same as the head you last reviewed, with no changes of its own. Check that your earlier
+findings still apply and that nothing on the new base breaks it."""
 
 # Right under REVIEW's commit lines (#265: codex in #281 and #282 found the operative instructions
 # hard to spot in a long prompt), a first pass's short block (#343: codex in t-f9b980 and t-a2c68e
