@@ -82,11 +82,12 @@ def test_configured_args_cannot_widen_the_turn(env):
         "--yolo", "--allow-all", "--available-tools", "bash", "apply_patch", "--allow-tool=shell",
         "--additional-mcp-config", "@x.json", "--enable-mcp-server", "github", "--plugin-dir", "/p",
         "--agent", "task", "--mode", "autopilot", "--allow-url", "evil.example", "--allow-all-urls",
-        "-Cdir", "--resume", "--trust-folder", "--config-dir", "/elsewhere", "--add-dir", "/extra", "--effort", "low", "--keep-me", "--model", "gpt-x", "--reasoning-effort", "low"]})
+        "-Cdir", "-w", "wt", "--worktree=wt2", "-wwt3", "--resume", "--trust-folder", "--config-dir", "/elsewhere", "--add-dir", "/extra", "--effort", "low", "--keep-me", "--model", "gpt-x", "--reasoning-effort", "low"]})
     set_peers(env, copilot={"web_search": False})
     a = argv(env)
     for bad in ("--yolo", "--allow-all", "bash", "apply_patch", "--allow-tool=shell", "@x.json", "github", "/p",
-                "task", "autopilot", "evil.example", "--allow-all-urls", "-Cdir", "--trust-folder", "/elsewhere", "--add-dir", "/extra"):
+                "task", "autopilot", "evil.example", "--allow-all-urls", "-Cdir", "--trust-folder", "/elsewhere", "--add-dir", "/extra",
+                "-w", "wt", "--worktree=wt2", "-wwt3"):
         assert bad not in a
     assert a.count("--resume") == 0 and value(a, "--available-tools") == ["view,grep,rg,glob"]
     assert "--keep-me" in a and a[a.index("--model") + 1] == "gpt-x"  # model and effort pass through

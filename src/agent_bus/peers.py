@@ -3547,7 +3547,7 @@ _COPILOT_DROP = {
     "--enable-all-github-mcp-tools", "--add-github-mcp-toolset", "--add-github-mcp-tool",
     "--allow-all-mcp-server-instructions", "--enable-memory",
     "--mode", "--autopilot", "--plan", "--max-autopilot-continues",
-    "-r", "--resume", "--continue", "--session-id", "-n", "--name", "-C",
+    "-r", "--resume", "--continue", "--session-id", "-n", "--name", "-C", "-w", "--worktree",
     "--output-format", "--stream", "-s", "--silent", "--share", "--share-gist", "--sync-session",
     "--usage-output-file", "--log-dir",
     # Extra directories are the worker's to give (add_dirs): copilot also loads skills and
@@ -3828,6 +3828,11 @@ class CopilotAdapter(Adapter):
         off = self.mcp_servers(cwd)
         for d in add_dirs:
             _copilot_repo_hooks_check(d, repo_root=False)  # an added directory's files load too
+        # A turn outside the checkout runs in a review's copy of the head (#249, #225), whose own
+        # MCP files are read and switched off by name as an added copy's are: `copilot mcp list`
+        # may leave out a folder's servers, and a file that can't be read fails the turn.
+        outside = bool(self.launch_dir) and os.path.realpath(cwd) != os.path.realpath(self.launch_dir)
+        for d in ([cwd] if outside else []) + list(add_dirs):
             off += [n for n in _copilot_workspace_mcp(d) if n not in off]
         for name in off:
             argv += ["--disable-mcp-server", name]

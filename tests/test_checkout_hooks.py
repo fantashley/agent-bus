@@ -283,6 +283,52 @@ def test_copilot_unreadable_added_mcp_config_fails_closed(env, tmp_path, content
         invocation(env, "copilot", add_dirs=[str(snap)])
 
 
+def test_copilot_in_a_copy_of_the_head_switches_off_its_mcp_servers(env, tmp_path):
+    """copilot-1 on #401: a turn that runs in the review's copy (``snapshot_cwd``) reads the
+    copy's MCP files as it would an added copy's, and fails closed on one it can't read."""
+    snap = tmp_path / "snapshot"
+    write(snap / ".mcp.json", {"mcpServers": {"head-server": {"command": "x"}}})
+    ad = adapter("copilot", cfg.Config.load())
+    ad.launch_dir = str(env["repo"])  # as the worker sets it for a turn in the copy
+    a = ad.invocation("PROMPT", None, str(snap), []).argv
+    assert flag_values(a, "--disable-mcp-server") == ["agent-bus", "computer-use", "head-server"]
+    assert flag_values(a, "-C") == [str(snap)]
+    write(snap / ".mcp.json", "{not json")
+    with pytest.raises(PeerSetupError, match=".mcp.json"):
+        ad.invocation("PROMPT", None, str(snap), [])
+    # In the checkout, as before, its files are left to `copilot mcp list`.
+    write(env["repo"] / ".mcp.json", "{not json")
+    ad.invocation("PROMPT", None, str(env["repo"]), [])
+
+
+def test_copilot_review_of_a_head_with_a_broken_mcp_file_is_refused(env, no_spawn):
+    """The same through a full review pass: the head's copy is the turn's working directory."""
+    if not shutil.which("git"):
+        pytest.skip("git not installed")
+    bus, repo = env["bus"], env["repo"]
+    genv = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
+                GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
+    sh = lambda *a: subprocess.run(a, cwd=repo, check=True, capture_output=True, text=True, env=genv).stdout.strip()  # noqa: E731
+    sh("git", "init", "-q")
+    (repo / "a.txt").write_text("start\n")
+    sh("git", "add", "a.txt")
+    sh("git", "commit", "-qm", "base")
+    base = sh("git", "rev-parse", "HEAD")
+    write(repo / ".mcp.json", "{not json")
+    sh("git", "add", ".")
+    sh("git", "commit", "-qm", "mcp")
+    head = sh("git", "rev-parse", "HEAD")
+    sh("git", "checkout", "-q", base)  # the working copy has no .mcp.json: only the copy does
+    codex = Service(bus, "codex", bus.register_session("codex"))
+    tid = codex.request_review("copilot", str(repo), base, head)["thread"]["id"]
+    Worker(bus, bus.jobs(tid)[-1]["id"]).run()
+    notice = [m["body"] for m in bus.history(tid)["messages"] if "PEER_SETUP" in m["body"]]
+    assert notice and ".mcp.json" in notice[0]
+    log = env["log"]
+    launched = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+    assert not [c for c in launched if c["agent"] == "copilot"]
+
+
 def test_copilot_extension_opt_in_never_reaches_the_cli(env):
     # Project extensions run as processes of their own, outside the turn's tools.
     assert "GITHUB_COPILOT_PROMPT_MODE_EXTENSIONS" in CopilotAdapter.drop_env

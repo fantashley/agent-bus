@@ -270,6 +270,10 @@ def _check_env(where: str, env: object) -> None:
         if _SECRET_VALUE.search(value):
             raise ValueError(f"{where}.env.{name} looks like it holds a credential: config.json must not hold "
                              "secrets")
+        if name == "COPILOT_HOME" and not os.path.isabs(value):
+            # Read from the turn's working directory, which is a review's copy of the head on
+            # one turn and the scratch directory on another (#225): a relative home would move.
+            raise ValueError(f"{where}.env.{name} must be an absolute path")
         if name in ("AWS_REGION", "AWS_DEFAULT_REGION") and not _AWS_REGION.fullmatch(value):
             raise ValueError(f"{where}.env.{name} is not an AWS region name like us-east-1")
 
