@@ -228,7 +228,8 @@ review_only?, change_thread?)`
   excerpts of each rendered prompt (a few lines around each change), not whole renders: one item
   per prompt path, under a title that stays the same, with the head it was rendered from in its
   text. On a follow-up, replace each (same title) with a render from the new head, so no earlier
-  wording stays current-looking.
+  wording stays current-looking. Where several paths render the same new wording, one item can show
+  it once and list those paths.
 - **`testing`**: commands run on this head and their results, nothing else: the runner's own
   result lines (`2410 passed, 2 skipped in 68s`), not only "tests pass". Reviewers can't run
   tests, so they see it as your unchecked claim.

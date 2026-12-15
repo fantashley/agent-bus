@@ -169,3 +169,33 @@ def test_requesters_are_told_to_attach_excerpts():
     assert "attach the changed excerpts of each rendered prompt" in tools["request_review"]
     assert "after the diff" in tools["request_review"]
     assert "paste each one's lines (a function-sized excerpt" in tools["start_discussion"]
+
+
+# ---------------------------------------------------------------- the debriefs of #397's review
+
+def test_the_checklist_severity_line_names_a_still_blocking_entry():
+    # codex in t-b2f21a: the severity line said only a high or medium finding requests changes,
+    # while the settle line and the example request them with "findings" empty.
+    from agent_bus.worker import followup_checklist
+    mine = {"data": {"verdict": "request_changes"}}
+    still = 'or an "earlier" entry is "still_blocking" (then even with "findings" empty).'
+    some = flat(followup_checklist(mine, {"codex-1": {"id": "codex-1"}}, None, False))
+    assert f"\"request_changes\" if and only if a high or medium finding isn't pre_existing, {still}" in some
+    approved = flat(followup_checklist({"data": {"verdict": "approve"}}, {}, "h" * 40, False))
+    assert "if and only if a high or medium finding isn't pre_existing. - Verdict:" in approved
+    assert '"earlier" entry is "still_blocking"' not in approved
+    # The full tail's SEVERITY_BRIEF leaves it to VERDICT_FOLLOWUP, which follows it only with open findings.
+    assert "still_blocking" not in prompts.SEVERITY_BRIEF
+
+
+def test_a_discussion_says_the_output_cap_is_per_command():
+    # codex in t-5b231a: its batch of function-sized reads was cut short as one command.
+    tip = flat(prompts.DISCUSSION_READS_SHELL)
+    assert ("The output limit is on a whole command, not on each read in it, so read one or two ranges per "
+            "command, keeping its combined output small.") in tip
+
+
+def test_requesters_may_show_shared_rendered_wording_once():
+    # codex in t-b2f21a: five evidence items each rendered the same new sentence.
+    skill = flat((ROOT / "skills" / "agent-bus" / "SKILL.md").read_text())
+    assert "Where several paths render the same new wording, one item can show it once and list those paths." in skill
