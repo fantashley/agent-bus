@@ -133,7 +133,11 @@ for them, and can spend a whole turn on it. So does upstream source when the cha
 how a third-party module or library behaves (#300): paste the file itself (for a flake input,
 the file from the locked input's store path, which `nix flake archive --json --dry-run` lists),
 or name the repo in `read_repos` when it is allow-listed, or the files in `upstream_sources` when
-they are on GitHub (below). A web search returns summaries, not the lines. `context_refs`
+they are on GitHub (below). A web search returns summaries, not the lines. So do settings the
+change's behavior depends on that are set somewhere the peers can't read, such as another
+repository's scrape interval or timeout (#393): paste the excerpt and say where it is from. And
+`testing` gets the test runner's own result lines, not only "tests pass": reviewers don't rerun the
+whole suite (by default they run no commands at all). `context_refs`
 (discussions) and `send(refs=...)` only point at things (a path, a branch, a PR URL) a peer may
 or may not be able to read; `evidence` carries the content itself.
 
@@ -550,9 +554,9 @@ the latest changes introduced or exposed, unless it is a newly substantiated `hi
 it wasn't visible on the earlier head. A resumed pass with findings to settle is a lighter
 confirmation pass (#159): its prompt leads with the path of the head's copy (on a turn that may
 run commands, that its working directory moved there, #311), then the ids still
-awaiting the reviewer's decision, one entry each (#234): its `path:line` and latest text (#330; a
-long one cut at 1,500 characters, marked, unless the last verdict kept it blocking with new text,
-and 12,000 in all), where the
+awaiting the reviewer's decision, one entry each (#234): its `path:line` and latest text (#330; whole since #393,
+within 12,000 characters in all, which the ones the last verdict kept blocking with new text get
+first), where the
 same-base interdiff moved that line on the new head (`now 214`; not after a rebase, nor for a
 finding carried over from an earlier head, which is labelled so), then the parts of your notes
 since that name it (a list item or paragraph naming its id, moved there once, under the first id

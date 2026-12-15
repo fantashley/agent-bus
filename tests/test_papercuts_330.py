@@ -1,12 +1,12 @@
 """#330: a resumed follow-up's lead quotes each open finding's latest text, not its first
 sentence (codex in t-3bf207 and t-46a106 looked the wording up in earlier replies), with its
-location and the author's reply under it, within a cap per finding and in all."""
+location and the author's reply under it, within a cap in all (and since #393 no cap per finding)."""
 import json
 import re
 
 from agent_bus import prompts, worker
 from agent_bus.service import Service
-from agent_bus.worker import LEAD_TEXT_MAX, confirm_lead, lead_text
+from agent_bus.worker import confirm_lead, lead_text
 
 from test_review_rounds import calls, git_repo, run_job
 
@@ -14,24 +14,22 @@ LONG = ("First sentence names the bug. Second says why it matters on the seconda
         "Third gives the fix: parse both forms and clamp the wait to the deadline.")
 
 
-def test_lead_text_is_one_line_and_cut_at_a_word_with_a_mark():
+def test_lead_text_is_one_line_and_whole():
     assert lead_text("One.\n  Two.") == "One. Two."
     assert lead_text(None) == ""
-    cut = lead_text("word " * 400)
-    assert cut.endswith(prompts.LEAD_CUT) and len(cut) <= LEAD_TEXT_MAX + len(prompts.LEAD_CUT)
-    assert cut[:-len(prompts.LEAD_CUT)].split(" ") == ["word"] * (len(cut[:-len(prompts.LEAD_CUT)].split(" ")))
-    assert lead_text("x" * 5000, cap=None) == "x" * 5000
+    # #393: no per-finding cut (a compacted session had only the first 1,500 characters).
+    assert lead_text("word " * 400) == ("word " * 400).strip()
 
 
-def test_each_open_finding_is_quoted_whole_within_its_cap():
+def test_each_open_finding_is_quoted_whole():
     prior = {"codex-1": {"severity": "high", "file": "a.py", "line": 1, "comment": LONG},
              "codex-2": {"severity": "medium", "file": "b.py", "line": 2, "comment": "y " * 2000},
              "codex-3": {"severity": "medium", "file": "c.py", "line": 3, "comment": "z " * 2000}}
     lead = confirm_lead("codex", "h" * 40, prior, kept={"codex-3"})
     assert f"- codex-1 [high] a.py:1: {LONG}\n" in lead
-    # A long one is cut, visibly; one the last verdict kept with new text isn't (codex-3 of #212).
-    assert lead.count(prompts.LEAD_CUT) == 1 and len(re.search(r"(y )+y?", lead)[0]) <= LEAD_TEXT_MAX
-    assert ("z " * 1999 + "z") in lead
+    # #393: a long one is whole too, within the shared cap, not only one the last verdict kept.
+    assert ("y " * 1999 + "y") in lead and ("z " * 1999 + "z") in lead
+    assert worker.CUT_MARK not in lead
 
 
 def test_many_findings_stay_within_the_total_cap():
@@ -74,7 +72,7 @@ def test_an_updated_finding_gets_its_space_before_ordinary_ones():
     assert sum(map(len, re.findall("[xy]{50,}", lead))) <= worker.EARLIER_TEXT_CAP
     assert [int(n) for n in re.findall(r"- codex-(\d) \[", lead)] == list(range(1, 8))
     # Without the priority the same rows would have cut it (the regression codex reproduced).
-    plain = worker.capped_texts({fid: worker.lead_text(f["comment"], None) for fid, f in prior.items()})
+    plain = worker.capped_texts({fid: worker.lead_text(f["comment"]) for fid, f in prior.items()})
     assert len(plain["codex-7"]) < len(updated)
 
 

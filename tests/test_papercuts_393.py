@@ -1,0 +1,99 @@
+"""#393: reviewer-prompt papercuts from the debriefs of eight Copilot review threads."""
+import asyncio
+import json
+import re
+from pathlib import Path
+
+from agent_bus import mcp_server, prompts
+from agent_bus.service import Service
+from agent_bus.worker import confirm_lead, verdict_format
+
+from test_review_rounds import calls, git_repo, run_job
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def flat(text: str) -> str:
+    return re.sub(r"\s+", " ", text)
+
+
+def test_a_still_blocking_entry_alone_requests_changes_with_findings_empty():
+    # A reviewer reread the schema to see that an open blocker goes only in "earlier".
+    prior = {"codex-1": {"id": "codex-1"}}
+    for text in (verdict_format(prior), verdict_format(prior, brief=True, settled=True),
+                 prompts.FOLLOWUP_SETTLE, prompts.FOLLOWUP_SETTLE_BRIEF):
+        assert re.search(r'"request_changes", even (when|with) "findings" (is )?empty', flat(text)), text
+    assert prompts.VERDICT_FORMAT_VERSION == 11
+
+
+def test_no_note_names_an_id_says_a_note_may_answer_by_topic():
+    prior = {"codex-1": {"severity": "high", "file": "a.py", "line": 1, "comment": "Bad."}}
+    lead = confirm_lead("codex", "h" * 40, prior)
+    assert "No note in this prompt names codex-1 by id (a note may still answer one by its topic)." in lead
+
+
+def test_who_reads_a_findings_comment():
+    # Every review: the thread, for the requester.  Review-only: posted as written to GitHub, so
+    # a repository's rules for review comments apply (one reviewer added a required marker, one didn't).
+    assert "posted, to the agent-bus thread for the requester" in flat(prompts.VERDICT_FORMAT)
+    ro = flat(prompts.REVIEW_ONLY)
+    assert ('each "comment" is posted as written: in an inline comment (one shared by the findings at the '
+            "same line) or, for a line outside the diff, in the review's body.") in ro
+    assert "include a marker they require in each finding, but no signature of your own" in ro
+    assert prompts.REVIEW_ONLY in verdict_format({}, review_only=True)
+    assert prompts.REVIEW_ONLY not in verdict_format({})
+
+
+def test_copilot_gets_views_size_limit_and_the_long_line_hint():
+    lines = flat(prompts.SEARCH_LINES)
+    assert "view reads a file of up to about 20 KB at once: read a larger one in line ranges, or search it." in lines
+    assert "A very long line in the diff" in lines
+    # Its first line is still the one #390's test checks.
+    assert prompts.SEARCH_LINES.startswith(" For line numbers to cite")
+
+
+def test_the_progress_exception_names_where_it_is_asked_for():
+    assert ('Post no progress updates, except the one-line "Progress:" notes a review asks for in its short '
+            'block at the top (before your first tool call and at each check-in)') in prompts.COPILOT_HEADLESS
+
+
+def test_session_start_steps_can_be_skipped_but_code_rules_apply():
+    for text in (prompts.HEADLESS, prompts.COPILOT_HEADLESS, prompts.AGY_HEADLESS):
+        assert ("agent-bus's instructions also take precedence over a repository's steps for starting a session "
+                "(reading every AGENTS.md or a design page first, say): skip those unless they bear on this "
+                "turn's task. The repository's rules about its code still apply.") in text
+
+
+def test_requesters_are_told_to_paste_settings_and_runner_output(env):
+    skill = flat((ROOT / "skills" / "agent-bus" / "SKILL.md").read_text())
+    assert "Settings from elsewhere go in `evidence` too." in skill
+    assert 'the runner\'s own result lines (`2410 passed, 2 skipped in 68s`), not only "tests pass"' in skill
+    tools = asyncio.run(mcp_server.build("claude", bus=env["bus"]).list_tools())
+    doc = flat(next(t.description for t in tools if t.name == "request_review"))
+    assert "(the runner's own result lines, not only \"tests pass\")" in doc
+    assert "settings the change depends on that are set where reviewers can't read them" in doc
+
+
+def test_every_resumed_follow_up_keeps_the_verdict_reminder_at_the_top(env, no_spawn, monkeypatch):
+    # A long interdiff compacted a reviewer's session, dropping the verdict format; the short
+    # block's Verdict line kept it on track.  It is on every resumed pass, the third included.
+    bus, repo = env["bus"], env["repo"]
+    base, commit = git_repo(repo)
+    heads = [commit("one\n")]
+    blocking = {"file": "a.txt", "line": 1, "severity": "high", "comment": "Broken."}
+    monkeypatch.setenv("FAKE_REPLY_CODEX", json.dumps(
+        {"verdict": "request_changes", "summary": "s", "findings": [blocking]}))
+    claude = Service(bus, "claude", bus.register_session("claude"))
+    tid = claude.request_review("codex", str(repo), base, heads[0])["thread"]["id"]
+    run_job(bus, tid)
+    monkeypatch.setenv("FAKE_REPLY_CODEX", json.dumps(
+        {"verdict": "request_changes", "summary": "s", "findings": [],
+         "earlier": [{"id": "codex-1", "status": "still_blocking", "note": "Not yet."}]}))
+    for text in ("two\n", "three\n"):
+        heads.append(commit(text))
+        claude.request_review("codex", str(repo), base, heads[-1], prev_head_commit_id=heads[-2])
+        run_job(bus, tid)
+        call = calls(env)[-1]
+        assert "resume" in call["argv"]
+        top = call["prompt"].split("```diff")[0]
+        assert "This pass, in short" in top and '- Verdict: one JSON object at the end ("verdict"' in top

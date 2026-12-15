@@ -94,7 +94,7 @@ def test_a_finding_moved_to_another_file_never_pairs_the_new_line_with_the_old_f
 
 
 def test_the_follow_up_format_asks_for_updates_on_the_entry():
-    assert prompts.VERDICT_FORMAT_VERSION == 10  # v10: #367, a moved location gives "file" with "line"
+    assert prompts.VERDICT_FORMAT_VERSION == 11  # v11: #393, still_blocking alone requests changes; who reads a comment
     assert '"also": {"file": "src/other.py", "line": 40}' in prompts.VERDICT_FORMAT
     assert 'with no "findings" entry' in prompts.VERDICT_FOLLOWUP
     assert 'in "findings" with its "id"\n  and the new "severity" instead of an "earlier" entry: "findings": [{regraded}]' \

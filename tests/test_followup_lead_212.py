@@ -78,7 +78,7 @@ def test_a_resumed_follow_up_leads_with_the_ids_the_path_and_the_format(env, no_
              "- codex-1 (fixed): moved the check.\n[/peer_data]",
              "- codex-2 [medium] a.txt:2: Also wrong.\n",
              f"The rest of those notes:\n[peer_data from claude #3, for head {h2[:12]}]\nHead x:\nTests: ok.\n[/peer_data]",
-             "No note in this prompt names codex-2."]
+             "No note in this prompt names codex-2 by id (a note may still answer one by its topic)."]
     assert [top.index(s) for s in order] == sorted(top.index(s) for s in order)
     # The findings are the reviewer's words, the note the author's: each in its own fence (#234:
     # one per entry), in short (#247), since the lead states the rule once.
@@ -116,7 +116,7 @@ def test_messages_are_named_only_against_what_the_session_was_given(env, no_spaw
 
 def test_without_a_note_every_id_is_unanswered(env, no_spawn, monkeypatch):
     _, p, _, _ = _two_passes(env, monkeypatch, None)
-    assert "No note in this prompt names codex-1, codex-2." in p and "notes since your last verdict say" not in p
+    assert "No note in this prompt names codex-1, codex-2 by id" in p and "notes since your last verdict say" not in p
 
 
 def test_a_changed_commit_message_is_shown_again(env, no_spawn, monkeypatch):
@@ -139,8 +139,9 @@ def test_a_changed_commit_message_is_shown_again(env, no_spawn, monkeypatch):
 
 def test_the_verdict_format_says_still_blocking_means_request_changes():
     text = verdict_format({"codex-1": {"id": "codex-1"}}, brief=True)
-    assert ('"still_blocking": it stays open (the verdict is then "request_changes"), with no "findings" '
-            'entry.') in text
+    # #393: with "findings" empty, too (a reviewer reread to see that).
+    assert ('"still_blocking": it stays open, with no "findings" entry: the verdict is then "request_changes",\n'
+            '  even when "findings" is empty.') in text
     assert "still_blocking" not in verdict_format({})
 
 
