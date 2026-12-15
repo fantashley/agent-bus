@@ -286,8 +286,8 @@ the reviewer settles each of its earlier blocking findings by id (fixed, withdra
 blocking), and the verdict shows how. A still-blocking finding's entry can update its text and
 location; a finding that spans files can name a second location (`also`). One whose fix is in
 another change that must land first stays still blocking, with that change in `depends_on`:
-`next_action` names it ("waiting on PR #12"), and once it has landed you merge it in or rebase
-onto it and request the next head.
+`next_action` says it waits on another change (the verdict names which), and once that has landed
+you merge it in or rebase onto it and request the next head.
 
 **Reviewing a change to agent-bus itself.** Reviewers get the installed build, unless the user
 lists the repo in `self_hosted_reviews`: then the review job runs from the head's own Nix

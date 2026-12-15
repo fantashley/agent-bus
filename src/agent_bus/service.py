@@ -107,10 +107,12 @@ def finished_summary(t: dict) -> dict:
 def finished_line(f: dict) -> str:
     """One line on a finished review's open business (#145), for next_action and the CLI."""
     left = []
-    waits = f.get("waiting_on") or {}  # #393: the change each open finding waits on
+    # #393: the open findings that wait on another change, by id only: which change is the
+    # reviewer's text, so it stays in its fenced verdict, out of this trusted line (codex-1).
+    waits = set(f.get("waiting_on") or ())
 
     def ids(fids: list) -> str:
-        return ", ".join(fid + (f" (waiting on {waits[fid]})" if waits.get(fid) else "") for fid in fids)
+        return ", ".join(fid + (" (waiting on another change)" if fid in waits else "") for fid in fids)
     if f.get("open_findings"):
         left.append(f"blocking findings left open: {ids(f['open_findings'])}")
     if f.get("accepted_risk"):
@@ -133,19 +135,21 @@ def follow_owner(t: dict, pr_url: str | None) -> tuple[bool, str]:
     return by_human, "the human user" if by_human else f"{t.get('initiator')} (the initiator)"
 
 
+# Which change a finding waits on is the reviewer's text ("depends_on"): these trusted lines name
+# only the ids, and point at the verdict, where it is fenced as peer data (#393, codex-1).
+WAITING_WHERE = "its reviewer's verdict names which"
+
+
 def waiting_note(waiting: dict | None) -> str:
     """The open blockers that wait on another change (#393), for a request for changes' line:
-    `` Waiting on another change: codex-2 on PR #12; land it first.``, or ""."""
+    `` codex-2 waits on another change (its reviewer's verdict names which): land that first.``,
+    or ""."""
     if not waiting or not waiting.get("on"):
         return ""
-    several = len(set(waiting["on"].values())) > 1
-    return (f" Waiting on {'other changes' if several else 'another change'}: {waiting_on_list(waiting)}; "
-            f"land {'them' if several else 'it'} first.")
-
-
-def waiting_on_list(waiting: dict) -> str:
-    """``codex-2 on PR #12; codex-3 on PR #14`` (#393)."""
-    return "; ".join(f"{fid} on {dep}" for fid, dep in waiting["on"].items())
+    if len(waiting["on"]) == 1:
+        return f" {waiting['on'][0]} waits on another change ({WAITING_WHERE}): land that first."
+    return (f" {', '.join(waiting['on'])} wait on other changes (their reviewers' verdicts name which): "
+            "land those first.")
 
 
 def review_next_action(t: dict, st: dict, job: dict | None, last_failed: bool = False,
@@ -160,8 +164,8 @@ def review_next_action(t: dict, st: dict, job: dict | None, last_failed: bool = 
     which has none of the initiator's moves: where the initiator would retry, fix or request
     the next head, it says who does (with the human user's command; ``pr_url`` when
     `agent-bus pr` maps the review), and it never offers finish_review.  ``waiting`` (#393):
-    the open blockers at the head that wait on another change, ``{"on": {id: change}, "only":
-    whether every open blocker does}`` (Service._waiting), named on a request for changes' line;
+    the open blockers at the head that wait on another change, ``{"on": [ids], "only": whether
+    every open blocker does}`` (Service._waiting), named by id on a request for changes' line;
     with nothing else to fix, the fix is to land that change first."""
     head = st.get("head_commit_id") or ""
     review_only = bool((t.get("refs") or {}).get("review_only"))
@@ -225,16 +229,16 @@ def review_next_action(t: dict, st: dict, job: dict | None, last_failed: bool = 
     if st["changes_requested"] and review_only:
         # The initiator isn't the change's author (#145): nothing for it to fix.
         return (f"await_head: {', '.join(st['changes_requested'])} asked for changes on head {head}."
-                f"{waiting_note(waiting)} This review is review-only, so the change's author fixes them, not you: stop waiting. When the author pushes "
-                f"a new head, request_review again with it and prev_head_commit_id={head} (send their replies "
-                f"as a note first); or call finish_review(\"{tid}\", reason) to end the review now." + worker.NEW_BASE_HINT)
+                f"{waiting_note(waiting)} This review is review-only, so the change's author fixes them, not you: "
+                "stop waiting. When the author pushes a new head, request_review again with it and "
+                f"prev_head_commit_id={head} (send their replies as a note first); or call finish_review(\"{tid}\", reason) to end the review now." + worker.NEW_BASE_HINT)
     if st["changes_requested"] and waiting and waiting.get("on") and waiting.get("only"):
         # Nothing to fix in this head: what it waits on lands first (#393, t-5b231a).
         return (f"fix: {', '.join(st['changes_requested'])} asked for changes on head {head}, and every open "
-                f"blocker waits on another change: {waiting_on_list(waiting)}. Once that has landed, merge it in (or "
-                f"rebase onto it), then request_review again with the new head and prev_head_commit_id={head}; "
-                f"or finish_review(\"{tid}\", reason) to end the review without every approval."
-                + worker.NEW_BASE_HINT)
+                f"blocker ({', '.join(waiting['on'])}) waits on another change, which the verdict names. Once that "
+                "has landed, merge it in (or rebase onto it), then request_review again with the new head and "
+                f"prev_head_commit_id={head}; or finish_review(\"{tid}\", reason) to end the review without every "
+                "approval." + worker.NEW_BASE_HINT)
     if st["changes_requested"]:
         return (f"fix: {', '.join(st['changes_requested'])} asked for changes on head {head}.{waiting_note(waiting)} "
                 "Address the blocking findings, send a note on each, then request_review again with the new head and "
@@ -664,17 +668,17 @@ class Service:
             waiting=self._waiting(t, st))}
 
     def _waiting(self, t: dict, st: dict) -> dict | None:
-        """The open blockers at the head that wait on another change (#393): ``{"on": {id: change},
+        """The open blockers at the head that wait on another change (#393): ``{"on": [ids],
         "only": whether every open blocker there does}``, from the last verdict of each reviewer
-        asking for changes; None when none does."""
-        on, blocking = {}, 0
+        asking for changes; None when none does.  Ids only: which change is the reviewer's text."""
+        on, blocking = [], 0
         for r in st.get("changes_requested") or []:
             v = self.bus.last_verdict(t["id"], r)
             for f in (v["data"].get("findings") or []) if v else []:
                 if isinstance(f, dict) and f.get("id") and worker.blocks(f):
                     blocking += 1
                     if isinstance(f.get("depends_on"), str) and f["depends_on"]:
-                        on[f["id"]] = f["depends_on"]
+                        on.append(f["id"])
         return {"on": on, "only": len(on) == blocking} if on else None
 
     def _following(self, t: dict) -> tuple[bool, str | None]:
@@ -2224,7 +2228,7 @@ class Service:
     def _record_finish(self, t: dict, st: dict, reason: str, accepted: list[str] = ()) -> None:
         """Resolve ``t`` as finished without every approval (#145), inside the caller's
         transaction: the record (who, why, the head, the blocking findings and reviewers left
-        open, those of them whose risk the finisher accepts, and the change each waits on) and
+        open, those of them whose risk the finisher accepts, and which wait on another change) and
         its notice.  An ``accepted`` id that isn't open at the head is refused, before anything
         changes."""
         thread, refs = t["id"], t["refs"] or {}
@@ -2232,7 +2236,7 @@ class Service:
         # current head since: the ids confirmed at this head, and a count of those left
         # unsettled at an earlier one (a reviewer that hadn't reached the new head yet), which
         # on a long review-only review can be many (#154).
-        left, earlier, waits = [], 0, {}
+        left, earlier, waits = [], 0, []
         for r, state in st["reviewers"].items():
             verdict = self.bus.last_verdict(thread, r)
             if state["state"] == "approved" or verdict is None or verdict["data"].get("verdict") != "request_changes":
@@ -2241,7 +2245,8 @@ class Service:
                      if isinstance(f, dict) and f.get("id") and worker.blocks(f)]
             if state["state"] == "changes_requested":
                 left += [f["id"] for f in found]
-                waits |= {f["id"]: f["depends_on"] for f in found if isinstance(f.get("depends_on"), str)}
+                # Ids only (codex-1): which change is the reviewer's text, in its verdict.
+                waits += [f["id"] for f in found if isinstance(f.get("depends_on"), str) and f["depends_on"]]
             else:
                 earlier += len(found)
         unknown = [i for i in accepted if i not in left]
