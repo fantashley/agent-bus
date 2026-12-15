@@ -5252,7 +5252,8 @@ def followup_checklist(mine: dict, prior: dict[str, dict], prev: str | None, oth
     else:
         settle = ""
     return prompts.FOLLOWUP_CHECKLIST.format(
-        settle=settle, fields=prompts.FOLLOWUP_FIELDS if prior else prompts.FOLLOWUP_FIELDS_NONE_OPEN,
+        settle=settle, still=prompts.FOLLOWUP_SEVERITY_STILL if prior else "",
+        fields=prompts.FOLLOWUP_FIELDS if prior else prompts.FOLLOWUP_FIELDS_NONE_OPEN,
         example=followup_example(list(prior)) if prior else "")
 
 

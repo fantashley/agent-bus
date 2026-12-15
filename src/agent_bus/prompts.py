@@ -28,14 +28,16 @@ Rules:
 # A discussion with a repo (#393: codex's first batched read of the functions a question named, on
 # t-a753b2 and t-d7af9b, came back as "Warning: truncated output" and it read them again in
 # smaller slices).  After the read notes of a fresh session's preamble; a resumed one had it.
-# {how}: DISCUSSION_READS_SHELL for a peer with a shell (the cap: see READ_TIP_SHELL), else "".
+# {how}: DISCUSSION_READS_SHELL for a peer with a shell (the cap: see READ_TIP_SHELL), else "".  Since
+# a later #393 comment it says the cap is per command (codex's batch of function-sized ranges, t-5b231a).
 DISCUSSION_READS = """
 Reading code: read the functions you need one at a time, each by its line range, rather than
 several functions or whole files in one read: a long read comes back cut short, and you then
 have to read it again.{how}
 """
 DISCUSSION_READS_SHELL = """ Find a definition with rg -n, then read its lines, numbered:
-nl -ba <file> | sed -n '120,220p'."""
+nl -ba <file> | sed -n '120,220p'. The output limit is on a whole command, not on each read in
+it, so read one or two ranges per command, keeping its combined output small."""
 
 # The thread's other repositories to read (#118), in every review, discussion and debrief
 # prompt, a resumed session's too.  {repos}: one READ_REPO line each.
@@ -296,7 +298,9 @@ pre_existing. One this change's own code, its use of the base's code or its merg
 introduces, worsens or exposes is the change's, at its usual severity."""
 
 # SEVERITY in a resumed session, which had it in full on its first pass (#196): codex asked for
-# shorter follow-ups, with the open findings and the interdiff first.
+# shorter follow-ups, with the open findings and the interdiff first.  It doesn't name the
+# still_blocking case: VERDICT_FOLLOWUP(_BRIEF), right after it, does when there are open findings,
+# and with none it would contradict VERDICT_NONE_OPEN (codex-1 of t-cbdda3).
 SEVERITY_BRIEF = """\
 Severity: use "request_changes" if and only if a high or medium finding isn't pre_existing. A
 pre_existing finding keeps its severity but never blocks; a low one is a non-blocking note."""
@@ -711,9 +715,13 @@ Before your verdict:{settle}
 - New findings (in "findings", with no "id"): one blocks only if it comes from behavior introduced
   or exposed since your last pass, or is a newly substantiated high, and says why it wasn't visible
   on the earlier head; anything else is low.
-- Severity: "request_changes" if and only if a high or medium finding isn't pre_existing.
+- Severity: "request_changes" if and only if a high or medium finding isn't pre_existing{still}.
 - Verdict: one JSON object at the end, as on your first pass, and nothing after it:
   {fields}.{example}"""
+# FOLLOWUP_CHECKLIST's {still} with open findings to settle (#393: codex in t-b2f21a read the severity
+# line as contradicting the settle line and the example, which request changes with "findings" empty).
+FOLLOWUP_SEVERITY_STILL = """, or an
+  "earlier" entry is "still_blocking" (then even with "findings" empty)"""
 FOLLOWUP_SETTLE = """
 - Settle each open finding ({ids}) by its "earlier" entry, as in the example below: "fixed";
   "withdrawn" (removed, or you now judge it pre-existing or wrong: say why in "note"; to keep a
