@@ -247,7 +247,7 @@ def test_copilot_switches_off_an_added_directorys_mcp_servers(env, tmp_path):
     a = invocation(env, "copilot", add_dirs=[str(snap)]).argv
     off = flag_values(a, "--disable-mcp-server")
     assert off == ["agent-bus", "computer-use", "head-server", "gh-server"]  # each once
-    assert adapter("copilot", cfg.Config.load()).recipe == "3"
+    assert adapter("copilot", cfg.Config.load()).recipe == "4"
 
 
 @pytest.mark.parametrize("content, off", [

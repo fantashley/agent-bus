@@ -910,9 +910,10 @@ codex 0.171.0 and 0.172.0, and agy 1.5.13:
   `disableAllHooks` is in effect. That's the value in `.github/copilot/settings.local.json` when
   it sets one, since Copilot applies that file last, and otherwise the value in
   `.github/copilot/settings.json`. Your own user and plugin hooks still run. A review's snapshot
-  of the head (an added directory) is checked the same way, and since `copilot mcp list` runs in
-  the turn's directory and can't see it, the servers in the snapshot's `.mcp.json` and
-  `.github/mcp.json` are switched off by name too (a file it can't read fails the turn). A
+  of the head (the turn's working directory, or an added directory where the turn stays in the
+  checkout) is checked the same way, and since `copilot mcp list` may leave its servers out,
+  the servers in the snapshot's `.mcp.json` and `.github/mcp.json` are switched off by name too
+  (a file it can't read fails the turn). A
   checkout (or snapshot) with a non-empty `.github/lsp.json` fails the turn too: a trusted folder
   starts those language servers in the background, and `disableAllHooks` doesn't cover them.
 - **Antigravity:** every turn passes `--settings` with deny rules for `command(*)`,

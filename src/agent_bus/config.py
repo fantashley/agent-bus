@@ -1027,7 +1027,8 @@ def checkout_state(repo: str) -> str:
     resolve to the same real path: a deleted jj workspace) or "replaced" (anything else: a
     symlink, a file, a moved parent or one that is now a file, or a directory now inside
     another repo).  A directory recreated at the same path counts as present: the allowlist
-    names paths, and only Copilot's debriefs still start in the checkout (Worker.turn)."""
+    names paths, and only a harness not known to resume elsewhere would still start its debrief in
+    the checkout (Worker.turn)."""
     if not os.path.lexists(repo):
         # Missing, not shadowed: its nearest existing ancestor is still a real directory.
         up = os.path.dirname(repo)

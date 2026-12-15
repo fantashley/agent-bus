@@ -3723,7 +3723,8 @@ class CopilotAdapter(Adapter):
     agent = "copilot"
     # 2: a review turn also gets its pinned head's read-only snapshot with --add-dir (#111).
     # 3: an added directory's own MCP servers are switched off too (#98).
-    recipe = "3"
+    # 4: review turns run in the head's copy, every turn with -C <cwd> (#225).
+    recipe = "4"
     headless = COPILOT_HEADLESS
     default_command = cfg.AGENT_INFO["copilot"]["cli"]
     # Every event type seen in live probes of 1.0.108 (2026-11-23), plus the error event its
