@@ -681,8 +681,16 @@ FOLLOWUP_COPY_COMMANDS = """
   written there is kept.{tools}{network}"""
 FOLLOWUP_COPY_READ = """
 - Copy: its read-only copy (exactly head {head}, the same relative paths) is at
-  {path}
+  {path}{unlisted}
   Read files there, not from the working copy.{gone}"""
+# Under the copy's path in FIRST_COPY_READ and FOLLOWUP_COPY_READ (and, unindented, after a pushback's
+# SNAPSHOT_BRIEF), for a harness whose environment summary leaves out a directory added with
+# --add-dir (Adapter.unlisted_add_dirs: Copilot, #225).  Its reads there work, but copilot reviewers
+# said in debriefs that the copy missing from their <environment_context> made them hesitate over
+# whether reading it was allowed.  Installed only.
+COPY_UNLISTED = """
+  Your environment summary may not list this copy, but agent-bus added it with --add-dir, so
+  reading files there is allowed."""
 # The wording of SNAPSHOT_GONE, which the tail had before #339.
 FOLLOWUP_COPY_GONE = """
   The copy from your earlier pass was deleted when that pass ended, so its path no longer exists."""
@@ -1163,7 +1171,7 @@ ADHOC_NO_RM = """
 FIRST_COPY_READ = """
 - Copy: the head's read-only copy (its files at the same relative paths, with no untracked or
   ignored files){partial}{where}:
-  {path}{output}"""
+  {path}{unlisted}{output}"""
 FIRST_PARTIAL = " (partial: the reading notes below say what it holds)"
 FIRST_WHERE_CWD = """, your working directory, so relative paths and searches read the head
   (the live checkout is not in your workspace)"""

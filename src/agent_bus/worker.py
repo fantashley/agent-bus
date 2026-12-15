@@ -3349,7 +3349,7 @@ class Worker:
         elif snap is not None and snap.path:
             cwd = inside and (ad is None or ad.lists_files)
             copy = prompts.FIRST_COPY_READ.format(
-                path=snap.path, partial=prompts.FIRST_PARTIAL if snap.mode == "sparse" else "",
+                path=snap.path, unlisted=self.unlisted_note(reviewer, snap, refs["repo"]), partial=prompts.FIRST_PARTIAL if snap.mode == "sparse" else "",
                 where=prompts.FIRST_WHERE_CWD if cwd else prompts.FIRST_WHERE_PATHS,
                 output=prompts.FIRST_OUTPUT.format(file="<path>" if cwd else "<copy>/<path>") if shell else "")
         else:
@@ -3762,7 +3762,20 @@ class Worker:
             return prompts.COMMANDS_BLOCK_BRIEF.format(path=snap.path, head=snap.head,
                                                        tools=self.commands_tools(reviewer, brief=True),
                                                        network=self.commands_network(reviewer, brief=True))
-        return prompts.SNAPSHOT_BRIEF.format(path=snap.path, head=snap.head)
+        return (prompts.SNAPSHOT_BRIEF.format(path=snap.path, head=snap.head)
+                + self.unlisted_note(reviewer, snap, repo).replace("\n  ", "\n"))
+
+    def unlisted_note(self, reviewer: str, snap: snapshot.Snapshot | None, repo: str) -> str:
+        """prompts.COPY_UNLISTED for a reviewer whose harness's environment summary leaves out the
+        copy it was given with --add-dir (``Adapter.unlisted_add_dirs``, #225); not when the copy is
+        its working directory."""
+        if cfg.is_remote(reviewer) or snap is None or not snap.path or self.in_snapshot(reviewer, snap, repo):
+            return ""
+        try:
+            ad = ADAPTERS[self.config.harness_of(reviewer)]
+        except (KeyError, ValueError):
+            return ""
+        return prompts.COPY_UNLISTED if ad.unlisted_add_dirs else ""
 
     def followup_top(self, reviewer: str, snap: snapshot.Snapshot, repo: str, open_findings: bool,
                      moved: bool) -> str:
@@ -3779,6 +3792,7 @@ class Worker:
                                                          network=self.commands_network(reviewer, brief=True))
         elif snap.path:
             copy = prompts.FOLLOWUP_COPY_READ.format(path=snap.path, head=snap.head,
+                                                     unlisted=self.unlisted_note(reviewer, snap, repo),
                                                      gone=prompts.FOLLOWUP_COPY_GONE if moved else "")
         else:
             copy = prompts.FOLLOWUP_COPY_NONE
