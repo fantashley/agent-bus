@@ -390,8 +390,8 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
 
         Reviewers get the commit messages (the newest 20, up to 6,000 characters), so `focus`,
         `testing` and `evidence` add to them, never restate them. `testing` is an optional short note of the commands run on this
-        head and their results: reviewers can't run tests themselves, and see it as your
-        unchecked claim.
+        head and their results (the runner's own result lines, not only "tests pass"): reviewers
+        can't run tests themselves, and see it as your unchecked claim.
 
         `evidence` is optional read-only facts the reviewers can't reach themselves (command
         output, another repo's code, an issue's text), as [{"title": ..., "text": ...}]: at most
@@ -403,7 +403,9 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
         `focus` says what to check (the acceptance criteria, one to three lines, and what the
         reviewer can't see); `evidence` holds the facts to check it against. Host facts a reviewer can't check without a shell (what a built binary
         defaults to, a unit's effective hardening, kernel config) belong in `evidence` as the
-        command plus its output. For your own change, an item titled "Change description" holds
+        command plus its output; settings the change depends on that are set where reviewers
+        can't read them (another repo's scrape interval, say), as an excerpt saying where it is
+        from. For your own change, an item titled "Change description" holds
         what the commits don't say (why, an issue excerpt, measurements) and, when the diff
         relies on things reviewers can't fetch (a private repo, CI action or build module), one
         titled "References reviewers may not be able to access": each exact ref or URL, with a

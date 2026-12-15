@@ -152,7 +152,7 @@ def test_the_prompt_gives_the_clock_and_asks_for_notes(env, no_spawn):
     # A resumed follow-up's time note asks for them too, and Copilot's preamble lets them through.
     assert ('Before your first tool call, and when a check-in asks, write one line of its own'
             in re.sub(r"\s+", " ", prompts.TIME_LIMIT))
-    assert 'Post no progress updates (except one-line "Progress:" notes' in prompts.COPILOT_HEADLESS
+    assert 'Post no progress updates, except the one-line "Progress:" notes a review asks for' in prompts.COPILOT_HEADLESS
 
 
 def test_stream_prints_notes_only_when_asked(env, no_spawn, capsys):

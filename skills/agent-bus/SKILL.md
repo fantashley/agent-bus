@@ -98,6 +98,10 @@ Peers start cold: they know only what you give them and what they find in the re
   web searches about it can contradict each other. If the change relies on such a fact, run the
   command and paste it with its output (`lastcomm --help`, `systemd-analyze security <unit>`):
   one line of output can save a reviewer a whole pass of searching.
+- **Settings from elsewhere go in `evidence` too.** When the change's behavior depends on
+  configuration set in another repository or system (a scrape interval, a timeout, a feature
+  flag), paste the relevant excerpt and say where it is from: reviewers can't confirm it by
+  searching this repo, and spend rounds trying.
 - **Upstream source goes in `evidence` too.** When the change depends on how a third-party module
   or library behaves, paste the relevant upstream file: for a flake input, the file from the
   locked input's store path (`nix flake archive --json --dry-run` lists it). If that repo is
@@ -216,8 +220,9 @@ review_only?, change_thread?)`
   something reviewers can't fetch (a private repo, CI action or build module), one titled
   `References reviewers may not be able to access`: each exact ref or URL, with a short excerpt
   where it matters. Amend an item by title on a follow-up.
-- **`testing`**: commands run on this head and their results, nothing else. Reviewers can't
-  run tests, so they see it as your unchecked claim.
+- **`testing`**: commands run on this head and their results, nothing else: the runner's own
+  result lines (`2410 passed, 2 skipped in 68s`), not only "tests pass". Reviewers can't run
+  tests, so they see it as your unchecked claim.
 - **Several required reviewers:** `reviewers=["codex", "antigravity"]` instead of `reviewer`.
   They review one at a time on one thread; an approval hands the head to the next. The list's
   order sets only who goes first: a follow-up starts with the reviewer after the one that asked

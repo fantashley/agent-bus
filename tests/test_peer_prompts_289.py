@@ -56,4 +56,4 @@ def test_request_authors_are_told_to_put_host_facts_in_evidence(env):
     tools = asyncio.run(mcp_server.build("claude", bus=env["bus"]).list_tools())
     doc = flat(next(t.description for t in tools if t.name == "request_review"))
     assert ("Host facts a reviewer can't check without a shell (what a built binary defaults to, a unit's "
-            "effective hardening, kernel config) belong in `evidence` as the command plus its output.") in doc
+            "effective hardening, kernel config) belong in `evidence` as the command plus its output;") in doc

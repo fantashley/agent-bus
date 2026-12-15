@@ -4791,21 +4791,16 @@ def earlier_findings_note(reviewer: str, mine: dict | None, prior: dict[str, dic
                                            findings=prompts.wrap_peer(reviewer, finding_rows(prior)))
 
 
-# The longest open finding a resumed follow-up's lead quotes whole (#330): a longer one is cut
-# at a word, marked (prompts.LEAD_CUT), unless that verdict kept it with new text (confirm_lead).
-# Since #212 the lead gave only a first sentence, and codex looked the rest up in earlier replies.
-LEAD_TEXT_MAX = 1_500
 # The longest part of an author's note that moves under a finding's entry (#234): a longer one
 # stays in the note, which the entry points to.
 LEAD_BLOCK_MAX = 1_500
 
 
-def lead_text(text: str, cap: int | None = LEAD_TEXT_MAX) -> str:
-    """``text`` on one line, within ``cap`` characters (None: no cap) but for the mark when cut (#330)."""
-    text = " ".join(str(text or "").split())
-    if cap is None or len(text) <= cap:
-        return text
-    return text[:cap].rsplit(" ", 1)[0] + prompts.LEAD_CUT
+def lead_text(text: str) -> str:
+    """``text`` on one line (#330).  Whole: since #393 only EARLIER_TEXT_CAP, shared by every open
+    finding, cuts it (a reviewer whose session was compacted had only #330's first 1,500 characters
+    of its own finding, cut short)."""
+    return " ".join(str(text or "").split())
 
 
 def id_pattern(fid: str) -> re.Pattern:
@@ -5054,9 +5049,9 @@ def confirm_lead(reviewer: str, prev: str, prior: dict[str, dict], notes: list[d
     per open id (#234), with its ``path:line`` and where the same-base interdiff (``maps``)
     moved it (see head_location: ``placed`` and ``new_ids``, all of them when None), and its
     latest text (#330: the first sentence before, so codex looked the rest up in earlier
-    replies), within LEAD_TEXT_MAX and EARLIER_TEXT_CAP in all (``kept``: the ids that verdict
-    kept as still blocking with new text, not cut to LEAD_TEXT_MAX, since a repair turn's fresh
-    session may not have written it: codex-3); then the parts of the
+    replies), whole within EARLIER_TEXT_CAP in all (#393; ``kept``: the ids that verdict kept as
+    still blocking with new text, served first, since a repair turn's fresh session may not have
+    written it: codex-3); then the parts of the
     notes since that name it (``notes``, split by split_note: the author's, relayed PR
     replies), each once, with the head it was sent for (``labels``, see note_heads); the rest
     of those notes after the entries; and a pointer to each note or other reviewer's verdict
@@ -5111,10 +5106,9 @@ def confirm_lead(reviewer: str, prev: str, prior: dict[str, dict], notes: list[d
             elsewhere.append(prompts.LEAD_POINTER.format(what=sent(m), where=where, ids=", ".join(in_order(s.named))))
             mentioned |= set(s.named)
 
-    # Each one's latest text, within LEAD_TEXT_MAX but a kept one, and EARLIER_TEXT_CAP in all,
-    # the kept ones served first (#330 and its codex-1; the kept ones since #265, codex-7 of #222).
-    whole = capped_texts({fid: lead_text(f.get("comment"), None if fid in kept else LEAD_TEXT_MAX)
-                          for fid, f in prior.items()}, first=kept)
+    # Each one's latest text, whole within EARLIER_TEXT_CAP in all (#393), the kept ones served
+    # first (#330 and its codex-1; the kept ones since #265, codex-7 of #222).
+    whole = capped_texts({fid: lead_text(f.get("comment")) for fid, f in prior.items()}, first=kept)
     text = prompts.LEAD_IDS.format(ids=", ".join(prior))
     if maps is not None:
         text += "\n" + prompts.LEAD_MAPPED

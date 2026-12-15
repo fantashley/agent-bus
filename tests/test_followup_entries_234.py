@@ -115,7 +115,7 @@ def test_another_reviewers_verdict_is_pointed_at_with_its_head():
     lead = confirm_lead("codex", "h" * 40, PRIOR, [v, old], head="d" * 40)
     assert "- antigravity's verdict #8 on this head (below the diff) names codex-2." in lead
     assert "- antigravity's verdict #9 on head eeeeeeeeeeee (below the diff) names codex-3." in lead
-    assert "No note in this prompt names codex-1." in lead and "fixed by the new lock" not in lead
+    assert "No note in this prompt names codex-1 by id" in lead and "fixed by the new lock" not in lead
 
 
 DIFF = """diff --git a/a.py b/a.py
@@ -294,4 +294,4 @@ def test_a_retried_pass_names_only_the_notes_in_its_prompt(env, no_spawn, monkey
     p = calls(env)[-1]["prompt"]
     assert "Awaiting your decision: codex-1." in p
     assert "fixed by the fourth line" not in p and "(below)" not in p
-    assert "No note in this prompt names codex-1." in p
+    assert "No note in this prompt names codex-1 by id" in p
