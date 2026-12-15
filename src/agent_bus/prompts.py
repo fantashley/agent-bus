@@ -1033,8 +1033,8 @@ MERGED_PARENT = """
 Since the head you last reviewed, the change merged another history in: merge commit {merge}
 brought in {commits} up to {tip}.
 The review's base is still {base}, so the diff below has their changes next to the
-change's own (`git diff {merge}^1 {merge}` shows what the merge brought; the
-commits after it are the change's). If the notes below or the commit messages show they are a
+change's own; the commit messages and the notes below say which commits are which (commits
+made after the merge are the change's). If the notes below or the commit messages show they are a
 parent change reviewed on its own (a stacked change), judge them as the base: a defect that is
 in that tip by itself, which this change leaves as it is, is "pre_existing" (say that it came
 in with the merge); one this change's own code, its use of the merged-in code or its merge
