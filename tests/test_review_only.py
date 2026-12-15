@@ -120,7 +120,7 @@ def test_finish_review_is_an_mcp_tool(env):
     server = mcp_server.build("claude", bus=env["bus"])
     import asyncio
     tools = {t.name: t for t in asyncio.run(server.list_tools())}
-    assert set(tools["finish_review"].input_schema["properties"]) == {"thread", "reason"}
+    assert set(tools["finish_review"].input_schema["properties"]) == {"thread", "reason", "accepted_risk"}
     assert "review_only" in tools["request_review"].input_schema["properties"]
 
 

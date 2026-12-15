@@ -870,6 +870,9 @@ def main(argv: list[str] | None = None) -> int:
                                    "be debriefed.")
     s.add_argument("thread")
     s.add_argument("--reason", required=True, help="why it ends without every approval")
+    s.add_argument("--accept-risk", action="append", metavar="FINDING", dest="accept_risk",
+                   help="a blocking finding open at the head that is left open on purpose, its risk accepted "
+                        "(repeat for several); recorded apart from the other open findings")
 
     s = sub.add_parser("debrief", help="ask the agents of a finished thread what got in their way")
     s.add_argument("thread")
@@ -1375,7 +1378,7 @@ def _dispatch(bus: Bus, args: argparse.Namespace) -> int:
                     print(f"removed {tid}'s workspace; its published changes stay until `agent-bus change prune`")
         return 0
     if args.cmd == "finish":
-        res = svc.finish_review(args.thread, args.reason)
+        res = svc.finish_review(args.thread, args.reason, accepted_risk=args.accept_risk)
         f = res["thread"].get("finished")
         print(f"finished {args.thread}: " + (finished_line(f) if f else "resolved, every reviewer approved")
               + f"; `agent-bus debrief {args.thread}` to ask the reviewers what got in their way")

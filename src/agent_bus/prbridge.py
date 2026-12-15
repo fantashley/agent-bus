@@ -434,9 +434,27 @@ def also_note(f: dict) -> str:
     return f"\n\nAlso at {where(also)}." if isinstance(also, dict) and also.get("file") else ""
 
 
+def depends_on(f: dict) -> str:
+    """The change a still-blocking finding waits on (#393, verdict format v12), on one line, or ""."""
+    return one_line(f.get("depends_on")) if isinstance(f.get("depends_on"), str) else ""
+
+
+def waiting_note(f: dict) -> str:
+    """What a finding whose fix is in another change waits on (#393), as a paragraph of its own:
+    ``Waiting on PR #12: land it before this PR.``, or "".  Its GitHub thread stays open."""
+    dep = depends_on(f)
+    return f"\n\nWaiting on {dep}: land it before this PR." if dep else ""
+
+
+def waiting_inline(f: dict) -> str:
+    """The same on a one-line body entry: `` (waiting on PR #12: land it before this PR)``, or ""."""
+    dep = depends_on(f)
+    return f" (waiting on {dep}: land it before this PR)" if dep else ""
+
+
 def finding_body(f: dict) -> str:
-    return (f"**[{f['id']}]** ({severity_label(f)}) {f.get('comment', '').strip()}{also_note(f)}\n\n"
-            f"{MARKER.format(f['id'])}")
+    return (f"**[{f['id']}]** ({severity_label(f)}) {f.get('comment', '').strip()}{also_note(f)}{waiting_note(f)}"
+            f"\n\n{MARKER.format(f['id'])}")
 
 
 def merged_body(fs: list[dict]) -> str:
@@ -446,7 +464,7 @@ def merged_body(fs: list[dict]) -> str:
         return finding_body(fs[0])
     parts = [f"**[{', '.join(f['id'] for f in fs)}]**"]
     parts += [f"**{f['id']}** ({f['reviewer']}; {severity_label(f)}) {f.get('comment', '').strip()}{also_note(f)}"
-              for f in fs]
+              f"{waiting_note(f)}" for f in fs]
     return "\n\n".join(parts) + "\n\n" + "\n".join(MARKER.format(f["id"]) for f in fs)
 
 
@@ -492,21 +510,21 @@ def build_draft(state: dict, history: dict, diff: str, ai_label: str | None = No
                 reopen.append(fid)
                 if tracked[fid].get("comment_id"):
                     replies.append(reply(fid, "reopened", f"**[{fid}]** open again at `{short}` ({f['reviewer']}), {where_all(f)}: "
-                                                          f"{f.get('comment', '').strip()}"))
+                                                          f"{f.get('comment', '').strip()}{waiting_note(f)}"))
                 else:
                     open_in_body.append(f"- open again: **{fid}** ({f['reviewer']}) {where_all(f)}: "
-                                        f"{one_line(f.get('comment'))}")
+                                        f"{one_line(f.get('comment'))}{waiting_inline(f)}")
             continue
         if fid in posted and posted[fid].get("comment_id"):
             if head in (posted[fid].get("head"), posted[fid].get("still_open_at")):
                 continue  # already said on this head
             # Raised again: a reply on its own thread, not a second comment.
             replies.append(reply(fid, "still_open", f"**[{fid}]** still open at `{short}` ({f['reviewer']}), {where_all(f)}: "
-                                                    f"{f.get('comment', '').strip()}"))
+                                                    f"{f.get('comment', '').strip()}{waiting_note(f)}"))
         elif fid in posted:
             # The status first (#219), as for a reopened one: a `- **[id]**` entry is a new finding.
             open_in_body.append(f"- still open: **{fid}** ({f['reviewer']}) {where_all(f)}: "
-                                f"{one_line(f.get('comment'))}")
+                                f"{one_line(f.get('comment'))}{waiting_inline(f)}")
         elif fid in rv["anchored"] and f.get("line") and f["line"] in lines.get(f.get("file"), set()):
             # Only a location given on this head: a carried one may point at moved code.
             # Findings at the same file and line share one comment (#151).
@@ -547,7 +565,8 @@ def build_draft(state: dict, history: dict, diff: str, ai_label: str | None = No
     blocking = [fid for fid in rv["open"] if rv["info"][fid].get("severity") in BLOCKING
                 and not rv["info"][fid].get("pre_existing")]
     if blocking:
-        body.append("\nBlocking: " + ", ".join(f"`{fid}`" for fid in blocking) + ".")
+        body.append("\nBlocking: " + ", ".join(f"`{fid}`" + (f" (waiting on {d})" if (d := depends_on(rv["info"][fid])) else "")
+                                               for fid in blocking) + ".")
     if settled_in_body:
         body += ["\n**Settled since the last review:**", *(line for _, _, line in settled_in_body)]
     if open_in_body:
@@ -555,8 +574,8 @@ def build_draft(state: dict, history: dict, diff: str, ai_label: str | None = No
     if outside:
         body.append("\n**Findings outside the diff's lines:**")
         for f in outside:
-            body.append(f"- **[{f['id']}]** ({severity_label(f)}) {where_all(f)}: {one_line(f.get('comment'))} "
-                        f"{MARKER.format(f['id'])}")
+            body.append(f"- **[{f['id']}]** ({severity_label(f)}) {where_all(f)}: {one_line(f.get('comment'))}"
+                        f"{waiting_inline(f)} {MARKER.format(f['id'])}")
     if any(rv["info"][fid].get("pre_existing") for fid in rv["open"]):
         body.append("\nPre-existing findings are problems already in the base branch; they don't block this PR.")
     if ai_label is not None:

@@ -107,8 +107,14 @@ def finished_summary(t: dict) -> dict:
 def finished_line(f: dict) -> str:
     """One line on a finished review's open business (#145), for next_action and the CLI."""
     left = []
+    waits = f.get("waiting_on") or {}  # #393: the change each open finding waits on
+
+    def ids(fids: list) -> str:
+        return ", ".join(fid + (f" (waiting on {waits[fid]})" if waits.get(fid) else "") for fid in fids)
     if f.get("open_findings"):
-        left.append(f"blocking findings left open: {', '.join(f['open_findings'])}")
+        left.append(f"blocking findings left open: {ids(f['open_findings'])}")
+    if f.get("accepted_risk"):
+        left.append(f"left open with the risk accepted by {f.get('by')}: {ids(f['accepted_risk'])}")
     # A count (#154); a record from before it listed each id with its head.
     earlier = f.get("earlier_unsettled") or len(f.get("earlier_open_findings") or {})
     if earlier:
@@ -127,8 +133,24 @@ def follow_owner(t: dict, pr_url: str | None) -> tuple[bool, str]:
     return by_human, "the human user" if by_human else f"{t.get('initiator')} (the initiator)"
 
 
+def waiting_note(waiting: dict | None) -> str:
+    """The open blockers that wait on another change (#393), for a request for changes' line:
+    `` Waiting on another change: codex-2 on PR #12; land it first.``, or ""."""
+    if not waiting or not waiting.get("on"):
+        return ""
+    several = len(set(waiting["on"].values())) > 1
+    return (f" Waiting on {'other changes' if several else 'another change'}: {waiting_on_list(waiting)}; "
+            f"land {'them' if several else 'it'} first.")
+
+
+def waiting_on_list(waiting: dict) -> str:
+    """``codex-2 on PR #12; codex-3 on PR #14`` (#393)."""
+    return "; ".join(f"{fid} on {dep}" for fid, dep in waiting["on"].items())
+
+
 def review_next_action(t: dict, st: dict, job: dict | None, last_failed: bool = False,
-                       pushback_pending: bool = False, follower: bool = False, pr_url: str | None = None) -> str:
+                       pushback_pending: bool = False, follower: bool = False, pr_url: str | None = None,
+                       waiting: dict | None = None) -> str:
     """A one-line hint for a review's initiator (#117): keep waiting, fix, done, or stop, or,
     on a review-only review (#145), await_head: the change's author fixes it, not the initiator.
     ``st`` is the thread's review_standings, ``job`` its active job (or None),
@@ -137,7 +159,10 @@ def review_next_action(t: dict, st: dict, job: dict | None, last_failed: bool = 
     its verdict.  ``follower``: phrased for an agent following someone else's review (#228),
     which has none of the initiator's moves: where the initiator would retry, fix or request
     the next head, it says who does (with the human user's command; ``pr_url`` when
-    `agent-bus pr` maps the review), and it never offers finish_review."""
+    `agent-bus pr` maps the review), and it never offers finish_review.  ``waiting`` (#393):
+    the open blockers at the head that wait on another change, ``{"on": {id: change}, "only":
+    whether every open blocker does}`` (Service._waiting), named on a request for changes' line;
+    with nothing else to fix, the fix is to land that change first."""
     head = st.get("head_commit_id") or ""
     review_only = bool((t.get("refs") or {}).get("review_only"))
     tid = t.get("id") or "<thread>"
@@ -187,25 +212,32 @@ def review_next_action(t: dict, st: dict, job: dict | None, last_failed: bool = 
     if st["changes_requested"] and follower:
         who = ", ".join(st["changes_requested"])
         if not review_only:
-            return (f"await_head: {who} asked for changes on head {head}; {owner} addresses them and requests "
-                    "the next head, not you: stop waiting until it does")
+            return (f"await_head: {who} asked for changes on head {head};{waiting_note(waiting)} {owner} addresses "
+                    "them and requests the next head, not you: stop waiting until it does")
         nxt = (f"`agent-bus pr update {pr_url}` requests the follow-up (the human user runs it, or an agent "
                "does when they ask)" if pr_url else
                f"{owner} requests the follow-up")
         end = (f"`agent-bus pr finish {pr_url} --reason ...`" if pr_url else
                f"`agent-bus finish {tid} --reason ...`" if by_human else f"{owner} or the human user")
-        return (f"await_head: {who} asked for changes on head {head}. This review is review-only: the change's "
-                f"author fixes them, and when they push a new head (or reply), {nxt}. Stop waiting until then; "
-                f"ending the review is up to {end}")
+        return (f"await_head: {who} asked for changes on head {head}.{waiting_note(waiting)} This review is "
+                f"review-only: the change's author fixes them, and when they push a new head (or reply), {nxt}. "
+                f"Stop waiting until then; ending the review is up to {end}")
     if st["changes_requested"] and review_only:
         # The initiator isn't the change's author (#145): nothing for it to fix.
-        return (f"await_head: {', '.join(st['changes_requested'])} asked for changes on head {head}. This review is "
-                "review-only, so the change's author fixes them, not you: stop waiting. When the author pushes "
+        return (f"await_head: {', '.join(st['changes_requested'])} asked for changes on head {head}."
+                f"{waiting_note(waiting)} This review is review-only, so the change's author fixes them, not you: stop waiting. When the author pushes "
                 f"a new head, request_review again with it and prev_head_commit_id={head} (send their replies "
                 f"as a note first); or call finish_review(\"{tid}\", reason) to end the review now." + worker.NEW_BASE_HINT)
+    if st["changes_requested"] and waiting and waiting.get("on") and waiting.get("only"):
+        # Nothing to fix in this head: what it waits on lands first (#393, t-5b231a).
+        return (f"fix: {', '.join(st['changes_requested'])} asked for changes on head {head}, and every open "
+                f"blocker waits on another change: {waiting_on_list(waiting)}. Once that has landed, merge it in (or "
+                f"rebase onto it), then request_review again with the new head and prev_head_commit_id={head}; "
+                f"or finish_review(\"{tid}\", reason) to end the review without every approval."
+                + worker.NEW_BASE_HINT)
     if st["changes_requested"]:
-        return (f"fix: {', '.join(st['changes_requested'])} asked for changes on head {head}. Address the blocking "
-                "findings, send a note on each, then request_review again with the new head and "
+        return (f"fix: {', '.join(st['changes_requested'])} asked for changes on head {head}.{waiting_note(waiting)} "
+                "Address the blocking findings, send a note on each, then request_review again with the new head and "
                 f"prev_head_commit_id={head} (or send evidence and request the same head to push back; "
                 f"or finish_review(\"{tid}\", reason) to end the review without every approval)." + worker.NEW_BASE_HINT)
     if job is not None:
@@ -628,7 +660,22 @@ class Service:
         failed = t["status"] == "open" and bool(jobs) and jobs[-1]["status"] == "failed"
         follower, url = (False, None) if as_initiator else self._following(t)
         return {"review": st, "next_action": review_next_action(
-            t, st, job, failed, failed and self._pushback_pending(t), follower=follower, pr_url=url)}
+            t, st, job, failed, failed and self._pushback_pending(t), follower=follower, pr_url=url,
+            waiting=self._waiting(t, st))}
+
+    def _waiting(self, t: dict, st: dict) -> dict | None:
+        """The open blockers at the head that wait on another change (#393): ``{"on": {id: change},
+        "only": whether every open blocker there does}``, from the last verdict of each reviewer
+        asking for changes; None when none does."""
+        on, blocking = {}, 0
+        for r in st.get("changes_requested") or []:
+            v = self.bus.last_verdict(t["id"], r)
+            for f in (v["data"].get("findings") or []) if v else []:
+                if isinstance(f, dict) and f.get("id") and worker.blocks(f):
+                    blocking += 1
+                    if isinstance(f.get("depends_on"), str) and f["depends_on"]:
+                        on[f["id"]] = f["depends_on"]
+        return {"on": on, "only": len(on) == blocking} if on else None
 
     def _following(self, t: dict) -> tuple[bool, str | None]:
         """Whether this agent follows review ``t`` (#228), and the pull request it maps to.
@@ -2124,11 +2171,18 @@ class Service:
         return lineage[0] if lineage else None
 
     @joins
-    def finish_review(self, thread: str, reason: str) -> dict:
+    def finish_review(self, thread: str, reason: str, accepted_risk: list[str] | None = None) -> dict:
         """End a review without every required reviewer's approval (#145): the initiator (or the
         human user) has what it needs, say from a review-only review of someone else's change.
         The thread is resolved, with a record of who finished it, why, and the blocking findings
-        and unreviewed reviewers it left open, so it can be debriefed.  Nothing may be running."""
+        and unreviewed reviewers it left open, so it can be debriefed.  Nothing may be running.
+        ``accepted_risk`` (#393): ids of blocking findings open at the current head that are left
+        open on purpose, the risk accepted by whoever finishes it; recorded apart from the other
+        open findings.  It is no approval (settled with codex in t-5b231a)."""
+        if accepted_risk is not None and (not isinstance(accepted_risk, list)
+                                          or not all(isinstance(i, str) for i in accepted_risk)):
+            raise ValueError("accepted_risk must be a list of finding ids, such as [\"codex-2\"]")
+        accepted = list(dict.fromkeys(i.strip() for i in accepted_risk or []))
         if not isinstance(reason, str) or not reason.strip():
             raise ValueError("reason is required: say why the review ends without every approval")
         if len(reason) > MAX_TESTING_NOTE:
@@ -2154,38 +2208,52 @@ class Service:
                                "(or ask the human user to cancel it)")
             st = self.bus.review_standings(thread)
             if st["complete"]:
+                if accepted:
+                    raise ValueError(f"{thread} has no open blocking findings (every required reviewer approved): "
+                                     "leave out accepted_risk")
                 # Every approval is in (a worker died before resolving it): it is simply approved.
                 self._finish_complete(t, refs.get("head_commit_id") or "")
             else:
-                self._record_finish(t, st, reason)
+                self._record_finish(t, st, reason, accepted)
             if self.agent in (HUMAN, *PR_ACTORS):  # in the same transaction, on either path (#108)
                 self.bus.record_human_action(thread, detail={"finish": reason, "actor": self.agent})
         t = self.bus.thread(thread)
         return {"thread": thread_summary(t), **self.review_state(t),
                 "next": f"Call debrief(\"{thread}\") to ask the reviewers what got in their way."}
 
-    def _record_finish(self, t: dict, st: dict, reason: str) -> None:
+    def _record_finish(self, t: dict, st: dict, reason: str, accepted: list[str] = ()) -> None:
         """Resolve ``t`` as finished without every approval (#145), inside the caller's
         transaction: the record (who, why, the head, the blocking findings and reviewers left
-        open) and its notice."""
+        open, those of them whose risk the finisher accepts, and the change each waits on) and
+        its notice.  An ``accepted`` id that isn't open at the head is refused, before anything
+        changes."""
         thread, refs = t["id"], t["refs"] or {}
         # Each reviewer's blocking findings from its latest verdict, unless it has approved the
         # current head since: the ids confirmed at this head, and a count of those left
         # unsettled at an earlier one (a reviewer that hadn't reached the new head yet), which
         # on a long review-only review can be many (#154).
-        left, earlier = [], 0
+        left, earlier, waits = [], 0, {}
         for r, state in st["reviewers"].items():
             verdict = self.bus.last_verdict(thread, r)
             if state["state"] == "approved" or verdict is None or verdict["data"].get("verdict") != "request_changes":
                 continue
-            ids = [f["id"] for f in (verdict["data"].get("findings") or [])
-                   if isinstance(f, dict) and f.get("id") and worker.blocks(f)]
+            found = [f for f in (verdict["data"].get("findings") or [])
+                     if isinstance(f, dict) and f.get("id") and worker.blocks(f)]
             if state["state"] == "changes_requested":
-                left += ids
+                left += [f["id"] for f in found]
+                waits |= {f["id"]: f["depends_on"] for f in found if isinstance(f.get("depends_on"), str)}
             else:
-                earlier += len(ids)
+                earlier += len(found)
+        unknown = [i for i in accepted if i not in left]
+        if unknown:
+            raise ValueError(f"accepted_risk names {', '.join(unknown)}, not a blocking finding open at head "
+                             f"{str(refs.get('head_commit_id'))[:12]}"
+                             + (f" (open there: {', '.join(left)})" if left else " (none is open there)"))
         finished = {"by": self.agent, "reason": reason, "head_commit_id": refs.get("head_commit_id"),
-                    "open_findings": left, "earlier_unsettled": earlier, "approved": st["approved"],
+                    "open_findings": [i for i in left if i not in accepted],
+                    **({"accepted_risk": list(accepted)} if accepted else {}),
+                    **({"waiting_on": waits} if waits else {}),
+                    "earlier_unsettled": earlier, "approved": st["approved"],
                     "changes_requested": st["changes_requested"], "pending": st["pending"],
                     "at": round(time.time())}
         note = provenance.peer_note(self.bus.human_provenance) if self.agent == HUMAN else ""

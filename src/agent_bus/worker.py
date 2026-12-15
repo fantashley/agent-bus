@@ -3055,7 +3055,9 @@ class Worker:
         lines = [f"Verdict: {verdict['verdict']}", "", verdict["summary"]]
         if verdict["earlier"]:
             lines += ["", "Earlier findings:"]
-            lines += [f"- {e['id']} {e['status'].replace('_', ' ')}" + (f": {e['note']}" if e["note"] else "")
+            lines += [f"- {e['id']} {e['status'].replace('_', ' ')}"
+                      + (f", waiting on {e['depends_on']}" if e.get("depends_on") else "")
+                      + (f": {e['note']}" if e["note"] else "")
                       for e in verdict["earlier"]]
         # Problems already in the base are listed apart, and never block (#145).
         if verdict["earlier"] and any(not f.get("pre_existing") for f in verdict["findings"]):
@@ -3074,7 +3076,8 @@ class Worker:
                           session_id=f"job:{self.job['id']}", recipient=t["initiator"],
                           data={"verdict": verdict["verdict"], "findings": verdict["findings"],
                                 # An entry's update is in its finding now (settle_earlier).
-                                "earlier": [{k: e[k] for k in ("id", "status", "note")} for e in verdict["earlier"]],
+                                "earlier": [{k: e[k] for k in ("id", "status", "note", "depends_on") if k in e}
+                                            for e in verdict["earlier"]],
                                 "head_commit_id": refs["head_commit_id"],
                                 "base_commit_id": refs["base_commit_id"], "revision": refs.get("revision", 0),
                                 "request_id": t["id"], "session": gave.external_id,
@@ -4666,7 +4669,8 @@ def normalize_verdict(v: object) -> dict | None:
             note = e.get("note")
             earlier.append({"id": e["id"], "status": e["status"],
                             "note": " ".join(note.split())[:2000] if isinstance(note, str) else "",
-                            **({"update": u} if e["status"] == "still_blocking" and (u := entry_update(e)) else {})})
+                            **({"update": u} if e["status"] == "still_blocking" and (u := entry_update(e)) else {}),
+                            **({"depends_on": d} if e["status"] == "still_blocking" and (d := depends_on(e)) else {})})
     return {"verdict": v["verdict"], "summary": str(v.get("summary") or "").strip()[:8000], "findings": clean,
             "earlier": earlier}
 
@@ -4699,6 +4703,24 @@ def location(f: dict) -> str:
         return f"{path}:{loc['line']}" if loc.get("line") else path
     also = f.get("also")
     return at(f) + (f" (also {at(also)})" if isinstance(also, dict) and also.get("file") else "")
+
+
+# The longest "depends_on" a still_blocking entry keeps (#393): a change's name or URL, not prose.
+DEPENDS_ON_MAX = 300
+
+
+def depends_on(e: dict) -> str:
+    """The other change a still_blocking "earlier" entry waits on (#393, verdict format v12): its
+    fix lives there, so that change must land first.  One line, at most DEPENDS_ON_MAX
+    characters; "" for none.  The finding still blocks: a merge-order dependency is a merge gate
+    (settled with codex in t-5b231a), only named apart from a defect to fix in this head."""
+    d = e.get("depends_on")
+    return " ".join(d.split())[:DEPENDS_ON_MAX] if isinstance(d, str) else ""
+
+
+def waiting_on(f: dict) -> str:
+    """`` (waiting on X)`` for a finding whose fix is in another change (#393), else ""."""
+    return f" (waiting on {f['depends_on']})" if isinstance(f.get("depends_on"), str) and f["depends_on"] else ""
 
 
 def entry_update(e: dict) -> dict:
@@ -4783,7 +4805,8 @@ def finding_rows(prior: dict[str, dict]) -> str:
     """The earlier blocking findings to settle, one row each: id, severity, ``path:line`` and
     the full text within EARLIER_TEXT_CAP (#126; the confirmation lead too since #196)."""
     comments = capped_texts({fid: " ".join(str(f.get("comment") or "").split()) for fid, f in prior.items()})
-    return "\n".join(f"- {fid} [{f.get('severity')}] {location(f)}: {comments[fid]}" for fid, f in prior.items())
+    return "\n".join(f"- {fid} [{f.get('severity')}] {location(f)}{waiting_on(f)}: {comments[fid]}"
+                     for fid, f in prior.items())
 
 
 def earlier_findings_note(reviewer: str, mine: dict | None, prior: dict[str, dict]) -> str:
@@ -5118,7 +5141,7 @@ def confirm_lead(reviewer: str, prev: str, prior: dict[str, dict], notes: list[d
         text += "\n" + prompts.LEAD_MAPPED
     for fid, f in prior.items():
         loc = head_location(f, maps, placed is None or fid in placed, new_ids is None or fid in new_ids)
-        row = f"- {fid} [{f.get('severity')}] {loc}: {whole[fid]}"
+        row = f"- {fid} [{f.get('severity')}] {loc}{waiting_on(f)}: {whole[fid]}"
         text += "\n" + "\n".join([prompts.fence_peer(reviewer, row), *parts[fid]])
     if rests:
         text += "\n" + "\n".join([prompts.LEAD_REST, *rests])
@@ -5427,6 +5450,11 @@ def settle_earlier(v: dict | None, prior: dict[str, dict], reusable: set[str] = 
             listed.add(f["id"])
     settled = {e["id"]: e["status"] for e in v["earlier"]}
     updates = {e["id"]: e.get("update") or {} for e in v["earlier"]}
+    waits = {e["id"]: e["depends_on"] for e in v["earlier"] if e.get("depends_on")}
+    for f in v["findings"]:
+        # One listed again by id (the older form) keeps the dependency its entry names (#393).
+        if f["id"] in waits and settled.get(f["id"]) == "still_blocking":
+            f["depends_on"] = waits[f["id"]]
     for fid, old in prior.items():
         # Still blocking, or left unsaid by a request for changes: it stays open, carried over
         # (an approval that leaves one unsaid is refused: settlement_problem).
@@ -5443,7 +5471,9 @@ def settle_earlier(v: dict | None, prior: dict[str, dict], reusable: set[str] = 
                                   "comment": up.get("comment", str(old.get("comment") or "")), "id": fid,
                                   # Marked carried: its location is from an earlier head, not
                                   # confirmed on this one (#148), unless the entry gave one.
-                                  **also, **({} if "line" in up else {"carried": True})})
+                                  **also, **({} if "line" in up else {"carried": True}),
+                                  # The change it waits on, as this verdict names it (#393).
+                                  **({"depends_on": waits[fid]} if fid in waits else {})})
     return v
 
 
@@ -5513,7 +5543,7 @@ def finding_line(f: dict, comment: str | None = None) -> str:
     """A finding's line in a verdict's text: severity, id, location and ``comment`` (its own
     when None)."""
     tag = severity_tag(f["severity"], pre_existing=bool(f.get("pre_existing")))
-    return f"- [{tag}] {f['id']} {location(f)}: {f['comment'] if comment is None else comment}"
+    return f"- [{tag}] {f['id']} {location(f)}{waiting_on(f)}: {f['comment'] if comment is None else comment}"
 
 
 PRE_EXISTING_HEAD = "Pre-existing (already in the base, not introduced by this change; non-blocking):"
