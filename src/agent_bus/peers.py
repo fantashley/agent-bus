@@ -3560,6 +3560,10 @@ _COPILOT_DROP = {
 # Environment variables equivalent to permission flags (`copilot help environment`), and
 # the opt-ins that load the checkout's own hooks, MCP servers and extensions (which run as
 # processes of their own) in -p mode (off by default there).
+# Where copilot finds its user configuration (COPILOT_HOME, else $HOME/.copilot, documented in
+# GitHub's CLI config-dir reference) and the XDG base directories: anchored, never relative to a
+# review's copy of the head (#225, #401 review t-1a996f).
+_COPILOT_HOME_VARS = ("COPILOT_HOME", "HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME")
 _COPILOT_DROP_ENV = ("COPILOT_ALLOW_ALL", "COPILOT_ASSISTED_APPROVAL",
                      "GITHUB_COPILOT_PROMPT_MODE_REPO_HOOKS", "GITHUB_COPILOT_PROMPT_MODE_WORKSPACE_MCP",
                      "GITHUB_COPILOT_PROMPT_MODE_EXTENSIONS")
@@ -3776,6 +3780,21 @@ class CopilotAdapter(Adapter):
         if self.settings.get("effort"):
             drop |= {"--reasoning-effort", "--effort"}  # one option, two spellings
         return _copilot_strip(self.extra, drop)
+
+    def anchored(self, env: dict[str, str]) -> dict[str, str]:
+        """Also the directories copilot finds its user configuration from: COPILOT_HOME, else
+        $HOME/.copilot (user-level settings, MCP servers and hooks), and the XDG base
+        directories.  A relative one, from the worker's own environment or a configured env,
+        resolves from the turn's working directory, which is now a review's copy of the head
+        (#225), so it would name a directory in the reviewed tree.  Resolved from ``launch_dir``
+        like PATH; with no ``launch_dir`` the turn runs where the worker would, as before.  An
+        empty one is left to copilot."""
+        env = super().anchored(env)
+        if not self.launch_dir:
+            return env
+        fixed = {name: os.path.join(self.launch_dir, env[name]) for name in _COPILOT_HOME_VARS
+                 if env.get(name) and not os.path.isabs(env[name])}
+        return {**env, **fixed} if fixed else env
 
     def mcp_servers(self, cwd: str) -> list[str]:
         """Every MCP server copilot would load in ``cwd`` (user, workspace, plugin and
