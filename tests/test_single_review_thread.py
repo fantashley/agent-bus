@@ -126,3 +126,75 @@ def test_thread_is_checked_like_the_several_reviewer_path(env, no_spawn, monkeyp
     # And without `thread`, the cancelled one no longer competes.
     res = claude.request_review("codex", str(repo), base, h3, prev_head_commit_id=h2)
     assert res["thread"]["id"] == old
+
+
+def test_two_reviews_pinned_to_one_request_settle_by_label(env, no_spawn, monkeypatch):
+    """codex-1: `thread` can pin two reviews to the same request; its repeat picks by label, never the newest."""
+    claude, bus, repo, base, commit, h, old, new = two_reviews(env, monkeypatch, finish_newer=False)
+    h2 = commit("two\n")
+    one = claude.request_review("codex", str(repo), base, h2, prev_head_commit_id=h, thread=old, change_id="first")
+    two = claude.request_review("codex", str(repo), base, h2, prev_head_commit_id=h, thread=new, change_id="second")
+    assert one["job"]["id"] != two["job"]["id"]
+    again = claude.request_review("codex", str(repo), base, h2, prev_head_commit_id=h, change_id="first")
+    assert again["thread"]["id"] == old and again["job"]["id"] == one["job"]["id"]
+    again = claude.request_review("codex", str(repo), base, h2, prev_head_commit_id=h, change_id="second")
+    assert again["thread"]["id"] == new and again["job"]["id"] == two["job"]["id"]
+    with pytest.raises(BusError) as e:
+        claude.request_review("codex", str(repo), base, h2, prev_head_commit_id=h)
+    assert e.value.code == "REVIEW_AMBIGUOUS" and old in e.value.message and new in e.value.message
+    assert len(bus.jobs(old)) == 2 and len(bus.jobs(new)) == 2
+
+
+def test_a_finished_review_with_the_label_is_weighed_before_unrelated_ones(env, no_spawn, monkeypatch):
+    """codex-2: approved `first`, finished `first`, live `third`: change_id=first doesn't land on the oldest."""
+    bus, repo = env["bus"], env["repo"]
+    base, commit = git_repo(repo)
+    m1 = commit("zero\n")
+    m2 = commit("half\n")
+    h = commit("one\n")
+    claude = Service(bus, "claude", bus.register_session("claude"))
+    monkeypatch.setenv("FAKE_APPROVE", "codex")
+    approved = claude.request_review("codex", str(repo), base, h, change_id="first")["thread"]["id"]
+    run_job(bus, approved)
+    monkeypatch.delenv("FAKE_APPROVE")
+    done = claude.request_review("codex", str(repo), m1, h, change_id="first")["thread"]["id"]
+    run_job(bus, done)
+    claude.finish_review(done, "stopped")
+    live = claude.request_review("codex", str(repo), m2, h, change_id="third")["thread"]["id"]
+    run_job(bus, live)
+    assert len({approved, done, live}) == 3
+    h2 = commit("two\n")
+    with pytest.raises(BusError) as e:
+        claude.request_review("codex", str(repo), base, h2, prev_head_commit_id=h, change_id="first")
+    assert e.value.code == "REVIEW_AMBIGUOUS" and approved in e.value.message and f"{done} (finished)" in e.value.message
+    assert live not in e.value.message
+    # The live one's label picks it: the finished one is labelled otherwise.
+    res = claude.request_review("codex", str(repo), m2, h2, prev_head_commit_id=h, change_id="third")
+    assert res["thread"]["id"] == live
+
+
+def test_thread_on_a_same_head_request_is_a_follow_up_unless_it_is_the_retry(env, no_spawn, monkeypatch):
+    """codex-3: an approved pushback's repeat with `thread` is idempotent, and a finished review
+    named at its head is closed, not a failed retry."""
+    bus, repo = env["bus"], env["repo"]
+    base, commit = git_repo(repo)
+    h = commit("one\n")
+    claude = Service(bus, "claude", bus.register_session("claude"))
+    tid = claude.request_review("codex", str(repo), base, h)["thread"]["id"]
+    run_job(bus, tid)  # changes requested
+    claude.send("PUSHBACK: the finding is wrong, see the test", thread=tid)
+    monkeypatch.setenv("FAKE_APPROVE", "codex")
+    push = claude.request_review("codex", str(repo), base, h, prev_head_commit_id=h, thread=tid)
+    assert push["job"]["status"] == "queued" and bus.jobs(tid)[-1]["params"]["mode"] == "pushback"
+    run_job(bus, tid)
+    assert bus.thread(tid)["status"] == "resolved"
+    again = claude.request_review("codex", str(repo), base, h, prev_head_commit_id=h, thread=tid)
+    assert again["thread"]["id"] == tid and again["job"]["id"] == push["job"]["id"]
+    monkeypatch.delenv("FAKE_APPROVE")
+    other = claude.request_review("codex", str(repo), base, commit("two\n"))["thread"]["id"]
+    run_job(bus, other)
+    claude.finish_review(other, "stopped")
+    h2 = bus.thread(other)["refs"]["head_commit_id"]
+    with pytest.raises(BusError) as e:
+        claude.request_review("codex", str(repo), base, h2, prev_head_commit_id=h2, thread=other)
+    assert e.value.code == "THREAD_CLOSED"

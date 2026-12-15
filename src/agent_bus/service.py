@@ -1108,7 +1108,7 @@ class Service:
         # One of this machine's, or ``agent@host`` on a configured host (#18 stage 2).
         if not self.config.is_peer(reviewer) or reviewer == self.agent:
             raise ValueError("reviewer must be one of the other agents")
-        if thread is not None and self._names_retry(thread, repo, base_commit_id, head_commit_id,
+        if thread is not None and self._names_retry(thread, reviewer, repo, base_commit_id, head_commit_id,
                                                      prev_head_commit_id):
             # The retry call (#154): a parked review's failed pass, or one reviewer's pass on a
             # review by several.  Otherwise `thread` names the single-reviewer review a
@@ -2012,27 +2012,33 @@ class Service:
                                  "review": self.bus.review_standings(t["id"]),
                                  "next": f"Call wait(\"{t['id']}\") for the verdict, or check inbox later."}, t)
 
-    def _names_retry(self, thread: str, repo: str, base: str, head: str, prev: str | None) -> bool:
+    def _names_retry(self, thread: str, reviewer: str, repo: str, base: str, head: str,
+                     prev: str | None) -> bool:
         """Whether a single ``reviewer``'s request with ``thread`` is the retry call (#154),
         not a follow-up of the review it names (#402): ``thread`` is a review by several
-        reviewers (with one ``reviewer``, only a retry names it), or a parked (or since
-        resolved) review asked again at its head (prev_head_commit_id = head_commit_id).
-        _single_retry refuses what isn't the retry it offers, as before; anything else is a
+        reviewers (with one ``reviewer``, only a retry names it), or a single-reviewer review
+        asked again at its current base and head (prev_head_commit_id = head_commit_id) while
+        it is parked for the human user, or after that reviewer's retry there was spent (a
+        repeat of the retry call, which reopens nothing).  _single_retry refuses what isn't
+        the retry it offers, as before; anything else, a finished review included, is a
         follow-up pinned to ``thread``, which _previous_review checks."""
         row = self.bus._one("SELECT id FROM threads WHERE id=?", thread)
         if row is None:
             return True  # _single_retry's refusal, as before
         t = self.bus.thread(thread)
         refs = t["refs"] or {}
-        if t["kind"] != "review":
-            return False
+        if t["kind"] != "review" or refs.get("finished") or t["status"] == "cancelled":
+            return False  # refused as a follow-up: not a review, THREAD_CLOSED, or not yours
         if refs.get("reviewers"):
             return True
-        if prev is None or t["status"] not in ("needs_human", "resolved"):
-            return False  # an open review: a pushback, a repeat or a busy pass, as without `thread`
+        if prev is None or refs.get("reviewer") != reviewer:
+            return False
+        spent = f"{reviewer}@{worker.revision_key(refs)}" in (refs.get("retried") or [])
+        if t["status"] != "needs_human" and not spent:
+            return False  # a pushback, a repeat or a busy pass, as without `thread`
         self._check_review_ids(base, head, prev, None)
-        _, head, prev = self._resolve_review_ids(self._allowed_repo(repo), base, head, prev)
-        return prev == head
+        base, head, prev = self._resolve_review_ids(self._allowed_repo(repo), base, head, prev)
+        return prev == head and (base, head) == (refs.get("base_commit_id"), refs.get("head_commit_id"))
 
     def _initiator_retry(self, t: dict, reviewer: str, request: list,
                          active: dict | None) -> tuple[dict, bool] | None:
@@ -2214,6 +2220,12 @@ class Service:
         mine = [t for t in mine if self._pinned_request(t) == request or prev_head in self._heads(t)]
         mine = self._prefer_mode(mine, review_only)
         exact = self._pick_mode([t for t in mine if self._pinned_request(t) == request], review_only, prev_head)
+        if len(exact) > 1:
+            # Reviews pinned to the same request (a follow-up named by `thread` can make two):
+            # a repeat picks by its label too, and never guesses (#402).
+            exact = self._by_label(exact, change_id) or exact
+            if len(exact) > 1:
+                self._ambiguous(reviewer, prev_head, exact, [])
         if exact:
             # A fresh review that named this previous head without any lineage is pinned to
             # this request but never saw prev_head: its repeat is the fresh path's.
@@ -2221,27 +2233,45 @@ class Service:
         lineage = self._pick_mode([t for t in mine if prev_head in self._heads(t)], review_only, prev_head)
         if not lineage:
             return None
-        # A finished review of that head, newer than the one that would take the request: the
+        ended = [t for t in finished if prev_head in self._heads(t) and not self._other_mode(t, review_only)]
+        if change_id is not None:
+            # The label is the strongest signal: reviews with it, else unlabelled ones.  A
+            # finished review is weighed with the others, so its label can't be hidden by an
+            # unrelated one's.
+            lab = [t for t in lineage if (t["refs"] or {}).get("change_id") == change_id]
+            if lab:
+                lineage = lab
+                ended = [t for t in ended if (t["refs"] or {}).get("change_id") == change_id]
+            elif any((t["refs"] or {}).get("change_id") == change_id for t in ended):
+                return None  # only a finished review has the label: a new review, as for any finished one
+            else:
+                unl = [t for t in lineage if (t["refs"] or {}).get("change_id") is None]
+                if unl:
+                    lineage = unl
+                    ended = [t for t in ended if (t["refs"] or {}).get("change_id") is None]
+        # A finished review of that head newer than the one that would take the request: the
         # requester may have meant it (#402).  Older ones are history.
-        ended = [t for t in finished if prev_head in self._heads(t) and not self._other_mode(t, review_only)
-                 and (t["created_at"], t["id"]) > (lineage[0]["created_at"], lineage[0]["id"])]
-        if change_id is not None and len(lineage) + len(ended) > 1:
-            # The label settles it when it singles one out: threads with it, else unlabelled ones.
-            both = lineage + ended
-            labelled = ([t for t in both if (t["refs"] or {}).get("change_id") == change_id]
-                        or [t for t in both if (t["refs"] or {}).get("change_id") is None])
-            if labelled:
-                lineage = [t for t in lineage if t in labelled]
-                ended = [t for t in ended if t in labelled]
-            if not lineage:
-                return None  # only a finished one has the label: a new review, as for any finished one
+        ended = [t for t in ended if (t["created_at"], t["id"]) > (lineage[0]["created_at"], lineage[0]["id"])]
         if len(lineage) > 1 or ended:
-            ids = [t["id"] for t in lineage] + [f"{t['id']} (finished)" for t in ended]
-            raise BusError("REVIEW_AMBIGUOUS", f"several of your reviews by {reviewer} have been at head "
-                           f"{prev_head[:12]} ({', '.join(ids)}); pass `thread` (or a "
-                           "distinguishing change_id) to say which one to continue, or, to review the change "
-                           "again after a finished one, start a new review (without prev_head_commit_id)")
+            self._ambiguous(reviewer, prev_head, lineage, ended)
         return lineage[0]
+
+    @staticmethod
+    def _by_label(ts: list[dict], change_id: str | None) -> list[dict]:
+        """Of ``ts``, those labelled ``change_id``, else the unlabelled ones (none without one)."""
+        if change_id is None:
+            return []
+        return ([t for t in ts if (t["refs"] or {}).get("change_id") == change_id]
+                or [t for t in ts if (t["refs"] or {}).get("change_id") is None])
+
+    @staticmethod
+    def _ambiguous(reviewer: str, prev_head: str, live: list[dict], ended: list[dict]) -> None:
+        """REVIEW_AMBIGUOUS for a single reviewer's follow-up (#402), the finished reviews marked."""
+        ids = [t["id"] for t in live] + [f"{t['id']} (finished)" for t in ended]
+        raise BusError("REVIEW_AMBIGUOUS", f"several of your reviews by {reviewer} have been at head "
+                       f"{prev_head[:12]} ({', '.join(ids)}); pass `thread` (or a distinguishing change_id) "
+                       "to say which one to continue, or, to review the change again after a finished one, "
+                       "start a new review (without prev_head_commit_id)")
 
     @joins
     def finish_review(self, thread: str, reason: str, accepted_risk: list[str] | None = None) -> dict:
