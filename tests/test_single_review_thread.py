@@ -198,3 +198,25 @@ def test_thread_on_a_same_head_request_is_a_follow_up_unless_it_is_the_retry(env
     with pytest.raises(BusError) as e:
         claude.request_review("codex", str(repo), base, h2, prev_head_commit_id=h2, thread=other)
     assert e.value.code == "THREAD_CLOSED"
+
+
+def test_a_pushback_after_a_retry_may_name_its_thread(env, no_spawn, monkeypatch):
+    """codex-3: the retry was spent and asked for changes; the pushback with `thread` is a pushback."""
+    bus, repo = env["bus"], env["repo"]
+    monkeypatch.setenv("FAKE_REPLY_CODEX", "Ran out of time before a verdict.")
+    monkeypatch.setenv("FAKE_REPAIR_CODEX", "Still no verdict.")
+    base, commit = git_repo(repo)
+    head = commit("one\n")
+    claude = Service(bus, "claude", bus.register_session("claude"))
+    tid = claude.request_review("codex", str(repo), base, head)["thread"]["id"]
+    run_job(bus, tid)
+    assert bus.thread(tid)["status"] == "needs_human"
+    monkeypatch.delenv("FAKE_REPLY_CODEX")
+    monkeypatch.delenv("FAKE_REPAIR_CODEX")
+    claude.request_review("codex", str(repo), base, head, prev_head_commit_id=head, thread=tid)  # the retry
+    assert bus.jobs(tid)[-1]["params"]["mode"] == "retry"
+    run_job(bus, tid)
+    assert bus.review_standings(tid)["changes_requested"] == ["codex"]
+    claude.send("It is not a typo: see the spec.", thread=tid)
+    res = claude.request_review("codex", str(repo), base, head, prev_head_commit_id=head, thread=tid)
+    assert res["job"]["status"] == "queued" and bus.jobs(tid)[-1]["params"]["mode"] == "pushback"

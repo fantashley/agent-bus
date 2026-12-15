@@ -2018,7 +2018,7 @@ class Service:
         not a follow-up of the review it names (#402): ``thread`` is a review by several
         reviewers (with one ``reviewer``, only a retry names it), or a single-reviewer review
         asked again at its current base and head (prev_head_commit_id = head_commit_id) while
-        it is parked for the human user, or after that reviewer's retry there was spent (a
+        it is parked for the human user, or once that reviewer's retry there resolved it (a
         repeat of the retry call, which reopens nothing).  _single_retry refuses what isn't
         the retry it offers, as before; anything else, a finished review included, is a
         follow-up pinned to ``thread``, which _previous_review checks."""
@@ -2033,9 +2033,15 @@ class Service:
             return True
         if prev is None or refs.get("reviewer") != reviewer:
             return False
-        spent = f"{reviewer}@{worker.revision_key(refs)}" in (refs.get("retried") or [])
-        if t["status"] != "needs_human" and not spent:
-            return False  # a pushback, a repeat or a busy pass, as without `thread`
+        if t["status"] == "resolved":
+            # Resolved by the retry itself (its pass is the thread's latest): a repeat of the
+            # retry call, which reopens nothing.  Resolved otherwise: a repeat of a follow-up.
+            last = self.bus._one("SELECT dedupe_key FROM jobs WHERE thread_id=? AND kind='review'"
+                                 " ORDER BY created_at DESC, rowid DESC LIMIT 1", t["id"])
+            if not last or last["dedupe_key"] != worker.retry_key(t, reviewer):
+                return False
+        elif t["status"] != "needs_human":
+            return False  # open: a pushback, a repeat or a busy pass, as without `thread`
         self._check_review_ids(base, head, prev, None)
         base, head, prev = self._resolve_review_ids(self._allowed_repo(repo), base, head, prev)
         return prev == head and (base, head) == (refs.get("base_commit_id"), refs.get("head_commit_id"))
