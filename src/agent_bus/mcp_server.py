@@ -352,7 +352,11 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
         its earlier findings and sees only the interdiff plus any replies you posted on the thread.
         If the base moved since (a rebase, or a stacked change whose head merged its parent
         change's newer tip in), pass the new base_commit_id (that tip) too: the interdiff then
-        leaves out what the base brought.
+        leaves out what the base brought. If several of your reviews by that reviewer (or
+        those reviewers) have been at the previous head, or a newer one there was ended with
+        finish_review, the follow-up fails with REVIEW_AMBIGUOUS instead of guessing: pass
+        `thread` to name the one to continue (or a change_id only it has). A repeat of the exact
+        request that pinned a review's current head finds that review without `thread`.
         model/effort optionally set the reviewer's model and reasoning effort for this review
         thread (kept for follow-up passes unless given again).
 
@@ -376,9 +380,7 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
         change is ready once every reviewer has approved the same head (the result's `review`
         shows who approved, who asked for changes and who is pending). For the next head, call
         again with the same reviewers and prev_head_commit_id = the thread's current head.
-        Per-reviewer model/effort go in peer_settings, e.g. {"codex": {"effort": "high"}}. If
-        several of your reviews could match a follow-up, it fails with REVIEW_AMBIGUOUS: pass
-        `thread` to name the one to continue.
+        Per-reviewer model/effort go in peer_settings, e.g. {"codex": {"effort": "high"}}.
 
         A pass that timed out or gave no usable verdict parks the review for the human user;
         when `next_action` says retry:, make the call it gives (the failed `reviewer` alone,

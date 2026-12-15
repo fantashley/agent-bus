@@ -144,7 +144,7 @@ def test_the_retry_call_names_its_thread(env, no_spawn, monkeypatch):
     assert res["thread"]["id"] == tid and bus.jobs(tid)[-1]["params"]["mode"] == "retry"
     assert len(bus.jobs(other)) == 1
     # `thread` with one reviewer names only that reviewer's review.
-    with pytest.raises(ValueError, match="goes with `reviewers`"):
+    with pytest.raises(ValueError, match="is not your review of this repo by antigravity"):
         claude.request_review("antigravity", str(repo), base, head, prev_head_commit_id=head, thread=tid)
 
 

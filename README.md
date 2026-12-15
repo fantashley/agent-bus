@@ -392,6 +392,13 @@ a commit is missing, or the result is bigger than the full diff, or the verdict 
 that has since been replaced, or the resume fails, it gets a fresh session with the full diff, its
 earlier verdicts and the thread.
 
+If more than one of your reviews by that reviewer has been at that head (or a newer one there was
+ended with `finish_review`), the request fails with `REVIEW_AMBIGUOUS` instead of picking one
+(#402): pass `thread` to name the review to continue (or a `change_id` only it has). A repeat of
+the exact request that pinned a review's current head finds it without `thread`. Naming a
+finished review is refused with `THREAD_CLOSED`, and one that has never been at
+`prev_head_commit_id` (or has moved past it) with `REVIEW_STALE`.
+
 A follow-up may pass a new `base_commit_id` with the new head, and should whenever the base moved.
 For a **stacked change** (one built on another change under review) whose head merged the parent's
 newer tip in, that tip is the new base: the replay above then leaves the parent's fixes out, as
