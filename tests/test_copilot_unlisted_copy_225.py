@@ -1,8 +1,16 @@
 """#225: Copilot's environment summary doesn't list the review's copy of the head, which it gets
-with --add-dir, so its review prompts say the copy is readable; other reviewers' don't change."""
+with --add-dir, so its review prompts say the copy is readable; other reviewers' don't change.
+Copilot now runs in a full copy (``snapshot_cwd``), as codex does, and gets no note there; it
+still gets the copy as an added directory where it stays in the checkout (a sparse copy, or a
+checkout path with the PATH separator), which ``in_checkout`` stands in for."""
 import json
+import os
+
+import pytest
 
 from agent_bus import prompts
+from agent_bus import snapshot
+from agent_bus.peers import ADAPTERS
 from agent_bus.service import Service
 
 from test_peer_commands import run_review
@@ -18,7 +26,13 @@ def flag_after(argv, flag):
     return [argv[i + 1] for i, a in enumerate(argv[:-1]) if a == flag]
 
 
-def test_a_first_pass_tells_copilot_its_added_copy_is_readable(env, no_spawn, monkeypatch):
+@pytest.fixture
+def in_checkout(monkeypatch):
+    """A Copilot turn that stays in the checkout with the copy added."""
+    monkeypatch.setattr(ADAPTERS["copilot"], "snapshot_cwd", False)
+
+
+def test_a_first_pass_tells_copilot_its_added_copy_is_readable(env, no_spawn, monkeypatch, in_checkout):
     _, by = run_review(env, monkeypatch, reviewers=("copilot", "codex", "claude", "antigravity"))
     copilot = by["copilot"]
     copy = next(d for d in flag_after(copilot["argv"], "--add-dir") if "/snapshots/" in d)
@@ -45,7 +59,7 @@ def followup(env, monkeypatch, reviewers):
     return bus, codex, tid, base, h1, commit
 
 
-def test_a_follow_up_and_a_pushback_tell_copilot_too(env, no_spawn, monkeypatch):
+def test_a_follow_up_and_a_pushback_tell_copilot_too(env, no_spawn, monkeypatch, in_checkout):
     bus, codex, tid, base, h1, commit = followup(env, monkeypatch, ["copilot"])
     # A pushback on the same head: after SNAPSHOT_BRIEF, unindented.
     codex.send("It isn't broken: see a.txt.", thread=tid)
@@ -77,3 +91,25 @@ def test_other_reviewers_follow_ups_are_unchanged(env, no_spawn, monkeypatch):
     assert later["agent"] == "claude" and "--resume" in later["argv"]
     assert "Read files there, not from the working copy." in later["prompt"]  # the copy line it shares
     assert all(NOTE not in c["prompt"] for c in calls(env))
+
+
+def test_copilot_in_the_copy_resumes_there_with_no_note(env, no_spawn, monkeypatch):
+    """Copilot's review turns run in the full copy of each head, so relative paths read it
+    (#313); a resumed follow-up passes -C with the new head's copy, or its session would go
+    on in the earlier pass's copy, deleted by then (live probe, 1.0.125)."""
+    bus, codex, tid, base, h1, commit = followup(env, monkeypatch, ["copilot"])
+    first = [c for c in calls(env) if c["agent"] == "copilot"][-1]
+    p1 = str(snapshot.root() / tid / h1)
+    assert first["cwd"] == os.path.realpath(p1) and flag_after(first["argv"], "-C") == [p1]
+    assert "/snapshots/" not in " ".join(flag_after(first["argv"], "--add-dir"))
+    assert "relative paths and searches read the head" in first["prompt"] and NOTE not in first["prompt"]
+    h2 = commit("two\n")
+    codex.send("copilot-1: fixed.", thread=tid)
+    codex.request_review("copilot", str(env["repo"]), base, h2, prev_head_commit_id=h1)
+    run_job(bus, tid)
+    later = calls(env)[-1]
+    p2 = str(snapshot.root() / tid / h2)
+    assert later["agent"] == "copilot" and "--resume" in later["argv"]
+    assert later["cwd"] == os.path.realpath(p2) and flag_after(later["argv"], "-C") == [p2]
+    assert "/snapshots/" not in " ".join(flag_after(later["argv"], "--add-dir"))
+    assert p2 in later["prompt"] and NOTE not in later["prompt"]

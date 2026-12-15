@@ -472,8 +472,7 @@ SNAPSHOT_SHELL = """ With line numbers, for citing them:
   nl -ba {path}/<path>"""
 
 # For a peer that can search but whose reads aren't numbered (Copilot's view, #313): line numbers
-# from a search.  Running it in the copy, for relative paths, waits for a live test of Copilot's
-# resume from another directory.  Since #393 also view's size limit (two copilot reviewers got "File
+# from a search.  Its review turns run in the copy, so relative paths work (#225).  Since #393 also view's size limit (two copilot reviewers got "File
 # too large to read at once" on a 22-24 KB file; the range argument's name is unverified here, so
 # it isn't named) and where to read a long diff line whole.
 SEARCH_LINES = """ For line numbers to cite, search one file with rg or grep, with line

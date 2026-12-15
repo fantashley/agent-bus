@@ -441,15 +441,18 @@ same things in parallel:
   the prompt says files there are exactly that head. Codex and Antigravity run in a full
   snapshot (it is their working directory, so Codex's relative reads and searches land on the
   head, and the checkout isn't one of Antigravity's workspace directories; Antigravity, whose
-  `read_file` takes absolute paths, is told to read by the snapshot's path). They resume a
+  `read_file` takes absolute paths, is told to read by the snapshot's path). So does Copilot,
+  whose relative reads and searches land on the head too: a resumed Copilot session keeps the
+  directory it started in unless `-C` names another, so every Copilot turn passes `-C`
+  ([#225](https://github.com/fantashley/agent-bus/issues/225)). They resume a
   session by its id wherever it runs, and the CLI is still found from the checkout. A resumed
-  Codex pass on a new head is told its working directory moved to that head's snapshot. Claude
-  and Copilot (whose resume may depend on the directory), every reviewer on a partial snapshot,
+  Codex pass on a new head is told its working directory moved to that head's snapshot. Claude,
+  every reviewer on a partial snapshot,
   and every reviewer of a checkout whose path contains the PATH separator (`:`, which a
   relative PATH entry can't be anchored to), run in the checkout and get the snapshot as an
   added directory (`--add-dir`; Codex reads it in its read-only
   sandbox). Discussions run in the checkout. Debriefs resume in the thread's scratch directory
-  (Copilot's in the checkout, see [Debriefs](#debriefs)): agy lists every directory a
+  (see [Debriefs](#debriefs)): agy lists every directory a
   conversation's turns have used under its workspace, and the checkout would join them. A
   resumed Antigravity pass is told to read only the current head's copy. Antigravity, which
   can't list directories or search, also gets the snapshot's file list (capped). A pass's
@@ -780,17 +783,14 @@ calls `debrief(thread, question?, peers?)`, or someone runs `agent-bus debrief <
 - A peer with no stored session is refused (`NO_SESSION`, or left out of a default roster), and
   a resume that fails is reported on the thread. Neither starts a fresh session, which wouldn't
   remember the thread.
-- A debrief needs no checkout, so Claude Code, Codex and Antigravity, which resume a session by
-  its id from any directory, resume in the thread's scratch directory (their CLI is still
+- A debrief needs no checkout, so Claude Code, Codex, Antigravity and Copilot, which resume a
+  session by its id from any directory, resume in the thread's scratch directory (their CLI is still
   found from the checkout while it is present, but nothing runs there). The checkout may be gone, as a jj workspace or git
   worktree is once its pull request merges
   ([#344](https://github.com/fantashley/agent-bus/issues/344)): the peers are then told its files
   can't be read. Its stored path (the repo root the thread started with) and every read repo must
   still be allow-listed. A path that now holds something else (a symlink, a file, a moved parent,
   a directory inside another repo) is refused, never followed: move it aside to debrief.
-  Copilot's resume from another directory is untested, so its debrief runs in the checkout, and
-  is refused while the checkout is gone (`DEBRIEF_UNAVAILABLE`, or a notice if it went after the
-  request) until it is recreated at the same path.
 
 ## Model and effort
 
@@ -910,9 +910,10 @@ codex 0.171.0 and 0.172.0, and agy 1.5.13:
   `disableAllHooks` is in effect. That's the value in `.github/copilot/settings.local.json` when
   it sets one, since Copilot applies that file last, and otherwise the value in
   `.github/copilot/settings.json`. Your own user and plugin hooks still run. A review's snapshot
-  of the head (an added directory) is checked the same way, and since `copilot mcp list` runs in
-  the turn's directory and can't see it, the servers in the snapshot's `.mcp.json` and
-  `.github/mcp.json` are switched off by name too (a file it can't read fails the turn). A
+  of the head (the turn's working directory, or an added directory where the turn stays in the
+  checkout) is checked the same way, and since `copilot mcp list` may leave its servers out,
+  the servers in the snapshot's `.mcp.json` and `.github/mcp.json` are switched off by name too
+  (a file it can't read fails the turn). A
   checkout (or snapshot) with a non-empty `.github/lsp.json` fails the turn too: a trusted folder
   starts those language servers in the background, and `disableAllHooks` doesn't cover them.
 - **Antigravity:** every turn passes `--settings` with deny rules for `command(*)`,

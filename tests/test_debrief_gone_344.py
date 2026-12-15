@@ -51,12 +51,19 @@ def test_checkout_state(tmp_path):
     assert cfg.checkout_state(repo) == "replaced"
 
 
-def test_only_copilot_is_not_known_to_resume_elsewhere():
+def test_every_harness_resumes_elsewhere():
+    """Copilot's with -C (live probe, 1.0.125, #225)."""
     assert {a: ad.resumes_elsewhere for a, ad in ADAPTERS.items()} == {
-        "claude": True, "codex": True, "antigravity": True, "copilot": False}
+        "claude": True, "codex": True, "antigravity": True, "copilot": True}
 
 
-@pytest.mark.parametrize("reviewer", ["claude", "codex", "antigravity"])
+@pytest.fixture
+def copilot_stays(monkeypatch):
+    """A harness not known to resume a session elsewhere: none is now, so Copilot stands in."""
+    monkeypatch.setattr(ADAPTERS["copilot"], "resumes_elsewhere", False)
+
+
+@pytest.mark.parametrize("reviewer", ["claude", "codex", "antigravity", "copilot"])
 def test_a_debrief_resumes_in_scratch_once_the_checkout_is_gone(env, no_spawn, reviewer):
     svc, tid, _ = reviewed(env, reviewer)
     bus = env["bus"]
@@ -76,7 +83,7 @@ def test_a_debrief_resumes_in_scratch_once_the_checkout_is_gone(env, no_spawn, r
     assert bus.thread(tid)["status"] == "resolved"
 
 
-@pytest.mark.parametrize("reviewer", ["claude", "codex"])
+@pytest.mark.parametrize("reviewer", ["claude", "codex", "copilot"])
 def test_a_present_checkout_is_not_where_a_debrief_starts(env, no_spawn, reviewer):
     """codex-2: never launched in the checkout's path, so a swap after any check can't redirect it."""
     svc, tid, _ = reviewed(env, reviewer)
@@ -87,14 +94,15 @@ def test_a_present_checkout_is_not_where_a_debrief_starts(env, no_spawn, reviewe
     assert "is gone" not in debrief["prompt"]
 
 
-def test_copilot_debriefs_in_a_present_checkout(env, no_spawn):
+def test_a_harness_not_known_to_resume_elsewhere_debriefs_in_a_present_checkout(env, no_spawn, copilot_stays):
     svc, tid, _ = reviewed(env, "copilot")
     svc.debrief(tid)
     run_job(env["bus"], tid)
     assert calls(env)[-1]["cwd"] == os.path.realpath(env["repo"])
 
 
-def test_copilot_is_refused_when_the_checkout_goes_after_the_request(env, no_spawn):
+def test_a_harness_not_known_to_resume_elsewhere_is_refused_when_the_checkout_goes(env, no_spawn,
+                                                                                   copilot_stays):
     """codex-3: the worker checks the harness again; the other peers would go on."""
     svc, tid, _ = reviewed(env, "copilot")
     svc.debrief(tid)
@@ -109,7 +117,7 @@ def test_copilot_is_refused_when_the_checkout_goes_after_the_request(env, no_spa
     assert "It was resumed in the thread's scratch directory" not in notice
 
 
-def test_a_harness_not_known_to_resume_elsewhere_gets_a_debrief_error(env, no_spawn):
+def test_a_harness_not_known_to_resume_elsewhere_gets_a_debrief_error(env, no_spawn, copilot_stays):
     svc, tid, _ = reviewed(env, "copilot")
     shutil.rmtree(env["repo"])
     jobs = len(env["bus"].jobs(tid))

@@ -81,6 +81,8 @@ def replay(monkeypatch, name, agents="claude", rc=None):
     ({"AWS_REGION": "us east"}, "not an AWS region"),
     ({"AGENT_BUS_PEER": "1"}, "set by agent-bus itself"),
     ({"CODEX_HOME": "/x"}, "use codex_home"),
+    ({"COPILOT_HOME": "copilot-home"}, "must be an absolute path"),
+    ({"COPILOT_HOME": "~/.copilot-work"}, "must be an absolute path"),
 ])
 def test_env_is_validated_without_echoing_values(env, env_value, error):
     configure(env, claude={"env": env_value})

@@ -270,6 +270,10 @@ def _check_env(where: str, env: object) -> None:
         if _SECRET_VALUE.search(value):
             raise ValueError(f"{where}.env.{name} looks like it holds a credential: config.json must not hold "
                              "secrets")
+        if name == "COPILOT_HOME" and not os.path.isabs(value):
+            # Read from the turn's working directory, which is a review's copy of the head on
+            # one turn and the scratch directory on another (#225): a relative home would move.
+            raise ValueError(f"{where}.env.{name} must be an absolute path")
         if name in ("AWS_REGION", "AWS_DEFAULT_REGION") and not _AWS_REGION.fullmatch(value):
             raise ValueError(f"{where}.env.{name} is not an AWS region name like us-east-1")
 
@@ -1023,7 +1027,8 @@ def checkout_state(repo: str) -> str:
     resolve to the same real path: a deleted jj workspace) or "replaced" (anything else: a
     symlink, a file, a moved parent or one that is now a file, or a directory now inside
     another repo).  A directory recreated at the same path counts as present: the allowlist
-    names paths, and only Copilot's debriefs still start in the checkout (Worker.turn)."""
+    names paths, and only a harness not known to resume elsewhere would still start its debrief in
+    the checkout (Worker.turn)."""
     if not os.path.lexists(repo):
         # Missing, not shadowed: its nearest existing ancestor is still a real directory.
         up = os.path.dirname(repo)

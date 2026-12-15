@@ -173,8 +173,8 @@ def test_listing_is_capped_and_keeps_the_changed_directories(env):
 
 
 def test_every_reviewer_reads_the_snapshot(env, no_spawn, monkeypatch):
-    """Codex and agy run in the snapshot itself (#249); Claude and Copilot run in the checkout
-    and get it as an added directory.  Each prompt names it as exactly the head, only the ones
+    """Codex, agy and Copilot run in the snapshot itself (#249, #225); Claude runs in the
+    checkout and gets it as an added directory.  Each prompt names it as exactly the head, only the ones
     that run there say it is their working directory, and only agy's lists its files.  It is
     there while the turns run, and gone once the thread is resolved."""
     bus, repo = env["bus"], env["repo"]
@@ -196,14 +196,15 @@ def test_every_reviewer_reads_the_snapshot(env, no_spawn, monkeypatch):
     path = str(snapshot.root() / tid / head)
     assert seen == [(a, path, "print('head')\n") for a in reviewers]
     by = {c["agent"]: c for c in calls(env)}
-    for agent in ("claude", "copilot"):
-        a = by[agent]["argv"]
-        assert path in a and a[a.index(path) - 1] == "--add-dir", agent
-        assert by[agent]["cwd"] == os.path.realpath(repo), agent
-    for agent in ("codex", "antigravity"):
+    a = by["claude"]["argv"]
+    assert path in a and a[a.index(path) - 1] == "--add-dir"
+    assert by["claude"]["cwd"] == os.path.realpath(repo)
+    for agent in ("codex", "antigravity", "copilot"):
         c = by[agent]
         assert c["cwd"] == os.path.realpath(path) and str(repo) not in c["argv"], agent
-    assert by["codex"]["argv"][by["codex"]["argv"].index("-C") + 1] == path
+    for agent in ("codex", "copilot"):
+        a = by[agent]["argv"]
+        assert a[a.index("-C") + 1] == path and a.count(path) == 1, agent  # not added too
     a = by["antigravity"]["argv"]
     scratch = str(cfg.state_dir() / "scratch" / tid)
     assert path not in a and a[a.index(scratch) - 1] == "--add-dir"  # spill files go to scratch
@@ -214,13 +215,15 @@ def test_every_reviewer_reads_the_snapshot(env, no_spawn, monkeypatch):
         # A first pass's workspace holds only this turn's directories: no warning about others (#294).
         assert "from earlier turns of this conversation" not in c["prompt"] and "live checkout, even" not in c["prompt"]
         # The copy's path right by the head's id (#265), in the short block (#343).
-        where = prompts.FIRST_WHERE_CWD if agent == "codex" else prompts.FIRST_WHERE_PATHS
+        where = prompts.FIRST_WHERE_CWD if agent in ("codex", "copilot") else prompts.FIRST_WHERE_PATHS
         assert c["prompt"].index(f"Head commit: {head}\n") < c["prompt"].index("\nThis pass, in short:\n"), agent
         assert f"\n- Copy: the head's read-only copy (its files at the same relative paths, with no untracked or\n  ignored files){where}:\n  {path}\n" in c["prompt"], agent
         assert ("Files in the copy (" in c["prompt"]) == (agent == "antigravity"), agent
-    # Only codex, which can search, is told relative paths, searches and globs work; agy's
-    # read_file takes absolute paths, so it gets the copy's (#253).
+    # Only codex and Copilot, which can search, are told relative paths, searches and globs
+    # work; agy's read_file takes absolute paths, so it gets the copy's (#253).
     assert "relative paths and searches read the head" in by["codex"]["prompt"]
+    assert "relative paths and searches read the head" in by["copilot"]["prompt"]
+    assert "Your environment summary may not list this copy" not in by["copilot"]["prompt"]  # its cwd
     assert "relative paths and searches" not in by["antigravity"]["prompt"]
     assert prompts.FIRST_WHERE_PATHS + f":\n  {path}\n" in by["antigravity"]["prompt"]
     assert "\nsrc/other.py\n" in by["antigravity"]["prompt"] and "dep.js" not in by["antigravity"]["prompt"]
@@ -302,6 +305,8 @@ def test_a_checkout_path_with_the_path_separator_stays_in_the_checkout(env):
     assert Worker.in_snapshot(me, "codex", full, "/work/review")
     assert not Worker.in_snapshot(me, "codex", full, f"/work/review{os.pathsep}branch")
     assert not Worker.in_snapshot(me, "claude", full, "/work/review")
+    assert Worker.in_snapshot(me, "copilot", full, "/work/review")
+    assert not Worker.in_snapshot(me, "copilot", full, f"/work/review{os.pathsep}branch")
     assert not Worker.in_snapshot(me, "codex", snapshot.Snapshot(head="a" * 40, path="/snap", mode="sparse"),
                                   "/work/review")
 

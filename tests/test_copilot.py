@@ -56,6 +56,8 @@ def test_turn_is_read_only_with_every_mcp_server_off(env):
     for resume_id in (None, "11111111-2222-3333-4444-555555555555"):
         a = argv(env, resume_id)
         assert a[1:3] == ["-p", ""]  # the prompt goes on stdin
+        # A resumed session runs where -C says, not where it started (#225).
+        assert a.count("-C") == 1 and a[a.index("-C") + 1] == str(env["repo"])
         assert value(a, "--available-tools") == ["view,grep,rg,glob,web_fetch"]
         assert value(a, "--deny-tool") == ["shell", "write", "memory"]
         assert "--disable-builtin-mcps" in a and "--no-auto-update" in a and "--sync-session=off" in a
@@ -80,11 +82,12 @@ def test_configured_args_cannot_widen_the_turn(env):
         "--yolo", "--allow-all", "--available-tools", "bash", "apply_patch", "--allow-tool=shell",
         "--additional-mcp-config", "@x.json", "--enable-mcp-server", "github", "--plugin-dir", "/p",
         "--agent", "task", "--mode", "autopilot", "--allow-url", "evil.example", "--allow-all-urls",
-        "-Cdir", "--resume", "--trust-folder", "--config-dir", "/elsewhere", "--add-dir", "/extra", "--effort", "low", "--keep-me", "--model", "gpt-x", "--reasoning-effort", "low"]})
+        "-Cdir", "-w", "wt", "--worktree=wt2", "-wwt3", "--resume", "--trust-folder", "--config-dir", "/elsewhere", "--add-dir", "/extra", "--effort", "low", "--keep-me", "--model", "gpt-x", "--reasoning-effort", "low"]})
     set_peers(env, copilot={"web_search": False})
     a = argv(env)
     for bad in ("--yolo", "--allow-all", "bash", "apply_patch", "--allow-tool=shell", "@x.json", "github", "/p",
-                "task", "autopilot", "evil.example", "--allow-all-urls", "-Cdir", "--trust-folder", "/elsewhere", "--add-dir", "/extra"):
+                "task", "autopilot", "evil.example", "--allow-all-urls", "-Cdir", "--trust-folder", "/elsewhere", "--add-dir", "/extra",
+                "-w", "wt", "--worktree=wt2", "-wwt3"):
         assert bad not in a
     assert a.count("--resume") == 0 and value(a, "--available-tools") == ["view,grep,rg,glob"]
     assert "--keep-me" in a and a[a.index("--model") + 1] == "gpt-x"  # model and effort pass through
@@ -464,3 +467,45 @@ def test_a_refused_resumed_turn_keeps_the_session_and_is_not_retried(env, no_spa
     assert len(new) == 1 and session in new[0]["argv"]  # the resume only: no fresh session
     assert bus.peer_session(tid, "copilot") == session
     assert not [e for e in bus.events(tid) if e["kind"] == "error" and "starting a fresh session" in e["text"]]
+
+
+def test_a_relative_copilot_home_from_the_worker_never_resolves_in_the_reviewed_copy(env, tmp_path):
+    """#225/#401: review turns now run in the head's copy, and copilot reads COPILOT_HOME from its
+    working directory, so a relative one inherited from the worker's own environment would name a
+    config directory inside the reviewed tree.  It resolves from the launch directory, like PATH."""
+    ad = adapter("copilot", cfg.Config.load())
+    assert ad.anchored({"COPILOT_HOME": ".copilot"})["COPILOT_HOME"] == ".copilot"  # no launch_dir: as before
+    ad.launch_dir = str(env["repo"])
+    assert ad.anchored({"COPILOT_HOME": ".copilot"})["COPILOT_HOME"] == os.path.join(str(env["repo"]), ".copilot")
+    assert ad.anchored({"COPILOT_HOME": str(tmp_path)})["COPILOT_HOME"] == str(tmp_path)  # absolute: kept
+    assert "COPILOT_HOME" not in ad.anchored({"PATH": os.defpath})
+
+
+def test_a_relative_home_never_resolves_in_the_reviewed_copy_either(env, tmp_path):
+    """#401 review (codex-1): with COPILOT_HOME unset copilot reads $HOME/.copilot, user-level hooks
+    included, so a relative HOME (or XDG base directory) would also put them in the copy."""
+    ad = adapter("copilot", cfg.Config.load())
+    ad.launch_dir = str(env["repo"])
+    out = ad.anchored({"HOME": "profile", "XDG_CONFIG_HOME": "cfg", "XDG_STATE_HOME": str(tmp_path)})
+    assert "COPILOT_HOME" not in out
+    assert out["HOME"] == os.path.join(str(env["repo"]), "profile")
+    assert out["XDG_CONFIG_HOME"] == os.path.join(str(env["repo"]), "cfg")
+    assert out["XDG_STATE_HOME"] == str(tmp_path)
+    ad.launch_dir = None
+    assert ad.anchored({"HOME": "profile"})["HOME"] == "profile"  # no launch_dir: as before
+
+
+def test_a_turn_in_the_copy_gets_its_relative_config_dirs_anchored(env, monkeypatch, tmp_path):
+    """The turn's own environment goes through anchored(), as its `copilot mcp list`'s does (mcp_servers)."""
+    copy = tmp_path / "copy"
+    copy.mkdir()
+    monkeypatch.setenv("XDG_CACHE_HOME", "cache")
+    monkeypatch.setenv("COPILOT_HOME", "ch")
+    monkeypatch.setenv("FAKE_LOG_ENV", "XDG_CACHE_HOME,COPILOT_HOME")
+    ad = adapter("copilot", cfg.Config.load())
+    ad.launch_dir = str(env["repo"])
+    res = ad.run("round 1, which is blind", str(copy), 30, lambda k, t: None)
+    assert res.ok, res.error
+    logged = [c["env"] for c in calls(env) if c.get("env")]
+    assert logged and all(e == {"XDG_CACHE_HOME": os.path.join(str(env["repo"]), "cache"),
+                                "COPILOT_HOME": os.path.join(str(env["repo"]), "ch")} for e in logged)
