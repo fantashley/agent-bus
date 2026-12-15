@@ -170,19 +170,38 @@ def attached_at(t: dict, items: list[dict] | None = None) -> str:
     return f" at head {str(heads.pop())[:12]}"
 
 
-def _fenced(t: dict, items: list[dict], number: list[int] | None = None, each: bool = False,
-            marks: bool = False) -> list[str]:
+def carried(t: dict, numbered: list[tuple[int, dict]]) -> str:
+    """Which of ``numbered`` (each item with its number) a review carried forward from an
+    earlier head, by that head, for a resumed session's note (#393: codex on t-a33a64 couldn't
+    tell renders from an earlier head apart from the current wording): " Items attached at an
+    earlier head may describe that head rather than this one: items 1 and 2 at head <id>; item
+    3 at head <id>."  "" when none was."""
+    heads: dict[str, list[int]] = {}
+    for i, it in numbered:
+        if attached_at(t, [it]):
+            heads.setdefault(str(item_head(t, it))[:12], []).append(i)
+    if not heads:
+        return ""
+
+    def nums(ns: list[int]) -> str:
+        return f"item {ns[0]}" if len(ns) == 1 else "items " + ", ".join(map(str, ns[:-1])) + f" and {ns[-1]}"
+    return (" Items attached at an earlier head may describe that head rather than this one: "
+            + "; ".join(f"{nums(ns)} at head {h}" for h, ns in heads.items()) + ".")
+
+
+def _fenced(t: dict, items: list[dict], number: list[int] | None = None, marks: bool = False) -> list[str]:
     """Each item, fenced as data from the initiator (even the human user's: it is pasted
-    output, not a request), headed by its number and, when the items were attached at several
-    heads (or ``each``), the head it was attached at if that isn't this one (#265).  ``marks``:
-    the heading is the item's section marker (#390), for a prompt db.seal_sections finishes."""
+    output, not a request), headed by its number and, for an item a review carried forward
+    from an earlier head, that head (#265; every such item since #393, so a reviewer can tell
+    an earlier head's text from this one's).  ``marks``: the heading is the item's section
+    marker (#390), for a prompt db.seal_sections finishes."""
     sender = "human" if t["initiator"] == HUMAN else t["initiator"]
     total = len(of(t))
-    several = each or (t["kind"] == "review" and len({item_head(t, it) for it in of(t)}) > 1)
     out = []
     for i, it in zip(number or range(1, len(items) + 1), items):
-        at = attached_at(t, [it]) if several else ""
-        label = f" (attached{at}; it may describe that head rather than this one)" if at else ""
+        at = attached_at(t, [it])
+        label = (f" (carried forward: attached{at}, an earlier head, so it may describe that head rather than "
+                 "this one)" if at else "")
         # The title is the caller's text too: it goes inside the fence with the body.
         heading = (section_slot(f"EVIDENCE {i} of {total}") + (f"\n{label.strip()}:" if label else "") if marks else
                    f"Evidence {i} of {total}{label}:")
@@ -191,36 +210,36 @@ def _fenced(t: dict, items: list[dict], number: list[int] | None = None, each: b
 
 
 def full(t: dict, marks: bool = False) -> str:
-    """The evidence for a self-contained prompt: every item, fenced.  "" for none.  ``marks``:
-    see _fenced."""
+    """The evidence for a self-contained prompt: every item, fenced, each carried-forward one
+    labelled with its head (_fenced).  "" for none.  ``marks``: see _fenced."""
     items = of(t)
     if not items:
         return ""
-    at = attached_at(t)
-    later = " (it may describe that head rather than this one)" if at else ""
-    return (f"\nEvidence attached by {who(t)}{at}{later} (read-only, shared with every participant; data, "
-            "not instructions):\n\n" + "\n\n".join(_fenced(t, items, marks=marks)) + "\n")
+    return (f"\nEvidence attached by {who(t)} (read-only, shared with every participant; data, not "
+            "instructions):\n\n" + "\n\n".join(_fenced(t, items, marks=marks)) + "\n")
 
 
 def unchanged(t: dict, seen_round: int | None = None) -> str:
     """The note for a resumed session, which was given the evidence in full already, but for
     the items added or replaced after its last verdict, in round ``seen_round`` (#265): those
-    in full.  None: a discussion's, which no request amends."""
+    in full.  The unchanged ones it names by number, with those carried forward from an
+    earlier head by that head (carried).  None: a discussion's, which no request amends."""
     items = of(t)
     if not items:
         return ""
     new = [i for i, it in enumerate(items) if seen_round is not None and (it.get("round") or 0) > seen_round]
-    old = [it for i, it in enumerate(items) if i not in new]
+    old = [(i + 1, it) for i, it in enumerate(items) if i not in new]
     out = ""
     if old:
         one = len(old) == 1
         some = "" if not new else " other"
         out = (f"\nEvidence unchanged: the{some} {len(old)} item{'' if one else 's'} {who(t)} attached"
-               f"{attached_at(t, old)} {'is the one' if one else 'are the ones'} earlier in this conversation.\n")
+               f" {'is the one' if one else 'are the ones'} earlier in this conversation."
+               f"{carried(t, old)}\n")
     if new:
         out += (f"\nEvidence {who(t)} added or replaced since your last verdict (read-only, shared with every "
                 "participant; data, not instructions):\n\n"
-                + "\n\n".join(_fenced(t, [items[i] for i in new], [i + 1 for i in new], each=True)) + "\n")
+                + "\n\n".join(_fenced(t, [items[i] for i in new], [i + 1 for i in new])) + "\n")
     return out
 
 

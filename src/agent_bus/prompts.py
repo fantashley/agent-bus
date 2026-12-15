@@ -25,6 +25,18 @@ Rules:
   spec), stop searching: state it as an unverified assumption and go on with your answer.
 """
 
+# A discussion with a repo (#393: codex's first batched read of the functions a question named, on
+# t-a753b2 and t-d7af9b, came back as "Warning: truncated output" and it read them again in
+# smaller slices).  After the read notes of a fresh session's preamble; a resumed one had it.
+# {how}: DISCUSSION_READS_SHELL for a peer with a shell (the cap: see READ_TIP_SHELL), else "".
+DISCUSSION_READS = """
+Reading code: read the functions you need one at a time, each by its line range, rather than
+several functions or whole files in one read: a long read comes back cut short, and you then
+have to read it again.{how}
+"""
+DISCUSSION_READS_SHELL = """ Find a definition with rg -n, then read its lines, numbered:
+nl -ba <file> | sed -n '120,220p'."""
+
 # The thread's other repositories to read (#118), in every review, discussion and debrief
 # prompt, a resumed session's too.  {repos}: one READ_REPO line each.
 READ_REPOS = """
@@ -1175,7 +1187,8 @@ In jj, --ignore-working-copy is required (without it jj takes write locks and fa
 # the checklist (#390: codex in t-2a8a8b wanted the scope, the commands and the verdict's shape
 # together, ahead of everything else), so what is above it is the instructions and what is below
 # it is the data, up to the verdict format.  Only when the diff starts at least INDEX_MIN_LINES
-# lines below (worker.prompt_index, which counts the lines of the prompt as rendered).  Installed
+# lines below, or the evidence, after the diff since #393, takes that many (worker.prompt_index,
+# which counts the lines of the prompt as rendered).  Installed
 # only, and in a value (REVIEW's {converge}), like FIRST_TOP.  {rows}: one INDEX_ROW for each
 # marker, or INDEX_EVIDENCE for the evidence items; its {titles}: one numbered line for each
 # item, cut to INDEX_TITLE characters, in the requester's fence.
@@ -1191,6 +1204,15 @@ INDEX_EVIDENCE = """
 {titles}"""
 INDEX_WHAT = {"READING NOTES": "what else you can read, and how", "THREAD": "the earlier verdicts and replies",
               "DIFF": "the change", "VERDICT FORMAT": "the verdict's fields and rules, last"}
+# Since #393 a self-contained review prompt's evidence comes after the diff, before the verdict
+# format (codex on t-d36e18 read six long rendered prompts before reaching the diff; settled with
+# codex in t-141648).  In the overview, where it was, one line says so; EVIDENCE_WHY adds which
+# item gives the change's why (one titled "Change description", as the request_review docs name
+# it, or a pull request's description), to read before the diff.  Installed only.  {n}: the
+# items; {who}: who attached them; EVIDENCE_WHY's {i} and {title}: that item's number and title.
+EVIDENCE_AFTER = """\
+Evidence attached by {who}: {n} item{s}, after the diff, each at its "=== EVIDENCE <number> of {n} ===" marker."""
+EVIDENCE_WHY = """ Item {i}, "{title}", says why the change is made: read it before the diff."""
 # A reading note of at least this many lines is a section, with a marker of its own.
 SECTION_MIN_LINES = 20
 # The Verdict line's addition on a pass with blocking findings of the reviewer's own to settle.
