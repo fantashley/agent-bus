@@ -202,12 +202,12 @@ def review_next_action(t: dict, st: dict, job: dict | None, last_failed: bool = 
         return (f"await_head: {', '.join(st['changes_requested'])} asked for changes on head {head}. This review is "
                 "review-only, so the change's author fixes them, not you: stop waiting. When the author pushes "
                 f"a new head, request_review again with it and prev_head_commit_id={head} (send their replies "
-                f"as a note first); or call finish_review(\"{tid}\", reason) to end the review now")
+                f"as a note first); or call finish_review(\"{tid}\", reason) to end the review now." + worker.NEW_BASE_HINT)
     if st["changes_requested"]:
         return (f"fix: {', '.join(st['changes_requested'])} asked for changes on head {head}. Address the blocking "
                 "findings, send a note on each, then request_review again with the new head and "
                 f"prev_head_commit_id={head} (or send evidence and request the same head to push back; "
-                f"or finish_review(\"{tid}\", reason) to end the review without every approval)")
+                f"or finish_review(\"{tid}\", reason) to end the review without every approval)." + worker.NEW_BASE_HINT)
     if job is not None:
         who = [r for r, v in st["reviewers"].items() if v["state"] == "reviewing"] or st["pending"]
         return f"wait: {', '.join(who) or 'a reviewer'} is reviewing head {head}"

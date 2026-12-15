@@ -374,6 +374,18 @@ a commit is missing, or the result is bigger than the full diff, or the verdict 
 that has since been replaced, or the resume fails, it gets a fresh session with the full diff, its
 earlier verdicts and the thread.
 
+A follow-up may pass a new `base_commit_id` with the new head, and should whenever the base moved.
+For a **stacked change** (one built on another change under review) whose head merged the parent's
+newer tip in, that tip is the new base: the replay above then leaves the parent's fixes out, as
+for a rebase. With the old base kept, the interdiff has them next to the change's own, and when
+agent-bus can tell (the head of the reviewer's last verdict is on the new head's first-parent
+chain, with exactly one two-parent merge since, whose second parent descends from the base), it
+names the merge and the merged-in tip to the reviewer and in the pass's notice to you, so the next
+request can pin it (#392). Nothing is taken out of the diff on that guess: a merged-in branch may
+be the change's own work. Reviewers are told to treat a defect that is in the base (or a parent
+shown to be reviewed on its own) by itself as `pre_existing`, and one the change's own code, its
+use of that code or its merge resolution introduces, worsens or exposes as the change's.
+
 ### Several required reviewers
 
 Pass `reviewers=["codex", "antigravity"]` instead of `reviewer` when every one of them must
