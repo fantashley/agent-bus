@@ -4553,12 +4553,15 @@ def collapse_data_runs(diff: str, snap: snapshot.Snapshot) -> str:
             while j < len(lines) and lines[j].startswith("+") and nums[j] is not None:
                 j += 1
             run = lines[i:j]
+            note = (f"[agent-bus: {len(run) - DATA_HEAD} more added lines not shown: lines "
+                    f"{nums[j - 1] if len(run) <= DATA_HEAD else nums[i + DATA_HEAD]}-{nums[j - 1]} "
+                    f"of {os.path.join(snap.path, paths[1])}]")
+            # Only when the note is shorter than what it replaces (codex-1 of t-682e0c): a
+            # longer diff could be cut at max_diff_bytes, losing removed lines the copy lacks.
             if (len(run) > DATA_HEAD and (len(run) > DATA_LINES or len("\n".join(run).encode()) > DATA_BYTES)
-                    and all(len(l.encode()) <= HEAD_READABLE_LINE for l in run)):
-                kept += run[:DATA_HEAD]
-                kept.append(f"[agent-bus: {len(run) - DATA_HEAD} more added lines not shown: lines "
-                            f"{nums[i + DATA_HEAD]}-{nums[j - 1]} "
-                            f"of {os.path.join(snap.path, paths[1])}]")
+                    and all(len(l.encode()) <= HEAD_READABLE_LINE for l in run)
+                    and len(note.encode()) < len("\n".join(run[DATA_HEAD:]).encode())):
+                kept += run[:DATA_HEAD] + [note]
                 changed = True
             else:
                 kept += run

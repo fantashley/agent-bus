@@ -96,6 +96,21 @@ def test_what_a_collapse_leaves_alone():
     assert collapse_data_runs(long, s) == long  # a line a reviewer can't read whole
 
 
+def test_a_collapse_never_makes_the_diff_longer(env):
+    """codex-1 of t-682e0c: a run over DATA_BYTES only in its first lines, whose note would be
+    longer than the rest, stays whole, so a diff that fit max_diff_bytes still does and keeps
+    the removed line after it."""
+    path = "dash/d.json"
+    diff = (f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1,3 +1,15 @@\n {{\n"
+            + "".join(f'+  "k{i}": "{"x" * 2_000}",\n' for i in range(DATA_HEAD)) + '+  "z": 1,\n }\n'
+            + '@@ -40,2 +52,1 @@\n a\n-  "gone": 1,\n')
+    assert collapse_data_runs(diff, snap(path)) == diff
+    w = worker(env)
+    w.config.max_diff_bytes = len(diff.encode())
+    shown = w.summarize_data(w.cap_diff(diff), snap(path), interdiff=True)
+    assert '-  "gone": 1,' in shown and "truncated" not in shown
+
+
 def worker(env):
     w = Worker.__new__(Worker)
     w.config = cfg.Config.load()
