@@ -353,10 +353,11 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
         If the base moved since (a rebase, or a stacked change whose head merged its parent
         change's newer tip in), pass the new base_commit_id (that tip) too: the interdiff then
         leaves out what the base brought. If several of your reviews by that reviewer (or
-        those reviewers) have been at the previous head, or a newer one there was ended with
-        finish_review, the follow-up fails with REVIEW_AMBIGUOUS instead of guessing: pass
-        `thread` to name the one to continue (or a change_id only it has). A repeat of the exact
-        request that pinned a review's current head finds that review without `thread`.
+        those reviewers) have been at the previous head (with one reviewer, also when a newer
+        review of that head was ended with finish_review), the follow-up fails with
+        REVIEW_AMBIGUOUS instead of guessing: pass `thread` to name the one to continue (or a
+        change_id only it has). A repeat of the exact request that pinned a review's current
+        head finds that review without `thread`.
         model/effort optionally set the reviewer's model and reasoning effort for this review
         thread (kept for follow-up passes unless given again).
 

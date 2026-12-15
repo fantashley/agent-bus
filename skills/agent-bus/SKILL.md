@@ -303,9 +303,9 @@ and why it fell back; check that line before judging how a change reads to a rev
 2. Call `request_review` again with the same reviewer(s), the new head and
    `prev_head_commit_id` = the thread's current head. This continues the same thread and resumes
    each reviewer's own conversation, so it sees the interdiff (rebase-aware after a rebase) plus
-   your notes. If several of your reviews by those reviewers have been at that head (or a newer
-   one there was finished), it fails with `REVIEW_AMBIGUOUS` rather than guess: pass `thread`
-   to name the review to continue, with one `reviewer` too.
+   your notes. If several of your reviews by those reviewers have been at that head (with one
+   `reviewer`, also when a newer one there was finished), it fails with `REVIEW_AMBIGUOUS`
+   rather than guess: pass `thread` to name the review to continue, with one `reviewer` too.
 3. **If the base moved, pass the new `base_commit_id` too.** After a rebase that is the commit the
    change now sits on. For a **stacked change** (one built on another change under review), after
    you merge the parent's newer tip into the head, it is that tip: the reviewer then gets only
