@@ -261,6 +261,10 @@ class Adapter:
     # The harness's file reads come back with line numbers.  Copilot's don't (#313: copilot ran
     # a separate search to cite lines), so its first pass gets prompts.SEARCH_LINES.
     numbered_reads: bool = True
+    # The harness's environment summary lists only its working directory and some added ones, not
+    # the review's copy of the head added with --add-dir, although reads there work (Copilot,
+    # #225): its review prompts say the copy is readable (prompts.COPY_UNLISTED).
+    unlisted_add_dirs: bool = False
     # A resumed turn's harness header lists every directory the conversation's turns ran in or
     # added, not only this turn's (#294): so a review's debrief, which needs no copy of the
     # head, resumes in the thread's scratch directory rather than adding the live checkout.
@@ -3736,6 +3740,7 @@ class CopilotAdapter(Adapter):
     web_tools = "fetch pages (no search tool)"
     web_note = " and fetch web pages"
     numbered_reads = False
+    unlisted_add_dirs = True
     # session.usage_checkpoint counts the whole session: a resumed probe's turn reported
     # requests 4 / cost 2 after a first turn's 2 / 1.
     session_usage = True
