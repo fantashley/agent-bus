@@ -727,12 +727,15 @@ FOLLOWUP_VERDICT_NONE_OPEN = """one JSON object at the end ("verdict", "summary"
 # only: a head that edits the rules it stands for gets the full tail (worker.checklist_ok).
 FOLLOWUP_CHECKLIST = """
 Before your verdict:{settle}
-- New findings (in "findings", with no "id"): one blocks only if it comes from behavior introduced
+- New findings{new}: one blocks only if it comes from behavior introduced
   or exposed since your last pass, or is a newly substantiated high, and says why it wasn't visible
   on the earlier head; anything else is low.
 - Severity: "request_changes" if and only if a high or medium finding isn't pre_existing{still}.
 - Verdict: one JSON object at the end, as on your first pass, and nothing after it:
   {fields}.{example}"""
+# FOLLOWUP_CHECKLIST's {new} with nothing open to settle; with open findings EARLIER_WHERE, after the
+# example, says where a new one goes (codex-1 of t-7893e8).
+FOLLOWUP_NEW_WHERE = ' (in "findings", with no "id")'
 # FOLLOWUP_CHECKLIST's {still} with open findings to settle (#393: codex in t-b2f21a read the severity
 # line as contradicting the settle line and the example, which request changes with "findings" empty).
 FOLLOWUP_SEVERITY_STILL = """, or an

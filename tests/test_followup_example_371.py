@@ -73,7 +73,7 @@ def test_a_head_that_edits_the_rules_has_the_full_tail_and_its_example_there(env
 def test_the_example_is_installed_only_and_confirm_lead_still_loads():
     for name in ("FOLLOWUP_EXAMPLE", "FOLLOWUP_CASE_SOME", "FOLLOWUP_CASE_ONE", "FOLLOWUP_CHECKLIST"):
         assert name not in headprompts.NAMES
-    assert set(headprompts.fields(prompts.FOLLOWUP_CHECKLIST)) == {"settle", "still", "fields", "example"}
+    assert set(headprompts.fields(prompts.FOLLOWUP_CHECKLIST)) == {"settle", "new", "still", "fields", "example"}
     # CONFIRM_LEAD, which a head may supply, keeps its fields; an older head's still names "the end".
     assert set(headprompts.fields(prompts.CONFIRM_LEAD)) == {"prev", "findings"}
     assert not hasattr(prompts, "LEAD_VERDICT")

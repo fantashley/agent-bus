@@ -5438,6 +5438,7 @@ def followup_checklist(mine: dict, prior: dict[str, dict], prev: str | None, oth
         settle = ""
     return prompts.FOLLOWUP_CHECKLIST.format(
         settle=settle, still=prompts.FOLLOWUP_SEVERITY_STILL if prior else "",
+        new="" if prior else prompts.FOLLOWUP_NEW_WHERE,
         fields=prompts.FOLLOWUP_FIELDS if prior else prompts.FOLLOWUP_FIELDS_NONE_OPEN,
         example=followup_example(list(prior)) + textwrap.indent(earlier_where(list(prior)), "  ") if prior else "")
 

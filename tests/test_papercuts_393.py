@@ -222,12 +222,15 @@ def test_every_path_with_open_findings_ends_with_which_field_goes_where():
         for rule in ("Approve only when", "the verdict is then", '"depends_on" naming', "A new finding has no"):
             assert rule not in text, (rule, text)
         assert flat_text.count("Prior low findings need no entry") == 1
+    # The checklist's new-findings line leaves where they go to it (codex-1 of t-7893e8).
+    assert "- New findings: one blocks" in first_settle and prompts.FOLLOWUP_NEW_WHERE not in settled
     # Under the checklist's Verdict line, indented.
     assert "\n  Which field goes where:\n  - Every \"earlier\" entry:" in first_settle
     # Nothing open: none of it.
     for text in (verdict_format({}, followup=True), followup_checklist({"data": {"verdict": "approve"}}, {}, "h" * 40,
                                                                        False)):
         assert "Which field goes where" not in text
+    assert '- New findings (in "findings", with no "id"): one blocks' in text  # the checklist, nothing open
     assert ('Every "earlier" entry: "id", "status" and "note". A "still_blocking" one may add "comment", '
             '"file" with "line"') in flat(where)
     assert ('A prior blocking finding goes only in "earlier", a new problem only in "findings" (with no "id").'
