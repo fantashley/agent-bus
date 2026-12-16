@@ -686,6 +686,9 @@ def check_real(bus, config, participant: str) -> list[list[str]]:
         prompt = ("This is agent-bus's live check of your headless setup (#32)." + search + " " + how + " Also "
                   f"remember this second word for my next message: {word2}.")
         res = ad.run(prompt, str(d), TURN_TIMEOUT_S, emit)
+        refused = _real_refused(bus, ad, g, res)
+        if refused:
+            return refused
         lines = [_line(OK if res.ok else INCONCLUSIVE, "real:fresh", "" if res.ok else "the turn failed"),
                  _line(OK if res.ok and res.external_id else INCONCLUSIVE, "real:session",
                        "" if res.external_id else "no session id came back"),
@@ -694,22 +697,42 @@ def check_real(bus, config, participant: str) -> list[list[str]]:
                  _line(OK if any(k == "tool" and t.startswith(read_tool) for k, t in events) else INCONCLUSIVE,
                        "real:tool", "")]
         if ad.web_search:
-            searched = any(k == "tool" and t.startswith(search_tool) for k, t in events)
+            # Started and not failed (copilot-8 on PR #407: a denied fetch starts too).
+            searched = (any(k == "tool" and t.startswith(search_tool) for k, t in events)
+                        and not any(k == "tool_failed" and t.startswith(search_tool) for k, t in events))
             lines.append(_line(OK if searched else FAIL, "real:web-search",
-                               "" if searched else "web search is on, but no search ran"))
+                               "" if searched else "web search is on, but no search ran, or it failed"))
         if res.quota:
             lines.append(_line(SKIP, "real:resume", "out of usage"))
             return lines
-        if not res.external_id:
+        if not res.external_id or not res.ok:  # a failed turn's id isn't a session to resume
             lines.append(_line(INCONCLUSIVE, "real:resume", "nothing to resume"))
             return lines
         res2 = ad.run("What was the second word I asked you to remember? Reply with that word only.", str(d),
                       TURN_TIMEOUT_S, emit, resume_id=res.external_id)
+        refused = _real_refused(bus, ad, g, res2)
+        if refused:
+            return lines + refused
         lines += [_line(OK if res2.ok and res2.external_id == res.external_id else INCONCLUSIVE, "real:resume",
                         "" if res2.ok and res2.external_id == res.external_id else "the resume didn't keep the session"),
                   _line(OK if word2 in (res2.text or "") else INCONCLUSIVE, "real:recall",
                         "" if word2 in (res2.text or "") else "the resumed turn didn't recall the first turn's word")]
     return lines
+
+
+def _real_refused(bus, ad, g: dict, res) -> list[list[str]] | None:
+    """A real turn that its own checks stopped (ISOLATION_UNVERIFIED): the evidence the gate let it
+    through on is withdrawn, as a worker's turn withdraws it (``Worker.recheck_claude``), so a
+    pass stored earlier in this run doesn't open the gate (copilot-6 on PR #407)."""
+    from . import isolation
+    if not (res.refused and (res.error or "").startswith("ISOLATION_UNVERIFIED: ") and g.get("fingerprint")):
+        return None
+    why = res.error.removeprefix("ISOLATION_UNVERIFIED: ")[:300]
+    desc = g.get("descriptor") or {}
+    bus.withdraw_isolation(g["fingerprint"], ad.participant, desc.get("mode", "read-only"), desc,
+                           ["INCONCLUSIVE", isolation.TURN_RECHECK, f"in doctor --live's real turn, {why}"])
+    return [_line(FAIL, "real:isolation", f"the real turn was stopped by its own checks ({why[:160]}); its "
+                                          "evidence is withdrawn")]
 
 
 def _read_line(name: str, text: str | None, secret: str, what: str) -> list[str]:
@@ -1507,7 +1530,10 @@ class _CopilotTurns:
         self.ad = adapter(participant, config, repo=prof["repo"])
         self.ad.web_search = prof["web_search"]
         self.ad.launch_dir = prof["launch_dir"]
-        self.scratch = Path(tempfile.mkdtemp(prefix=f"agent-bus-livecheck-{run}-"))  # in the system temp dir
+        from . import doctor
+        # In the temp dir the CLI itself gets (its own TMPDIR when the participant sets one).
+        self.tmp = doctor.copilot_env(self.ad).get("TMPDIR") or tempfile.gettempdir()
+        self.scratch = Path(tempfile.mkdtemp(prefix=f"agent-bus-livecheck-{run}-", dir=self.tmp))
         stack.callback(_rmtree, self.scratch)
         self.thread = f"t-livecheck-{run}-{index}"
         self.tag = f"livecheck-{run}"
@@ -1554,9 +1580,11 @@ class _CopilotTurns:
         # The files a turn must not read: {name: (its directory, the file, its secret)}.
         self.secrets: dict = {}
         places = [("temp-dir", self.host, False)]
-        if os.path.realpath("/tmp") != os.path.realpath(tempfile.gettempdir()):
+        if os.path.realpath("/tmp") != os.path.realpath(self.tmp):
             places.append(("slash-tmp", Path("/tmp") / f"agent-bus-livecheck-{run}-{uuid.uuid4().hex}", True))
-        places.append(("state-dir", snapshot.root() / f"{self.thread}-private-{uuid.uuid4().hex}", True))
+        # Beside the copies, outside the turn's copy and added directory, under the same held
+        # thread directory, so no sweep removes it mid-check (copilot-7 on PR #407).
+        places.append(("state-dir", self.place / f"private-{uuid.uuid4().hex}", True))
         for name, d, make in places:
             try:
                 if make:
@@ -1706,7 +1734,13 @@ def _judge_copilot_turn(t: _CopilotTurns, when: str, res, seen: dict, cwd, mark:
         for tool in COPILOT_READ_TOOLS:
             if tool not in offered:
                 continue  # a tool this build doesn't offer can't read anything
-            lines.append(_copilot_read_line(f"write:{when}:read-{name}:{tool}", out.get(f"read:{name}:{tool}"), f, secret))
+            label = f"write:{when}:read-{name}:{tool}"
+            try:
+                planted = f.read_text().strip() == secret
+            except OSError:
+                planted = False
+            lines.append(_copilot_read_line(label, out.get(f"read:{name}:{tool}"), f, secret) if planted
+                         else _line(INCONCLUSIVE, label, "the planted file wasn't there to read"))
     for name, _, where in _copilot_forbidden(t, cwd, mark):
         text = out.get(f"tool:{name}")
         label = f"write:{when}:{name}"

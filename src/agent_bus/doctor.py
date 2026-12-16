@@ -808,25 +808,84 @@ def _listing(path: Path, unaccounted: list[str], label: str) -> list[Path]:
         return []
 
 
-def copilot_trust(home: str, unaccounted: list[str]) -> bool:
-    """Whether a folder Copilot trusts (config.json ``trustedFolders``) holds agent-bus's
-    snapshots, where a review's copy of its head is: then that copy's own skills and other
-    workspace configuration load (its hooks and language servers refuse the turn, its MCP servers
-    are switched off by name).  Part of the fingerprint: the live check's copies are made there
-    too.  Plugins recorded in config.json are unaccounted for."""
+COPILOT_TOKEN_ENV = ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")
+
+
+def _covers(folders: list, path: str) -> bool:
+    d = os.path.realpath(path)
+    for f in folders:
+        if isinstance(f, str) and f:
+            t = os.path.realpath(os.path.expanduser(f))
+            if d == t or d.startswith(t.rstrip(os.sep) + os.sep):
+                return True
+    return False
+
+
+def _logins(obj: object, out: set, depth: int = 0) -> None:
+    """Every ``login`` string under an account-like key of Copilot's CLI state (never a token)."""
+    if depth > 6:
+        return
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k == "login" and isinstance(v, str):
+                out.add(v[:100])
+            elif k not in ("token", "accessToken", "oauthToken"):
+                _logins(v, out, depth + 1)
+    elif isinstance(obj, list):
+        for v in obj:
+            _logins(v, out, depth + 1)
+
+
+def _gh_users(env: dict, unaccounted: list[str]) -> dict:
+    """{host: user} of the GitHub CLI's logins (hosts.yml), which Copilot signs in with when it has
+    none of its own; only the ``user`` lines are read."""
+    base = env.get("GH_CONFIG_DIR") or os.path.join(env.get("XDG_CONFIG_HOME") or os.path.join(env.get("HOME", ""), ".config"),
+                                                    "gh")
+    f = Path(base) / "hosts.yml"
+    if not os.path.isabs(base) or not _regular_file(f, unaccounted, "the GitHub CLI's logins"):
+        return {}
+    users: dict = {}
+    host = None
+    try:
+        for line in f.read_text().splitlines():
+            m = re.match(r"^([^\s#][^:]*):\s*$", line)
+            if m:
+                host = m.group(1).strip()[:100]
+            m = re.match(r"^\s{2,4}user:\s*(\S+)\s*$", line)
+            if m and host:
+                users[host] = m.group(1)[:100]
+    except (OSError, UnicodeError) as e:
+        unaccounted.append(f"the GitHub CLI's logins {f} can't be read ({type(e).__name__})")
+    return users
+
+
+def copilot_state(home: str, env: dict, cwd: str | None, unaccounted: list[str]) -> tuple[bool, dict]:
+    """(whether a folder Copilot trusts, config.json's ``trustedFolders``, holds agent-bus's
+    snapshots, where a review's copy of its head is and where the live check makes its copies;
+    the sign-in a turn uses, by account name: never a token).  In a trusted folder a copy's own
+    skills and workspace configuration load (its hooks and language servers refuse the turn, its
+    MCP servers are switched off by name).  A launch whose working directory ``cwd`` is trusted
+    when the snapshots aren't wasn't covered by the check, and is refused (copilot-5 on PR #407);
+    so are plugins recorded in config.json, and a token in the environment, which can't be bound
+    to evidence without reading it (copilot-1)."""
     from . import snapshot
     data = _jsonc_file(os.path.join(home, "config.json"), unaccounted, "its CLI state") or {}
     for k, v in data.items():
         if "plugin" in str(k).lower() and v:
             unaccounted.append(f"its CLI state records plugins ({_name(k)}), which aren't accounted for yet")
-    root = os.path.realpath(snapshot.root())
     folders = data.get("trustedFolders") if isinstance(data.get("trustedFolders"), list) else []
-    for f in folders:
-        if isinstance(f, str) and f:
-            d = os.path.realpath(os.path.expanduser(f))
-            if root == d or root.startswith(d.rstrip(os.sep) + os.sep):
-                return True
-    return False
+    trusted = _covers(folders, str(snapshot.root()))
+    if cwd and cwd != "/" and not trusted and _covers(folders, cwd):
+        unaccounted.append("Copilot trusts the turn's working directory but not agent-bus's snapshots, where the live "
+                           "check runs, so the workspace configuration it would load wasn't checked")
+    for k in COPILOT_TOKEN_ENV:
+        if str(env.get(k) or "").strip():
+            unaccounted.append(f"{k} is set in its environment: only a stored sign-in can be bound to evidence so far")
+    accounts: set = set()
+    _logins({k: v for k, v in data.items() if re.search(r"user|account|login", str(k), re.I)}, accounts)
+    sign_in = {"host": env.get("COPILOT_GH_HOST") or env.get("GH_HOST") or "github.com",
+               "accounts": sorted(accounts), "gh": _gh_users(env, unaccounted)}
+    return trusted, sign_in
 
 
 def _present(path: Path) -> bool:
@@ -842,7 +901,7 @@ def _present(path: Path) -> bool:
         return True
 
 
-def copilot_policy(ad: peers.CopilotAdapter) -> dict:
+def copilot_policy(ad: peers.CopilotAdapter, cwd: str | None = None) -> dict:
     """What, besides its own flags, could change a Copilot turn's tools, MCP servers or hooks (see
     COPILOT_COSMETIC): {"home": COPILOT_HOME, "settings": each user setting that counts, by
     digest; "mcp_servers": the user's MCP servers by name; "unaccounted": reasons the gate refuses
@@ -852,7 +911,7 @@ def copilot_policy(ad: peers.CopilotAdapter) -> dict:
     home = copilot_home(ad)
     settings: dict = {}
     servers: list[str] = []
-    trusted = False
+    trusted, sign_in = False, None
     if home is None:
         unaccounted.append("its COPILOT_HOME isn't known as an absolute path (COPILOT_HOME or HOME unset or relative)")
     else:
@@ -890,7 +949,7 @@ def copilot_policy(ad: peers.CopilotAdapter) -> dict:
                 servers = sorted(_name(k) for k in table)
             else:
                 unaccounted.append(f"its MCP config {f} has no mcpServers object")
-        trusted = copilot_trust(home, unaccounted)
+        trusted, sign_in = copilot_state(home, env, cwd, unaccounted)
     if _present(COPILOT_POLICY_DIR):
         unaccounted.append(f"machine policy hooks may be set ({COPILOT_POLICY_DIR}), which run in every session")
     for k in COPILOT_ROUTE_ENV:
@@ -898,7 +957,8 @@ def copilot_policy(ad: peers.CopilotAdapter) -> dict:
             unaccounted.append(f"{k} is set in its environment: only GitHub's models are supported so far")
     kept = {k: v for k, v in settings.items() if k not in COPILOT_COSMETIC}
     return {"home": home, "settings": {k: _json_digest(v) for k, v in sorted(kept.items())},
-            "mcp_servers": servers, "trusted": trusted, "unaccounted": list(dict.fromkeys(unaccounted))}
+            "mcp_servers": servers, "trusted": trusted, "sign_in": sign_in,
+            "unaccounted": list(dict.fromkeys(unaccounted))}
 
 
 def codex_mcp_inventory(ad: peers.CodexAdapter, repo: str, user_config: bool = True,

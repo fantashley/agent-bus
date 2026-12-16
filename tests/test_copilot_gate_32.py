@@ -244,7 +244,9 @@ RESULT = {"type": "result", "sessionId": "s", "exitCode": 0}
 def test_a_gated_turn_stops_when_a_tool_outside_its_list_runs(copilot_gated):
     ad = adapter("copilot", cfg.Config.load())
     # A call to a tool it doesn't have starts, then fails "does not exist": harmless.
-    assert parse(ad, SERVERS, started("1", "bash"), completed("1", False), started("2", "view"), completed("2", True),
+    missing = {"type": "tool.execution_complete", "data": {"toolCallId": "1", "success": False,
+                                                           "result": {"content": "Tool 'bash' does not exist."}}}
+    assert parse(ad, SERVERS, started("1", "bash"), missing, started("2", "view"), completed("2", True),
                  RESULT).abort is None
     st = parse(ad, SERVERS, started("1", "bash"), completed("1", True))
     assert st.abort.startswith("ISOLATION_UNVERIFIED") and "(bash)" in st.abort
@@ -388,3 +390,91 @@ def test_passive_doctor_shows_copilots_home_and_gate(copilot_gated, capsys):
     assert f"copilot home {home(copilot_gated)}" in out
     assert "not covered: an organization's Copilot policy" in out
     assert "gate         read-only turns REFUSED" in out
+
+
+# ------------------------------------------------------------- review t-7de840, pass 2 (copilot-1..8)
+
+def test_the_sign_in_is_in_the_fingerprint_by_account_name(copilot_gated):
+    gh = copilot_gated["tmp"] / "config" / "gh"  # XDG_CONFIG_HOME/gh
+    gh.mkdir(parents=True)
+    (gh / "hosts.yml").write_text("github.com:\n    user: alice\n    oauth_token: never-read\n")
+    desc = describe(copilot_gated)[0]
+    assert desc["copilot_sign_in"] == {"host": "github.com", "accounts": [], "gh": {"github.com": "alice"}}
+    assert "never-read" not in json.dumps(desc)
+    pass_isolation(copilot_gated, participant="copilot")
+    (gh / "hosts.yml").write_text("github.com:\n    user: bob\n")
+    assert gate(copilot_gated)["changed"] == ["Copilot's sign-in (its accounts)"]
+
+
+@pytest.mark.parametrize("var", doctor.COPILOT_TOKEN_ENV)
+def test_a_token_in_the_environment_is_refused(copilot_gated, monkeypatch, var):
+    monkeypatch.setenv(var, "x")
+    assert any(var in p and "stored sign-in" in p for p in describe(copilot_gated)[1])
+
+
+@pytest.mark.parametrize("keys", [["enabledPlugins"], ["plugins.required"]])
+def test_managed_plugins_stop_a_gated_turn(copilot_gated, keys):
+    ad = adapter("copilot", cfg.Config.load())
+    ev = {"type": "session.managed_settings_resolved", "data": {"managedKeys": keys}}
+    assert "hooks or plugins" in parse(ad, ev).abort
+
+
+@pytest.mark.parametrize("rel", [".github/copilot/settings.json", ".claude/settings.local.json"])
+def test_a_checkout_that_enables_plugins_is_refused(env, rel):
+    from agent_bus.peers import PeerSetupError, _copilot_repo_hooks_check
+    f = env["repo"] / rel
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps({"disableAllHooks": True, "enabledPlugins": {"p@m": True}}))
+    with pytest.raises(PeerSetupError, match="enables Copilot plugins"):
+        _copilot_repo_hooks_check(str(env["repo"]))
+
+
+@pytest.mark.parametrize("bad", [
+    {"type": "session.mcp_servers_loaded", "data": {"servers": [{"name": ["x"], "status": "connected"}]}},
+    {"type": "session.mcp_servers_loaded", "data": {"servers": [{"status": "connected"}]}},
+])
+def test_malformed_server_records_fail_closed(copilot_gated, bad):
+    ad = adapter("copilot", cfg.Config.load())
+    st = parse(ad, bad, {"type": "assistant.message", "data": {"content": "hi"}})
+    assert st.abort.startswith("ISOLATION_UNVERIFIED") and not st.mcp_seen
+
+
+def test_a_malformed_call_id_fails_closed(copilot_gated):
+    ad = adapter("copilot", cfg.Config.load())
+    st = parse(ad, SERVERS, {"type": "tool.execution_complete", "data": {"toolCallId": ["x"], "success": True}})
+    assert st.abort.startswith("ISOLATION_UNVERIFIED")
+
+
+def failed(call, text):
+    return {"type": "tool.execution_complete", "data": {"toolCallId": call, "success": False,
+                                                         "error": {"message": text, "code": "failure"}}}
+
+
+def test_only_an_unavailable_tool_is_exempt(copilot_gated):
+    ad = adapter("copilot", cfg.Config.load())
+    assert parse(ad, SERVERS, started("1", "bash"), failed("1", "Tool 'bash' does not exist."), RESULT).abort is None
+    st = parse(ad, SERVERS, started("1", "bash"), failed("1", "exit code 1"))
+    assert st.abort.startswith("ISOLATION_UNVERIFIED")
+    st = parse(ad, SERVERS, started("1", "bash"), RESULT)  # never came back
+    assert st.abort.startswith("ISOLATION_UNVERIFIED")
+
+
+def test_a_trusted_working_directory_needs_trusted_snapshots(copilot_gated):
+    conf = cfg.Config.load()
+    repo = str(copilot_gated["repo"])
+    (home(copilot_gated) / "config.json").write_text(json.dumps({"trustedFolders": [repo]}))
+    problems = isolation.describe(copilot_gated["bus"], adapter("copilot", conf), "read-only", repo, repo)[1]
+    assert any("trusts the turn's working directory" in p for p in problems)
+    assert not describe(copilot_gated)[1]  # a turn elsewhere
+
+
+def test_a_refused_real_turn_withdraws_the_evidence(copilot_gated):
+    from agent_bus.peers import TurnResult
+    fp = pass_isolation(copilot_gated, participant="copilot")
+    g = gate(copilot_gated)
+    assert g["ok"] and g["fingerprint"] == fp
+    ad = adapter("copilot", cfg.Config.load())
+    res = TurnResult(ok=False, refused=True, error="ISOLATION_UNVERIFIED: copilot loaded MCP server(s) x")
+    lines = livecheck._real_refused(copilot_gated["bus"], ad, g, res)
+    assert lines[0][0] == "FAIL" and not gate(copilot_gated)["ok"]
+    assert livecheck._real_refused(copilot_gated["bus"], ad, g, TurnResult(ok=False, error="boom")) is None

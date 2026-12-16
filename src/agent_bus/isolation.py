@@ -219,12 +219,13 @@ def describe(bus, ad, mode: str, launch_dir: str, cwd: str, path: str | None = N
             kept = broker.sandbox_path("", list(dirs or ()), broker.masked_paths(ad.config))[0].split(os.pathsep)
             desc["commands_path"] = {"review_path": [d for d in dict.fromkeys(dirs or ()) if d in kept]}
     elif ad.agent == "copilot":
-        pol = doctor.copilot_policy(ad)
+        pol = doctor.copilot_policy(ad, cwd)
         problems += [f"its Copilot settings can't all be accounted for: {why}" for why in pol["unaccounted"]]
         desc["copilot_home"] = pol["home"]
         desc["copilot_settings"] = pol["settings"]
         desc["mcp_servers"] = pol["mcp_servers"]
         desc["copilot_trusted"] = pol["trusted"]
+        desc["copilot_sign_in"] = pol["sign_in"]
     return desc, problems
 
 
@@ -400,7 +401,8 @@ _NAMES = {"executable": "the executable", "version": "the CLI version", "recipe"
           "mcp_servers": "the configured MCP servers", "cloud_config": "the sign-in", "claude_auth": "the sign-in",
           "claude_settings": "Claude Code's user settings", "plugins": "the Claude Code plugins",
           "copilot_home": "COPILOT_HOME", "copilot_settings": "Copilot's user settings",
-          "copilot_trusted": "whether a folder Copilot trusts holds agent-bus's snapshots"}
+          "copilot_trusted": "whether a folder Copilot trusts holds agent-bus's snapshots",
+          "copilot_sign_in": "Copilot's sign-in (its accounts)"}
 
 
 def _short(value: object, n: int = 80) -> str:

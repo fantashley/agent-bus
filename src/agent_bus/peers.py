@@ -196,6 +196,7 @@ class StreamState:
     # server it couldn't switch off went live): the CLI is stopped at once and the turn fails.
     abort: str | None = None
     mcp_seen: bool = False  # Copilot listed the MCP servers it loaded (#32)
+    unlisted: set = field(default_factory=set)  # Copilot calls of tools outside the turn's list, still open (#32)
     # Set by the parser on the line where a tool call ended (#292): a "resume" check-in stops the
     # CLI there.  ``done``: the turn's result arrived (a stream-json stdin is closed then).
     boundary: bool = False
@@ -3643,17 +3644,23 @@ def _copilot_repo_hooks_check(cwd: str, repo_root: bool = True) -> None:
         return data if isinstance(data, dict) else {}
 
     found = []
+    plugins = []
     for root in roots:
         # Each file is read and parsed once, so a save between two reads can't slip past or
         # raise (#100).
-        settings = {rel: load(root / rel) for rel in _COPILOT_HOOK_SETTINGS[:2] if (root / rel).is_file()}
+        loaded = {rel: load(root / rel) for rel in _COPILOT_HOOK_SETTINGS if (root / rel).is_file()}
+        settings = {rel: loaded[rel] for rel in _COPILOT_HOOK_SETTINGS[:2] if rel in loaded}
+        # A trusted repository's settings can install and enable plugins, which bring hooks of
+        # their own, whatever disableAllHooks says of the repository's own (#32, copilot-2 on PR #407).
+        plugins += [root / rel for rel, data in loaded.items()
+                    if data.get("enabledPlugins") or data.get("extraKnownMarketplaces")]
         off = None
         for rel in _COPILOT_HOOK_SETTINGS[:2]:  # the local file is applied last
             if "disableAllHooks" in settings.get(rel, {}):
                 off = settings[rel]["disableAllHooks"]
         if off is True:
             continue
-        settings.update({rel: load(root / rel) for rel in _COPILOT_HOOK_SETTINGS[2:] if (root / rel).is_file()})
+        settings.update({rel: loaded[rel] for rel in _COPILOT_HOOK_SETTINGS[2:] if rel in loaded})
         hooks_dir = root / ".github" / "hooks"
         try:
             hook_files = sorted(p for p in hooks_dir.iterdir() if p.suffix == ".json") if hooks_dir.is_dir() else []
@@ -3677,6 +3684,11 @@ def _copilot_repo_hooks_check(cwd: str, repo_root: bool = True) -> None:
         raise PeerSetupError(
             "PEER_SETUP: this checkout defines language servers Copilot can start outside a read-only turn ("
             + ", ".join(str(f) for f in lsp) + "); refusing to run the turn. Remove them to review it with Copilot.")
+    if plugins:
+        raise PeerSetupError(
+            "PEER_SETUP: this checkout enables Copilot plugins, whose hooks can run outside a read-only turn ("
+            + ", ".join(str(f) for f in plugins) + "); refusing to run the turn. Remove enabledPlugins and "
+            "extraKnownMarketplaces from them to review it with Copilot.")
     if found:
         raise PeerSetupError(
             "PEER_SETUP: this checkout defines hooks Copilot can run outside a read-only turn ("
@@ -3851,6 +3863,25 @@ class CopilotAdapter(Adapter):
         from . import isolation
         return self.agent in isolation.GATED
 
+    def allowed_tools(self) -> set:
+        return set(self.tool_list()) | set(self.extra_tools)
+
+    @staticmethod
+    def unlisted_ran(data: dict, st) -> bool:
+        """Whether a tool.execution_complete shows a tool outside the turn's list ran: one whose
+        start was outside it (``st.unlisted``), or that no start named, that didn't come back as
+        "does not exist" (1.0.127's refusal of a tool the turn doesn't have).  Closes its call."""
+        call = data.get("toolCallId")
+        if not isinstance(call, str) or (call not in st.tool_names and data.get("success") is True):
+            return True
+        if call not in st.unlisted:
+            return False
+        st.unlisted.discard(call)
+        result = data.get("result") if isinstance(data.get("result"), dict) else {}
+        err = data.get("error") if isinstance(data.get("error"), dict) else {}
+        missing = any("does not exist" in x for x in (result.get("content"), err.get("message")) if isinstance(x, str))
+        return not (data.get("success") is False and missing)
+
     def isolation_request(self):
         return {"write": [f"--available-tools={','.join(self.tool_list())}",
                           *(f"--deny-tool={rule}" for rule in COPILOT_DENY), "--no-ask-user", "--disallow-temp-dir"],
@@ -3913,22 +3944,25 @@ class CopilotAdapter(Adapter):
         elif typ == "session.managed_settings_resolved" and gated:
             # An organization's or device's policy (1.0.127: reported on resumed turns): its hooks
             # run in every session, outside the turn's tools, and nothing switches them off (#32).
+            # Managed plugins (enabledPlugins) can bring hooks of their own (copilot-1 on PR #407).
             keys = data.get("managedKeys")
-            if not isinstance(keys, list) or any("hook" in str(k).lower() for k in keys):
+            if not isinstance(keys, list) or any(w in str(k).lower() for k in keys for w in ("hook", "plugin")):
                 st.abort = ("ISOLATION_UNVERIFIED: copilot's managed settings "
-                            + ("weren't in the expected format" if not isinstance(keys, list) else "define hooks")
+                            + ("weren't in the expected format" if not isinstance(keys, list) else "define hooks or plugins")
                             + ", which would run outside the turn's tools; refusing to use the turn")
         elif typ == "session.mcp_servers_loaded":
             # Fail closed: every server should come up disabled.  One that is live (or in a
             # state we don't know) wasn't switched off, so the turn stops before it runs.
             servers = data.get("servers")
-            st.mcp_seen = True
-            if not isinstance(servers, list) or not all(isinstance(s, dict) for s in servers):
+            # Every record a dict with a string name, before anything is looked up (copilot-3 on PR #407).
+            if not isinstance(servers, list) or not all(isinstance(s, dict) and isinstance(s.get("name"), str)
+                                                        for s in servers):
                 # A shape we can't check is format drift: fail closed rather than skip it (#100).
                 st.abort = (f"{'ISOLATION_UNVERIFIED' if gated else 'PEER_SETUP'}: copilot's session.mcp_servers_loaded event isn't in the "
                             "expected format, so agent-bus can't check its MCP servers are off; "
                             "refusing to run the turn")
                 return
+            st.mcp_seen = True
             live = sorted({_safe_name(s.get("name")) for s in servers
                            if s.get("status") != "disabled" and s.get("name") not in self.live_servers_ok})
             if live:
@@ -3943,20 +3977,26 @@ class CopilotAdapter(Adapter):
             args = data.get("arguments") if isinstance(data.get("arguments"), dict) else {}
             hint = next((args[k] for k in ("path", "pattern", "query", "url") if isinstance(args.get(k), str)), "")
             emit("tool", _short(f"{_safe_name(data.get('toolName'))} {hint}".strip()))
-            if isinstance(data.get("toolCallId"), str):
-                st.tool_names[data["toolCallId"]] = _safe_name(data.get("toolName"))
-        elif (typ == "tool.execution_complete" and data.get("success") is True and gated
-              and st.tool_names.get(data.get("toolCallId")) not in set(self.tool_list()) | self.extra_tools):
+            call = data.get("toolCallId")
+            if isinstance(call, str):
+                st.tool_names[call] = _safe_name(data.get("toolName"))
+            if gated and data.get("toolName") not in self.allowed_tools():
+                st.unlisted.add(call if isinstance(call, str) else "")
+        elif typ == "tool.execution_complete" and gated and self.unlisted_ran(data, st):
             # Only the tools the turn asked for can run (--available-tools).  A call to any other
-            # starts and then fails as "does not exist" (1.0.127); one that succeeds, or one whose
-            # tool can't be told (no start event names it), means the turn can't be shown to have
-            # run as its evidence says: stop it before its output is used (#32, copilot-neon-3).
+            # starts and then fails as "does not exist" (1.0.127); one that succeeds or fails any
+            # other way, or whose tool can't be told (no start event names it), means the turn
+            # can't be shown to have run as its evidence says: stop it before its output is used
+            # (#32, copilot-neon-3, copilot-4 on PR #407).
+            call = data.get("toolCallId")
             st.abort = (f"ISOLATION_UNVERIFIED: copilot ran a tool outside the turn's tool list "
-                        f"({st.tool_names.get(data.get('toolCallId'), 'unknown')}); refusing to use the turn")
+                        f"({st.tool_names.get(call, 'unknown') if isinstance(call, str) else 'unknown'}); "
+                        "refusing to use the turn")
         elif typ == "tool.execution_complete" and data.get("success") is False:
             err = data.get("error")
             why = err.get("message") if isinstance(err, dict) else err
-            name = st.tool_names.get(data.get("toolCallId"), "tool")
+            call = data.get("toolCallId")
+            name = st.tool_names.get(call, "tool") if isinstance(call, str) else "tool"
             emit("tool_failed", _short(name + (f": {why}" if isinstance(why, str) else ""), 200))
         elif typ == "session.usage_checkpoint":
             st.usage = _copilot_usage(data)
@@ -3968,6 +4008,9 @@ class CopilotAdapter(Adapter):
             code = obj.get("exitCode")
             if isinstance(code, int) and code != 0 and not st.error:
                 st.error = f"copilot reported exit code {code}"
+            elif gated and st.unlisted and not st.error:
+                st.abort = ("ISOLATION_UNVERIFIED: copilot started a tool outside the turn's tool list that never "
+                            "came back as unavailable; refusing to use the turn")
 
 
 def _copilot_usage(data: dict) -> dict | None:

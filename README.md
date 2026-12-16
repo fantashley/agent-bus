@@ -2289,13 +2289,20 @@ check found (`agent-bus doctor --agent copilot` shows it):
   A folder among those that isn't one, or a file that can't be read, refuses too. To keep any of those for yourself, give the participant a
   `COPILOT_HOME` of its own in its `env`;
 - another model route in the turn's environment (`COPILOT_PROVIDER_BASE_URL`,
-  `COPILOT_PROVIDER_API_KEY_COMMAND`, `COPILOT_PROVIDERS_CONFIG`, `COPILOT_OFFLINE`), and a
-  `COPILOT_HOME` that isn't known as an absolute path.
+  `COPILOT_PROVIDER_API_KEY_COMMAND`, `COPILOT_PROVIDERS_CONFIG`, `COPILOT_OFFLINE`), a token in
+  it (`COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`: evidence can't be bound to one without
+  reading it), and a `COPILOT_HOME` that isn't known as an absolute path;
+- a turn whose working directory Copilot trusts when it doesn't trust agent-bus's snapshots
+  (where the check runs);
+- and, at each launch, a checkout (or added directory) whose Copilot or Claude settings enable
+  plugins or add marketplaces (`enabledPlugins`, `extraKnownMarketplaces`), as one with hooks or
+  language servers already was.
 
 A Copilot launch configuration is the common part above plus its `COPILOT_HOME`, each key of its
 `settings.json` (read as JSONC, as Copilot reads it) by digest without the cosmetic ones (model,
-theme, effort level, banner and the like), the names of the servers in its `mcp-config.json`, and
-whether a folder Copilot trusts (`config.json`'s `trustedFolders`) holds agent-bus's snapshots: in
+theme, effort level, banner and the like), the names of the servers in its `mcp-config.json`, its sign-in by account name (the logins its
+`config.json` records and the GitHub CLI's `hosts.yml` users, and the GitHub host; never a token),
+and whether a folder Copilot trusts (`config.json`'s `trustedFolders`) holds agent-bus's snapshots: in
 a trusted folder a review's copy of its head loads its own skills and workspace configuration
 (its hooks and language servers refuse the turn, its MCP servers are switched off by name), so the
 check makes its copies there too. **Not covered:** an organization's
@@ -2328,13 +2335,16 @@ The check, per configuration, after the common rules above:
   its managed settings with no hooks. With `--no-real` this is skipped and Copilot's evidence stays
   inconclusive.
 
-Then, as for Codex, one real turn pair checks the stream format, resume and web fetch.
+Then, as for Codex, one real turn pair checks the stream format, resume and web fetch (which must
+come back without failing).
 
 **Every gated Copilot turn checks itself too**: it is stopped when an MCP server isn't disabled,
 when it replies, runs a tool or ends cleanly before listing its MCP servers (or lists them in a
-shape agent-bus can't check), when a tool outside its tool list succeeds or a tool no start event
-named does (a call to a tool it doesn't have starts and then fails, which is harmless), or when it
-reports managed settings with hooks. Then, as for Claude, the turn fails before its output is used, the launch
+shape agent-bus can't check), when a tool outside its tool list does anything but come back "does
+not exist" (Copilot starts, then refuses, a call to a tool the turn doesn't have, which is
+harmless), or a tool no start event named succeeds, or when it reports managed settings with hooks
+or plugins. A real turn of `doctor --live` stopped that way withdraws the evidence too, and isn't
+resumed. Then, as for Claude, the turn fails before its output is used, the launch
 configuration's evidence is withdrawn until `doctor --live` runs again, the session it added to
 is unpinned, and the thread is told.
 
