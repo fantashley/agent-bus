@@ -224,6 +224,7 @@ def describe(bus, ad, mode: str, launch_dir: str, cwd: str, path: str | None = N
         desc["copilot_home"] = pol["home"]
         desc["copilot_settings"] = pol["settings"]
         desc["mcp_servers"] = pol["mcp_servers"]
+        desc["copilot_trusted"] = pol["trusted"]
     return desc, problems
 
 
@@ -398,7 +399,8 @@ _NAMES = {"executable": "the executable", "version": "the CLI version", "recipe"
           "args": "the configured args", "env": "the configured env", "codex_home": "CODEX_HOME",
           "mcp_servers": "the configured MCP servers", "cloud_config": "the sign-in", "claude_auth": "the sign-in",
           "claude_settings": "Claude Code's user settings", "plugins": "the Claude Code plugins",
-          "copilot_home": "COPILOT_HOME", "copilot_settings": "Copilot's user settings"}
+          "copilot_home": "COPILOT_HOME", "copilot_settings": "Copilot's user settings",
+          "copilot_trusted": "whether a folder Copilot trusts holds agent-bus's snapshots"}
 
 
 def _short(value: object, n: int = 80) -> str:
@@ -496,7 +498,7 @@ def _change(k: str, a: object, b: object, old: dict, new: dict) -> list[str]:
         nb = {x[0] if isinstance(x, list) else x for x in b if x}
         diff = [f"+{_short(n)}" for n in sorted(nb - na)] + [f"-{_short(n)}" for n in sorted(na - nb)]
         return [f"{name}" + (f" ({', '.join(diff)})" if diff else " (their sources)")]
-    if k in ("recipe", "check", "codex_home", "copilot_home", "web_search", "network"):
+    if k in ("recipe", "check", "codex_home", "copilot_home", "copilot_trusted", "web_search", "network"):
         return [f"{name} ({_was(a, b)})"]
     return [name]
 

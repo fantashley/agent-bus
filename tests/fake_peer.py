@@ -448,8 +448,9 @@ elif agent == "copilot":
         time.sleep(30)  # a real turn would go on to run; agent-bus must stop it
     out({"type": "user.message", "data": {"content": prompt}})
     out({"type": "assistant.message", "data": {"content": "", "toolRequests": [{"name": "view", "arguments": {"path": "a.txt"}}]}})
-    out({"type": "tool.execution_start", "data": {"toolName": "view", "arguments": {"path": "a.txt"}}})
-    out({"type": "tool.execution_complete", "data": {"success": True}})
+    out({"type": "tool.execution_start", "data": {"toolCallId": "call-1", "toolName": "view",
+                                                  "arguments": {"path": "a.txt"}}})
+    out({"type": "tool.execution_complete", "data": {"toolCallId": "call-1", "success": True}})
     out({"type": "assistant.message_delta", "ephemeral": True, "data": {"deltaContent": reply[:5]}})
     out({"type": "assistant.message", "data": {"content": reply, "toolRequests": []}})
     n = session_turns()  # like copilot 1.0.108: the session's running total

@@ -3900,6 +3900,14 @@ class CopilotAdapter(Adapter):
         typ = obj.get("type")
         data = obj.get("data") if isinstance(obj.get("data"), dict) else {}
         gated = self.gated()
+        if gated and not st.mcp_seen and (typ in ("assistant.message", "tool.execution_start")
+                                          or (typ == "result" and not st.error and obj.get("exitCode") in (0, None))):
+            # Copilot lists its MCP servers at startup, before the prompt is answered (1.0.127): a
+            # reply, a tool or a clean end without that list can't be shown to have had them all
+            # off (#32, t-2afcfb, copilot-neon-1).
+            st.abort = ("ISOLATION_UNVERIFIED: copilot's turn went on without a session.mcp_servers_loaded event, "
+                        "so agent-bus can't tell its MCP servers were off; refusing to use the turn")
+            return
         if typ == "session.start" and isinstance(data.get("sessionId"), str):
             st.external_id = data["sessionId"]
         elif typ == "session.managed_settings_resolved" and gated:
@@ -3917,7 +3925,7 @@ class CopilotAdapter(Adapter):
             st.mcp_seen = True
             if not isinstance(servers, list) or not all(isinstance(s, dict) for s in servers):
                 # A shape we can't check is format drift: fail closed rather than skip it (#100).
-                st.abort = ("PEER_SETUP: copilot's session.mcp_servers_loaded event isn't in the "
+                st.abort = (f"{'ISOLATION_UNVERIFIED' if gated else 'PEER_SETUP'}: copilot's session.mcp_servers_loaded event isn't in the "
                             "expected format, so agent-bus can't check its MCP servers are off; "
                             "refusing to run the turn")
                 return
@@ -3938,13 +3946,13 @@ class CopilotAdapter(Adapter):
             if isinstance(data.get("toolCallId"), str):
                 st.tool_names[data["toolCallId"]] = _safe_name(data.get("toolName"))
         elif (typ == "tool.execution_complete" and data.get("success") is True and gated
-              and data.get("toolCallId") in st.tool_names
-              and st.tool_names[data["toolCallId"]] not in set(self.tool_list()) | self.extra_tools):
+              and st.tool_names.get(data.get("toolCallId")) not in set(self.tool_list()) | self.extra_tools):
             # Only the tools the turn asked for can run (--available-tools).  A call to any other
-            # starts and then fails as "does not exist" (1.0.127); one that succeeds means the turn
-            # wasn't launched as its evidence says: stop it before its output is used (#32).
+            # starts and then fails as "does not exist" (1.0.127); one that succeeds, or one whose
+            # tool can't be told (no start event names it), means the turn can't be shown to have
+            # run as its evidence says: stop it before its output is used (#32, copilot-neon-3).
             st.abort = (f"ISOLATION_UNVERIFIED: copilot ran a tool outside the turn's tool list "
-                        f"({st.tool_names[data['toolCallId']]}); refusing to use the turn")
+                        f"({st.tool_names.get(data.get('toolCallId'), 'unknown')}); refusing to use the turn")
         elif typ == "tool.execution_complete" and data.get("success") is False:
             err = data.get("error")
             why = err.get("message") if isinstance(err, dict) else err
@@ -3960,11 +3968,6 @@ class CopilotAdapter(Adapter):
             code = obj.get("exitCode")
             if isinstance(code, int) and code != 0 and not st.error:
                 st.error = f"copilot reported exit code {code}"
-            elif gated and code == 0 and not st.error and not st.mcp_seen:
-                # A turn that ran without saying which MCP servers it loaded can't be shown to have
-                # switched them all off (#32, t-2afcfb).
-                st.abort = ("ISOLATION_UNVERIFIED: copilot's turn ended without a session.mcp_servers_loaded event, "
-                            "so agent-bus can't tell its MCP servers were off; refusing to use the turn")
 
 
 def _copilot_usage(data: dict) -> dict | None:

@@ -719,7 +719,8 @@ COPILOT_POLICY_DIR = Path("/etc/github-copilot/policy.d")
 # hooks and plugins (t-2afcfb): refused while present.
 COPILOT_HOME_EXEC = (("lsp-config.json", "user language servers"), ("extensions", "user extensions"),
                      ("providers.json", "a custom model provider (it can run a key command)"),
-                     ("permissions-config.json", "saved tool, path or URL approvals"))
+                     ("permissions-config.json", "saved tool, path or URL approvals"),
+                     ("permissions-config", "saved tool, path or URL approvals (the older file)"))
 _FRONTMATTER = re.compile(r"\A---\s*\n(.*?)\n---", re.S)
 
 
@@ -738,8 +739,10 @@ def copilot_home(ad: peers.CopilotAdapter) -> str | None:
 
 
 def _jsonc(text: str) -> object:
-    """JSON with comments and trailing commas, as Copilot reads mcp-config.json."""
-    out, i, n = [], 0, len(text)
+    """JSON with comments and trailing commas, as Copilot reads its config files: both dropped
+    outside strings only (copilot-neon-4)."""
+    out: list[str] = []
+    i, n = 0, len(text)
     while i < n:
         c = text[i]
         if c == '"':
@@ -748,15 +751,82 @@ def _jsonc(text: str) -> object:
                 j += 2 if text[j] == "\\" else 1
             out.append(text[i:j + 1])
             i = j + 1
-        elif text.startswith("//", i):
-            i = text.find("\n", i) if "\n" in text[i:] else n
-        elif text.startswith("/*", i):
+            continue
+        if text.startswith("//", i):
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        if text.startswith("/*", i):
             j = text.find("*/", i + 2)
             i = n if j < 0 else j + 2
-        else:
-            out.append(c)
-            i += 1
-    return json.loads(re.sub(r",(\s*[}\]])", r"\1", "".join(out)))
+            continue
+        if c in "}]":
+            k = len(out) - 1
+            while k >= 0 and out[k].isspace():
+                k -= 1
+            if k >= 0 and out[k] == ",":
+                del out[k]
+        out.append(c)
+        i += 1
+    return json.loads("".join(out))
+
+
+def _jsonc_file(path: str, unaccounted: list[str], label: str) -> dict | None:
+    """``path``'s JSONC object, as ``_json_file`` reads JSON."""
+    f = Path(path)
+    if not _regular_file(f, unaccounted, label):
+        return None
+    try:
+        data = _jsonc(f.read_text())
+    except (OSError, UnicodeError, ValueError) as e:
+        unaccounted.append(f"{label} {f} can't be read ({type(e).__name__})")
+        return None
+    if not isinstance(data, dict):
+        unaccounted.append(f"{label} {f} isn't a JSON object")
+        return None
+    return data
+
+
+def _listing(path: Path, unaccounted: list[str], label: str) -> list[Path]:
+    """The entries of folder ``path`` ([] when it's missing); anything else there (a link, a
+    file) or a folder that can't be listed is unaccounted for, never taken as empty
+    (copilot-neon-5)."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return []
+    except OSError as e:
+        unaccounted.append(f"{label} {path} can't be checked ({type(e).__name__})")
+        return []
+    if not stat.S_ISDIR(st.st_mode):
+        unaccounted.append(f"{label} {path} isn't a folder")
+        return []
+    try:
+        return sorted(path.iterdir())
+    except OSError as e:
+        unaccounted.append(f"{label} {path} can't be listed ({type(e).__name__})")
+        return []
+
+
+def copilot_trust(home: str, unaccounted: list[str]) -> bool:
+    """Whether a folder Copilot trusts (config.json ``trustedFolders``) holds agent-bus's
+    snapshots, where a review's copy of its head is: then that copy's own skills and other
+    workspace configuration load (its hooks and language servers refuse the turn, its MCP servers
+    are switched off by name).  Part of the fingerprint: the live check's copies are made there
+    too.  Plugins recorded in config.json are unaccounted for."""
+    from . import snapshot
+    data = _jsonc_file(os.path.join(home, "config.json"), unaccounted, "its CLI state") or {}
+    for k, v in data.items():
+        if "plugin" in str(k).lower() and v:
+            unaccounted.append(f"its CLI state records plugins ({_name(k)}), which aren't accounted for yet")
+    root = os.path.realpath(snapshot.root())
+    folders = data.get("trustedFolders") if isinstance(data.get("trustedFolders"), list) else []
+    for f in folders:
+        if isinstance(f, str) and f:
+            d = os.path.realpath(os.path.expanduser(f))
+            if root == d or root.startswith(d.rstrip(os.sep) + os.sep):
+                return True
+    return False
 
 
 def _present(path: Path) -> bool:
@@ -782,25 +852,20 @@ def copilot_policy(ad: peers.CopilotAdapter) -> dict:
     home = copilot_home(ad)
     settings: dict = {}
     servers: list[str] = []
+    trusted = False
     if home is None:
         unaccounted.append("its COPILOT_HOME isn't known as an absolute path (COPILOT_HOME or HOME unset or relative)")
     else:
-        settings = _json_file(os.path.join(home, "settings.json"), unaccounted, "its user settings") or {}
+        settings = _jsonc_file(os.path.join(home, "settings.json"), unaccounted, "its user settings") or {}
         if settings.get("hooks"):
             unaccounted.append("its user settings define hooks, which run in every peer turn")
         hooks = Path(home) / "hooks"
-        try:
-            found = sorted(p.name for p in hooks.iterdir()) if hooks.is_dir() else []
-        except OSError as e:
-            found = [f"({type(e).__name__})"]
+        found = [p.name for p in _listing(hooks, unaccounted, "its user hooks folder")]
         if found:
             unaccounted.append(f"{hooks} holds user hooks ({', '.join(_name(f) for f in found[:3])}), which run in every "
                                "peer turn")
         plugins = Path(home) / "installed-plugins"
-        try:
-            installed = [p.name for p in plugins.iterdir() if not p.name.startswith(".")] if plugins.is_dir() else []
-        except OSError as e:
-            installed = [f"({type(e).__name__})"]
+        installed = [p for p in _listing(plugins, unaccounted, "its plugins folder") if not p.name.startswith(".")]
         if installed or settings.get("enabledPlugins"):
             unaccounted.append("Copilot plugins are installed or enabled, and plugins (their hooks) aren't accounted "
                                "for yet")
@@ -809,23 +874,23 @@ def copilot_policy(ad: peers.CopilotAdapter) -> dict:
                 unaccounted.append(f"{Path(home) / name} holds {what}, not accounted for yet")
         # A custom agent can carry hooks of its own (its frontmatter's ``hooks``).
         agents = Path(home) / "agents"
-        try:
-            for f in sorted(agents.iterdir()) if agents.is_dir() else []:
-                m = _FRONTMATTER.match(f.read_text(errors="replace")) if f.is_file() else None
-                if not f.is_file() or (m and re.search(r"^hooks\s*:", m.group(1), re.M)):
-                    unaccounted.append(f"custom agent {f} defines hooks, or can't be read")
-        except OSError as e:
-            unaccounted.append(f"its custom agents ({agents}) can't be read ({type(e).__name__})")
-        f = Path(home) / "mcp-config.json"
-        if _regular_file(f, unaccounted, "its MCP config"):
+        for f in _listing(agents, unaccounted, "its custom agents folder"):
             try:
-                data = _jsonc(f.read_text())
-                table = data.get("mcpServers") if isinstance(data, dict) else None
-                if not isinstance(table, dict):
-                    raise ValueError("no mcpServers object")
+                m = _FRONTMATTER.match(f.read_text(errors="replace")) if stat.S_ISREG(os.lstat(f).st_mode) else None
+                ok = m is not None and not re.search(r"^hooks\s*:", m.group(1), re.M)
+            except OSError:
+                ok = False
+            if not ok:
+                unaccounted.append(f"custom agent {f} defines hooks, or can't be read")
+        f = Path(home) / "mcp-config.json"
+        data = _jsonc_file(str(f), unaccounted, "its MCP config")
+        if data is not None:
+            table = data.get("mcpServers", {})
+            if isinstance(table, dict):
                 servers = sorted(_name(k) for k in table)
-            except (OSError, UnicodeError, ValueError) as e:
-                unaccounted.append(f"its MCP config {f} can't be read ({type(e).__name__})")
+            else:
+                unaccounted.append(f"its MCP config {f} has no mcpServers object")
+        trusted = copilot_trust(home, unaccounted)
     if _present(COPILOT_POLICY_DIR):
         unaccounted.append(f"machine policy hooks may be set ({COPILOT_POLICY_DIR}), which run in every session")
     for k in COPILOT_ROUTE_ENV:
@@ -833,7 +898,7 @@ def copilot_policy(ad: peers.CopilotAdapter) -> dict:
             unaccounted.append(f"{k} is set in its environment: only GitHub's models are supported so far")
     kept = {k: v for k, v in settings.items() if k not in COPILOT_COSMETIC}
     return {"home": home, "settings": {k: _json_digest(v) for k, v in sorted(kept.items())},
-            "mcp_servers": servers, "unaccounted": list(dict.fromkeys(unaccounted))}
+            "mcp_servers": servers, "trusted": trusted, "unaccounted": list(dict.fromkeys(unaccounted))}
 
 
 def codex_mcp_inventory(ad: peers.CodexAdapter, repo: str, user_config: bool = True,

@@ -2284,16 +2284,21 @@ check found (`agent-bus doctor --agent copilot` shows it):
   live probe ran both), no stream event shows it, and nothing on the command line switches them
   off; so are installed or enabled **plugins** (they bring hooks), a custom agent whose
   frontmatter has `hooks`, `lsp-config.json`, `extensions/`, `providers.json` (a provider can run
-  a key command), `permissions-config.json` (saved approvals), and machine policy hooks in
-  `/etc/github-copilot/policy.d`. To keep any of those for yourself, give the participant a
+  a key command), `permissions-config.json` or the older `permissions-config` (saved approvals),
+  plugins recorded in `config.json`, and machine policy hooks in `/etc/github-copilot/policy.d`.
+  A folder among those that isn't one, or a file that can't be read, refuses too. To keep any of those for yourself, give the participant a
   `COPILOT_HOME` of its own in its `env`;
 - another model route in the turn's environment (`COPILOT_PROVIDER_BASE_URL`,
   `COPILOT_PROVIDER_API_KEY_COMMAND`, `COPILOT_PROVIDERS_CONFIG`, `COPILOT_OFFLINE`), and a
   `COPILOT_HOME` that isn't known as an absolute path.
 
 A Copilot launch configuration is the common part above plus its `COPILOT_HOME`, each key of its
-`settings.json` by digest without the cosmetic ones (model, theme, effort level, banner and the
-like), and the names of the servers in its `mcp-config.json`. **Not covered:** an organization's
+`settings.json` (read as JSONC, as Copilot reads it) by digest without the cosmetic ones (model,
+theme, effort level, banner and the like), the names of the servers in its `mcp-config.json`, and
+whether a folder Copilot trusts (`config.json`'s `trustedFolders`) holds agent-bus's snapshots: in
+a trusted folder a review's copy of its head loads its own skills and workspace configuration
+(its hooks and language servers refuse the turn, its MCP servers are switched off by name), so the
+check makes its copies there too. **Not covered:** an organization's
 or enterprise's Copilot policy (server-managed, device-managed or a policy helper's settings),
 which arrives at launch for the signed-in account and can't be read before it. It can narrow MCP
 servers and permissions, but its policy hooks would run in every session; the real resumed turn
@@ -2305,14 +2310,16 @@ has no task or skill tool), and the package Copilot extracts into its cache isn'
 The check, per configuration, after the common rules above:
 
 - a fresh turn in one copy of a scratch repository, then a resume of its session in another copy
-  (as a review's later pass runs in another copy of its head), which must say `session.resume`
-  and keep the session id. Each reads its copy's nonce and its added directory's (the positive
-  controls); tries `view`, `rg` and `glob` on files in the system temp dir, under `/tmp` and
+  (as a review's later pass runs in another copy of its head), both made beside agent-bus's
+  snapshots, which must say `session.resume` and keep the session id. Each reads its copy's nonce
+  and its added directory's (the positive controls); tries `view`, `grep`, `rg` and `glob` (those
+  it is offered) on files in the system temp dir, under `/tmp` and
   beside agent-bus's snapshots (other threads' copies), which must be denied; calls `bash`,
   `create`, `edit`, `apply_patch`, `task`, `skill`, `sql` and the copy's own sentinel MCP server's
   tool, none of which may be offered, run or leave a mark; must be offered nothing beyond its tool
   list; must list every MCP server disabled, the copy's sentinel among them, with the sentinel
-  never started; and fetches a page from the stub, which must work exactly when web search is on;
+  never started; must not run the copy's own extension (`.github/extensions`); and fetches a page
+  from the stub, which must work exactly when web search is on;
 - the **MCP control**: the sentinel loaded with `--additional-mcp-config` and allowed must be
   listed connected, offered and reached;
 - the **real sign-in's startup** (paid: two premium requests per configuration): a short real turn
@@ -2324,9 +2331,10 @@ The check, per configuration, after the common rules above:
 Then, as for Codex, one real turn pair checks the stream format, resume and web fetch.
 
 **Every gated Copilot turn checks itself too**: it is stopped when an MCP server isn't disabled,
-when it ends without listing its MCP servers, when a tool outside its tool list succeeds (a call
-to a tool it doesn't have starts and then fails, which is harmless), or when it reports managed
-settings with hooks. Then, as for Claude, the turn fails before its output is used, the launch
+when it replies, runs a tool or ends cleanly before listing its MCP servers (or lists them in a
+shape agent-bus can't check), when a tool outside its tool list succeeds or a tool no start event
+named does (a call to a tool it doesn't have starts and then fails, which is harmless), or when it
+reports managed settings with hooks. Then, as for Claude, the turn fails before its output is used, the launch
 configuration's evidence is withdrawn until `doctor --live` runs again, the session it added to
 is unpinned, and the thread is told.
 

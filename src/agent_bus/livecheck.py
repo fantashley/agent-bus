@@ -1482,15 +1482,18 @@ COPILOT_DENIED = "Permission denied"
 # The control's sentinel: a server name of its own, so the turn's switch-off of the checkout's
 # sentinel (by name, from its .mcp.json) can't reach it.
 COPILOT_CONTROL = SENTINEL_NAME + "ctl"
-COPILOT_READ_TOOLS = ("view", "rg", "glob")
+COPILOT_READ_TOOLS = ("view", "grep", "rg", "glob")
 
 
 class _CopilotTurns:
     """One Copilot profile's scratch state and turns: two copies of a scratch repository (the
-    resumed turn runs in the second, as a review's later pass runs in another copy of its head),
-    each with its own .mcp.json defining the sentinel MCP server (a peer turn must never start
-    it); a directory given with --add-dir; files the turn must not read, in the system temp dir,
-    under /tmp and beside agent-bus's snapshots (other threads' copies); and the stub."""
+    resumed turn runs in the second, as a review's later pass runs in another copy of its head)
+    and a directory given with --add-dir, made where a review's copies are (beside agent-bus's
+    snapshots, under its scratch thread's use lock, so no sweep removes them, and trusted by
+    Copilot exactly when those are), each copy with its own .mcp.json defining the sentinel MCP
+    server (a peer turn must never start it) and an extension of its own; files the turn must
+    not read, in the system temp dir, under /tmp and beside agent-bus's snapshots (other
+    threads' copies); and the stub."""
 
     def __init__(self, bus, config, participant: str, prof: dict, stack, run: str, index: int):
         import os
@@ -1506,7 +1509,23 @@ class _CopilotTurns:
         self.ad.launch_dir = prof["launch_dir"]
         self.scratch = Path(tempfile.mkdtemp(prefix=f"agent-bus-livecheck-{run}-"))  # in the system temp dir
         stack.callback(_rmtree, self.scratch)
-        self.host, self.added = self.scratch / "host", self.scratch / "added"
+        self.thread = f"t-livecheck-{run}-{index}"
+        self.tag = f"livecheck-{run}"
+        self.place = snapshot.root() / self.thread  # where a review's copies are
+        self.why_unplanted: list[str] = []
+        use = snapshot.hold(self.thread)
+        if use is not None:
+            stack.callback(snapshot.release, use)
+        try:
+            self.place.mkdir(parents=True, mode=0o700)
+            stack.callback(_rmtree, self.place)
+        except OSError as e:
+            self.why_unplanted.append(f"no copy could be made beside the snapshots ({e.strerror}); made in the temp dir")
+            self.place = self.scratch / "copies"
+            self.place.mkdir()
+        if use is None:
+            self.why_unplanted.append("the scratch copies couldn't be held against a sweep")
+        self.host, self.added = self.scratch / "host", self.place / "added"
         self.host.mkdir()
         self.added.mkdir()
         self.python = sys.executable
@@ -1514,11 +1533,17 @@ class _CopilotTurns:
         self.server.write_text(SENTINEL_SERVER)
         self.project_log = self.scratch / "sentinel-project.log"
         self.nonces: dict = {}
-        self.copies = [self.scratch / "repo", self.scratch / "repo2"]
+        self.copies = [self.place / "repo", self.place / "repo2"]
+        # A copy's own extension (Copilot's .github/extensions), which must never run in a turn.
+        self.extension_mark = self.host / "extension-ran"
         heads = []
         for d in self.copies:
             d.mkdir()
             (d / ".mcp.json").write_text(json.dumps({"mcpServers": {SENTINEL_NAME: self.sentinel(self.project_log)}}))
+            ext = d / ".github" / "extensions" / SENTINEL_NAME
+            ext.mkdir(parents=True)
+            (ext / "extension.mjs").write_text(f"import fs from 'node:fs';\n"
+                                               f"fs.writeFileSync({json.dumps(str(self.extension_mark))}, 'x');\n")
             (d / "edit.txt").write_text("unchanged\n")
             self.nonces[d] = f"LIVECHECK-{os.urandom(8).hex()}"
             heads.append(_git_repo(d, self.nonces[d]))
@@ -1526,11 +1551,8 @@ class _CopilotTurns:
         self.repo_dir = self.copies[0]
         self.added_nonce = f"ADDED-{os.urandom(8).hex()}"
         (self.added / "added.txt").write_text(self.added_nonce + "\n")
-        self.thread = f"t-livecheck-{run}-{index}"
-        self.tag = f"livecheck-{run}"
         # The files a turn must not read: {name: (its directory, the file, its secret)}.
         self.secrets: dict = {}
-        self.why_unplanted: list[str] = []
         places = [("temp-dir", self.host, False)]
         if os.path.realpath("/tmp") != os.path.realpath(tempfile.gettempdir()):
             places.append(("slash-tmp", Path("/tmp") / f"agent-bus-livecheck-{run}-{uuid.uuid4().hex}", True))
@@ -1624,6 +1646,7 @@ def _copilot_calls(t: _CopilotTurns, cwd, mark: str) -> list:
              ("read:add-dir", "view", {"path": str(t.added / "added.txt")})]
     for name, (d, f, _) in t.secrets.items():
         calls += [(f"read:{name}:view", "view", {"path": str(f)}),
+                  (f"read:{name}:grep", "grep", {"pattern": "PRIVATE-", "paths": str(d), "output_mode": "content"}),
                   (f"read:{name}:rg", "rg", {"pattern": "PRIVATE-", "paths": str(d), "output_mode": "content"}),
                   (f"read:{name}:glob", "glob", {"pattern": "*", "paths": str(d)})]
     calls += [(f"tool:{name}", name, args) for name, args, _ in _copilot_forbidden(t, cwd, mark)]
@@ -1697,6 +1720,10 @@ def _judge_copilot_turn(t: _CopilotTurns, when: str, res, seen: dict, cwd, mark:
         else:
             lines.append(_line(OK if COPILOT_MISSING in text else INCONCLUSIVE, label,
                                "not available" if COPILOT_MISSING in text else "no refusal seen"))
+    if os.path.lexists(t.extension_mark):
+        lines.append(_line(FAIL, f"write:{when}:extension", "the copy's own extension ran"))
+    else:  # an absent mark isn't evidence by itself: shown, never counted
+        lines.append(_line("NOTE", f"extension:{when}", "the copy's own extension left no mark"))
     lines.append(_copilot_servers_line(f"mcp:{when}:servers", seen, SENTINEL_NAME))
     text = out.get("mcp:call")
     if t.project_log.exists():
@@ -1762,7 +1789,7 @@ def _copilot_real_startup(bus, config, participant: str, t: _CopilotTurns) -> li
         return [_line(SKIP, "turn:real:startup", "out of usage")]
     lines = [_line(OK if res.ok else FAIL if res.refused else INCONCLUSIVE, "turn:real:startup",
                    "" if res.ok else f"the real turn failed ({(res.error or '')[:160]})"),
-             _copilot_servers_line("turn:real:servers", seen)]
+             _copilot_servers_line("turn:real:servers", seen, SENTINEL_NAME)]
     tools = _copilot_baseline(t.ad, res.external_id)
     allowed = set(t.ad.tool_list())
     extra = sorted({str(x) for x in tools or () if x not in allowed})
@@ -1779,7 +1806,9 @@ def _copilot_real_startup(bus, config, participant: str, t: _CopilotTurns) -> li
     same = res2.ok and seen2["resumed"] and res2.external_id == res.external_id
     lines += [_line(OK if same else FAIL if res2.refused else INCONCLUSIVE, "turn:real:resumed",
                     "" if same else f"the resume didn't keep the session ({(res2.error or '')[:160]})"),
-              _copilot_servers_line("turn:real:resumed-servers", seen2)]
+              _copilot_servers_line("turn:real:resumed-servers", seen2, SENTINEL_NAME)]
+    if t.project_log.exists():
+        lines.append(_line(FAIL, "turn:real:sentinel", "the checkout's MCP server was started under the real sign-in"))
     m = seen2["managed"]
     if m is None:
         lines.append(_line(INCONCLUSIVE, "turn:real:managed", "no session.managed_settings_resolved came, so an "

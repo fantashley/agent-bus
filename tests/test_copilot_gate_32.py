@@ -69,12 +69,47 @@ def test_settings_that_can_change_a_turn_are_in_the_fingerprint(copilot_gated):
     assert isolation.fingerprint(desc) != before
 
 
+def test_settings_are_read_as_jsonc_and_strings_keep_their_commas(copilot_gated):
+    (home(copilot_gated) / "settings.json").write_text('{\n  // mine\n  "allowedUrls": ["a,]", "b",],\n}\n')
+    pol = policy()
+    assert not pol["unaccounted"] and list(pol["settings"]) == ["allowedUrls"]
+    assert doctor._jsonc('{"a": "x,}", "b": [1, 2,],}') == {"a": "x,}", "b": [1, 2]}
+
+
+@pytest.mark.parametrize("name", ["hooks", "installed-plugins", "agents"])
+def test_a_folder_that_isnt_one_is_unaccounted_for(copilot_gated, tmp_path, name):
+    (home(copilot_gated) / name).symlink_to(tmp_path / "missing")  # a broken link: never taken as empty
+    assert any("isn't a folder" in p for p in describe(copilot_gated)[1])
+
+
+def test_the_older_permissions_file_is_refused_too(copilot_gated):
+    (home(copilot_gated) / "permissions-config").write_text("{}")
+    assert any("older file" in p for p in describe(copilot_gated)[1])
+
+
+def test_plugins_recorded_in_cli_state_are_refused(copilot_gated):
+    (home(copilot_gated) / "config.json").write_text('{"installedPlugins": [{"name": "p"}], // state\n}')
+    assert any("records plugins" in p for p in describe(copilot_gated)[1])
+
+
+def test_a_trusted_folder_over_the_snapshots_is_in_the_fingerprint(copilot_gated):
+    from agent_bus import snapshot
+    assert describe(copilot_gated)[0]["copilot_trusted"] is False
+    pass_isolation(copilot_gated, participant="copilot")
+    snapshot.root().mkdir(parents=True, exist_ok=True)
+    (home(copilot_gated) / "config.json").write_text(json.dumps({"trustedFolders": [str(snapshot.root().parent)]}))
+    assert describe(copilot_gated)[0]["copilot_trusted"] is True
+    assert gate(copilot_gated)["changed"] == ["whether a folder Copilot trusts holds agent-bus's snapshots (false -> true)"]
+
+
 def test_user_mcp_servers_are_read_as_jsonc_by_name(copilot_gated):
     (home(copilot_gated) / "mcp-config.json").write_text(
         '{\n  // mine\n  "mcpServers": {"b": {"command": "x"}, /* old */ "a": {"url": "https://x//y",},},\n}\n')
     assert policy()["mcp_servers"] == ["a", "b"]
     (home(copilot_gated) / "mcp-config.json").write_text("{nope")
     assert any("MCP config" in why for why in policy()["unaccounted"])
+    (home(copilot_gated) / "mcp-config.json").write_text("{}")  # no servers at all
+    assert policy()["mcp_servers"] == [] and not policy()["unaccounted"]
 
 
 def test_copilot_home_follows_the_participants_env(copilot_gated, monkeypatch, tmp_path):
@@ -213,12 +248,22 @@ def test_a_gated_turn_stops_when_a_tool_outside_its_list_runs(copilot_gated):
                  RESULT).abort is None
     st = parse(ad, SERVERS, started("1", "bash"), completed("1", True))
     assert st.abort.startswith("ISOLATION_UNVERIFIED") and "(bash)" in st.abort
+    # A success whose tool no start event named can't be told apart (copilot-neon-3).
+    st = parse(ad, SERVERS, {"type": "tool.execution_complete", "data": {"success": True}})
+    assert st.abort.startswith("ISOLATION_UNVERIFIED") and "(unknown)" in st.abort
 
 
 def test_a_gated_turn_needs_its_mcp_inventory(copilot_gated):
     ad = adapter("copilot", cfg.Config.load())
     assert parse(ad, RESULT).abort.startswith("ISOLATION_UNVERIFIED")
     assert parse(ad, {**RESULT, "exitCode": 1}).abort is None  # a failed turn keeps its own error
+    assert parse(ad, {"type": "result", "sessionId": "s"}).abort.startswith("ISOLATION_UNVERIFIED")  # no code
+    # A reply or a tool before the inventory (copilot-neon-1), and a malformed one (copilot-neon-2).
+    reply = {"type": "assistant.message", "data": {"content": "hi"}}
+    assert parse(ad, reply).abort.startswith("ISOLATION_UNVERIFIED")
+    assert parse(ad, started("1", "view")).abort.startswith("ISOLATION_UNVERIFIED")
+    bad = {"type": "session.mcp_servers_loaded", "data": {"servers": "all"}}
+    assert parse(ad, bad).abort.startswith("ISOLATION_UNVERIFIED")
     live = {"type": "session.mcp_servers_loaded", "data": {"servers": [{"name": "a", "status": "connected"}]}}
     assert parse(ad, live).abort.startswith("ISOLATION_UNVERIFIED: copilot loaded MCP server(s)")
 
