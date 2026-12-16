@@ -22,6 +22,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import uuid
@@ -3777,6 +3778,14 @@ class Worker:
             return ""
         return prompts.COPY_UNLISTED if ad.unlisted_add_dirs else ""
 
+    def cwd_move_note(self, reviewer: str, snap: snapshot.Snapshot | None, repo: str) -> str:
+        """prompts.FOLLOWUP_COPY_CWD for a resumed follow-up of a harness that kept reading by
+        absolute paths after its turns moved to the head's copy (``Adapter.cwd_move_note``, #313),
+        when this turn runs in the copy."""
+        if not self.in_snapshot(reviewer, snap, repo):
+            return ""
+        return prompts.FOLLOWUP_COPY_CWD if ADAPTERS[self.config.harness_of(reviewer)].cwd_move_note else ""
+
     def followup_top(self, reviewer: str, snap: snapshot.Snapshot, repo: str, open_findings: bool,
                      moved: bool) -> str:
         """A resumed follow-up's short block under the new head (#339): this pass's copy (on a
@@ -3793,7 +3802,8 @@ class Worker:
         elif snap.path:
             copy = prompts.FOLLOWUP_COPY_READ.format(path=snap.path, head=snap.head,
                                                      unlisted=self.unlisted_note(reviewer, snap, repo),
-                                                     gone=prompts.FOLLOWUP_COPY_GONE if moved else "")
+                                                     gone=prompts.FOLLOWUP_COPY_GONE if moved else "",
+                                                     cwd=self.cwd_move_note(reviewer, snap, repo))
         else:
             copy = prompts.FOLLOWUP_COPY_NONE
         return prompts.FOLLOWUP_TOP.format(
@@ -5419,12 +5429,7 @@ def followup_checklist(mine: dict, prior: dict[str, dict], prev: str | None, oth
     with open findings, the verdict example that settles them (#371: no longer in the lead)."""
     if prior:
         ids = ", ".join(prior)
-        if settled_before(mine):
-            settle = prompts.FOLLOWUP_SETTLE_BRIEF.format(ids=ids)
-        else:
-            regraded = json.dumps({"id": next(iter(prior)), "file": "src/app.py", "line": 12, "severity": "low",
-                                   "comment": "Now a non-blocking note."})
-            settle = prompts.FOLLOWUP_SETTLE.format(ids=ids, regraded=regraded)
+        settle = (prompts.FOLLOWUP_SETTLE_BRIEF if settled_before(mine) else prompts.FOLLOWUP_SETTLE).format(ids=ids)
     elif mine["data"].get("verdict") == "approve":
         settle = prompts.FOLLOWUP_APPROVED.format(
             prev=prev or mine["data"].get("head_commit_id") or "the last head",
@@ -5434,7 +5439,14 @@ def followup_checklist(mine: dict, prior: dict[str, dict], prev: str | None, oth
     return prompts.FOLLOWUP_CHECKLIST.format(
         settle=settle, still=prompts.FOLLOWUP_SEVERITY_STILL if prior else "",
         fields=prompts.FOLLOWUP_FIELDS if prior else prompts.FOLLOWUP_FIELDS_NONE_OPEN,
-        example=followup_example(list(prior)) if prior else "")
+        example=followup_example(list(prior)) + textwrap.indent(earlier_where(list(prior)), "  ") if prior else "")
+
+
+def earlier_where(ids: list[str]) -> str:
+    """prompts.EARLIER_WHERE, after the follow-up verdict example (#393): which field goes where,
+    with a regraded finding of the first open id as its example (#311)."""
+    return prompts.EARLIER_WHERE.format(regraded=json.dumps(
+        {"id": ids[0], "file": "src/app.py", "line": 12, "severity": "low", "comment": "Now a non-blocking note."}))
 
 
 def settled_before(mine: dict | None) -> bool:
@@ -5594,19 +5606,15 @@ def verdict_format(prior: dict[str, dict], review_only: bool = False, brief: boo
               "findings": [{"file": "src/app.py", "line": 30, "severity": "low", "comment": "A non-blocking note."}]}
     # The list to fill in, prefilled with every open id (#265): reviewers rebuilt it by hand.
     template = json.dumps([{"id": i, "status": "fixed | withdrawn | still_blocking", "note": "..."} for i in ids])
-    # One whose severity changed, listed again in "findings" by its id (#311).
-    regraded = json.dumps({"id": first, "file": "src/app.py", "line": 12, "severity": "low",
-                           "comment": "Now a non-blocking note."})
     if brief and settled:
-        return base + prompts.VERDICT_FOLLOWUP_BRIEF.format(ids=", ".join(ids), template=template,
-                                                            regraded=regraded) + (
-            "\n" + followup_example(ids).lstrip() if example else "") + tail
+        return base + prompts.VERDICT_FOLLOWUP_BRIEF.format(ids=", ".join(ids), template=template) + (
+            "\n" + followup_example(ids).lstrip() if example else "") + earlier_where(ids) + tail
     # Just the entry of one whose text and location change (codex in #272, #276, #282: when "note"
     # alone is enough); its "file" with its "line", always (#367).
     kept = json.dumps({"id": first, "status": "still_blocking", "note": "Half fixed: why it still blocks.",
                        "comment": "What is still wrong.", "file": "src/app.py", "line": 48})
     return base + prompts.VERDICT_FOLLOWUP.format(ids=", ".join(ids), closed=json.dumps(closed),
-                                                  template=template, kept=kept, regraded=regraded) + tail
+                                                  template=template, kept=kept) + earlier_where(ids) + tail
 
 
 def settle_earlier(v: dict | None, prior: dict[str, dict], reusable: set[str] = frozenset()) -> dict | None:

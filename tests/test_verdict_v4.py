@@ -90,15 +90,15 @@ def test_a_finding_moved_to_another_file_never_pairs_the_new_line_with_the_old_f
     from agent_bus.worker import followup_example, verdict_format
     for text in (followup_example(["codex-5"]), followup_example(["codex-5", "codex-6"]), verdict_format(prior)):
         assert '"file": "src/app.py", "line": 48' in text
-    assert "a \"line\" without its \"file\" is ignored" in prompts.VERDICT_FOLLOWUP
+    assert "a \"line\" without its \"file\" is ignored" in prompts.EARLIER_WHERE
 
 
 def test_the_follow_up_format_asks_for_updates_on_the_entry():
     assert prompts.VERDICT_FORMAT_VERSION >= 11  # v11: #393, still_blocking alone requests changes; who reads a comment
     assert '"also": {"file": "src/other.py", "line": 40}' in prompts.VERDICT_FORMAT
-    assert 'with no "findings" entry' in prompts.VERDICT_FOLLOWUP
-    assert 'in "findings" with its "id"\n  and the new "severity" instead of an "earlier" entry: "findings": [{regraded}]' \
-        in prompts.VERDICT_FOLLOWUP
+    # Since #393 in EARLIER_WHERE, after the example.
+    assert 'A prior blocking finding goes only in "earlier"' in prompts.EARLIER_WHERE
+    assert 'in place of its "earlier" entry:\n  "findings": [{regraded}]' in prompts.EARLIER_WHERE
     # Head-loadable text (self_hosted_prompts) names no v4 fields: a v3 worker may parse the verdict.
     text = prompts.EARLIER_FINDINGS.format(head="h", findings="-")
     assert "the verdict format at the end says how" in text and '"line"' not in text and '"findings"' not in text

@@ -35,8 +35,8 @@ def test_the_example_sits_with_the_rules_at_the_end(env, no_spawn, monkeypatch, 
         assert gone not in head, gone
     assert "its rules\n  and an example are in the checklist at the end" in head
     # The end: settle, new findings, severity, then the Verdict line with the example, once.
-    order = ["Before your verdict:", f"- Settle each open finding ({', '.join(ids)})", "as in the example below",
-             "- New findings", "- Severity:", "- Verdict:", "For example,", '{"verdict"', "(Verdict format v"]
+    order = ["Before your verdict:", f"- Settle each open finding ({', '.join(ids)})", "- New findings", "- Severity:",
+             "- Verdict:", "For example,", '{"verdict"', "Which field goes where:", "(Verdict format v"]
     assert [tail.index(s) for s in order] == sorted(tail.index(s) for s in order)
     assert second.count("For example,") == 1 and '"file" with "line"' in tail
     example = json.loads(tail[tail.index('{"verdict"'):].split("\n")[0])

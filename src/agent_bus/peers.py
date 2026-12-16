@@ -265,6 +265,10 @@ class Adapter:
     # the review's copy of the head added with --add-dir, although reads there work (Copilot,
     # #225): its review prompts say the copy is readable (prompts.COPY_UNLISTED).
     unlisted_add_dirs: bool = False
+    # A resumed session of the harness kept reading by the absolute paths of its earlier turns
+    # after its working directory moved to the new head's copy (Copilot, #313): its resumed
+    # follow-up says it now runs in this head's copy (prompts.FOLLOWUP_COPY_CWD).
+    cwd_move_note: bool = False
     # A resumed turn's harness header lists every directory the conversation's turns ran in or
     # added, not only this turn's (#294): so a review's debrief, which needs no copy of the
     # head, resumes in the thread's scratch directory rather than adding the live checkout.
@@ -3752,6 +3756,8 @@ class CopilotAdapter(Adapter):
     # (live probes, 1.0.125, 2026-12-15, #225).  So every turn passes -C (``invocation``).
     snapshot_cwd = True
     resumes_elsewhere = True
+    # Resumed there, it still read by absolute snapshot paths (#401's rerun of #225's scenario).
+    cwd_move_note = True
     # session.usage_checkpoint counts the whole session: a resumed probe's turn reported
     # requests 4 / cost 2 after a first turn's 2 / 1.
     session_usage = True

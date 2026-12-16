@@ -112,9 +112,9 @@ def test_a_follow_up_leads_with_the_findings_and_the_interdiff(env, no_spawn, mo
         assert prompts.TIME_LIMIT_BRIEF.split("{")[0] not in p and "shows the latest one to the requester" not in p
     # The second pass's session hadn't settled findings before: the follow-up rules in full.
     # Since #348 both in the checklist after the diff, with the example (its ids prefilled) in the lead.
-    assert '"pre_existing": true' in second and "as your last verdict did" not in second
+    assert 'or wrong: say why in "note"' in second and "as your last verdict did" not in second
     # The third's had: in short.
-    assert '"pre_existing": true' not in third and "as your last verdict did" in third
+    assert 'or wrong: say why in "note"' not in third and "as your last verdict did" in third
     assert verdict_skeleton(["codex-1"]) in third
     assert len(third) < len(second) < len(first)
 

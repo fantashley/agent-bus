@@ -116,7 +116,7 @@ def test_the_checklist_has_one_example_for_a_fixed_and_a_still_blocking_finding(
     assert [(e["id"], e["status"]) for e in v["earlier"]] == [
         ("codex-1", "fixed"), ("codex-2", "fixed"), ("codex-3", "still_blocking")]
     assert {"comment", "line"} <= set(v["earlier"][-1])
-    assert 'For example, with codex-3 still blocking (with each "fixed" or "withdrawn", the verdict is "approve")' in two
+    assert 'For example, with codex-3 still blocking:' in two
     one = followup_example(["codex-1"])
     assert one.endswith("\n  " + verdict_skeleton(["codex-1"]))
     kept = json.loads(one[one.index('{"id": "codex-1", "status": "still_blocking"'):one.index('}):') + 1])

@@ -63,4 +63,4 @@ def test_a_resumed_follow_up_shows_the_example_with_the_checklist(env, no_spawn,
         assert "only targeted checks there, never the whole test suite" in top
         assert p.count("whole test suite") == 1 and p.index("- PATH:") < p.index("Your open blocking findings")
         # The settling rules still once, at the end (since #348 in the checklist).
-        assert p.count("only when each is") == 1 and p.index("only when each is") > p.index("```diff")
+        assert p.count("Which field goes where:") == 1 and p.index("Which field goes where:") > p.index("```diff")

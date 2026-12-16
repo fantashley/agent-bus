@@ -92,9 +92,11 @@ def test_the_verdict_format_is_stated_once_at_the_end(env, no_spawn, monkeypatch
 
 def test_a_changed_open_finding_and_an_omitted_earlier_are_spelled_out():
     text = flat(verdict_format({"codex-1": {"id": "codex-1"}}, brief=True))
-    assert ("If its wording or location changed on this head, put the new \"comment\", \"file\" and \"line\" (always both" in text)
-    assert ("If its severity changed (a blocker downgraded to low, say), list it in \"findings\" with its \"id\" "
-            "and the new \"severity\" instead of an \"earlier\" entry: \"findings\": [{\"id\": \"codex-1\", ") in text
+    assert "if its wording or location changed on this head, give the new ones on the entry" in text
+    assert ('A "still_blocking" one may add "comment", "file" with "line" (always both: a "line" without its "file" is '
+            'ignored)') in text
+    assert ('A prior finding goes in "findings" by its "id" only when its severity changed, in place of its "earlier" '
+            'entry: "findings": [{"id": "codex-1", ') in text
     assert prompts.VERDICT_NONE_OPEN not in verdict_format({"codex-1": {"id": "codex-1"}})
     # Nothing open: "earlier" is left out, said on a follow-up, not on a first pass.
     assert prompts.VERDICT_NONE_OPEN in verdict_format({}, brief=True)

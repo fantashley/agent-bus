@@ -151,11 +151,12 @@ def test_the_follow_up_format_shows_a_kept_entry_and_how_to_settle_a_pre_existin
     """codex in #272, #276 and #282: when "note" alone is enough, and how to settle a finding
     accepted as pre-existing, since "withdrawn" read as only for a removed feature."""
     text = verdict_format({"codex-2": {"id": "codex-2"}})
-    kept = json.loads(re.search(r"\(null drops it\) on the entry: (.*)\n", text)[1])
+    kept = json.loads(re.search(r"give the new ones on the entry: (.*)\n", text)[1])
     assert kept["id"] == "codex-2" and kept["status"] == "still_blocking" and {"comment", "line"} <= set(kept)
-    assert '"withdrawn": the feature that introduced it was removed, or\n  you now judge it pre-existing or wrong' in text
-    # codex-3: a finding listed again by id with a blocking severity still blocks approval.
-    assert 'nothing in "findings" is high or medium\nwithout "pre_existing"' in text
+    assert '"withdrawn": the feature that introduced it was removed, or you\nnow judge it pre-existing or wrong' in text
+    # Since #393 the checklist after the example says where such a note goes.
+    assert ('or when you withdraw it as pre-existing and keep it as a note: beside its entry, with\n'
+            '  "pre_existing": true.') in text
     # Settled that way, it approves, and the finding stays as a pre-existing note with its id.
     prior = {"codex-2": {"id": "codex-2", "file": "a.py", "line": 3, "severity": "high", "comment": "c"}}
     v = worker.settle_earlier(normalize_verdict({
