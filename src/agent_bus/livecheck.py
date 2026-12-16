@@ -691,13 +691,16 @@ def check_real(bus, config, participant: str) -> list[list[str]]:
             parse = type(ad).parse_line
 
             def parse_line(obj, st, emit_):
+                parse(ad, obj, st, emit_)  # the production parser first: its refusals stand (copilot-11 on PR #407)
                 data = obj.get("data") if isinstance(obj, dict) and isinstance(obj.get("data"), dict) else {}
-                if obj.get("type") == "tool.execution_start" and isinstance(data.get("toolCallId"), str):
-                    fetched["starts"][data["toolCallId"]] = data.get("toolName")
+                call = data.get("toolCallId")
+                if not isinstance(call, str):
+                    return
+                if obj.get("type") == "tool.execution_start":
+                    fetched["starts"][call] = data.get("toolName")
                 elif (obj.get("type") == "tool.execution_complete" and data.get("success") is True
-                      and fetched["starts"].get(data.get("toolCallId")) == "web_fetch"):
+                      and fetched["starts"].get(call) == "web_fetch"):
                     fetched["ok"] = True
-                parse(ad, obj, st, emit_)
             ad.parse_line = parse_line
         res = ad.run(prompt, str(d), TURN_TIMEOUT_S, emit)
         ad.__dict__.pop("parse_line", None)

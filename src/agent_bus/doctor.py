@@ -842,7 +842,7 @@ def _gh_users(env: dict, raw_env: dict, unaccounted: list[str]) -> dict:
     none of its own; only the ``user`` lines are read."""
     base = env.get("GH_CONFIG_DIR") or os.path.join(env.get("XDG_CONFIG_HOME") or os.path.join(env.get("HOME", ""), ".config"),
                                                     "gh")
-    raw = raw_env.get("GH_CONFIG_DIR")
+    raw = raw_env.get("GH_CONFIG_DIR") or raw_env.get("XDG_CONFIG_HOME")  # whichever picks the directory
     if (raw and not os.path.isabs(raw)) or not os.path.isabs(base):
         # copilot-neon-10, copilot-10 on PR #407: never taken as no login, and refused the same
         # way wherever the launch is described (anchored or not).
@@ -917,6 +917,14 @@ def copilot_policy(ad: peers.CopilotAdapter, cwd: str | None = None) -> dict:
     unaccounted: list[str] = []
     env = copilot_env(ad)
     home = copilot_home(ad)
+    # A relative directory a turn finds its configuration or sign-in from is refused as given,
+    # before any anchoring, so admission, doctor and a worker's launch all agree (copilot-10 on
+    # PR #407); a turn's own launch anchors it at the checkout all the same.
+    raw = {**os.environ, **ad.child_env()}
+    for k in ("COPILOT_HOME", "HOME", "XDG_CONFIG_HOME", "GH_CONFIG_DIR"):
+        if raw.get(k) and not os.path.isabs(os.path.expanduser(raw[k])):
+            unaccounted.append(f"{k} {_name(raw[k])!r} is relative, so which configuration or sign-in a turn reads "
+                               "depends on where it starts")
     settings: dict = {}
     servers: list[str] = []
     trusted, sign_in = False, None

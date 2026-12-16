@@ -540,3 +540,12 @@ def test_snake_case_trusted_folders_count_too(copilot_gated):
     snapshot.root().mkdir(parents=True, exist_ok=True)
     (home(copilot_gated) / "config.json").write_text(json.dumps({"trusted_folders": [str(snapshot.root())]}))
     assert describe(copilot_gated)[0]["copilot_trusted"] is True
+
+
+@pytest.mark.parametrize("var", ["XDG_CONFIG_HOME", "COPILOT_HOME", "GH_CONFIG_DIR"])
+def test_a_relative_config_directory_is_refused_wherever_described(copilot_gated, monkeypatch, var):
+    monkeypatch.setenv(var, "rel/dir")
+    ad = adapter("copilot", cfg.Config.load())
+    assert any(f"{var} 'rel/dir' is relative" in p for p in doctor.copilot_policy(ad)["unaccounted"])
+    ad.launch_dir = str(copilot_gated["repo"])  # anchored, as doctor's and a worker's launches are (copilot-10)
+    assert any(f"{var} 'rel/dir' is relative" in p for p in doctor.copilot_policy(ad)["unaccounted"])
