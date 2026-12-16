@@ -273,6 +273,7 @@ def test_amended_evidence_keeps_the_caps_and_a_retry_refuses_it(env, no_spawn):
         claude.request_review("codex", str(repo), base, h2, prev_head_commit_id=h1, evidence=big)
     assert "already has" in str(e.value) and "Nothing was changed" in str(e.value)
     assert bus.thread(tid)["refs"]["evidence"] == ITEMS and len(bus.jobs(tid)) == 1
+    bus.set_thread(tid, status="needs_human")  # parked, as by a pass that gave no verdict
     with pytest.raises(ValueError) as e:  # a retry reruns the failed pass as it was
         claude.request_review("codex", str(repo), base, h1, prev_head_commit_id=h1, thread=tid, evidence=MORE)
     assert "retry" in str(e.value)
