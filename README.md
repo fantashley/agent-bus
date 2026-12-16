@@ -439,7 +439,14 @@ same things in parallel:
   and the rest's line range in the copy, removed lines kept; and a long one-line change, one
   line of 256 bytes or more replaced by one, is cut to the change, its unchanged start and end
   replaced by a count, with its line in the copy), the commit messages of base..head, and an optional
-  `testing` note from `request_review` saying how you tested the head. Reviewers can't run
+  `testing` note from `request_review` saying how you tested the head. After the diff (#393), a
+  reviewer on this machine gets the structure of each large changed `.json` file (over 150 lines
+  or 24,000 bytes; at most four, 1 KiB each, read whole from the head's copy, up to 1 MiB a file):
+  `id`, `uid` and `refId` values that several elements of one array share, with the lines those
+  elements start at; which array element holds each of the diff's added-line ranges; and the key
+  paths two levels deep, with their types and array lengths. Only strict JSON is summarized:
+  invalid JSON, comments, trailing commas, duplicate members or a file over the limits gets one
+  line saying why. Reviewers can't run
   tests, so they see it as your claim. The diff heading names the base and head, and says
   whether it is the whole change or an interdiff, and why. The checkout may have moved on since
   the commits were pinned, so every reviewer also gets a **read-only snapshot of the head**:
@@ -1094,8 +1101,8 @@ pinned head (issue #17). It is off unless a `repos` entry covering the repo sets
   with the project's `PYTHONPATH`, and for Codex the note to leave it there (#374). The
   prompt's long parts each start at a section marker, a line of its own (#390): `=== EVIDENCE 1
   of 3 ===` for each evidence item, `=== THREAD ===` for the earlier verdicts and replies, `===
-  READING NOTES ===` for reading notes of 20 lines or more, `=== DIFF ===` and `=== VERDICT
-  FORMAT ===`. Only agent-bus can write one: text that reads as a marker is broken by a
+  READING NOTES ===` for reading notes of 20 lines or more, `=== DIFF ===`, `=== JSON STRUCTURE ===`
+  for the large JSON files' summary, and `=== VERDICT FORMAT ===`. Only agent-bus can write one: text that reads as a marker is broken by a
   zero-width space, anywhere in peer-written text (evidence, notes, commit messages) and at the
   start of a line anywhere else, and a diff's lines start with their own prefix. The severity
   rules and the first-pass (or follow-up) rules come right after the block, so the scope, the

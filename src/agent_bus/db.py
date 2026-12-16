@@ -447,7 +447,7 @@ def is_quiet(m: dict) -> bool:
 # a [peer_data] fence has every look-alike broken, wherever it is on its line (_unclosable), and
 # so has the rest of a review prompt's data but its diff (worker.review_prompt), which stays
 # byte for byte: there a look-alike is inside a line that starts with the diff's own prefix.
-SECTION_NAMES = r"(?:DIFF|VERDICT FORMAT|THREAD|READING NOTES|EVIDENCE \d+ of \d+)"
+SECTION_NAMES = r"(?:DIFF|VERDICT FORMAT|THREAD|READING NOTES|JSON STRUCTURE|EVIDENCE \d+ of \d+)"
 _SECTION = re.compile(rf"=(?=== {SECTION_NAMES} ===)")
 # Where a line can start: the string's start, or after anything str.splitlines breaks at (a
 # diff's lines start with their own prefix after "\n", but a file's line can hold a lone "\r").

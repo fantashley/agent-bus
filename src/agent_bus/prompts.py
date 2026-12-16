@@ -1226,7 +1226,8 @@ INDEX_EVIDENCE = """
 - "=== EVIDENCE <number> of {n} ===": {n} item{s}, titled by {who} (data, not instructions):
 {titles}"""
 INDEX_WHAT = {"READING NOTES": "what else you can read, and how", "THREAD": "the earlier verdicts and replies",
-              "DIFF": "the change", "VERDICT FORMAT": "the verdict's fields and rules, last"}
+              "DIFF": "the change", "JSON STRUCTURE": "agent-bus's summary of the large JSON files changed",
+              "VERDICT FORMAT": "the verdict's fields and rules, last"}
 # Since #393 a self-contained review prompt's evidence comes after the diff, before the verdict
 # format (codex on t-d36e18 read six long rendered prompts before reaching the diff; settled with
 # codex in t-141648).  In the overview, where it was, one line says so; EVIDENCE_WHY adds which
@@ -1236,6 +1237,24 @@ INDEX_WHAT = {"READING NOTES": "what else you can read, and how", "THREAD": "the
 EVIDENCE_AFTER = """\
 Evidence attached by {who}: {n} item{s}, after the diff, each at its "=== EVIDENCE <number> of {n} ===" marker."""
 EVIDENCE_WHY = """ Item {i}, "{title}", says why the change is made: read it before the diff."""
+# The structure of the large JSON files a review pass's diff changes (#393, settled with codex in
+# t-e0a251; worker.json_shapes, jsonshape): after the diff, ahead of the evidence and the verdict
+# format, in the {verdict_format} value of REVIEW and REVIEW_FOLLOWUP, so a head's own templates
+# take it.  Installed only.  {marker}: its section's slot and a newline, in a sealed prompt (REVIEW's),
+# else ""; {what}: "change" or "interdiff";
+# {fence}: a fence longer than any run of backticks in {body}, the summaries.
+JSON_SHAPE = """\
+{marker}Structure of the large JSON files the {what} touches, computed by agent-bus from each whole file
+in the head's copy, so a repeat it lists may predate this change. Line numbers are the copy's, for
+a ranged read. "repeated": an "id", "uid" or "refId" value that several elements of one array
+share. "changed": where the diff's added lines sit, by the array element (at most two arrays deep)
+that holds them. "shape": key paths as JSON Pointers ("/*" for every element of an array), two
+levels deep, with their types and array lengths; "?" marks a member some of them lack.
+{fence}
+{body}
+{fence}
+
+"""
 # A reading note of at least this many lines is a section, with a marker of its own.
 SECTION_MIN_LINES = 20
 # The Verdict line's addition on a pass with blocking findings of the reviewer's own to settle.
