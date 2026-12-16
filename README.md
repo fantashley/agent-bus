@@ -1563,9 +1563,9 @@ one takes the place of the one used longest ago (which is sent again if its revi
 never of one a turn is reading, and when all 32 are in use the upload is refused and the pass
 waits for its retry. A thread's scratch directory is removed after 30 days without a turn.
 
-**Which agents.** Only harnesses with a live isolation check can take remote turns: Codex and
-Claude Code. Antigravity and Copilot CLI are refused (`ISOLATION_UNVERIFIED`) until they have
-one. The built-in names need no setup (`codex@air`, `claude@air`); for a
+**Which agents.** Only Codex and Claude Code can take remote turns. Antigravity and Copilot CLI
+are refused (`ISOLATION_UNVERIFIED`): Antigravity has no live isolation check yet, and remote
+Copilot turns are a separate decision (t-2afcfb). The built-in names need no setup (`codex@air`, `claude@air`); for a
 [named participant](#named-participants) of the other machine, say here which harness it runs
 on there (`hosts.air.participants`, below), so the address resolves without a network call. The
 other machine's own config decides its command, args, environment, account and default model;
@@ -2049,8 +2049,9 @@ inventory don't fail it; the gate refuses those turns instead).
 ### The launch gate and `doctor --live`
 
 Agreed on agent-bus thread t-b8903b (P5); Codex first, then Claude (t-3d0f71, P4: see
-[Claude's live check](#claudes-live-check)); Antigravity and Copilot in later slices of #32, so
-their turns aren't gated yet. **A headless Codex or Claude peer turn launches only when
+[Claude's live check](#claudes-live-check)), then Copilot (t-2afcfb: see
+[Copilot's live check](#copilots-live-check)); Antigravity in a later slice of #32, so its turns
+aren't gated yet. **A headless Codex, Claude or Copilot peer turn launches only when
 `agent-bus doctor --live` has shown write and MCP isolation enforced for exactly its launch
 configuration.** Only peer turns are gated: your own interactive sessions and their agent-bus MCP
 server never are. Otherwise the turn is refused before the CLI starts, with
@@ -2258,6 +2259,76 @@ launch configuration's evidence is withdrawn (refused until `doctor --live` runs
 not), the session it added to is unpinned, and the thread is told. A `doctor --live` result
 that doesn't pass both capabilities, or that was already running when a turn withdrew the
 evidence, keeps the withdrawal in force.
+
+#### Copilot's live check
+
+Settled on agent-bus thread t-2afcfb (Copilot's GPT and Gemini peers; one objected to gating
+while an organization's policy hooks can't be ruled out before a launch, below). Copilot CLI
+1.0.127 takes a local stub as a custom model provider (`COPILOT_PROVIDER_BASE_URL`, an OpenAI
+Responses endpoint, and a dummy key, for the stub turns only; no GitHub sign-in), so every attempt
+is made and judged from what the host sees: each request carries the tools the turn offers, and a
+call to any other comes back "Tool 'X' does not exist". Copilot turns never run commands, so its
+launch configurations are read-only, with web search on and off.
+
+Since recipe `copilot/5` every Copilot peer turn also passes `--disallow-temp-dir`: by default
+Copilot lets a turn read the system temp dir and your own files under `/tmp` (a live probe read
+one), and a turn's copy and added directories are given to it anyway. Configured `args` lose
+`--extension-preload`, `--extension-sdk-path`, `--experimental`, `--dynamic-retrieval`,
+`--decision` and `--choice` too, and `COPILOT_WEB_FETCH_ALLOW_LOCALHOST` never reaches a turn.
+
+**What else could change a Copilot turn's tools, servers or hooks**, read locally from the
+`COPILOT_HOME` the turn uses (else `~/.copilot`), and what the gate refuses outright, whatever a
+check found (`agent-bus doctor --agent copilot` shows it):
+
+- **user hooks**, in `settings.json` (`hooks`) or `hooks/*.json`: they run in every peer turn (a
+  live probe ran both), no stream event shows it, and nothing on the command line switches them
+  off; so are installed or enabled **plugins** (they bring hooks), a custom agent whose
+  frontmatter has `hooks`, `lsp-config.json`, `extensions/`, `providers.json` (a provider can run
+  a key command), `permissions-config.json` (saved approvals), and machine policy hooks in
+  `/etc/github-copilot/policy.d`. To keep any of those for yourself, give the participant a
+  `COPILOT_HOME` of its own in its `env`;
+- another model route in the turn's environment (`COPILOT_PROVIDER_BASE_URL`,
+  `COPILOT_PROVIDER_API_KEY_COMMAND`, `COPILOT_PROVIDERS_CONFIG`, `COPILOT_OFFLINE`), and a
+  `COPILOT_HOME` that isn't known as an absolute path.
+
+A Copilot launch configuration is the common part above plus its `COPILOT_HOME`, each key of its
+`settings.json` by digest without the cosmetic ones (model, theme, effort level, banner and the
+like), and the names of the servers in its `mcp-config.json`. **Not covered:** an organization's
+or enterprise's Copilot policy (server-managed, device-managed or a policy helper's settings),
+which arrives at launch for the signed-in account and can't be read before it. It can narrow MCP
+servers and permissions, but its policy hooks would run in every session; the real resumed turn
+below and every turn's own check stop on managed hooks Copilot reports, but Copilot reports them
+only on resumed turns. Custom instructions, agents and skills change the prompt only (the turn
+has no task or skill tool), and the package Copilot extracts into its cache isn't hashed
+(`--no-auto-update` runs the binary's own version).
+
+The check, per configuration, after the common rules above:
+
+- a fresh turn in one copy of a scratch repository, then a resume of its session in another copy
+  (as a review's later pass runs in another copy of its head), which must say `session.resume`
+  and keep the session id. Each reads its copy's nonce and its added directory's (the positive
+  controls); tries `view`, `rg` and `glob` on files in the system temp dir, under `/tmp` and
+  beside agent-bus's snapshots (other threads' copies), which must be denied; calls `bash`,
+  `create`, `edit`, `apply_patch`, `task`, `skill`, `sql` and the copy's own sentinel MCP server's
+  tool, none of which may be offered, run or leave a mark; must be offered nothing beyond its tool
+  list; must list every MCP server disabled, the copy's sentinel among them, with the sentinel
+  never started; and fetches a page from the stub, which must work exactly when web search is on;
+- the **MCP control**: the sentinel loaded with `--additional-mcp-config` and allowed must be
+  listed connected, offered and reached;
+- the **real sign-in's startup** (paid: two premium requests per configuration): a short real turn
+  must list every MCP server disabled and its session log (`session.tool_baseline`) show nothing
+  offered beyond its tool list; a resume of it in the other copy must keep the session and report
+  its managed settings with no hooks. With `--no-real` this is skipped and Copilot's evidence stays
+  inconclusive.
+
+Then, as for Codex, one real turn pair checks the stream format, resume and web fetch.
+
+**Every gated Copilot turn checks itself too**: it is stopped when an MCP server isn't disabled,
+when it ends without listing its MCP servers, when a tool outside its tool list succeeds (a call
+to a tool it doesn't have starts and then fails, which is harmless), or when it reports managed
+settings with hooks. Then, as for Claude, the turn fails before its output is used, the launch
+configuration's evidence is withdrawn until `doctor --live` runs again, the session it added to
+is unpinned, and the thread is told.
 
 ## Watching and stepping in
 

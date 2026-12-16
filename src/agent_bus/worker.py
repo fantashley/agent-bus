@@ -1082,7 +1082,7 @@ class Worker:
         ``isolation.SIGN_IN_RECHECK``), so the next turn is refused until `doctor --live` runs
         again; the session the turn added to is unpinned; and the thread is told.  ``kw``: the
         run's (its ``resume_id``).  A Claude run is rechecked as ``recheck_claude`` says."""
-        if ad.agent == "claude":
+        if ad.agent in ("claude", "copilot"):
             return self.recheck_claude(ad, g, res, **kw)
         desc = g.get("descriptor") or {}
         basis = desc.get("cloud_config")
@@ -1134,7 +1134,10 @@ class Worker:
         if res.refused and (res.error or "").startswith("ISOLATION_UNVERIFIED: "):
             why = "its startup didn't match its evidence: " + res.error.removeprefix("ISOLATION_UNVERIFIED: ")
         else:
-            why = doctor.claude_sign_in_recheck(ad, desc.get("claude_auth"))
+            # A Copilot turn's own checks (``CopilotAdapter.parse_line``: an MCP server left on, a
+            # tool outside its list, managed hooks, no server inventory) stop it as above; its
+            # sign-in isn't read (#32, t-2afcfb).
+            why = doctor.claude_sign_in_recheck(ad, desc.get("claude_auth")) if ad.agent == "claude" else None
             if why is None:
                 return res
         name = ad.participant

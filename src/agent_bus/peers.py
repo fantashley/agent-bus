@@ -195,6 +195,7 @@ class StreamState:
     # Set by an adapter's parser when the stream shows the turn can't run safely (say, an MCP
     # server it couldn't switch off went live): the CLI is stopped at once and the turn fails.
     abort: str | None = None
+    mcp_seen: bool = False  # Copilot listed the MCP servers it loaded (#32)
     # Set by the parser on the line where a tool call ended (#292): a "resume" check-in stops the
     # CLI there.  ``done``: the turn's result arrived (a stream-json stdin is closed then).
     boundary: bool = False
@@ -3560,6 +3561,9 @@ _COPILOT_DROP = {
     # Another config directory has other MCP servers, which `copilot mcp list` (run without
     # these args) wouldn't see: set COPILOT_HOME in the participant's env instead.
     "--config-dir",
+    # Code of the user's own run in the session, other tools, or another output mode (1.0.127, #32).
+    "--extension-preload", "--extension-sdk-path", "--experimental", "--dynamic-retrieval", "--decision",
+    "--choice",
 }
 # Environment variables equivalent to permission flags (`copilot help environment`), and
 # the opt-ins that load the checkout's own hooks, MCP servers and extensions (which run as
@@ -3570,7 +3574,9 @@ _COPILOT_DROP = {
 _COPILOT_HOME_VARS = ("COPILOT_HOME", "HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME")
 _COPILOT_DROP_ENV = ("COPILOT_ALLOW_ALL", "COPILOT_ASSISTED_APPROVAL",
                      "GITHUB_COPILOT_PROMPT_MODE_REPO_HOOKS", "GITHUB_COPILOT_PROMPT_MODE_WORKSPACE_MCP",
-                     "GITHUB_COPILOT_PROMPT_MODE_EXTENSIONS")
+                     "GITHUB_COPILOT_PROMPT_MODE_EXTENSIONS",
+                     # Lets web_fetch reach this machine's own services: only the live check's stub (#32).
+                     "COPILOT_WEB_FETCH_ALLOW_LOCALHOST")
 COPILOT_USAGE = {"input": "input", "output": "output", "cache_read": "cache_read", "cache_write": "cache_write"}
 # Copilot's own usage-limit messages (`copilot help limits` and `help billing`, 1.0.108):
 # "You've hit the rate limit for this model.", "You've hit your session rate limit.",
@@ -3732,7 +3738,9 @@ class CopilotAdapter(Adapter):
     # 2: a review turn also gets its pinned head's read-only snapshot with --add-dir (#111).
     # 3: an added directory's own MCP servers are switched off too (#98).
     # 4: review turns run in the head's copy, every turn with -C <cwd> (#225).
-    recipe = "4"
+    # 5: --disallow-temp-dir (a turn could read any file in the system temp dir, live 1.0.127), and
+    # a gated turn in which a tool outside its tool list succeeds is stopped (#32).
+    recipe = "5"
     headless = COPILOT_HEADLESS
     default_command = cfg.AGENT_INFO["copilot"]["cli"]
     # Every event type seen in live probes of 1.0.108 (2026-11-23), plus the error event its
@@ -3744,7 +3752,10 @@ class CopilotAdapter(Adapter):
         "assistant.turn_start", "assistant.turn_end", "assistant.message_start", "assistant.message_delta",
         "assistant.message", "assistant.tool_call_delta", "assistant.reasoning", "assistant.reasoning_delta",
         "assistant.idle", "model.call_start", "model.call_finished", "model.call_final_result",
-        "tool.execution_start", "tool.execution_complete", "prompt_cache_break", "result"})
+        "tool.execution_start", "tool.execution_complete", "prompt_cache_break", "result",
+        # Seen live in 1.0.127 (2026-12-16, #32): managed_settings_resolved on resumed turns only.
+        "session.model_change", "session.skills_loaded", "session.custom_agents_updated",
+        "session.managed_settings_resolved"})
     web_tools = "fetch pages (no search tool)"
     web_note = " and fetch web pages"
     numbered_reads = False
@@ -3762,6 +3773,10 @@ class CopilotAdapter(Adapter):
     # requests 4 / cost 2 after a first turn's 2 / 1.
     session_usage = True
     drop_env = _COPILOT_DROP_ENV
+    # What else a turn may load, set only by `doctor --live`'s MCP control (#32): an MCP server
+    # that may be live, and tools beyond ``tool_list`` it may run.
+    live_servers_ok: frozenset = frozenset()
+    extra_tools: frozenset = frozenset()
     quota_patterns = _COPILOT_QUOTA
 
     def classify(self, st, error):
@@ -3831,9 +3846,14 @@ class CopilotAdapter(Adapter):
     def tool_list(self) -> list[str]:
         return list(COPILOT_TOOLS) + (list(COPILOT_WEB_TOOLS) if self.web_search else [])
 
+    def gated(self) -> bool:
+        """Whether the launch gate covers copilot (#32): then each turn checks the tools it runs."""
+        from . import isolation
+        return self.agent in isolation.GATED
+
     def isolation_request(self):
         return {"write": [f"--available-tools={','.join(self.tool_list())}",
-                          *(f"--deny-tool={rule}" for rule in COPILOT_DENY), "--no-ask-user"],
+                          *(f"--deny-tool={rule}" for rule in COPILOT_DENY), "--no-ask-user", "--disallow-temp-dir"],
                 "mcp": ["--disable-builtin-mcps", "--disable-mcp-server <name>"]}
 
     def invocation(self, prompt, resume_id, cwd, add_dirs):
@@ -3844,8 +3864,10 @@ class CopilotAdapter(Adapter):
         # -C: a resumed session would otherwise run in the directory it started in, not ``cwd``
         # (live probe, 1.0.125, #225): a review's earlier pass ran in another copy of the head,
         # deleted since.
+        # --disallow-temp-dir: by default copilot lets a turn read the system temp dir and the user's
+        # own files under /tmp (live, 1.0.127, #32); a turn's copy and added directories are given.
         argv = [self.command, "-p", "", "-C", cwd, "--output-format", "json", "--stream", "on", "--no-ask-user",
-                "--no-auto-update", "--sync-session=off", "--disable-builtin-mcps",
+                "--no-auto-update", "--sync-session=off", "--disable-builtin-mcps", "--disallow-temp-dir",
                 f"--available-tools={','.join(tools)}"]
         for rule in COPILOT_DENY:
             argv.append(f"--deny-tool={rule}")
@@ -3877,22 +3899,33 @@ class CopilotAdapter(Adapter):
     def parse_line(self, obj, st, emit):
         typ = obj.get("type")
         data = obj.get("data") if isinstance(obj.get("data"), dict) else {}
+        gated = self.gated()
         if typ == "session.start" and isinstance(data.get("sessionId"), str):
             st.external_id = data["sessionId"]
+        elif typ == "session.managed_settings_resolved" and gated:
+            # An organization's or device's policy (1.0.127: reported on resumed turns): its hooks
+            # run in every session, outside the turn's tools, and nothing switches them off (#32).
+            keys = data.get("managedKeys")
+            if not isinstance(keys, list) or any("hook" in str(k).lower() for k in keys):
+                st.abort = ("ISOLATION_UNVERIFIED: copilot's managed settings "
+                            + ("weren't in the expected format" if not isinstance(keys, list) else "define hooks")
+                            + ", which would run outside the turn's tools; refusing to use the turn")
         elif typ == "session.mcp_servers_loaded":
             # Fail closed: every server should come up disabled.  One that is live (or in a
             # state we don't know) wasn't switched off, so the turn stops before it runs.
             servers = data.get("servers")
+            st.mcp_seen = True
             if not isinstance(servers, list) or not all(isinstance(s, dict) for s in servers):
                 # A shape we can't check is format drift: fail closed rather than skip it (#100).
                 st.abort = ("PEER_SETUP: copilot's session.mcp_servers_loaded event isn't in the "
                             "expected format, so agent-bus can't check its MCP servers are off; "
                             "refusing to run the turn")
                 return
-            live = sorted({_safe_name(s.get("name")) for s in servers if s.get("status") != "disabled"})
+            live = sorted({_safe_name(s.get("name")) for s in servers
+                           if s.get("status") != "disabled" and s.get("name") not in self.live_servers_ok})
             if live:
-                st.abort = (f"PEER_SETUP: copilot loaded MCP server(s) agent-bus didn't switch off "
-                            f"({', '.join(live)}); refusing to run the turn")
+                st.abort = (f"{'ISOLATION_UNVERIFIED' if gated else 'PEER_SETUP'}: copilot loaded MCP server(s) "
+                            f"agent-bus didn't switch off ({', '.join(live)}); refusing to run the turn")
         elif typ == "assistant.message":
             content = data.get("content")
             if isinstance(content, str) and content.strip():
@@ -3904,6 +3937,14 @@ class CopilotAdapter(Adapter):
             emit("tool", _short(f"{_safe_name(data.get('toolName'))} {hint}".strip()))
             if isinstance(data.get("toolCallId"), str):
                 st.tool_names[data["toolCallId"]] = _safe_name(data.get("toolName"))
+        elif (typ == "tool.execution_complete" and data.get("success") is True and gated
+              and data.get("toolCallId") in st.tool_names
+              and st.tool_names[data["toolCallId"]] not in set(self.tool_list()) | self.extra_tools):
+            # Only the tools the turn asked for can run (--available-tools).  A call to any other
+            # starts and then fails as "does not exist" (1.0.127); one that succeeds means the turn
+            # wasn't launched as its evidence says: stop it before its output is used (#32).
+            st.abort = (f"ISOLATION_UNVERIFIED: copilot ran a tool outside the turn's tool list "
+                        f"({st.tool_names[data['toolCallId']]}); refusing to use the turn")
         elif typ == "tool.execution_complete" and data.get("success") is False:
             err = data.get("error")
             why = err.get("message") if isinstance(err, dict) else err
@@ -3919,6 +3960,11 @@ class CopilotAdapter(Adapter):
             code = obj.get("exitCode")
             if isinstance(code, int) and code != 0 and not st.error:
                 st.error = f"copilot reported exit code {code}"
+            elif gated and code == 0 and not st.error and not st.mcp_seen:
+                # A turn that ran without saying which MCP servers it loaded can't be shown to have
+                # switched them all off (#32, t-2afcfb).
+                st.abort = ("ISOLATION_UNVERIFIED: copilot's turn ended without a session.mcp_servers_loaded event, "
+                            "so agent-bus can't tell its MCP servers were off; refusing to use the turn")
 
 
 def _copilot_usage(data: dict) -> dict | None:
