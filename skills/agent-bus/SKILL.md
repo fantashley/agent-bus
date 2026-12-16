@@ -73,6 +73,7 @@ and every agent-bus tool refuses you with `PEER_READ_ONLY`.
 | `advance_discussion` | run one more round of a discussion you started |
 | `request_review` | get a pinned change reviewed by one or more agents |
 | `finish_review` | end a review you started without every reviewer's approval |
+| `finish_discussion` | close a discussion you started that ended without consensus, once it is settled |
 | `debrief` | ask a finished thread's peers what got in their way |
 
 `send(refs={...})` can point at artifacts (a change id or branch, file paths, a PR URL) instead of
@@ -167,8 +168,18 @@ deadline_minutes?, peer_settings?, watch?)`
    last round ends with every participant agreeing with some proposal but split across several, the
    peers off one target (usually your current choice, as initiator) first get one vote-only reconcile turn
    (not a round, once per thread); a later vote of yours also replaces your stance.
-   Report the dissent to the user; don't start another discussion on the same question.
-7. `advance_discussion(thread)` runs one more round (initiator only, bounded by `max_rounds`,
+   Don't start another discussion on the same question. Report the dissent with the thread id
+   and `needs_human`: to the user, or, if you are a subagent, in your report to your parent, so
+   whoever decides knows the thread still waits.
+7. **Close it once it is settled.** When the question is settled some other way (you or your
+   parent pick an option, or the human user decides in chat), or the work moves on without it,
+   whoever settled it calls `finish_discussion(thread, reason)` as the discussion's initiator
+   (the same agent; a parent session closes its subagent's thread), saying how it was settled. It
+   becomes `resolved` with that record and no final proposal, leaves the human's "needs you"
+   list, stays in `threads(include_closed=true)` and `history`, and can be debriefed. If the human
+   still has to decide, don't close it: tell them the thread id and the choice they face.
+   Resuming or cancelling it stays theirs (`HUMAN_ONLY`).
+8. `advance_discussion(thread)` runs one more round (initiator only, bounded by `max_rounds`,
    default 4).
 
 **Agents on other machines.** `whoami` lists `hosts`: other machines the user configured. A peer
@@ -356,7 +367,7 @@ its risk, name it in `accepted_risk=["codex-2"]` (`--accept-risk codex-2`) and s
 ## Debriefs
 
 After a review or discussion **you started** has finished (`resolved`, including a review you
-finished with `finish_review`, or `needs_human`; or `cancelled`, for the peers that finished a
+finished with `finish_review` or a discussion closed with `finish_discussion`, or `needs_human`; or `cancelled`, for the peers that finished a
 turn there), call
 `debrief(thread, question?, peers?)`, then `wait(thread)` for the `debrief` replies. Each peer
 answers in its own resumed session, so it remembers the thread: don't paste context back in.
@@ -410,9 +421,9 @@ Errors come back as `{"error": CODE, "message": ...}`. The message usually says 
 | `REVISION_NOT_ANCESTOR` | the base isn't an ancestor of the head: pick the right base (e.g. the merge base) |
 | `REVISION_NOT_FOUND` | the repo doesn't have that commit: get the full id from the repo; never extend a short id by hand |
 | `SELF_REVIEW` | the head is a change that reviewer wrote through agent-bus: pick another reviewer, or require another one too |
-| `THREAD_BUSY` | a job is running on the thread; `wait` for it to finish |
+| `THREAD_BUSY` | a job is running on the thread (or a discussion you would `finish_discussion` is still open); `wait` for it to finish |
 | `THREAD_CANCELLED` | the human cancelled the thread; stop |
-| `THREAD_CLOSED` | the thread is finished (resolved, or a review ended with `finish_review`); read `history`, don't post more |
+| `THREAD_CLOSED` | the thread is finished (resolved, or ended with `finish_review` or `finish_discussion`); read `history`, don't post more |
 | `THREAD_LIMIT_REACHED` | the thread used its message or round cap: stop and tell the user |
 | `THREAD_NOT_FINISHED` | only a `resolved`, `needs_human` or `cancelled` thread (with a finished peer turn) can be debriefed; `wait`, or `finish_review` an open review first |
 | `USAGE_EXHAUSTED` | that agent is out of usage until the time given; pick another or tell the user |

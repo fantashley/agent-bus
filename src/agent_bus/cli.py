@@ -192,6 +192,8 @@ def peer_status(bus: Bus, thread: str, peer: str) -> tuple[str, str | None, str]
     if t["status"] == "resolved":
         if t["kind"] == "review":
             return "done", None, f"{peer}: review posted"
+        if (t["refs"] or {}).get("finished"):  # closed without consensus (#409)
+            return "done", None, f"{peer}: finished without consensus"
         return "done", None, f"{peer}: agreed on {t['final_proposal']}"
     if t["kind"] == "review":
         # An open review: only a verdict on the current head counts (#143); an older one is stale.
@@ -632,8 +634,11 @@ def needs_you(bus: Bus, ts: list[dict]) -> dict[str, str]:
                         and not any(a <= m["created_at"] <= b for a, b in debriefs)), "")
             retry = (f"`agent-bus change revise {tid}` to go on" if t["kind"] == "change"
                      else f"`agent-bus resume {tid}` to retry")
+            # A discussion settled some other way is closed with the reason recorded (#409).
+            close = (f", `agent-bus finish {tid} --reason ...` to close it as settled"
+                     if t["kind"] == "discussion" else "")
             out[tid] = (f"{_one_line(why) or 'parked for the human user'} "
-                        f"({retry}, `agent-bus cancel {tid}` to dismiss)")
+                        f"({retry}{close}, `agent-bus cancel {tid}` to dismiss)")
         elif t["status"] == "open" and tid not in active:
             jobs = [j for j in bus.jobs(tid) if j["kind"] != "debrief"]
             if jobs and jobs[-1]["status"] == "failed":
@@ -688,7 +693,7 @@ def _print_history(bus: Bus, thread: str, color: bool) -> None:
     t = h["thread"]
     rounds = format_progress(t) if t["kind"] == "review" else f"r{t['round']}/{t['max_rounds']}"
     print(_color(SYSTEM, f"{t['id']} [{t['status']}] {t['kind']} {rounds}: {t['goal']}", color))
-    if t["kind"] == "review" and (t["refs"] or {}).get("finished"):  # #145
+    if (t["refs"] or {}).get("finished"):  # a review (#145), or a discussion without consensus (#409)
         f = t["refs"]["finished"]
         reason = f"; reason: {provenance.printable(_one_line(f['reason'], 300))}" if f.get("reason") else ""
         print(_color(SYSTEM, finished_line(f) + reason, color))
@@ -894,12 +899,16 @@ def main(argv: list[str] | None = None) -> int:
                                    "dismiss threads you no longer need, including ones stuck waiting for you.")
     s.add_argument("thread", nargs="+")
 
-    s = sub.add_parser("finish", help="end a review without every reviewer's approval",
+    s = sub.add_parser("finish", help="end a review without every reviewer's approval, or close a discussion "
+                                      "that ended without consensus",
                        description="Finish a review that still asks for changes (or waits for a reviewer): it "
                                    "is resolved with the blocking findings recorded as left open, and can then "
-                                   "be debriefed.")
+                                   "be debriefed.  On a discussion waiting for you after no consensus, it "
+                                   "records how the question was settled (or why it was dropped) and closes "
+                                   "it as resolved; it stays in `threads --all` and `history`.")
     s.add_argument("thread")
-    s.add_argument("--reason", required=True, help="why it ends without every approval")
+    s.add_argument("--reason", required=True, help="why it ends without every approval (a review), or how "
+                                                   "the question was settled (a discussion)")
     s.add_argument("--accept-risk", action="append", metavar="FINDING", dest="accept_risk",
                    help="a blocking finding open at the head that is left open on purpose, its risk accepted "
                         "(repeat for several); recorded apart from the other open findings")
@@ -1378,8 +1387,8 @@ def _dispatch(bus: Bus, args: argparse.Namespace) -> int:
                 follow = review_line(t)
                 if follow:
                     print(indent + follow)
-            finished = (t["refs"] or {}).get("finished") if t["kind"] == "review" else None
-            if finished:  # #145
+            finished = (t["refs"] or {}).get("finished") if t["kind"] in ("review", "discussion") else None
+            if finished:  # #145, #409
                 print(indent + finished_line(finished))
             if t["kind"] == "review" and (t["refs"] or {}).get("reviewers"):
                 st = bus.review_standings(r[0])
@@ -1413,6 +1422,13 @@ def _dispatch(bus: Bus, args: argparse.Namespace) -> int:
                     print(f"removed {tid}'s workspace; its published changes stay until `agent-bus change prune`")
         return 0
     if args.cmd == "finish":
+        if bus.thread(args.thread)["kind"] == "discussion":  # #409
+            if args.accept_risk:
+                raise ValueError("--accept-risk is for reviews; a discussion has no findings")
+            res = svc.finish_discussion(args.thread, args.reason)
+            print(f"finished {args.thread}: {finished_line(res['thread']['finished'])}; "
+                  f"`agent-bus debrief {args.thread}` to ask the peers what got in their way")
+            return 0
         res = svc.finish_review(args.thread, args.reason, accepted_risk=args.accept_risk)
         f = res["thread"].get("finished")
         print(f"finished {args.thread}: " + (finished_line(f) if f else "resolved, every reviewer approved")
