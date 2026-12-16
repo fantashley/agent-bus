@@ -16,8 +16,9 @@ import time
 from . import config as cfg
 from . import evidence as ev
 from . import hooks, provenance, rex
-from .db import HUMAN, SYSTEM, Bus, BusError, format_progress, head_build_attempt, is_quiet, wrap_peer
-from .service import Service, finished_line, present, thread_summary
+from .db import (HUMAN, SYSTEM, Bus, BusError, format_progress, head_build_attempt, is_quiet, review_progress,
+                 wrap_peer)
+from .service import Service, finished_line, present, thread_summary, thread_times
 from .worker import format_review
 
 COLORS = {"claude": "\x1b[38;5;173m", "codex": "\x1b[38;5;75m", "antigravity": "\x1b[38;5;114m",
@@ -565,6 +566,33 @@ def _head_commit(repo: str) -> str:
     return head
 
 
+def _when(ts: float) -> str:
+    """A compact local time for the threads table: ``12-16 14:05``."""
+    return time.strftime("%m-%d %H:%M", time.localtime(ts))
+
+
+def _home(path: str) -> str:
+    home = os.path.expanduser("~")
+    return "~" + path[len(home):] if home != "/" and (path == home or path.startswith(home + "/")) else path
+
+
+def review_line(t: dict) -> str | None:
+    """A review's follow-ups for the threads table, in words, or None before the first one
+    (and with no budget warning): ``2 follow-ups, 1 with new blocking findings (budget 3)``."""
+    p = review_progress(t)
+    n = p["follow_ups"]
+    if not n and not p["budget_warning"] and not p["waiting_for_human"]:
+        return None
+    out = f"{n} follow-up{'' if n == 1 else 's'}"
+    if p["new_blocker_follow_ups"] is None:  # started before #140: every follow-up counts
+        out += f" (budget {p['followup_budget']})"
+    else:
+        out += f", {p['new_blocker_follow_ups']} with new blocking findings (budget {p['followup_budget']})"
+    if p["waiting_for_human"]:
+        return out + "; over its limit, waiting for you"
+    return out + ("; budget warning: reviewers now defer nice-to-haves" if p["budget_warning"] else "")
+
+
 def needs_you(bus: Bus, ts: list[dict]) -> dict[str, str]:
     """Why each of ``ts`` waits for the human, and what they can do, by thread id (#84).
 
@@ -826,7 +854,9 @@ def main(argv: list[str] | None = None) -> int:
 
     s = sub.add_parser("threads", help="what's going on, and which threads need you",
                        description="Open discussions and reviews, the ones waiting for you first, with why "
-                                   "they need you and what you can do about it.")
+                                   "they need you and what you can do about it.  STARTED and ACTIVE are "
+                                   "local times (MM-DD HH:MM) of each thread's start and latest activity; "
+                                   "the line under its goal says who started it and in which repo.")
     s.add_argument("--all", action="store_true", help="include resolved and cancelled threads")
     s.add_argument("--json", action="store_true")
 
@@ -1313,7 +1343,7 @@ def _dispatch(bus: Bus, args: argparse.Namespace) -> int:
         # The threads waiting for the human come first (#84); otherwise most recent first.
         ts.sort(key=lambda t: t["id"] not in attention)
         if args.json:
-            print(json.dumps([{**thread_summary(t), "needs_you": attention.get(t["id"]),
+            print(json.dumps([{**thread_summary(t), **thread_times(bus, t), "needs_you": attention.get(t["id"]),
                                **({"review": bus.review_standings(t["id"])} if t["kind"] == "review" else {})}
                               for t in ts], indent=2))
             return 0
@@ -1323,30 +1353,35 @@ def _dispatch(bus: Bus, args: argparse.Namespace) -> int:
         rows = []
         for t in ts:
             job = bus.active_job(t["id"])
-            # Reviews: pass, follow-ups, and those with new blockers against the budget (#71,
-            # #140), e.g. "pass5,fu3,nb1/3".
-            rounds = (format_progress(t).replace("pass ", "pass").replace(", follow-ups ", ",fu")
-                      .replace(", new blockers ", ",nb")
-                      .replace(", budget warning", ",warn").replace(", waiting for human", ",human")
-                      if t["kind"] == "review" else f"{t['round']}/{t['max_rounds']}")
-            rows.append((t["id"], t["status"], t["kind"], rounds,
-                         job["status"] if job else "-", ",".join(t["participants"]), t["goal"]))
+            # A review's passes; its follow-ups go on a line of their own (review_line).
+            rounds = f"pass {t['round']}" if t["kind"] == "review" else f"{t['round']}/{t['max_rounds']}"
+            rows.append((t["id"], t["status"], t["kind"], _when(t["created_at"]), _when(t["updated_at"]),
+                         rounds, job["status"] if job else "-", ",".join(t["participants"]), t))
         if attention:
             n = len(attention)
             print(f"{n} thread{'' if n == 1 else 's'} need{'s' if n == 1 else ''} you; "
                   "`agent-bus history <thread>` for the details\n")
-        head = ("THREAD", "STATUS", "KIND", "ROUND", "WORKER", "PARTICIPANTS")
-        widths = [max(len(head[i]), *(len(r[i]) for r in rows)) for i in range(5)]
-        line = lambda cols: "  ".join(c.ljust(w) for c, w in zip(cols, widths)) + "  " + cols[5]
+        head = ("THREAD", "STATUS", "KIND", "STARTED", "ACTIVE", "ROUND", "WORKER", "PARTICIPANTS")
+        widths = [max(len(head[i]), *(len(r[i]) for r in rows)) for i in range(7)]
+        line = lambda cols: "  ".join(c.ljust(w) for c, w in zip(cols, widths)) + "  " + cols[7]
         print(line(head))
         indent = " " * (widths[0] + 2)
         for r in rows:
+            t = r[8]
             print(line(r))
-            print(indent + " ".join(r[6].split())[:100])
-            finished = (bus.thread(r[0])["refs"] or {}).get("finished") if r[2] == "review" else None
+            print(indent + " ".join(t["goal"].split())[:100])
+            where = bus.started_in(t)
+            by = "you" if t["initiator"] == HUMAN else t["initiator"]
+            if by or where:
+                print(indent + "started" + (f" by {by}" if by else "") + (f" in {_home(where)}" if where else ""))
+            if t["kind"] == "review":
+                follow = review_line(t)
+                if follow:
+                    print(indent + follow)
+            finished = (t["refs"] or {}).get("finished") if t["kind"] == "review" else None
             if finished:  # #145
                 print(indent + finished_line(finished))
-            if r[2] == "review" and (bus.thread(r[0])["refs"] or {}).get("reviewers"):
+            if t["kind"] == "review" and (t["refs"] or {}).get("reviewers"):
                 st = bus.review_standings(r[0])
                 print(indent + "; ".join(f"{who} {v['state'].replace('_', ' ')}"
                                          for who, v in st["reviewers"].items()))

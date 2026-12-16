@@ -633,8 +633,8 @@ with `REVIEW_LIMIT_REACHED` (review-only reviews excepted, above) until the huma
 another budget's worth. A pushback at the limit that is still due its verdict (say it hit a usage
 limit) is the exception: the error says to wait for that verdict, because a resume reruns the
 pushback without raising the limit. Reviews report `passes`, `follow_ups`, `new_blocker_follow_ups` and
-`followup_budget` instead of a discussion's `max_rounds` (`agent-bus threads` shows e.g. `pass5,fu3,nb1/3`:
-three follow-ups, one of them with new blockers, budget 3). A review started before this count
+`followup_budget` instead of a discussion's `max_rounds` (`agent-bus threads` shows e.g. `pass 5`, with
+`3 follow-ups, 1 with new blocking findings (budget 3)` under the goal). A review started before this count
 existed reports `new_blocker_follow_ups: null` and keeps counting every follow-up against its budget.
 
 If the repo doesn't have a pinned commit (base, head, or the previous head a follow-up diffs
@@ -2272,7 +2272,23 @@ agent-bus debrief t-1a2b3c        # a finished thread's peers give feedback (see
 agent-bus watch t-1a2b3c          # inside Rex: open viewer panes
 ```
 
-`threads` lists the threads that need you first, however many newer ones there are. Each gets a
+`threads` lists the threads that need you first, however many newer ones there are, then the
+rest, most recent activity first:
+
+```text
+THREAD    STATUS  KIND    STARTED      ACTIVE       ROUND   WORKER   PARTICIPANTS
+t-8c97d8  open    review  12-16 00:55  12-16 01:24  pass 3  running  claude,codex
+          Review PR #405 in agent-bus
+          started by claude in ~/src/agent-bus
+          2 follow-ups, 1 with new blocking findings (budget 3)
+```
+
+`STARTED` and `ACTIVE` are local times (month-day hour:minute) of the thread's start and its
+latest message or status change; the `started` line names who started it and where (the repo,
+else the starting session's directory), to tell your sessions' threads apart. `ROUND` is a
+discussion's round of its maximum, or a review's reviewer passes; a review's follow-ups go on a
+line of their own. `threads --json` gives the times as `created_at` and `updated_at` and the
+place as `started_in`, as does the agents' `threads` tool. Each thread that needs you gets a
 `needs you:` line saying why and what to run (`resume` to retry, `cancel` to dismiss): an agent
 out of usage (and when it resumes by itself), a review past its follow-up budget, otherwise the
 bus's latest notice on a parked thread (no consensus, a commit that isn't there...), an open
