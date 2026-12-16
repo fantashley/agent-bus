@@ -3331,8 +3331,9 @@ class Worker:
     def first_top(self, refs: dict, snap: snapshot.Snapshot | None, prior: dict[str, dict] | None = None) -> str:
         """A first pass's short block under the commit lines (#265, #343): what to review, this
         pass's copy (on a turn that may run commands, its working directory, which checks, PATH
-        and network or the broker's how-line, #17), the time limit (in place of TIME_LIMIT) and a
-        compact verdict example (#325), with an "earlier" list for ``prior``'s open ids."""
+        and network or the broker's how-line, #17), with a full copy the lookups outside it that
+        reading_note worked out (``top_history``, #393), the time limit (in place of TIME_LIMIT) and
+        a compact verdict example (#325), with an "earlier" list for ``prior``'s open ids."""
         reviewer = refs["reviewer"]
         try:
             ad = ADAPTERS[self.config.harness_of(reviewer)]
@@ -3351,12 +3352,14 @@ class Worker:
                                                       output=prompts.FIRST_OUTPUT.format(file="<path>") if shell else "",
                                                       tools=self.commands_tools(reviewer),
                                                       network=self.commands_network(reviewer))
+            copy += getattr(self, "top_history", "")
         elif snap is not None and snap.path:
             cwd = inside and (ad is None or ad.lists_files)
             copy = prompts.FIRST_COPY_READ.format(
                 path=snap.path, unlisted=self.unlisted_note(reviewer, snap, refs["repo"]), partial=prompts.FIRST_PARTIAL if snap.mode == "sparse" else "",
                 where=prompts.FIRST_WHERE_CWD if cwd else prompts.FIRST_WHERE_PATHS,
                 output=prompts.FIRST_OUTPUT.format(file="<path>" if cwd else "<copy>/<path>") if shell else "")
+            copy += getattr(self, "top_history", "")
         else:
             copy = prompts.FIRST_COPY_NONE.format(output=prompts.FIRST_OUTPUT.format(file="<file>") if shell else "")
         return prompts.FIRST_TOP.format(copy=copy, limit=self.time_limit(clock=True),
@@ -3441,6 +3444,8 @@ class Worker:
         follow-up's, whose history commands are one pointer line (HISTORY_POINTER, #339)."""
         # Whether the prompt's diff or commit log was cut short (codex-1 of t-1d7712): then a full
         # copy's first pass keeps the whole set of history commands.
+        if not brief:  # a first pass's history line, for first_top (#393)
+            self.top_history = ""
         cut = not brief and diff is not None and (
             "\n[... diff truncated" in diff or (isinstance(diff, Diff) and diff.raw is not None and diff.raw != str(diff))
             or "\n[... " in self.commit_log(refs))
@@ -3730,9 +3735,13 @@ class Worker:
         elif shell and commands and snap.mode == "full" and not cut:
             # The head's files, its diff and its commit messages are all in the prompt: only a file
             # at another commit is left (#353), one lookup per tool, for HISTORY_POINTER_LOOKUP.
+            # In the short block, by the copy it is the exception to (#393; first_top).
             self.history_given = "lookup"
-            out += prompts.FIRST_HISTORY.format(commands=lookup("<commit>"))
-        elif shell and commands:  # a partial copy, or a diff or log cut short: the whole set
+            self.top_history = prompts.FIRST_HISTORY.format(commands=lookup("<commit>"))
+        elif shell and commands and snap.mode == "full":  # a diff or log cut short: the whole set, there too
+            self.history_given = "full"
+            self.top_history = bulleted(prompts.SNAPSHOT_HISTORY.format(commands=commands.format(**ids)))
+        elif shell and commands:  # a partial copy: the whole set, with the notes that say what it holds
             self.history_given = "full"
             out += prompts.SNAPSHOT_HISTORY.format(commands=commands.format(**ids))
         return out
@@ -4473,9 +4482,10 @@ def summarize_data_files(diff: str, snap: snapshot.Snapshot) -> str:
             kept.append(l if len(l) <= DATA_LINE else l[:DATA_LINE] + " [... line cut]")
         shown = sum(1 for l in kept if l.startswith("+"))
         path = paths[1]
+        # By its relative path: the short block at the top gives the copy's (#393).
         note = (f"[agent-bus: new data file {path} summarized: {len(added)} lines, {len(section.encode()):,} bytes "
-                f"of diff; only its first lines are shown. Read it in full in the head's copy: "
-                f"{os.path.join(snap.path, path)}]")
+                f"of diff; only its first lines are shown. Read it in full in the head's copy (its path is at "
+                f"the top): {path}]")
         more = [f"[... {len(added) - shown} more added lines of {path} not shown ...]"] if len(added) > shown else []
         out.append("\n".join(lines[:start] + [note] + kept + more)
                    + ("\n" if section.endswith("\n") else ""))
@@ -4616,9 +4626,10 @@ def collapse_data_runs(diff: str, snap: snapshot.Snapshot) -> str:
             while j < len(lines) and lines[j].startswith("+") and nums[j] is not None:
                 j += 1
             run = lines[i:j]
+            # By its relative path, as compact_long_lines's: the copy's is at the top (#393).
             note = (f"[agent-bus: {len(run) - DATA_HEAD} more added lines not shown: lines "
                     f"{nums[j - 1] if len(run) <= DATA_HEAD else nums[i + DATA_HEAD]}-{nums[j - 1]} "
-                    f"of {os.path.join(snap.path, paths[1])}]")
+                    f"of {paths[1]} in the head's copy]")
             # Only when the note is shorter than what it replaces (codex-1 of t-682e0c): a
             # longer diff could be cut at max_diff_bytes, losing removed lines the copy lacks.
             if (len(run) > DATA_HEAD and (len(run) > DATA_LINES or len("\n".join(run).encode()) > DATA_BYTES)
@@ -5588,6 +5599,13 @@ def evidence_pointer(t: dict) -> str:
                None)
     return (prompts.EVIDENCE_AFTER.format(who=ev.who(t), n=n, s="" if n == 1 else "s")
             + (prompts.EVIDENCE_WHY.format(i=why[0], title=why[1]) if why else ""))
+
+
+def bulleted(text: str) -> str:
+    """``text`` (a note that starts with a newline) as one bullet of a short block: "- " before
+    its first line, two spaces before each other one."""
+    first, *rest = text.lstrip("\n").split("\n")
+    return "\n- " + "\n".join([first] + ["  " + line if line else line for line in rest])
 
 
 def prompt_index(t: dict, template: str, fields: dict) -> str:

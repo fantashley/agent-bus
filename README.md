@@ -1090,9 +1090,12 @@ pinned head (issue #17). It is off unless a `repos` entry covering the repo sets
   a compact example verdict. A read-only first pass gets the same block with its read-only copy
   (marked partial when it is) or a pointer to the reading notes. The block says what the copy
   holds, and a shell's output limit with how to read within it, so the reading notes after it
-  don't describe the copy again: with a full copy they keep only one read-only lookup of a file
-  at another commit, with git (and jj), while a partial copy or none keeps the full git and jj
-  commands, its way to read (#353). The block also says there is nothing to clean up: Codex's own command
+  don't describe the copy again (#353). With a full copy, the block also has the reads outside
+  it, as one bullet right after the copy's lines (#393): one read-only lookup of a file at
+  another commit, with git (and jj), or the full git and jj commands when the prompt's diff or
+  commit log was cut short; a partial copy or none keeps the full set in the reading notes, its
+  way to read. The copy's own path is in the block only: the notes on a summarized data file
+  or a collapsed run name it by its path in the copy. The block also says there is nothing to clean up: Codex's own command
   policy refuses `rm -f` style commands under `approval_policy="never"`, in the copy too
   (codex 0.174.0: "rm -f style commands are not permitted"). agent-bus leaves that refusal as it
   is rather than loosen codex's policy (the turn loads no execpolicy rules, `--ignore-rules`,

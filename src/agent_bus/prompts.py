@@ -1188,21 +1188,23 @@ FIRST_OUTPUT = """
   and you then have to read it again. Find lines with rg -n first, then read a few files per
   command or a range of up to 300 lines, numbered for citing: nl -ba {file} | sed -n '100,400p'.
   Never a whole long file."""
-# After the copy notes on a first pass with a full copy (#353): the history commands, cut to the
-# one lookup the copy, the diff and the commit messages don't cover, and named as the exception
-# to reading in the copy (codex in t-854c17).  It keeps HISTORY_BRIEF and HISTORY_POINTER (a
-# resumed pass's "the read-only git/jj commands from your first pass") true.  {commands}: one
-# FIRST_HISTORY_GIT and/or FIRST_HISTORY_JJ, with {commit} "<commit>".  Not when the prompt's diff or
-# commit log was cut short (codex-1 of t-1d7712): then SNAPSHOT_HISTORY's whole set.
+# On a first pass with a full copy (#353), in the short block right after the copy's lines (#393:
+# codex in t-7893e8 found the copy and the revision lookup in several places; it was after the
+# commit messages): the history commands, cut to the one lookup the copy, the diff and the commit
+# messages don't cover, and named as the exception to reading in the copy (codex in t-854c17).  It
+# keeps HISTORY_BRIEF and HISTORY_POINTER (a resumed pass's "the read-only git/jj commands from your
+# first pass") true.  {commands}: one FIRST_HISTORY_GIT and/or FIRST_HISTORY_JJ, with {commit}
+# "<commit>".  Not when the prompt's diff or commit log was cut short (codex-1 of t-1d7712): then
+# SNAPSHOT_HISTORY's whole set, as a bullet there too (worker.Worker.first_top).
 FIRST_HISTORY = """
-Other commits, only if you need a file as it was there (at the base, say): a read-only lookup in
-the repository, the one read outside the copy (read and check the head itself in the copy).{commands}"""
+- Other commits, only if you need a file as it was there (at the base, say): a read-only lookup in
+  the repository, the one read outside the copy (read and check the head itself in the copy).{commands}"""
 FIRST_HISTORY_GIT = """
   git -C {repo} --no-replace-objects show {commit}:<path> | nl -ba"""
 FIRST_HISTORY_JJ = """
   jj -R {repo} --ignore-working-copy file show -r 'commit_id("{commit}")' 'root:"<path>"' | nl -ba
-In jj, --ignore-working-copy is required (without it jj takes write locks and fails with
-"Read-only file system"); name commits by id, never @ (the workspace's own commit)."""
+  In jj, --ignore-working-copy is required (without it jj takes write locks and fails with
+  "Read-only file system"); name commits by id, never @ (the workspace's own commit)."""
 # The index of a long self-contained review prompt (#387: codex in t-42ecc3 and t-f330ba looked
 # for the diff and the instructions among several long evidence items): the sections below it, in
 # order, each by the marker it starts at (#390: codex in t-389529 could not use #388's line
