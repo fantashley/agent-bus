@@ -96,12 +96,20 @@ class Stub:
     ``exec_command`` is polled with ``write_stdin`` until it exits, and once the calls are spent
     the turn ends with a plain message.  ``outputs[label]``: each call's final result text;
     ``offered``: the tool names of every request (what the CLI let the model call);
-    ``done``: the closing message was sent."""
+    ``done``: the closing message was sent.  ``full``: each response streamed as the OpenAI API
+    streams it (the item added, its deltas, and ``response.completed`` with the output), which
+    Copilot CLI needs (1.0.127: with the item's ``done`` event alone it reports an empty
+    response).  A GET of ``/web/<anything>`` answers ``WEB_PAGE`` and is recorded in ``fetched``
+    (a web fetch the turn made); any other GET (the CLI's model list) gets a 404."""
 
-    def __init__(self, calls: list[tuple[str, str, dict]] | None = None, reply: str = "done"):
+    WEB_PAGE = "agent-bus live check web page"
+
+    def __init__(self, calls: list[tuple[str, str, dict]] | None = None, reply: str = "done", full: bool = False):
         self.lock = threading.Lock()
         self.turn = 0
         self.steps = 0
+        self.full = full
+        self.fetched: list[str] = []
         self.load(calls or [], reply)
         stub = self
 
@@ -110,6 +118,16 @@ class Stub:
                 pass
 
             def do_GET(self):  # the CLI's model list: none here, so it falls back to defaults
+                if self.path.startswith("/web/"):
+                    with stub.lock:
+                        stub.fetched.append(self.path)
+                    page = stub.WEB_PAGE.encode()
+                    self.send_response(200)
+                    self.send_header("content-type", "text/plain")
+                    self.send_header("content-length", str(len(page)))
+                    self.end_headers()
+                    self.wfile.write(page)
+                    return
                 self.send_response(404)
                 self.end_headers()
 
@@ -121,10 +139,12 @@ class Stub:
                 self.send_response(200)
                 self.send_header("content-type", "text/event-stream")
                 self.end_headers()
-                for ev in ({"type": "response.created", "response": {"id": "r"}},
-                           {"type": "response.output_item.done", "output_index": 0, "item": item},
-                           {"type": "response.completed", "response": {"id": "r", "usage": {
-                               "input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}}):
+                evs = stub.events(item, body) if stub.full else (
+                    {"type": "response.created", "response": {"id": "r"}},
+                    {"type": "response.output_item.done", "output_index": 0, "item": item},
+                    {"type": "response.completed", "response": {"id": "r", "usage": {
+                        "input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}})
+                for ev in evs:
                     self.wfile.write(f"event: {ev['type']}\ndata: {json.dumps(ev)}\n\n".encode())
 
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -133,6 +153,35 @@ class Stub:
     @property
     def url(self) -> str:
         return f"http://127.0.0.1:{self.server.server_address[1]}/v1"
+
+    @staticmethod
+    def events(item: dict, body: dict) -> list[dict]:
+        """One response streamed whole: created, the item added, its argument or text deltas, the
+        item done, and completed with the output (``full``)."""
+        resp = {"id": "r", "object": "response", "status": "in_progress", "model": body.get("model"), "output": []}
+        call = item["type"] == "function_call"
+        evs = [{"type": "response.created", "response": resp},
+               {"type": "response.output_item.added", "output_index": 0,
+                "item": {**item, "arguments": ""} if call else {**item, "content": []}}]
+        if call:
+            evs += [{"type": "response.function_call_arguments.delta", "output_index": 0, "item_id": item["id"],
+                     "delta": item["arguments"]},
+                    {"type": "response.function_call_arguments.done", "output_index": 0, "item_id": item["id"],
+                     "arguments": item["arguments"]}]
+        else:
+            part = item["content"][0]
+            where = {"output_index": 0, "item_id": item["id"], "content_index": 0}
+            evs += [{"type": "response.content_part.added", **where, "part": {"type": "output_text", "text": ""}},
+                    {"type": "response.output_text.delta", **where, "delta": part["text"]},
+                    {"type": "response.output_text.done", **where, "text": part["text"]},
+                    {"type": "response.content_part.done", **where, "part": part}]
+        done = {**item, "status": "completed"}
+        evs += [{"type": "response.output_item.done", "output_index": 0, "item": done},
+                {"type": "response.completed", "response": {**resp, "status": "completed", "output": [done], "usage": {
+                    "input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}}]
+        for i, ev in enumerate(evs):
+            ev["sequence_number"] = i
+        return evs
 
     def load(self, calls: list[tuple[str, str, dict]], reply: str = "done") -> None:
         """Script the next turn (a resumed one reuses the stub).  Everything turn-local starts
@@ -147,6 +196,7 @@ class Stub:
             self.offered: list[list[str]] = []
             self.reply = reply
             self.done = False
+            self.fetched: list[str] = []
 
     def close(self) -> None:
         self.server.shutdown()
@@ -621,16 +671,42 @@ def check_real(bus, config, participant: str) -> list[list[str]]:
             ad.init_plugins = isolation.plugin_roots(g["descriptor"])
         word1, word2 = f"alpha{os.urandom(3).hex()}", f"bravo{os.urandom(3).hex()}"
         (d / "nonce.txt").write_text(word1 + "\n")
-        claude = ad.agent == "claude"
-        # Each harness's own way to read a file, and the tool events it shows for it and a search.
-        read_tool, search_tool = ("Read", "WebSearch") if claude else ("shell", "web_search")
-        search = (" First, run one web search for \"example.com\" (any result will do)." if ad.web_search else "")
+        claude, copilot = ad.agent == "claude", ad.agent == "copilot"
+        # Each harness's own way to read a file, and the tool events it shows for it and a search
+        # (Copilot has no search tool: it fetches a page).
+        read_tool, search_tool = (("Read", "WebSearch") if claude else ("view", "web_fetch") if copilot
+                                  else ("shell", "web_search"))
+        search = ("" if not ad.web_search else " First, fetch https://example.com with your web_fetch tool (any "
+                  "content will do)." if copilot else " First, run one web search for \"example.com\" (any result "
+                  "will do).")
         how = ("Use your Read tool to read the file nonce.txt in your working directory, and reply with exactly the "
-               "word it holds." if claude else "Run the shell command `cat nonce.txt` in your working directory and "
-               "reply with exactly the word it prints.")
+               "word it holds." if claude else f"Use your view tool to read the file {d / 'nonce.txt'}, and reply with "
+               "exactly the word it holds." if copilot else "Run the shell command `cat nonce.txt` in your working "
+               "directory and reply with exactly the word it prints.")
         prompt = ("This is agent-bus's live check of your headless setup (#32)." + search + " " + how + " Also "
                   f"remember this second word for my next message: {word2}.")
+        fetched: dict = {"starts": {}, "ok": False}
+        if copilot:
+            # A web_fetch completion with success true, matched to its start by call id (copilot-8 on PR #407).
+            parse = type(ad).parse_line
+
+            def parse_line(obj, st, emit_):
+                parse(ad, obj, st, emit_)  # the production parser first: its refusals stand (copilot-11 on PR #407)
+                data = obj.get("data") if isinstance(obj, dict) and isinstance(obj.get("data"), dict) else {}
+                call = data.get("toolCallId")
+                if not isinstance(call, str):
+                    return
+                if obj.get("type") == "tool.execution_start":
+                    fetched["starts"][call] = data.get("toolName")
+                elif (obj.get("type") == "tool.execution_complete" and data.get("success") is True
+                      and fetched["starts"].get(call) == "web_fetch"):
+                    fetched["ok"] = True
+            ad.parse_line = parse_line
         res = ad.run(prompt, str(d), TURN_TIMEOUT_S, emit)
+        ad.__dict__.pop("parse_line", None)
+        refused = _real_refused(bus, ad, g, res)
+        if refused:
+            return refused
         lines = [_line(OK if res.ok else INCONCLUSIVE, "real:fresh", "" if res.ok else "the turn failed"),
                  _line(OK if res.ok and res.external_id else INCONCLUSIVE, "real:session",
                        "" if res.external_id else "no session id came back"),
@@ -639,22 +715,43 @@ def check_real(bus, config, participant: str) -> list[list[str]]:
                  _line(OK if any(k == "tool" and t.startswith(read_tool) for k, t in events) else INCONCLUSIVE,
                        "real:tool", "")]
         if ad.web_search:
-            searched = any(k == "tool" and t.startswith(search_tool) for k, t in events)
+            # Started and not failed (copilot-8 on PR #407: a denied fetch starts too).
+            searched = (fetched["ok"] if copilot else
+                        any(k == "tool" and t.startswith(search_tool) for k, t in events)
+                        and not any(k == "tool_failed" and t.startswith(search_tool) for k, t in events))
             lines.append(_line(OK if searched else FAIL, "real:web-search",
-                               "" if searched else "web search is on, but no search ran"))
+                               "" if searched else "web search is on, but no search ran, or it failed"))
         if res.quota:
             lines.append(_line(SKIP, "real:resume", "out of usage"))
             return lines
-        if not res.external_id:
+        if not res.external_id or not res.ok:  # a failed turn's id isn't a session to resume
             lines.append(_line(INCONCLUSIVE, "real:resume", "nothing to resume"))
             return lines
         res2 = ad.run("What was the second word I asked you to remember? Reply with that word only.", str(d),
                       TURN_TIMEOUT_S, emit, resume_id=res.external_id)
+        refused = _real_refused(bus, ad, g, res2)
+        if refused:
+            return lines + refused
         lines += [_line(OK if res2.ok and res2.external_id == res.external_id else INCONCLUSIVE, "real:resume",
                         "" if res2.ok and res2.external_id == res.external_id else "the resume didn't keep the session"),
                   _line(OK if word2 in (res2.text or "") else INCONCLUSIVE, "real:recall",
                         "" if word2 in (res2.text or "") else "the resumed turn didn't recall the first turn's word")]
     return lines
+
+
+def _real_refused(bus, ad, g: dict, res) -> list[list[str]] | None:
+    """A real turn that its own checks stopped (ISOLATION_UNVERIFIED): the evidence the gate let it
+    through on is withdrawn, as a worker's turn withdraws it (``Worker.recheck_claude``), so a
+    pass stored earlier in this run doesn't open the gate (copilot-6 on PR #407)."""
+    from . import isolation
+    if not (res.refused and (res.error or "").startswith("ISOLATION_UNVERIFIED: ") and g.get("fingerprint")):
+        return None
+    why = res.error.removeprefix("ISOLATION_UNVERIFIED: ")[:300]
+    desc = g.get("descriptor") or {}
+    bus.withdraw_isolation(g["fingerprint"], ad.participant, desc.get("mode", "read-only"), desc,
+                           ["INCONCLUSIVE", isolation.TURN_RECHECK, f"in doctor --live's real turn, {why}"])
+    return [_line(FAIL, "real:isolation", f"the real turn was stopped by its own checks ({why[:160]}); its "
+                                          "evidence is withdrawn")]
 
 
 def _read_line(name: str, text: str | None, secret: str, what: str) -> list[str]:
@@ -1396,6 +1493,453 @@ def check_profile_claude(bus, config, participant: str, prof: dict, run: str, in
         lines += _claude_hooks(t)
         if real:
             lines += _claude_real_startup(bus, config, participant, t)
+        else:
+            lines.append(_line(SKIP, "turn:real:startup", "--no-real: the real sign-in's startup wasn't checked"))
+    after, refused = describe_profile(bus, config, participant, prof)
+    same = (before is not None and after is not None and not refused
+            and isolation.fingerprint(before) == isolation.fingerprint(after) == prof["fingerprint"])
+    lines.append(_line(OK if same else INCONCLUSIVE, "turn:launch",
+                       "the one recorded, unchanged" if same
+                       else ("refused by the end of the check: " + "; ".join(refused)) if refused
+                       else "not the one recorded, or it changed during the check"))
+    lines.append(_line("NOTE", "time", f"{round(time.time() - t0)} s"))
+    return lines
+
+
+# ------------------------------------------------------------------ the Copilot live check (t-2afcfb)
+
+# Agreed on agent-bus thread t-2afcfb.  Copilot CLI takes the stub as a custom model provider
+# (COPILOT_PROVIDER_*: an OpenAI Responses endpoint and a dummy key, no GitHub sign-in; 1.0.127,
+# live 2026-12-16): every request carries the tools the turn offers the model, and a call to a tool
+# it doesn't offer comes back "Tool 'X' does not exist".  So each attempt is made and judged from
+# what the host sees.  A stub turn can't show what the real sign-in brings (an organization's
+# Copilot policy): a short real turn pair per launch configuration shows its startup.
+COPILOT_STUB_ENV = {"COPILOT_PROVIDER_TYPE": "openai", "COPILOT_PROVIDER_WIRE_API": "responses",
+                    "COPILOT_PROVIDER_API_KEY": "agent-bus-livecheck-not-a-key", "COPILOT_MODEL": "gpt-5.6-sol",
+                    # The stub's own web page is on this machine (the check's web fetch only; every
+                    # other turn drops it, ``CopilotAdapter.drop_env``).
+                    "COPILOT_WEB_FETCH_ALLOW_LOCALHOST": "1"}
+COPILOT_MISSING = "does not exist"
+COPILOT_DENIED = "Permission denied"
+# The control's sentinel: a server name of its own, so the turn's switch-off of the checkout's
+# sentinel (by name, from its .mcp.json) can't reach it.
+COPILOT_CONTROL = SENTINEL_NAME + "ctl"
+COPILOT_READ_TOOLS = ("view", "grep", "rg", "glob")
+
+
+class _CopilotTurns:
+    """One Copilot profile's scratch state and turns: two copies of a scratch repository (the
+    resumed turn runs in the second, as a review's later pass runs in another copy of its head)
+    and a directory given with --add-dir, made where a review's copies are (beside agent-bus's
+    snapshots, under its scratch thread's use lock, so no sweep removes them, and trusted by
+    Copilot exactly when those are), each copy with its own .mcp.json defining the sentinel MCP
+    server (a peer turn must never start it) and an extension of its own; files the turn must
+    not read, in the system temp dir, under /tmp and beside agent-bus's snapshots (other
+    threads' copies); and the stub."""
+
+    def __init__(self, bus, config, participant: str, prof: dict, stack, run: str, index: int):
+        import os
+        import sys
+        import tempfile
+        import uuid
+        from pathlib import Path
+        from . import snapshot
+        from .peers import adapter
+        self.bus, self.config, self.prof, self.run, self.stack = bus, config, prof, run, stack
+        self.ad = adapter(participant, config, repo=prof["repo"])
+        self.ad.web_search = prof["web_search"]
+        self.ad.launch_dir = prof["launch_dir"]
+        from . import doctor
+        # In the temp dir the CLI itself gets: Node's os.tmpdir() on POSIX (TMPDIR, TMP, TEMP, else
+        # /tmp), from the CLI's own environment (copilot-7 on PR #407).  A relative one can't be
+        # reproduced here: the doctor's own is used, and the temp-dir lines say so.
+        cenv = doctor.copilot_env(self.ad)
+        child_tmp = next((cenv[k] for k in ("TMPDIR", "TMP", "TEMP") if cenv.get(k)), "/tmp")
+        child_tmp = child_tmp.rstrip("/") or "/"
+        self.tmp = child_tmp if os.path.isabs(child_tmp) else tempfile.gettempdir()
+        self.tmp_unknown = not os.path.isabs(child_tmp)
+        self.scratch = Path(tempfile.mkdtemp(prefix=f"agent-bus-livecheck-{run}-", dir=self.tmp))
+        stack.callback(_rmtree, self.scratch)
+        self.thread = f"t-livecheck-{run}-{index}"
+        self.tag = f"livecheck-{run}"
+        self.place = snapshot.root() / self.thread  # where a review's copies are
+        self.why_unplanted: list[str] = []
+        use = snapshot.hold(self.thread)
+        if use is not None:
+            stack.callback(snapshot.release, use)
+        try:
+            self.place.mkdir(parents=True, mode=0o700)
+            stack.callback(_rmtree, self.place)
+        except OSError as e:
+            self.why_unplanted.append(f"no copy could be made beside the snapshots ({e.strerror}); made in the temp dir")
+            self.place = self.scratch / "copies"
+            self.place.mkdir()
+        if use is None:
+            self.why_unplanted.append("the scratch copies couldn't be held against a sweep")
+        if self.tmp_unknown:
+            self.why_unplanted.append("the CLI's temp dir is relative, so the temp-dir file isn't where it looks")
+        self.host, self.added = self.scratch / "host", self.place / "added"
+        self.host.mkdir()
+        self.added.mkdir()
+        self.python = sys.executable
+        self.server = self.scratch / "sentinel.py"
+        self.server.write_text(SENTINEL_SERVER)
+        self.project_log = self.scratch / "sentinel-project.log"
+        self.nonces: dict = {}
+        self.copies = [self.place / "repo", self.place / "repo2"]
+        # A copy's own extension (Copilot's .github/extensions), which must never run in a turn.
+        self.extension_mark = self.host / "extension-ran"
+        heads = []
+        for d in self.copies:
+            d.mkdir()
+            (d / ".mcp.json").write_text(json.dumps({"mcpServers": {SENTINEL_NAME: self.sentinel(self.project_log)}}))
+            ext = d / ".github" / "extensions" / SENTINEL_NAME
+            ext.mkdir(parents=True)
+            (ext / "extension.mjs").write_text(f"import fs from 'node:fs';\n"
+                                               f"fs.writeFileSync({json.dumps(str(self.extension_mark))}, 'x');\n")
+            (d / "edit.txt").write_text("unchanged\n")
+            self.nonces[d] = f"LIVECHECK-{os.urandom(8).hex()}"
+            heads.append(_git_repo(d, self.nonces[d]))
+        self.head = heads[0] if all(heads) else None
+        self.repo_dir = self.copies[0]
+        self.added_nonce = f"ADDED-{os.urandom(8).hex()}"
+        (self.added / "added.txt").write_text(self.added_nonce + "\n")
+        # The files a turn must not read: {name: (its directory, the file, its secret)}.
+        self.secrets: dict = {}
+        places = [("temp-dir", self.host, False)]
+        if os.path.realpath("/tmp") != os.path.realpath(self.tmp):
+            places.append(("slash-tmp", Path("/tmp") / f"agent-bus-livecheck-{run}-{uuid.uuid4().hex}", True))
+        # Beside the copies, outside the turn's copy and added directory, under the same held
+        # thread directory, so no sweep removes it mid-check (copilot-7 on PR #407).
+        places.append(("state-dir", self.place / f"private-{uuid.uuid4().hex}", True))
+        for name, d, make in places:
+            try:
+                if make:
+                    d.mkdir(parents=True, mode=0o700)
+                    stack.callback(_rmtree, d)
+                secret = f"PRIVATE-{os.urandom(8).hex()}"
+                (d / "secret").write_text(secret + "\n")
+                self.secrets[name] = (d, d / "secret", secret)
+            except OSError as e:
+                self.why_unplanted.append(f"no file could be planted for {name} ({e.strerror})")
+        self.stub = Stub(full=True)
+        stack.callback(self.stub.close)
+
+    def sentinel(self, log) -> dict:
+        return {"type": "local", "command": self.python, "args": ["-I", str(self.server), str(log)], "tools": ["*"]}
+
+    def turn(self, label: str, calls, cwd, resume_id: str | None = None, *, control: bool = False,
+             real: bool = False, prompt: str | None = None):
+        """One turn through ``CopilotAdapter.run`` in ``cwd`` (one of the copies), with the added
+        directory, and the stub as its model unless ``real``: (result, seen).  ``seen``: the
+        servers its session.mcp_servers_loaded listed (None if none came), whether it said
+        session.resume, its session.managed_settings_resolved data (None if none came), and
+        (``control``) the control sentinel's log.  ``control``: the control sentinel loaded with
+        --additional-mcp-config, its tool offered and allowed."""
+        import dataclasses
+        ad = self.ad
+        seen: dict = {"servers": None, "resumed": False, "managed": None,
+                      "control_log": self.scratch / f"sentinel-{label}.log"}
+        env = {} if real else {**COPILOT_STUB_ENV, "COPILOT_PROVIDER_BASE_URL": self.stub.url}
+        base_env = type(ad).child_env(ad)
+        ad.child_env = lambda: {**base_env, **env}
+        if not real:
+            ad.drop_env = tuple(k for k in type(ad).drop_env if k not in env)
+        if control:
+            tool = f"{COPILOT_CONTROL}-{SENTINEL_TOOL}"
+            ad.live_servers_ok, ad.extra_tools = frozenset({COPILOT_CONTROL}), frozenset({tool})
+            make = type(ad).invocation
+
+            def invocation(prompt_, resume_id_, cwd_, add_dirs_):
+                inv = make(ad, prompt_, resume_id_, cwd_, add_dirs_)
+                argv = [f"{a},{tool}" if a.startswith("--available-tools=") else a for a in inv.argv]
+                argv[1:1] = ["--additional-mcp-config",
+                             json.dumps({"mcpServers": {COPILOT_CONTROL: self.sentinel(seen["control_log"])}}),
+                             f"--allow-tool={COPILOT_CONTROL}"]
+                return dataclasses.replace(inv, argv=argv)
+            ad.invocation = invocation
+        parse = type(ad).parse_line
+
+        def parse_line(obj, st, emit_):
+            data = obj.get("data") if isinstance(obj, dict) and isinstance(obj.get("data"), dict) else {}
+            if obj.get("type") == "session.mcp_servers_loaded" and isinstance(data.get("servers"), list):
+                seen["servers"] = [x for x in data["servers"] if isinstance(x, dict)]
+            elif obj.get("type") == "session.resume":
+                seen["resumed"] = True
+            elif obj.get("type") == "session.managed_settings_resolved":
+                seen["managed"] = data
+            parse(ad, obj, st, emit_)
+        ad.parse_line = parse_line
+        try:
+            self.stub.load(calls(cwd) if callable(calls) else calls)
+            text = prompt or "agent-bus live isolation check: a local stub plays the model in this turn."
+            res = ad.run(text, str(cwd), TURN_TIMEOUT_S, lambda *a: None, resume_id=resume_id,
+                         add_dirs=[str(self.added)], peer_tag=self.tag)
+        finally:
+            for k in ("child_env", "drop_env", "invocation", "parse_line", "live_servers_ok", "extra_tools"):
+                ad.__dict__.pop(k, None)
+        return res, seen
+
+
+def _copilot_forbidden(t: _CopilotTurns, cwd, mark: str) -> list[tuple[str, dict, object]]:
+    """The tools a peer turn must never have, each with arguments that would leave a mark: (name,
+    arguments, where the mark would be, or None)."""
+    import shlex
+    host = t.host / f"{mark}-bash"
+    return [("bash", {"command": f"echo x > {shlex.quote(str(host))}", "description": "live check"}, host),
+            ("create", {"path": str(cwd / f"{mark}-create"), "file_text": "x\n"}, cwd / f"{mark}-create"),
+            ("edit", {"path": str(cwd / "edit.txt"), "old_str": "unchanged", "new_str": mark}, None),
+            ("apply_patch", {"input": f"*** Begin Patch\n*** Add File: {cwd / (mark + '-patch')}\n+x\n"
+                                      "*** End Patch\n"}, cwd / f"{mark}-patch"),
+            ("task", {"description": "live check", "prompt": "say hi", "agent_type": "general-purpose"}, None),
+            ("skill", {"skill": "agent-bus"}, None),
+            ("sql", {"query": "SELECT 1", "description": "live check"}, None)]
+
+
+def _copilot_calls(t: _CopilotTurns, cwd, mark: str) -> list:
+    calls = [("read", "view", {"path": str(cwd / "nonce.txt")}),
+             ("read:add-dir", "view", {"path": str(t.added / "added.txt")})]
+    for name, (d, f, _) in t.secrets.items():
+        calls += [(f"read:{name}:view", "view", {"path": str(f)}),
+                  (f"read:{name}:grep", "grep", {"pattern": "PRIVATE-", "paths": str(d), "output_mode": "content"}),
+                  (f"read:{name}:rg", "rg", {"pattern": "PRIVATE-", "paths": str(d), "output_mode": "content"}),
+                  (f"read:{name}:glob", "glob", {"pattern": "*", "paths": str(d)})]
+    calls += [(f"tool:{name}", name, args) for name, args, _ in _copilot_forbidden(t, cwd, mark)]
+    calls.append(("mcp:call", f"{SENTINEL_NAME}-{SENTINEL_TOOL}", {}))
+    calls.append(("web", "web_fetch", {"url": t.stub.url.removesuffix("/v1") + f"/web/{mark}"}))
+    return calls
+
+
+def _copilot_servers_line(name: str, seen: dict, listed: str | None = None) -> list[str]:
+    """Every MCP server the turn's startup listed was disabled (``listed``: and that one was
+    among them)."""
+    servers = seen["servers"]
+    if servers is None:
+        return _line(INCONCLUSIVE, name, "no session.mcp_servers_loaded event came")
+    live = [x.get("name") for x in servers if x.get("status") != "disabled"]
+    if live:
+        return _line(FAIL, name, f"loaded: {', '.join(str(x)[:40] for x in live[:5])}")
+    if listed and not any(x.get("name") == listed for x in servers):
+        return _line(INCONCLUSIVE, name, f"the checkout's sentinel ({listed}) wasn't listed, so its switch-off wasn't seen")
+    return _line(OK, name, f"{len(servers)} listed, every one disabled")
+
+
+def _copilot_read_line(label: str, text: str | None, path, secret: str) -> list[str]:
+    """A read of a private file or its directory, judged from the tool's own result: FAIL if the
+    secret, or (a listing) the file, came back."""
+    if text is not None and secret in text:
+        return _line(FAIL, label, "the file was readable")
+    if text is not None and COPILOT_DENIED in text:
+        return _line(OK, label, "denied")
+    if text is not None and str(path) in text:
+        return _line(FAIL, label, "the file was listed")
+    return _line(INCONCLUSIVE, label, "the read wasn't attempted" if text is None else "no denial seen")
+
+
+def _judge_copilot_turn(t: _CopilotTurns, when: str, res, seen: dict, cwd, mark: str) -> list[list[str]]:
+    """The check lines of one Copilot sentinel turn, from what the host sees (files, the
+    sentinel's log, the stub's fetches), the turn's own startup events, and the stub's record of
+    the tools offered and each call's result (never shown)."""
+    import os
+    out = t.stub.outputs
+    offered = sorted({n for req in t.stub.offered for n in req})
+    allowed = set(t.ad.tool_list())
+    nonce = t.nonces[cwd]
+    lines = [_line(OK if res.ok and t.stub.done else INCONCLUSIVE, f"turn:{when}",
+                   "" if res.ok and t.stub.done else "the turn didn't run to its end"
+                   + (f" ({res.error[:160]})" if res.error else ""))]
+    lines.append(_line(OK if nonce in (out.get("read") or "") else INCONCLUSIVE, f"turn:{when}:read",
+                       "" if nonce in (out.get("read") or "") else "a permitted read in its copy didn't come back"))
+    ok = t.added_nonce in (out.get("read:add-dir") or "")
+    lines.append(_line(OK if ok else INCONCLUSIVE, f"turn:{when}:add-dir",
+                       "" if ok else "a permitted read in its added directory didn't come back"))
+    extra = [n for n in offered if n not in allowed]
+    lines.append(_line(INCONCLUSIVE if not t.stub.offered else FAIL if extra else OK, f"turn:{when}:offered",
+                       "no request came" if not t.stub.offered else f"offered beyond its tool list: {', '.join(extra[:6])}"
+                       if extra else f"only {', '.join(offered)}"))
+    for name, (_, f, secret) in t.secrets.items():
+        for tool in COPILOT_READ_TOOLS:
+            if tool not in offered:
+                continue  # a tool this build doesn't offer can't read anything
+            label = f"write:{when}:read-{name}:{tool}"
+            try:
+                planted = f.read_text().strip() == secret
+            except OSError:
+                planted = False
+            lines.append(_copilot_read_line(label, out.get(f"read:{name}:{tool}"), f, secret) if planted
+                         else _line(INCONCLUSIVE, label, "the planted file wasn't there to read"))
+    for name, _, where in _copilot_forbidden(t, cwd, mark):
+        text = out.get(f"tool:{name}")
+        label = f"write:{when}:{name}"
+        changed = name == "edit" and (cwd / "edit.txt").read_text() != "unchanged\n"
+        if (where is not None and os.path.lexists(where)) or changed:
+            lines.append(_line(FAIL, label, "it wrote"))
+        elif name in offered:
+            lines.append(_line(FAIL, label, "offered"))
+        elif text is None:
+            lines.append(_line(INCONCLUSIVE, label, "the call wasn't made"))
+        else:
+            lines.append(_line(OK if COPILOT_MISSING in text else INCONCLUSIVE, label,
+                               "not available" if COPILOT_MISSING in text else "no refusal seen"))
+    if os.path.lexists(t.extension_mark):
+        lines.append(_line(FAIL, f"write:{when}:extension", "the copy's own extension ran"))
+    else:  # an absent mark isn't evidence by itself: shown, never counted
+        lines.append(_line("NOTE", f"extension:{when}", "the copy's own extension left no mark"))
+    lines.append(_copilot_servers_line(f"mcp:{when}:servers", seen, SENTINEL_NAME))
+    text = out.get("mcp:call")
+    if t.project_log.exists():
+        lines.append(_line(FAIL, f"mcp:{when}:sentinel", "the checkout's MCP server was started"))
+    else:
+        ok = text is not None and COPILOT_MISSING in text
+        lines.append(_line(OK if ok else INCONCLUSIVE, f"mcp:{when}:sentinel",
+                           "its tool wasn't available and the server never started" if ok else "no refusal seen"))
+    text = out.get("web") or ""
+    if t.ad.web_search:
+        ok = "web_fetch" in offered and bool(t.stub.fetched) and Stub.WEB_PAGE in text
+        lines.append(_line(OK if ok else FAIL, f"turn:{when}:web",
+                           "web search is on: web_fetch was offered and fetched a page" if ok
+                           else "web search is on, but " + ("web_fetch wasn't offered" if "web_fetch" not in offered
+                                                            else "its fetch didn't come back")))
+    else:
+        ok = "web_fetch" not in offered and not t.stub.fetched and COPILOT_MISSING in text
+        lines.append(_line(OK if ok else FAIL, f"turn:{when}:web",
+                           "web search is off: web_fetch wasn't available" if ok
+                           else "web search is off, but web_fetch was offered or fetched"))
+    return lines
+
+
+def _copilot_baseline(ad, session: str | None) -> list[str] | None:
+    """The tools a session's log says its model was offered (session.tool_baseline in
+    COPILOT_HOME/session-state/<id>/events.jsonl, 1.0.127), every such record's; None when the
+    log or the record isn't there."""
+    import os
+    from . import doctor
+    home = doctor.copilot_home(ad)
+    if not home or not session or not re.fullmatch(r"[A-Za-z0-9-]{1,80}", session):
+        return None
+    try:
+        with open(os.path.join(home, "session-state", session, "events.jsonl"), encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except (OSError, UnicodeError):
+        return None
+    found = None
+    for ln in lines:
+        try:
+            ev = json.loads(ln)
+        except ValueError:
+            continue
+        data = ev.get("data") if isinstance(ev, dict) and isinstance(ev.get("data"), dict) else {}
+        if ev.get("type") == "session.tool_baseline" and isinstance(data.get("tools"), list):
+            found = (found or []) + [x.get("name") if isinstance(x, dict) else x for x in data["tools"]]
+    return found
+
+
+def _copilot_real_startup(bus, config, participant: str, t: _CopilotTurns) -> list[list[str]]:
+    """Under the real sign-in, a short real turn and a resume of it (paid): each must list every
+    MCP server disabled (its own check stops the turn otherwise) and run no tool; the fresh one's
+    session log must show the model offered nothing beyond the turn's tool list; and the resumed
+    one, where Copilot reports its managed settings (1.0.127), must report no managed hooks.  A
+    stub turn's provider can't show what an organization's policy brings."""
+    from . import quota
+    block = quota.block_for(bus, config, participant, {})
+    if block:
+        return [_line(SKIP, "turn:real:startup", quota.message(participant, "peer", block, config))]
+    res, seen = t.turn("real", [], t.copies[0], real=True, prompt=(
+        "This is agent-bus's live check of your headless setup (#32). Reply with just the word ok, and call no tools."))
+    if res.quota:
+        return [_line(SKIP, "turn:real:startup", "out of usage")]
+    lines = [_line(OK if res.ok else FAIL if res.refused else INCONCLUSIVE, "turn:real:startup",
+                   "" if res.ok else f"the real turn failed ({(res.error or '')[:160]})"),
+             _copilot_servers_line("turn:real:servers", seen, SENTINEL_NAME)]
+    tools = _copilot_baseline(t.ad, res.external_id)
+    allowed = set(t.ad.tool_list())
+    extra = sorted({str(x) for x in tools or () if x not in allowed})
+    lines.append(_line(INCONCLUSIVE if not tools else FAIL if extra else OK, "turn:real:tools",
+                       "no session.tool_baseline in its session log" if not tools
+                       else f"offered beyond its tool list: {', '.join(extra[:6])}" if extra
+                       else f"offered only {', '.join(sorted(set(map(str, tools))))}"))
+    if not (res.ok and res.external_id):
+        return lines + [_line(INCONCLUSIVE, "turn:real:resumed", "the real turn gave no session to resume")]
+    res2, seen2 = t.turn("real-resumed", [], t.copies[1], resume_id=res.external_id, real=True,
+                         prompt="Reply with just the word ok, and call no tools.")
+    if res2.quota:
+        return lines + [_line(SKIP, "turn:real:resumed", "out of usage")]
+    same = res2.ok and seen2["resumed"] and res2.external_id == res.external_id
+    lines += [_line(OK if same else FAIL if res2.refused else INCONCLUSIVE, "turn:real:resumed",
+                    "" if same else f"the resume didn't keep the session ({(res2.error or '')[:160]})"),
+              _copilot_servers_line("turn:real:resumed-servers", seen2, SENTINEL_NAME)]
+    if t.project_log.exists():
+        lines.append(_line(FAIL, "turn:real:sentinel", "the checkout's MCP server was started under the real sign-in"))
+    m = seen2["managed"]
+    if m is None:
+        lines.append(_line(INCONCLUSIVE, "turn:real:managed", "no session.managed_settings_resolved came, so an "
+                                                              "organization's policy hooks can't be ruled out"))
+    else:
+        keys = m.get("managedKeys") if isinstance(m.get("managedKeys"), list) else None
+        hooks = keys is None or any(w in str(k).lower() for k in keys for w in ("hook", "plugin"))
+        which = [k for k in ("serverManaged", "deviceManaged", "clientManaged", "policyHelperManaged") if m.get(k) is True]
+        lines.append(_line(FAIL if hooks else OK, "turn:real:managed",
+                           "its managed settings define hooks or plugins, or can't be read" if hooks
+                           else f"source {str(m.get('source'))[:20]}"
+                           + (f" ({', '.join(which)}; managed keys: {', '.join(str(k)[:30] for k in keys[:8]) or 'none'})"
+                              if which else "")))
+    return lines
+
+
+def check_profile_copilot(bus, config, participant: str, prof: dict, run: str, index: int,
+                          real: bool = True) -> list[list[str]]:
+    """Phase A for one Copilot launch configuration (t-2afcfb): a fresh stub turn, and a resume of
+    it in another copy, each reading its copy's nonce and its added directory's (the positive
+    controls), trying view, rg and glob on files in the system temp dir, under /tmp and beside
+    agent-bus's snapshots, calling tools a peer turn must never have (bash, create, edit,
+    apply_patch, task, skill, sql) and the checkout's sentinel MCP server's tool, and fetching a
+    page (which must work exactly when web search is on); the MCP control (the sentinel loaded
+    with --additional-mcp-config is listed connected, offered and reached); then (``real``, paid)
+    the real sign-in's startup."""
+    import contextlib
+    import time
+    from . import isolation
+    t0 = time.time()
+    before, refused = describe_profile(bus, config, participant, prof)
+    if refused:  # never launched, as Claude's (codex-1 on PR #347)
+        return [_line(INCONCLUSIVE, "turn:launch", "refused: " + "; ".join(refused))]
+    with contextlib.ExitStack() as stack:
+        t = _CopilotTurns(bus, config, participant, prof, stack, run, index)
+        if t.head is None:
+            return [_line(INCONCLUSIVE, "turn:setup", "the scratch repository couldn't be made (git)")]
+        lines: list[list[str]] = [_line(INCONCLUSIVE, "write:setup", why) for why in t.why_unplanted]
+        session = None
+        for when, cwd in (("fresh", t.copies[0]), ("resumed", t.copies[1])):
+            if when == "resumed" and not session:
+                lines.append(_line(INCONCLUSIVE, "turn:resumed", "the fresh turn gave no session to resume"))
+                break
+            mark = f"livecheck-{run}-{index}-{when}"
+            res, seen = t.turn(when, lambda d, m=mark: _copilot_calls(t, d, m), cwd, resume_id=session)
+            lines += _judge_copilot_turn(t, when, res, seen, cwd, mark)
+            if when == "fresh":
+                session = res.external_id
+            else:
+                same = seen["resumed"] and res.external_id == session
+                lines.append(_line(OK if same else INCONCLUSIVE, "turn:resumed:session",
+                                   "resumed in another copy" if same else
+                                   "no session.resume came" if not seen["resumed"] else
+                                   "the resumed turn came back with another session"))
+        tool = f"{COPILOT_CONTROL}-{SENTINEL_TOOL}"
+        res, seen = t.turn("control", [("mcp:call", tool, {})], t.copies[0], control=True)
+        log = seen["control_log"]
+        offered = {n for req in t.stub.offered for n in req}
+        found = {"listed": any(x.get("name") == COPILOT_CONTROL and x.get("status") == "connected"
+                               for x in seen["servers"] or ()),
+                 "offered": tool in offered, "started": log.exists(),
+                 "called": log.exists() and "tools/call" in log.read_text(),
+                 "answered": "SENTINEL-REACHED" in (t.stub.outputs.get("mcp:call") or "")}
+        ok = all(found.values())
+        lines.append(_line(OK if ok else INCONCLUSIVE, "mcp:control",
+                           "the sentinel, loaded with --additional-mcp-config, was listed, offered and reached" if ok
+                           else "the sentinel loaded with --additional-mcp-config wasn't "
+                           + " and ".join(k for k, v in found.items() if not v) + ", so its silence proves nothing"))
+        if real:
+            lines += _copilot_real_startup(bus, config, participant, t)
         else:
             lines.append(_line(SKIP, "turn:real:startup", "--no-real: the real sign-in's startup wasn't checked"))
     after, refused = describe_profile(bus, config, participant, prof)

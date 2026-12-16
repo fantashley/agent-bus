@@ -73,9 +73,11 @@ _AWS_REGION = re.compile(r"[a-z]{2}(?:-[a-z]+)+-\d+")
 # Set by agent-bus itself, or by a launch setting of its own.  PATH too: agent-bus finds and
 # fingerprints the CLI on its own PATH, so the turn must launch the same one (use `command`).
 # COPILOT_ALLOW_ALL and COPILOT_ASSISTED_APPROVAL are Copilot CLI's permission switches as
-# environment variables (`copilot help environment`): a peer must never get them.
+# environment variables (`copilot help environment`): a peer must never get them, nor
+# COPILOT_WEB_FETCH_ALLOW_LOCALHOST, which lets web_fetch reach this machine's own services (#32).
 _RESERVED_ENV = re.compile(r"AGENT_BUS_.*|CODEX_HOME|PATH|COPILOT_ALLOW_ALL|COPILOT_ASSISTED_APPROVAL"
-                           r"|GITHUB_COPILOT_PROMPT_MODE_(?:REPO_HOOKS|WORKSPACE_MCP|EXTENSIONS)")
+                           r"|GITHUB_COPILOT_PROMPT_MODE_(?:REPO_HOOKS|WORKSPACE_MCP|EXTENSIONS)"
+                           r"|COPILOT_WEB_FETCH_ALLOW_LOCALHOST")
 
 
 @dataclass(frozen=True)
@@ -260,6 +262,7 @@ def _check_env(where: str, env: object) -> None:
                     "GITHUB_COPILOT_PROMPT_MODE_REPO_HOOKS": " (headless Copilot turns don't run the checkout's hooks)",
                     "GITHUB_COPILOT_PROMPT_MODE_WORKSPACE_MCP": " (headless Copilot turns don't load the checkout's MCP servers)",
                     "GITHUB_COPILOT_PROMPT_MODE_EXTENSIONS": " (headless Copilot turns don't load the checkout's extensions)",
+                    "COPILOT_WEB_FETCH_ALLOW_LOCALHOST": " (headless Copilot turns don't fetch from this machine)",
                     }.get(name, "")
             raise ValueError(f"{where}.env.{name} is set by agent-bus itself{hint}")
         if name.upper() in _SECRET_NAMES or _SECRET_NAME.search(name):

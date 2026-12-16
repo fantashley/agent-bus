@@ -684,6 +684,299 @@ def claude_sign_in_recheck(ad: peers.ClaudeAdapter, basis: dict | None) -> str |
     return f"its sign-in changed during the turn ({was}): {now['why'] or 'another plan now'}"
 
 
+# ------------------------------------------------------------------ Copilot's policy sources (#32)
+
+# What can change a Copilot peer turn's tools, MCP servers or hooks besides its own flags, as
+# Copilot CLI 1.0.127 reads it (live probes 2026-12-16, agent-bus thread t-2afcfb):
+# - COPILOT_HOME (else $HOME/.copilot): settings.json, whose keys count in the launch's fingerprint
+#   but for the cosmetic ones below; mcp-config.json, the user's MCP servers, by name (every turn
+#   lists what it would load with `copilot mcp list` and switches each off by name, and its
+#   session.mcp_servers_loaded must show every one disabled);
+# - user hooks (settings.json ``hooks``, COPILOT_HOME/hooks/*.json): they run in a peer turn (live:
+#   a sessionStart hook in each ran under the adapter's argv), no stream event shows it, and
+#   nothing on the command line switches them off, so a launch is refused while any is set;
+# - plugins (installed-plugins/, ``enabledPlugins``): they bring hooks of their own; refused;
+# - another model route or a command Copilot runs for a key (COPILOT_PROVIDER_*,
+#   COPILOT_PROVIDERS_CONFIG and providers.json, COPILOT_OFFLINE): refused;
+# - an organization's or enterprise's policy, delivered at launch for the signed-in account
+#   (server-managed, device-managed or a policy helper's settings): it can't be read before a
+#   launch.  It can narrow MCP servers and permissions, but its policy hooks run in every
+#   session; only each turn's own checks (every MCP server disabled, no tool outside its list)
+#   and the live check's real startup bound it.  A known gap (#32).
+COPILOT_COSMETIC = frozenset({
+    "model", "effortLevel", "theme", "banner", "bannerStyle", "beep", "beepOnSchedule", "notifications",
+    "terminalNotifications", "renderMarkdown", "inlineImages", "inlineImageLiveWindow", "mouse", "scrollbar",
+    "screenReader", "stream", "tabs", "terminalProgress", "updateTerminalTitle", "footer", "companyAnnouncements",
+    "compactPaste", "copyOnSelect", "commandHistoryMaxSize", "keepAlive", "editorMode", "renderHexColors",
+    "defaultMode", "logLevel", "autoUpdate", "autoUpdatesChannel", "includeCoAuthoredBy", "respectGitignore",
+    "contextTier", "autoTier", "fusionTier", "askUser", "copyOnCodeBlockClick", "shellShortcut"})
+COPILOT_ROUTE_ENV = ("COPILOT_PROVIDER_BASE_URL", "COPILOT_PROVIDER_API_KEY_COMMAND", "COPILOT_PROVIDERS_CONFIG",
+                     "COPILOT_OFFLINE")
+# Machine policy hooks (GitHub's hooks reference: policy hooks on macOS and Linux), which run in
+# every session and can't be suppressed (t-2afcfb).
+COPILOT_POLICY_DIR = Path("/etc/github-copilot/policy.d")
+# COPILOT_HOME entries that run code of the user's in a session, or widen what it may do, beside
+# hooks and plugins (t-2afcfb): refused while present.
+COPILOT_HOME_EXEC = (("lsp-config.json", "user language servers"), ("extensions", "user extensions"),
+                     ("providers.json", "a custom model provider (it can run a key command)"),
+                     ("permissions-config.json", "saved tool, path or URL approvals"),
+                     ("permissions-config", "saved tool, path or URL approvals (the older file)"))
+_FRONTMATTER = re.compile(r"\A---\s*\n(.*?)\n---", re.S)
+
+
+def copilot_env(ad: peers.CopilotAdapter) -> dict[str, str]:
+    """The environment a Copilot turn of ``ad`` runs with, its config directories anchored as the
+    turn's are (``CopilotAdapter.anchored``)."""
+    return ad.anchored({k: v for k, v in {**os.environ, **ad.child_env()}.items() if k not in ad.drop_env})
+
+
+def copilot_home(ad: peers.CopilotAdapter) -> str | None:
+    """The COPILOT_HOME a turn reads (COPILOT_HOME, else $HOME/.copilot); None when that isn't
+    known as an absolute path."""
+    env = copilot_env(ad)
+    home = env.get("COPILOT_HOME") or (os.path.join(env["HOME"], ".copilot") if env.get("HOME") else None)
+    return home if home and os.path.isabs(home) else None
+
+
+def _jsonc(text: str) -> object:
+    """JSON with comments and trailing commas, as Copilot reads its config files: both dropped
+    outside strings only (copilot-neon-4)."""
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            out.append(text[i:j + 1])
+            i = j + 1
+            continue
+        if text.startswith("//", i):
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        if text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+            continue
+        if c in "}]":
+            k = len(out) - 1
+            while k >= 0 and out[k].isspace():
+                k -= 1
+            if k >= 0 and out[k] == ",":
+                del out[k]
+        out.append(c)
+        i += 1
+    return json.loads("".join(out))
+
+
+def _jsonc_file(path: str, unaccounted: list[str], label: str) -> dict | None:
+    """``path``'s JSONC object, as ``_json_file`` reads JSON."""
+    f = Path(path)
+    if not _regular_file(f, unaccounted, label):
+        return None
+    try:
+        data = _jsonc(f.read_text())
+    except (OSError, UnicodeError, ValueError) as e:
+        unaccounted.append(f"{label} {f} can't be read ({type(e).__name__})")
+        return None
+    if not isinstance(data, dict):
+        unaccounted.append(f"{label} {f} isn't a JSON object")
+        return None
+    return data
+
+
+def _listing(path: Path, unaccounted: list[str], label: str) -> list[Path]:
+    """The entries of folder ``path`` ([] when it's missing); anything else there (a link, a
+    file) or a folder that can't be listed is unaccounted for, never taken as empty
+    (copilot-neon-5)."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return []
+    except OSError as e:
+        unaccounted.append(f"{label} {path} can't be checked ({type(e).__name__})")
+        return []
+    if not stat.S_ISDIR(st.st_mode):
+        unaccounted.append(f"{label} {path} isn't a folder")
+        return []
+    try:
+        return sorted(path.iterdir())
+    except OSError as e:
+        unaccounted.append(f"{label} {path} can't be listed ({type(e).__name__})")
+        return []
+
+
+COPILOT_TOKEN_ENV = ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")
+
+
+def _covers(folders: list, path: str) -> bool:
+    d = os.path.realpath(path)
+    for f in folders:
+        if isinstance(f, str) and f:
+            t = os.path.realpath(os.path.expanduser(f))
+            if d == t or d.startswith(t.rstrip(os.sep) + os.sep):
+                return True
+    return False
+
+
+_SECRET_KEY = re.compile(r"token|secret|password|credential|key", re.I)
+
+
+def _without_secrets(obj: object, depth: int = 0) -> object:
+    """An account record of Copilot's CLI state as it is (which key, each login and host, the
+    active one), less anything that could be a credential: kept whole, so switching the active
+    account among stored ones is a change (copilot-neon-9 on PR #407)."""
+    if depth > 6:
+        return "..."
+    if isinstance(obj, dict):
+        return {k: _without_secrets(v, depth + 1) for k, v in obj.items() if not _SECRET_KEY.search(str(k))}
+    if isinstance(obj, list):
+        return [_without_secrets(v, depth + 1) for v in obj]
+    return obj if isinstance(obj, (bool, int, float, type(None))) else str(obj)[:200]
+
+
+def _gh_users(env: dict, raw_env: dict, unaccounted: list[str]) -> dict:
+    """{host: user} of the GitHub CLI's logins (hosts.yml), which Copilot signs in with when it has
+    none of its own; only the ``user`` lines are read."""
+    base = env.get("GH_CONFIG_DIR") or os.path.join(env.get("XDG_CONFIG_HOME") or os.path.join(env.get("HOME", ""), ".config"),
+                                                    "gh")
+    raw = raw_env.get("GH_CONFIG_DIR") or raw_env.get("XDG_CONFIG_HOME")  # whichever picks the directory
+    if (raw and not os.path.isabs(raw)) or not os.path.isabs(base):
+        # copilot-neon-10, copilot-10 on PR #407: never taken as no login, and refused the same
+        # way wherever the launch is described (anchored or not).
+        unaccounted.append("the GitHub CLI's config directory isn't known as an absolute path, so its sign-in can't "
+                           "be told")
+        return {}
+    f = Path(base) / "hosts.yml"
+    if not _regular_file(f, unaccounted, "the GitHub CLI's logins"):
+        return {}
+    users: dict = {}
+    host = None
+    try:
+        for line in f.read_text().splitlines():
+            m = re.match(r"^([^\s#][^:]*):\s*$", line)
+            if m:
+                host = m.group(1).strip()[:100]
+            m = re.match(r"^\s{2,4}user:\s*['\"]?([^\s'\"#]+)['\"]?\s*(?:#.*)?$", line)
+            if m and host:
+                users[host] = m.group(1)[:100]
+    except (OSError, UnicodeError) as e:
+        unaccounted.append(f"the GitHub CLI's logins {f} can't be read ({type(e).__name__})")
+    return users
+
+
+def copilot_state(home: str, env: dict, raw_env: dict, cwd: str | None, unaccounted: list[str]) -> tuple[bool, dict]:
+    """(whether a folder Copilot trusts, config.json's ``trustedFolders``, holds agent-bus's
+    snapshots, where a review's copy of its head is and where the live check makes its copies;
+    the sign-in a turn uses, by account name: never a token).  In a trusted folder a copy's own
+    skills and workspace configuration load (its hooks and language servers refuse the turn, its
+    MCP servers are switched off by name).  A launch whose working directory ``cwd`` is trusted
+    when the snapshots aren't wasn't covered by the check, and is refused (copilot-5 on PR #407);
+    so are plugins recorded in config.json, and a token in the environment, which can't be bound
+    to evidence without reading it (copilot-1)."""
+    from . import snapshot
+    data = _jsonc_file(os.path.join(home, "config.json"), unaccounted, "its CLI state") or {}
+    for k, v in data.items():
+        if "plugin" in str(k).lower() and v:
+            unaccounted.append(f"its CLI state records plugins ({_name(k)}), which aren't accounted for yet")
+    folders = [f for k in ("trustedFolders", "trusted_folders") if isinstance(data.get(k), list) for f in data[k]]
+    trusted = _covers(folders, str(snapshot.root()))
+    if cwd and cwd != "/" and not trusted and _covers(folders, cwd):
+        unaccounted.append("Copilot trusts the turn's working directory but not agent-bus's snapshots, where the live "
+                           "check runs, so the workspace configuration it would load wasn't checked")
+    for k in COPILOT_TOKEN_ENV:
+        if str(env.get(k) or "").strip():
+            unaccounted.append(f"{k} is set in its environment: only a stored sign-in can be bound to evidence so far")
+    accounts = {k: _without_secrets(v) for k, v in sorted(data.items())
+                if re.search(r"user|account|login", str(k), re.I) and not _SECRET_KEY.search(str(k))}
+    sign_in = {"host": env.get("COPILOT_GH_HOST") or env.get("GH_HOST") or "github.com",
+               "accounts": accounts, "gh": _gh_users(env, raw_env, unaccounted)}
+    return trusted, sign_in
+
+
+def _present(path: Path) -> bool:
+    """Whether ``path`` is there with something in it (a file that isn't empty, a folder with any
+    entry), or can't be looked at: only a missing or empty one is absent."""
+    try:
+        if not os.path.lexists(path):
+            return False
+        if path.is_dir() and not path.is_symlink():
+            return any(True for _ in path.iterdir())
+        return path.is_symlink() or path.stat().st_size > 0
+    except OSError:
+        return True
+
+
+def copilot_policy(ad: peers.CopilotAdapter, cwd: str | None = None) -> dict:
+    """What, besides its own flags, could change a Copilot turn's tools, MCP servers or hooks (see
+    COPILOT_COSMETIC): {"home": COPILOT_HOME, "settings": each user setting that counts, by
+    digest; "mcp_servers": the user's MCP servers by name; "unaccounted": reasons the gate refuses
+    the launch}.  Local reads only."""
+    unaccounted: list[str] = []
+    env = copilot_env(ad)
+    home = copilot_home(ad)
+    # A relative directory a turn finds its configuration or sign-in from is refused as given,
+    # before any anchoring, so admission, doctor and a worker's launch all agree (copilot-10 on
+    # PR #407); a turn's own launch anchors it at the checkout all the same.
+    raw = {**os.environ, **ad.child_env()}
+    for k in ("COPILOT_HOME", "HOME", "XDG_CONFIG_HOME", "GH_CONFIG_DIR"):
+        if raw.get(k) and not os.path.isabs(os.path.expanduser(raw[k])):
+            unaccounted.append(f"{k} {_name(raw[k])!r} is relative, so which configuration or sign-in a turn reads "
+                               "depends on where it starts")
+    settings: dict = {}
+    servers: list[str] = []
+    trusted, sign_in = False, None
+    if home is None:
+        unaccounted.append("its COPILOT_HOME isn't known as an absolute path (COPILOT_HOME or HOME unset or relative)")
+    else:
+        settings = _jsonc_file(os.path.join(home, "settings.json"), unaccounted, "its user settings") or {}
+        if settings.get("hooks"):
+            unaccounted.append("its user settings define hooks, which run in every peer turn")
+        hooks = Path(home) / "hooks"
+        found = [p.name for p in _listing(hooks, unaccounted, "its user hooks folder")]
+        if found:
+            unaccounted.append(f"{hooks} holds user hooks ({', '.join(_name(f) for f in found[:3])}), which run in every "
+                               "peer turn")
+        plugins = Path(home) / "installed-plugins"
+        installed = [p for p in _listing(plugins, unaccounted, "its plugins folder") if not p.name.startswith(".")]
+        if installed or settings.get("enabledPlugins"):
+            unaccounted.append("Copilot plugins are installed or enabled, and plugins (their hooks) aren't accounted "
+                               "for yet")
+        for name, what in COPILOT_HOME_EXEC:
+            if _present(Path(home) / name):
+                unaccounted.append(f"{Path(home) / name} holds {what}, not accounted for yet")
+        # A custom agent can carry hooks of its own (its frontmatter's ``hooks``).
+        agents = Path(home) / "agents"
+        for f in _listing(agents, unaccounted, "its custom agents folder"):
+            try:
+                m = _FRONTMATTER.match(f.read_text(errors="replace")) if stat.S_ISREG(os.lstat(f).st_mode) else None
+                ok = m is not None and not re.search(r"^hooks\s*:", m.group(1), re.M)
+            except OSError:
+                ok = False
+            if not ok:
+                unaccounted.append(f"custom agent {f} defines hooks, or can't be read")
+        f = Path(home) / "mcp-config.json"
+        data = _jsonc_file(str(f), unaccounted, "its MCP config")
+        if data is not None:
+            table = data.get("mcpServers", {})
+            if isinstance(table, dict):
+                servers = sorted(_name(k) for k in table)
+            else:
+                unaccounted.append(f"its MCP config {f} has no mcpServers object")
+        trusted, sign_in = copilot_state(home, env, {**os.environ, **ad.child_env()}, cwd, unaccounted)
+    if _present(COPILOT_POLICY_DIR):
+        unaccounted.append(f"machine policy hooks may be set ({COPILOT_POLICY_DIR}), which run in every session")
+    for k in COPILOT_ROUTE_ENV:
+        if str(env.get(k) or "").strip():
+            unaccounted.append(f"{k} is set in its environment: only GitHub's models are supported so far")
+    kept = {k: v for k, v in settings.items() if k not in COPILOT_COSMETIC}
+    return {"home": home, "settings": {k: _json_digest(v) for k, v in sorted(kept.items())},
+            "mcp_servers": servers, "trusted": trusted, "sign_in": sign_in,
+            "unaccounted": list(dict.fromkeys(unaccounted))}
+
+
 def codex_mcp_inventory(ad: peers.CodexAdapter, repo: str, user_config: bool = True,
                         version: str | None = None) -> dict:
     """The MCP servers a Codex turn in ``repo`` could load, from configuration files only.
@@ -913,8 +1206,12 @@ def inspect(bus, conf: Config, participant: str, repo: str) -> dict:
         _check(failed, "mcp", "checkout's Antigravity hooks and MCP servers",
                lambda: peers._agy_workspace_check(ad.workspace_dirs(repo)))
     elif harness == "copilot":
-        mcp["note"] = "its servers are listed with `copilot mcp list` at launch, which doctor doesn't run"
+        mcp["note"] = ("its servers are listed with `copilot mcp list` at launch, which doctor doesn't run, and each "
+                       "is switched off by name")
         _check(failed, "write", "checkout's Copilot hooks", lambda: peers._copilot_repo_hooks_check(repo))
+        pol = copilot_policy(ad, repo)
+        out["copilot_policy"] = {"home": pol["home"], "mcp_servers": pol["mcp_servers"],
+                                 "unaccounted": pol["unaccounted"]}
     for f in failed:
         cap = write if f["capability"] == "write" else mcp
         if cap["status"] == INCONCLUSIVE:
@@ -985,6 +1282,14 @@ def format_report(rep: dict) -> str:
                 lines.append(f"  plugins      {', '.join(pol['plugins'])} (their hooks and servers are off in peer turns)")
             for why in pol["unaccounted"]:
                 lines.append(f"               unaccounted: {why}")
+        cpol = a.get("copilot_policy")
+        if cpol is not None:
+            lines.append(f"  copilot home {cpol['home'] or 'unknown'}")
+            lines.append("  mcp servers  " + (", ".join(cpol["mcp_servers"]) or "none in its MCP config")
+                         + " (switched off by name in peer turns)")
+            for why in cpol["unaccounted"]:
+                lines.append(f"               unaccounted: {why}")
+            lines.append("               not covered: an organization's Copilot policy, delivered at launch")
         inv = a["mcp_isolation"].get("inventory")
         if inv is not None:
             state = "complete" if inv["complete"] else "INCOMPLETE, not eligible for the launch gate"
@@ -1075,11 +1380,16 @@ def live(bus, conf: Config, participant: str, repos: list[str] | None = None, re
     profiles = livecheck.profiles(bus, conf, participant, repos)
     ok = True
     claude = harness == "claude"
+    # Harnesses whose check also runs a real startup turn per configuration, and whose refused
+    # launches aren't run at all (#32: t-3d0f71 for Claude, t-2afcfb for Copilot).
+    startup = harness in ("claude", "copilot")
     say(f"agent-bus doctor --live · {participant} · {len(profiles)} launch configuration(s) · local stub turns (free)"
-        + (", a short real turn per configuration to check the real sign-in's startup (paid)" if claude else "")
+        + (", a short real turn per configuration to check the real sign-in's startup (paid)" if startup and real
+           else "")
         + (", then one short real turn pair (paid)" if real else ""))
-    if claude and not real:
-        say("  --no-real: without the real sign-in's startup, Claude's evidence stays inconclusive")
+    if startup and not real:
+        say(f"  --no-real: without the real sign-in's startup, {'Claude' if claude else 'Copilot'}'s evidence stays "
+            "inconclusive")
     for where, why in livecheck.commands_off(conf, participant, repos):
         # Nothing to check, and nothing a turn could do about it: say so, with the remedy (#378).
         say(printable(f"  NOTE         no commands turns in {where} (its turns stay read-only): {why}"))
@@ -1093,7 +1403,7 @@ def live(bus, conf: Config, participant: str, repos: list[str] | None = None, re
             continue
         say(f"  {desc['version']} · recipe {desc['recipe']} · check {desc['check']} · "
             f"{desc['executable']['real']} (sha256 {(desc['executable']['sha256'] or '?')[:12]})")
-        if claude and prof["problems"]:
+        if startup and prof["problems"]:
             # Refused whatever a check shows: not launched at all, since a launch the policy
             # refuses could start what the check is there to rule out (codex-1 on PR #347).
             for why in prof["problems"]:
@@ -1103,7 +1413,8 @@ def live(bus, conf: Config, participant: str, repos: list[str] | None = None, re
             continue
         started = time.time()
         lines = (livecheck.check_profile_claude(bus, conf, participant, prof, run, i, real=real) if claude
-                 else livecheck.check_profile(bus, conf, participant, prof, run, i))
+                 else livecheck.check_profile_copilot(bus, conf, participant, prof, run, i, real=real)
+                 if harness == "copilot" else livecheck.check_profile(bus, conf, participant, prof, run, i))
         write, mcp = isolation.verdict(lines, "write"), isolation.verdict(lines, "mcp")
         row = bus.record_isolation_check(prof["fingerprint"], participant, prof["mode"], write, mcp, desc, lines,
                                          started)

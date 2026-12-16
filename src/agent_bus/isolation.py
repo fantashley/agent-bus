@@ -51,13 +51,14 @@ import time
 from . import peers
 
 # Harnesses whose headless turns need live evidence: Codex since #331, Claude since the slice
-# agreed on t-3d0f71 (P4).  Antigravity and Copilot get their live checks, and the gate, in later
-# slices of #32 (t-b8903b).
-GATED = frozenset({"codex", "claude"})
-# The harnesses whose agents may take turns for another machine (#18, t-77e421 P2): the gated
-# ones, whose read-only isolation that machine's own `doctor --live` can show.  The same set;
-# bound here so a test that turns the gate off doesn't change which harnesses may be named.
-REMOTE_HARNESSES = GATED
+# agreed on t-3d0f71 (P4), Copilot since t-2afcfb.  Antigravity gets its live check, and the gate,
+# in a later slice of #32 (t-b8903b).
+GATED = frozenset({"codex", "claude", "copilot"})
+# The harnesses whose agents may take turns for another machine (#18, t-77e421 P2): gated ones,
+# whose read-only isolation that machine's own `doctor --live` can show.  Copilot isn't one yet
+# (t-2afcfb: a separate decision).  Bound here so a test that turns the gate off doesn't change
+# which harnesses may be named.
+REMOTE_HARNESSES = frozenset({"codex", "claude"})
 # Each harness's live check revision: bump one when what doctor --live checks for it changes, or
 # how its launch is described (``describe``), so earlier results stop counting; the other
 # harness's evidence stands.  codex 4: the commands' PATH is described without the CLI's own PATH,
@@ -67,7 +68,8 @@ REMOTE_HARNESSES = GATED
 # codex 5: a commands turn's check also tries to read a change workspace under writable_root
 # (other threads' workspaces stay private, #17 stage 2), and a writable launch is checked
 # (``livecheck.check_profile``'s writable lines).
-CHECK_RECIPES = {"codex": "5", "claude": "3"}
+# copilot 1: its first live check (t-2afcfb).
+CHECK_RECIPES = {"codex": "5", "claude": "3", "copilot": "1"}
 CHECK_RECIPE = CHECK_RECIPES["codex"]
 # A revision of their own for the modes that run commands (``COMMAND_MODES``), added to the
 # harness's as "5.1": bump one when only those launches change, so read-only evidence (a
@@ -216,6 +218,14 @@ def describe(bus, ad, mode: str, launch_dir: str, cwd: str, path: str | None = N
             from . import broker
             kept = broker.sandbox_path("", list(dirs or ()), broker.masked_paths(ad.config))[0].split(os.pathsep)
             desc["commands_path"] = {"review_path": [d for d in dict.fromkeys(dirs or ()) if d in kept]}
+    elif ad.agent == "copilot":
+        pol = doctor.copilot_policy(ad, cwd)
+        problems += [f"its Copilot settings can't all be accounted for: {why}" for why in pol["unaccounted"]]
+        desc["copilot_home"] = pol["home"]
+        desc["copilot_settings"] = pol["settings"]
+        desc["mcp_servers"] = pol["mcp_servers"]
+        desc["copilot_trusted"] = pol["trusted"]
+        desc["copilot_sign_in"] = pol["sign_in"]
     return desc, problems
 
 
@@ -389,7 +399,10 @@ _NAMES = {"executable": "the executable", "version": "the CLI version", "recipe"
           "containment": "the writable turn's containment (systemd-run, unshare)",
           "args": "the configured args", "env": "the configured env", "codex_home": "CODEX_HOME",
           "mcp_servers": "the configured MCP servers", "cloud_config": "the sign-in", "claude_auth": "the sign-in",
-          "claude_settings": "Claude Code's user settings", "plugins": "the Claude Code plugins"}
+          "claude_settings": "Claude Code's user settings", "plugins": "the Claude Code plugins",
+          "copilot_home": "COPILOT_HOME", "copilot_settings": "Copilot's user settings",
+          "copilot_trusted": "whether a folder Copilot trusts holds agent-bus's snapshots",
+          "copilot_sign_in": "Copilot's sign-in (its accounts)"}
 
 
 def _short(value: object, n: int = 80) -> str:
@@ -459,10 +472,10 @@ def _change(k: str, a: object, b: object, old: dict, new: dict) -> list[str]:
         if old.get("version") != new.get("version"):
             return []  # the version line says it
         return [f"{name}'s contents at the same version (sha256 {_was((a.get('sha256') or '?')[:12], (b.get('sha256') or '?')[:12])})"]
-    if k == "claude_settings" and isinstance(a, dict) and isinstance(b, dict):
+    if k in ("claude_settings", "copilot_settings") and isinstance(a, dict) and isinstance(b, dict):
         keys = sorted(x for x in set(a) | set(b) if a.get(x) != b.get(x))
         return [f"{name}: {', '.join(_short(x, 40) for x in keys[:8])}" + (f" and {len(keys) - 8} more" if len(keys) > 8 else "")]
-    if k == "claude_settings":
+    if k in ("claude_settings", "copilot_settings"):
         return [f"{name} (recorded differently by the earlier check)"]
     if k == "claude_auth" and isinstance(a, dict) and isinstance(b, dict):
         return [f"{name} (plan {_was(a.get('plan'), b.get('plan'))})"]
@@ -482,11 +495,12 @@ def _change(k: str, a: object, b: object, old: dict, new: dict) -> list[str]:
             diff.append("its guard directory")
         return [f"{name}" + (f" ({', '.join(diff)})" if diff else "")]
     if k == "mcp_servers" and isinstance(a, list) and isinstance(b, list):
-        na = {x[0] for x in a if isinstance(x, list) and x}
-        nb = {x[0] for x in b if isinstance(x, list) and x}
+        # Codex lists [name, sources], Copilot names alone.
+        na = {x[0] if isinstance(x, list) else x for x in a if x}
+        nb = {x[0] if isinstance(x, list) else x for x in b if x}
         diff = [f"+{_short(n)}" for n in sorted(nb - na)] + [f"-{_short(n)}" for n in sorted(na - nb)]
         return [f"{name}" + (f" ({', '.join(diff)})" if diff else " (their sources)")]
-    if k in ("recipe", "check", "codex_home", "web_search", "network"):
+    if k in ("recipe", "check", "codex_home", "copilot_home", "copilot_trusted", "web_search", "network"):
         return [f"{name} ({_was(a, b)})"]
     return [name]
 
