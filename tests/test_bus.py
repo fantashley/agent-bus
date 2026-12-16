@@ -153,9 +153,9 @@ def test_threads_cli_has_headers_and_aligned_columns(env, no_spawn, capsys):
     claude.send("a goal", to="codex")
     assert cli.main(["threads"]) == 0
     lines = capsys.readouterr().out.splitlines()
-    assert lines[0].split() == ["THREAD", "STATUS", "KIND", "ROUND", "WORKER", "PARTICIPANTS"]
+    assert lines[0].split() == ["THREAD", "STATUS", "KIND", "STARTED", "ACTIVE", "ROUND", "WORKER", "PARTICIPANTS"]
     assert lines[1].index("open") == lines[0].index("STATUS")
-    assert lines[1].split()[-1] == "claude,codex" and lines[1].split()[4] == "-"
+    assert lines[1].split()[-1] == "claude,codex" and lines[1].split()[-2] == "-"
     assert lines[2].strip() == "a goal"
 
 
@@ -172,13 +172,15 @@ def test_threads_cli_widens_columns_and_shows_workers(env, no_spawn, capsys):
     lines = capsys.readouterr().out.splitlines()
     assert lines[0].startswith("1 thread needs you")
     head = next(ln for ln in lines if ln.startswith("THREAD"))
-    cols = [head.index(h) for h in ("STATUS", "KIND", "ROUND", "WORKER", "PARTICIPANTS")]
+    cols = [head.index(h) for h in ("STATUS", "KIND", "STARTED", "ACTIVE", "ROUND", "WORKER", "PARTICIPANTS")]
     rows = {ln.split()[0]: ln for ln in lines[1:] if ln.startswith("t-")}
     import re
     for ln in rows.values():
-        # Every column starts where its header does, however wide the values are.
-        assert [m.start() for m in re.finditer(r"\S+", ln)][1:6] == cols
+        # Every column starts where its header does, however wide the values are (the
+        # times are "MM-DD HH:MM", and a review's round "pass N": one column each).
+        starts = [m.start() for m in re.finditer(r"\S+(?: \d\S*)?", ln)]
+        assert starts[1:8] == cols
     assert "needs_human" in rows[t["id"]] and "discussion" in rows[t["id"]]
-    assert rows[t2["id"]].split()[4] == "queued"
+    assert rows[t2["id"]].split()[-2] == "queued"
     goal = lines[lines.index(rows[t["id"]]) + 1]
     assert goal.strip() == "a spaced goal" and goal.startswith(" " * cols[0])

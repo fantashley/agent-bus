@@ -95,6 +95,20 @@ def thread_summary(t: dict, goal: bool = True) -> dict:
     return out
 
 
+def _iso(ts: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(ts))
+
+
+def thread_times(bus: Bus, t: dict) -> dict:
+    """When a listed thread started and last had activity (a message or a status change),
+    in local time, and where it was started, so the human can tie it to a session."""
+    out = {"created_at": _iso(t["created_at"]), "updated_at": _iso(t["updated_at"])}
+    where = bus.started_in(t)
+    if where:
+        out["started_in"] = where
+    return out
+
+
 def finished_summary(t: dict) -> dict:
     """How a review's initiator (or the human) finished it without every approval (#145):
     who, why (fenced when an agent wrote it), at which head, and what was left open."""
@@ -634,8 +648,8 @@ class Service:
         self.bus.expire_discussions()
         # An agent's session lists the threads whose mail it gets (#322); the human sees all.
         session = self.session_id if who else None
-        return {"threads": [thread_summary(t) for t in self.bus.threads(include_closed, agent_type=who,
-                                                                         session=session)]}
+        return {"threads": [{**thread_summary(t), **thread_times(self.bus, t)}
+                            for t in self.bus.threads(include_closed, agent_type=who, session=session)]}
 
     def thread_state(self, thread: str) -> dict:
         self.bus.expire_discussion(thread)

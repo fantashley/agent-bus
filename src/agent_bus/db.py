@@ -904,6 +904,15 @@ class Bus:
             offset += page
         return out
 
+    def started_in(self, t: dict) -> str | None:
+        """Where thread ``t`` was started, to tie it to a session: its repo, else the working
+        directory its initiator's session recorded; None when neither is known."""
+        if t["repo"]:
+            return t["repo"]
+        row = self._one("SELECT cwd FROM sessions WHERE id=?", t["initiator_session"]) \
+            if t["initiator_session"] else None
+        return row["cwd"] if row and row["cwd"] else None
+
     def _involves(self, t: dict, agent_type: str) -> bool:
         if agent_type in t["participants"] or t["initiator"] == agent_type:
             return True

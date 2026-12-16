@@ -239,7 +239,10 @@ def test_review_progress_shows_passes_not_max_rounds(env, no_spawn, capsys):
     out = capsys.readouterr().out
     assert "review pass 2, follow-ups 1, new blockers 0/3:" in out and "r2/" not in out
     assert cli.main(["threads"]) == 0
-    assert "pass2,fu1,nb0/3" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    row = next(ln for ln in out.splitlines() if ln.startswith(tid))
+    assert "pass 2 " in row and "fu1" not in out
+    assert "1 follow-up, 0 with new blocking findings (budget 3)" in out
 
 
 def test_hard_stop_holds_even_if_the_worker_died_before_parking(env, no_spawn):
