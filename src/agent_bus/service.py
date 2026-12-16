@@ -18,8 +18,8 @@ from . import config as cfg
 from . import autoresume, changes, evidence as ev, headbuild, provenance, quota, snapshot
 from . import rex, unvotable, upstream, worker
 from .peers import ADAPTERS
-from .db import (HUMAN, PR_ACTORS, PR_AGENT, PR_RELAY, SYSTEM, Bus, BusError, deadline_message, format_dissent, head_build_attempt,
-                 is_quiet, over_followup_limit, overdue, past_deadline, review_progress, wrap_peer)
+from .db import (HUMAN, PR_ACTORS, PR_AGENT, PR_RELAY, SYSTEM, Bus, BusError, deadline_message, head_build_attempt, is_quiet,
+                 over_followup_limit, overdue, past_deadline, review_progress, wrap_peer)
 
 # A pinned commit id: the full 40 hex digits, or a prefix of at least 7 that request_review
 # resolves to one commit in the repo (#73).  Upper case is accepted and lowered.
@@ -2397,7 +2397,7 @@ class Service:
             self.bus.set_thread(thread, refs=json.dumps({**(t["refs"] or {}), "finished": finished}))
             by = "the human user" if self.agent == HUMAN else self.agent
             self.bus.post(thread, SYSTEM, f"Discussion {finished_line({**finished, 'by': by})}.\n"
-                          f"{format_dissent(d)}\nIt is resolved now and can be debriefed.", kind="status",
+                          "It is resolved now and can be debriefed.", kind="status",
                           recipient=None if t["initiator"] in (HUMAN, self.agent) else t["initiator"])
             if self.agent == HUMAN:
                 self.bus.record_human_action(thread, detail={"finish": reason, "actor": self.agent})
