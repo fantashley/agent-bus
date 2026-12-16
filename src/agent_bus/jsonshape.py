@@ -294,13 +294,16 @@ def changed_ranges(lines: list[int]) -> list[tuple[int, int]]:
 
 
 def _holder(elements: list, a: int, b: int):
-    """The innermost element that holds lines ``a``-``b`` and is the only one at its depth with a
-    line in that range (codex-5 of t-8c97d8: on a minified line, siblings share it); None."""
-    for level in range(ARRAY_LEVELS, 0, -1):
+    """The innermost element that holds lines ``a``-``b``, at each depth from the outermost the
+    only one with a line in that range (codex-5 of t-8c97d8: on a minified line, siblings share
+    it, and so may a sibling of an ancestor); None when even the outermost is ambiguous."""
+    held = None
+    for level in range(1, ARRAY_LEVELS + 1):
         near = [e for e in elements if e[2] == level and e[0] <= b and e[1] >= a]
-        if len(near) == 1 and near[0][0] <= a and near[0][1] >= b:
-            return near[0]
-    return None
+        if len(near) != 1 or not (near[0][0] <= a and near[0][1] >= b):
+            break
+        held = near[0]
+    return held
 
 
 def summarize(text: str, added: list[int]) -> list[str]:
@@ -380,9 +383,9 @@ def block(copy: str, files: list[tuple[str, list[int]]], small_lines: int, small
     read = 0  # bytes read
     shown = 0
     notice = ""
+    files = [(p, a) for p, a in files if p.lower().endswith(".json")]
     for n, (path, added) in enumerate(files):
-        if not path.lower().endswith(".json"):
-            continue
+        rest = len(files) - n  # this one and those after it (codex-8 of t-8c97d8: no rescan)
         full = os.path.join(copy, path)
         try:
             st = os.lstat(full)
@@ -390,7 +393,6 @@ def block(copy: str, files: list[tuple[str, list[int]]], small_lines: int, small
             continue
         if not stat.S_ISREG(st.st_mode):
             continue
-        rest = sum(1 for p, _ in files[n:] if p.lower().endswith(".json"))
         if shown == MAX_FILES:
             notice = (f"[{rest} more changed JSON file{'s' if rest != 1 else ''} not checked: at most "
                       f"{MAX_FILES} summarized a prompt]")
@@ -424,7 +426,6 @@ def block(copy: str, files: list[tuple[str, list[int]]], small_lines: int, small
                     part = [f"{name}: not summarized: {_safe(str(e))}"]
         room = min(FILE_BYTES, BLOCK_BYTES - NOTICE_ROOM - used)
         if room < MIN_PART:
-            rest = sum(1 for p, _ in files[n:] if p.lower().endswith(".json"))
             notice = (f"[{rest} more changed JSON file{'s' if rest != 1 else ''} not checked: this block's "
                       f"{BLOCK_BYTES:,} bytes are used]")
             break

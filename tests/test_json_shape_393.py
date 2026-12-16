@@ -5,6 +5,7 @@ the shape two levels deep.  Only strict JSON; capped; never for a reviewer on an
 import json
 import os
 import subprocess
+import time
 
 import pytest
 
@@ -200,6 +201,19 @@ def test_a_line_siblings_share_is_not_given_to_one_of_them():
     assert 'changed line 3: in /2 (lines 3-3, id 3)' in jsonshape.summarize(text, [3])
     nested = '{"a": [{"b": [1, 2], "id": 7}]}'
     assert jsonshape.summarize(nested, [1])[0] == "changed line 1: in /a/0 (lines 1-1, id 7)"
+    # A sibling of an ancestor shares the line: no element at all (codex-5, again).
+    assert jsonshape.summarize('[{"id":1,"x":[42]},{"id":2}]', [1])[0] == "changed line 1"
+    two = '[\n{"id": 1, "x": [42]},\n{"id": 2, "x": [7, {"a": 1}]}\n]\n'
+    assert jsonshape.summarize(two, [3])[0] == "changed line 3: in /1 (lines 3-3, id 2)"
+
+
+def test_many_small_json_files_are_one_pass(tmp_path):
+    """codex-8 of t-8c97d8: no rescan of the rest of the list per file (quadratic, it took
+    seconds at this size)."""
+    (tmp_path / "s.json").write_text("{}\n")
+    start = time.monotonic()
+    assert block(tmp_path, [("s.json", [])] * 20_000 + [("x.txt", [])] * 20_000) == ""
+    assert time.monotonic() - start < 10
 
 
 def test_the_same_file_and_diff_give_the_same_text(tmp_path):
