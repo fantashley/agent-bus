@@ -4237,8 +4237,11 @@ class Worker:
                 nums = _head_lines(lines)
                 changed.setdefault(paths[1], []).extend(
                     n for l, n in zip(lines, nums) if n is not None and l.startswith("+"))
-            large = jsonshape.candidates(snap.path, list(changed), DATA_LINES, DATA_BYTES)
-            body = jsonshape.block(snap.path, [(p, changed[p]) for p in large])
+            try:
+                body = jsonshape.block(snap.path, list(changed.items()), DATA_LINES, DATA_BYTES)
+            except Exception as e:  # noqa: BLE001 (never what fails a review)
+                body = ""
+                self.event("json_shapes", f"no JSON structure: {e!r}")
             out = ""
             if body:
                 fence = "`" * max(3, 1 + max((len(m) for m in re.findall(r"`+", body)), default=0))

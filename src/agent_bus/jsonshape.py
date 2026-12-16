@@ -8,20 +8,24 @@ the head's copy (settled with codex in t-e0a251, P3):
 
 - the files: changed ``.json`` files the copy holds as regular files, over DATA_LINES lines or
   DATA_BYTES bytes (worker's thresholds), read whole at the head, at most READ_MAX bytes each and
-  PROMPT_READ_MAX for a prompt, at most MAX_FILES of them;
-- per file, at most FILE_CHARS characters, its header line included, in this order: repeated
+  PROMPT_READ_MAX for a prompt (the reads that find which files are large included), at most
+  MAX_FILES of them;
+- per file, at most FILE_BYTES bytes of UTF-8, its header line included, in this order: repeated
   identifiers (ID_KEYS, among the object elements of one array, strings or integers, types
   kept apart), each with the line its element starts at; the diff's added-line ranges (up to
   MAX_RANGES), each with the innermost array element, at most two arrays deep, that holds it and
-  that element's lines; and the shape, key paths with types and array lengths through depth two;
+  no sibling shares a line of, and that element's lines; and the shape, key paths with types and
+  array lengths through depth two; the whole block at most BLOCK_BYTES;
 - only strict JSON: a file that doesn't parse (comments and trailing commas included), has a
-  duplicate object member or a non-finite number, isn't UTF-8 or is over a limit gets one line
-  saying why, and no structural claim.
+  duplicate object member, a non-finite number or a number Python won't convert, isn't UTF-8 or
+  is over a limit gets one line saying why, and no structural claim.
 
 The line numbers come from the stdlib's pure-Python scanner with ``parse_array`` wrapped to record
 each element's offsets; if that fails (a file nested too deep for it), the summary is made from a
-plain parse and leaves the line numbers out.  Everything is in document order, so the same file
-and diff give the same text.  Python stdlib only.
+plain parse and leaves the line numbers out.  The walk keeps each node's path as a link to its
+parent's (codex-1 of t-8c97d8: whole pointers for every node of a file with a long key took
+gigabytes), and spells out a pointer, cut short, only for a row it shows.  Everything is in
+document order, so the same file and diff give the same text.  Python stdlib only.
 """
 
 from __future__ import annotations
@@ -33,18 +37,22 @@ import json.scanner
 import os
 import re
 import stat
-from dataclasses import dataclass, field
 
 ID_KEYS = ("id", "uid", "refId")
 READ_MAX = 1 << 20
 PROMPT_READ_MAX = 4 << 20
 MAX_FILES = 4
-FILE_CHARS = 1024
-BLOCK_CHARS = 4096
+FILE_BYTES = 1024
+BLOCK_BYTES = 4096
+NOTICE_ROOM = 160  # kept free in the block for its closing notice
+MIN_PART = 160  # a file's summary is left out, with a notice, rather than cut below this
 MAX_RANGES = 3
 MAX_AT = 4  # elements named on one repeat row
+MAX_ROWS = 64  # repeat rows kept (more are counted)
 ARRAY_LEVELS = 2  # how many arrays deep an element can be to locate a changed range
 VALUE_CHARS = 60
+STEP_CHARS = 40  # one pointer step as shown
+POINTER_CHARS = 160
 LINE_CHARS = 300
 
 
@@ -56,6 +64,12 @@ class Skip(Exception):
 class _Arr(list):
     """A parsed JSON array, with each element's (start, end) offsets when the scanner gave them."""
     spans: list[tuple[int, int]] | None = None
+
+
+def _safe(text: str) -> str:
+    """``text`` with any lone surrogate (from a JSON escape such as \\ud800) escaped, so it encodes
+    as UTF-8 (codex-4 of t-8c97d8)."""
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")
 
 
 def _decoder(offsets: bool) -> json.JSONDecoder:
@@ -90,37 +104,61 @@ def _decoder(offsets: bool) -> json.JSONDecoder:
     return dec
 
 
-def parse(text: str) -> tuple[object, bool]:
-    """``text`` parsed as strict JSON: (the value, whether its arrays carry offsets).  Skip
-    when it isn't strict JSON."""
+def _strict(text: str, offsets: bool):
+    """``text`` parsed by _decoder(``offsets``); Skip for anything but strict JSON Python can
+    hold.  A RecursionError is left to the caller."""
     try:
-        try:
-            return _decoder(True).decode(text), True
-        except (Skip, json.JSONDecodeError):
-            raise
-        except Exception:  # noqa: BLE001 (RecursionError or the like: no offsets, still a summary)
-            pass
-        return _decoder(False).decode(text), False
+        return _decoder(offsets).decode(text)
     except json.JSONDecodeError as e:
         raise Skip(f"not strict JSON ({e.msg} at line {e.lineno} column {e.colno})") from None
+    except ValueError:  # an integer past Python's digit limit (codex-3 of t-8c97d8)
+        raise Skip("a number too long to convert") from None
+
+
+def parse(text: str) -> tuple[object, bool]:
+    """``text`` parsed as strict JSON: (the value, whether its arrays carry offsets).  Skip
+    when it isn't strict JSON, or can't be parsed at all."""
+    try:
+        return _strict(text, True), True
+    except Skip:
+        raise
+    except Exception:  # noqa: BLE001 (RecursionError or the like: no offsets, still a summary)
+        pass
+    try:
+        return _strict(text, False), False
+    except Skip:
+        raise
     except RecursionError:
         raise Skip("nested too deep to parse") from None
+    except Exception as e:  # noqa: BLE001
+        raise Skip(f"it could not be parsed ({type(e).__name__})") from None
 
 
 def _q(s: object) -> str:
     """A key or value as JSON text, cut to VALUE_CHARS: escaped, so it is one line."""
-    out = json.dumps(s, ensure_ascii=False)
+    if isinstance(s, str) and len(s) > VALUE_CHARS:
+        return _safe(json.dumps(s[:VALUE_CHARS], ensure_ascii=False)[:-1]) + '..."'
+    out = _safe(json.dumps(s, ensure_ascii=False))
     return out if len(out) <= VALUE_CHARS else out[:VALUE_CHARS] + "..."
 
 
-def _ptr(parent: str, key: object) -> str:
-    """A JSON Pointer (RFC 6901) one step below ``parent``."""
-    return parent + "/" + str(key).replace("~", "~0").replace("/", "~1")
+def _step(key: object) -> str:
+    """One JSON Pointer (RFC 6901) step, cut to STEP_CHARS for showing."""
+    k = str(key) if not isinstance(key, str) or len(key) <= STEP_CHARS else key[:STEP_CHARS] + "..."
+    return "/" + k.replace("~", "~0").replace("/", "~1")
 
 
-def _shown(ptr: str) -> str:
-    """A pointer as shown: the root's empty one by name, any other escaped to one line."""
-    return "(root)" if ptr == "" else json.dumps(ptr, ensure_ascii=False)[1:-1]
+def _pointer(path) -> str:
+    """The pointer of a ``path`` link ((parent link, key), or None for the root), as shown: the
+    root's empty one by name, any other escaped to one line and cut to POINTER_CHARS."""
+    steps: list[str] = []
+    while path is not None:
+        path, key = path
+        steps.append(_step(key))
+    if not steps:
+        return "(root)"
+    out = _safe(json.dumps("".join(reversed(steps)), ensure_ascii=False)[1:-1])
+    return out if len(out) <= POINTER_CHARS else out[:POINTER_CHARS] + "..."
 
 
 def _type(v: object) -> str:
@@ -163,24 +201,31 @@ def _members(nodes: list) -> list[tuple[str, list]]:
     return list(out.items())
 
 
-def _describe(ptr: str, nodes: list) -> tuple[str, list[tuple[str, list]]]:
-    """One shape line for ``nodes`` (every instance at ``ptr``) and the containers below it:
-    an array's elements under "<ptr>/*", an object's members by key."""
-    head = f"{_shown(ptr)}: {_kinds(nodes)}"
+def _describe(path, nodes: list) -> tuple[str, list[tuple[object, list]]]:
+    """One shape line for ``nodes`` (every instance at ``path``, a link with "*" for any
+    element) and the containers below it: an array's elements under "*", an object's members."""
+    head = f"{_pointer(path)}: {_kinds(nodes)}"
     elements = [e for n in nodes if isinstance(n, list) for e in n]
     objects = [n for n in nodes if isinstance(n, dict)]
-    below: list[tuple[str, list]] = []
+    below: list[tuple[object, list]] = []
     if elements:
         head += f" of {_kinds(elements)}"
         objects = [e for e in elements if isinstance(e, dict)]
         if any(isinstance(e, list) for e in elements):
-            below.append((ptr + "/*", [e for e in elements if isinstance(e, list)]))
-        ptr += "/*"
+            below.append(((path, "*"), [e for e in elements if isinstance(e, list)]))
+        path = (path, "*")
     if objects:
         members = _members(objects)
-        head += "; members: " + ", ".join(
-            f"{_q(k)}{'' if len(vs) == len(objects) else '?'} {_kinds(vs)}" for k, vs in members)
-        below += [(_ptr(ptr, k), [v for v in vs if isinstance(v, (dict, list))]) for k, vs in members]
+        shown = []
+        size = len(head)
+        for k, vs in members:
+            item = f"{_q(k)}{'' if len(vs) == len(objects) else '?'} {_kinds(vs)}"
+            shown.append(item)
+            size += len(item) + 2
+            if size > LINE_CHARS:
+                break
+        head += "; members: " + ", ".join(shown)
+        below += [((path, k), [v for v in vs if isinstance(v, (dict, list))]) for k, vs in members]
     below = [(p, vs) for p, vs in below if vs]
     if len(head) > LINE_CHARS:
         head = head[:LINE_CHARS] + " [...]"
@@ -190,7 +235,7 @@ def _describe(ptr: str, nodes: list) -> tuple[str, list[tuple[str, list]]]:
 def shape(doc: object) -> list[str]:
     """The key paths through depth two: a line for the root, and one for each container a level
     below it (its members are depth two)."""
-    line, below = _describe("", [doc])
+    line, below = _describe(None, [doc])
     out = [line]
     for p, nodes in below:
         if any(nodes):  # an empty container's line would only repeat the line above
@@ -198,35 +243,31 @@ def shape(doc: object) -> list[str]:
     return out
 
 
-@dataclass
-class _Found:
-    repeats: list[tuple[str, str, list[tuple[str, int | None]]]] = field(default_factory=list)
-    elements: list[tuple[int, int, int, str, str]] = field(default_factory=list)  # lines, level, ptr, id
+def _ident(v: object) -> bool:
+    return (isinstance(v, str) and v != "") or (isinstance(v, int) and not isinstance(v, bool))
 
 
-def _walk(doc: object, line_of) -> _Found:
-    """The repeated identifiers among each array's object elements, and the array elements at
-    most ARRAY_LEVELS arrays deep with their lines (when the parse kept offsets)."""
-    found = _Found()
-    stack: list[tuple[object, str, int]] = [(doc, "", 0)]
-    order: list[tuple[str, object, int]] = []  # depth-first, document order
+def _walk(doc: object, line_of):
+    """(repeats, more, elements): the first MAX_ROWS repeated identifiers among each array's
+    object elements, as (array path, key, value, the indices that share it), and how many more
+    there are; and the array elements at most ARRAY_LEVELS arrays deep, as (first line, last
+    line, arrays deep, array path, index, element), when the parse kept offsets.  Paths are
+    links, spelled out only for what is shown."""
+    repeats: list[tuple[object, str, object, list[int]]] = []
+    more = 0
+    elements: list[tuple[int, int, int, object, int, object]] = []
+    stack: list[tuple[object, object, int]] = [(doc, None, 0)]
     while stack:
-        node, ptr, level = stack.pop()
-        order.append((ptr, node, level))
+        node, path, level = stack.pop()
         if isinstance(node, dict):
-            stack.extend((v, _ptr(ptr, k), level) for k, v in reversed(list(node.items())))
-        elif isinstance(node, list):
-            stack.extend((v, _ptr(ptr, i), level + 1) for i, v in reversed(list(enumerate(node))))
-    for ptr, node, level in order:
-        if not isinstance(node, list):
+            stack.extend((v, (path, k), level) for k, v in reversed(node.items()) if isinstance(v, (dict, list)))
             continue
+        stack.extend((v, (path, i), level + 1) for i, v in reversed(list(enumerate(node)))
+                     if isinstance(v, (dict, list)))
         spans = node.spans if isinstance(node, _Arr) else None
-        at = (lambda i: line_of(spans[i][0])) if spans and line_of else (lambda i: None)  # noqa: E731
         if spans and line_of and level < ARRAY_LEVELS:
             for i, e in enumerate(node):
-                ident = next((f"{k} {_q(e[k])}" for k in ID_KEYS if isinstance(e, dict) and _ident(e.get(k))), "")
-                found.elements.append((line_of(spans[i][0]), line_of(spans[i][1] - 1), level + 1,
-                                       _ptr(ptr, i), ident))
+                elements.append((line_of(spans[i][0]), line_of(spans[i][1] - 1), level + 1, path, i, e))
         for key in ID_KEYS:
             groups: dict[tuple[str, object], list[int]] = {}
             for i, e in enumerate(node):
@@ -234,12 +275,11 @@ def _walk(doc: object, line_of) -> _Found:
                     groups.setdefault((_type(e[key]), e[key]), []).append(i)
             for (_, value), idx in groups.items():
                 if len(idx) > 1:
-                    found.repeats.append((ptr, f"{_q(key)} {_q(value)}", [(_ptr(ptr, i), at(i)) for i in idx]))
-    return found
-
-
-def _ident(v: object) -> bool:
-    return (isinstance(v, str) and v != "") or (isinstance(v, int) and not isinstance(v, bool))
+                    if len(repeats) < MAX_ROWS:
+                        repeats.append((path, key, value, idx))
+                    else:
+                        more += 1
+    return repeats, more, elements
 
 
 def changed_ranges(lines: list[int]) -> list[tuple[int, int]]:
@@ -253,6 +293,16 @@ def changed_ranges(lines: list[int]) -> list[tuple[int, int]]:
     return out
 
 
+def _holder(elements: list, a: int, b: int):
+    """The innermost element that holds lines ``a``-``b`` and is the only one at its depth with a
+    line in that range (codex-5 of t-8c97d8: on a minified line, siblings share it); None."""
+    for level in range(ARRAY_LEVELS, 0, -1):
+        near = [e for e in elements if e[2] == level and e[0] <= b and e[1] >= a]
+        if len(near) == 1 and near[0][0] <= a and near[0][1] >= b:
+            return near[0]
+    return None
+
+
 def summarize(text: str, added: list[int]) -> list[str]:
     """The summary lines of a JSON file's ``text`` (at the head), with the diff's ``added``
     head line numbers; Skip when it gets none."""
@@ -261,47 +311,76 @@ def summarize(text: str, added: list[int]) -> list[str]:
     if offsets:
         breaks = [m.start() for m in re.finditer("\n", text)]
         line_of = lambda off: bisect.bisect_left(breaks, off) + 1  # noqa: E731
-    found = _walk(doc, line_of)
+    repeats, more, elements = _walk(doc, line_of)
     out: list[str] = []
-    for ptr, what, at in found.repeats:
-        where = ", ".join(_shown(p) + (f" (line {n})" if n else "") for p, n in at[:MAX_AT])
-        more = f", and {len(at) - MAX_AT} more" if len(at) > MAX_AT else ""
-        out.append(f"repeated in {_shown(ptr)}: {what} at {where}{more}")
+    for path, key, value, idx in repeats:
+        node = _node(doc, path)
+        spans = node.spans if isinstance(node, _Arr) and line_of else None
+        where = ", ".join(_pointer((path, i)) + (f" (line {line_of(spans[i][0])})" if spans else "")
+                          for i in idx[:MAX_AT])
+        rest = f", and {len(idx) - MAX_AT} more" if len(idx) > MAX_AT else ""
+        out.append(f"repeated in {_pointer(path)}: {_q(key)} {_q(value)} at {where}{rest}")
+    if more:
+        out.append(f"[{more} more repeated values not listed]")
     ranges = changed_ranges(added)
     for a, b in ranges[:MAX_RANGES]:
         lines = f"line {a}" if a == b else f"lines {a}-{b}"
-        held = [e for e in found.elements if e[0] <= a and e[1] >= b]
+        held = _holder(elements, a, b)
         if held:
-            s, e, _, ptr, ident = max(held, key=lambda x: (x[2], -(x[1] - x[0])))
-            out.append(f"changed {lines}: in {_shown(ptr)} (lines {s}-{e}{', ' + ident if ident else ''})")
+            s, e, _, path, i, node = held
+            ident = next((f", {k} {_q(node[k])}" for k in ID_KEYS if isinstance(node, dict) and _ident(node.get(k))),
+                         "")
+            out.append(f"changed {lines}: in {_pointer((path, i))} (lines {s}-{e}{ident})")
         else:
             out.append(f"changed {lines}")
     if len(ranges) > MAX_RANGES:
         out.append(f"[{len(ranges) - MAX_RANGES} more changed ranges: see the diff]")
     out += ["shape " + s for s in shape(doc)]
-    return out
+    return [_safe(line) for line in out]
+
+
+def _node(doc: object, path):
+    """The node at a ``path`` link."""
+    keys = []
+    while path is not None:
+        path, key = path
+        keys.append(key)
+    for k in reversed(keys):
+        doc = doc[k]
+    return doc
+
+
+def _size(line: str) -> int:
+    return len(line.encode("utf-8")) + 1  # with its newline
 
 
 def _cap(lines: list[str], limit: int) -> list[str]:
-    """``lines`` cut to whole lines within ``limit`` characters (newlines counted), the count
-    of the rest included."""
-    if sum(len(line) + 1 for line in lines) <= limit:
+    """``lines`` cut to whole lines within ``limit`` bytes of UTF-8 (newlines counted), the count
+    of the rest included (codex-2 and codex-7 of t-8c97d8: in one pass, by bytes)."""
+    sizes = [_size(line) for line in lines]
+    if sum(sizes) <= limit:
         return lines
-    kept = list(lines)
-    while kept:
-        kept.pop()
-        rest = len(lines) - len(kept)
-        note = f"[... {rest} more line{'s' if rest != 1 else ''} of this summary not shown]"
-        if sum(len(line) + 1 for line in kept) + len(note) + 1 <= limit:
-            return kept + [note]
-    return []
+    used = 0
+    n = 0
+    note_max = _size(f"[... {len(lines)} more lines of this summary not shown]")
+    while n < len(lines) and used + sizes[n] + note_max <= limit:
+        used += sizes[n]
+        n += 1
+    rest = len(lines) - n
+    return lines[:n] + [f"[... {rest} more line{'s' if rest != 1 else ''} of this summary not shown]"]
 
 
-def candidates(copy: str, files: list[str], small_lines: int, small_bytes: int) -> list[str]:
-    """Of the changed ``files`` (paths in the copy at ``copy``), the large ``.json`` ones the
-    copy holds as regular files: over ``small_lines`` lines or ``small_bytes`` bytes."""
-    out = []
-    for path in files:
+def block(copy: str, files: list[tuple[str, list[int]]], small_lines: int, small_bytes: int) -> str:
+    """The summaries of the large ones among ``files`` ((path in the copy at ``copy``, the diff's
+    added head lines), the changed ``.json`` files, in diff order), each under a header line;
+    "" for none.  A file is large when it is over ``small_lines`` lines or ``small_bytes`` bytes;
+    finding that out reads it, and counts against PROMPT_READ_MAX (codex-6 of t-8c97d8)."""
+    parts: list[str] = []
+    used = 0  # bytes of the block
+    read = 0  # bytes read
+    shown = 0
+    notice = ""
+    for n, (path, added) in enumerate(files):
         if not path.lower().endswith(".json"):
             continue
         full = os.path.join(copy, path)
@@ -311,58 +390,49 @@ def candidates(copy: str, files: list[str], small_lines: int, small_bytes: int) 
             continue
         if not stat.S_ISREG(st.st_mode):
             continue
-        if st.st_size > small_bytes:
-            out.append(path)
-            continue
-        try:
-            with open(full, "rb") as f:
-                if f.read(small_bytes + 1).count(b"\n") > small_lines:
-                    out.append(path)
-        except OSError:
-            continue
-    return out
-
-
-def block(copy: str, files: list[tuple[str, list[int]]]) -> str:
-    """The summaries of ``files`` ((path in the copy, the diff's added head lines), large JSON
-    files from ``candidates``, in diff order), each under a header line; "" for none."""
-    parts: list[str] = []
-    read = 0
-    size = 0
-    for n, (path, added) in enumerate(files):
-        if n == MAX_FILES:
-            rest = len(files) - n
-            parts.append(f"[{rest} more large JSON file{'s' if rest != 1 else ''} not summarized: "
-                         f"at most {MAX_FILES} a prompt]")
+        rest = sum(1 for p, _ in files[n:] if p.lower().endswith(".json"))
+        if shown == MAX_FILES:
+            notice = (f"[{rest} more changed JSON file{'s' if rest != 1 else ''} not checked: at most "
+                      f"{MAX_FILES} summarized a prompt]")
             break
         name = _q(path)[1:-1]
-        full = os.path.join(copy, path)
-        try:
-            st = os.stat(full)
-            if st.st_size > READ_MAX:
-                raise Skip(f"over {READ_MAX >> 20} MiB ({st.st_size:,} bytes)")
-            if read + st.st_size > PROMPT_READ_MAX:
-                raise Skip(f"over this prompt's {PROMPT_READ_MAX >> 20} MiB read limit")
-            with open(full, "rb") as f:
-                data = f.read(READ_MAX + 1)
+        if st.st_size > READ_MAX:
+            part = [f"{name}: not summarized: over {READ_MAX >> 20} MiB ({st.st_size:,} bytes)"]
+        elif read + st.st_size > PROMPT_READ_MAX:
+            notice = (f"[{rest} more changed JSON file{'s' if rest != 1 else ''} not checked: this prompt's "
+                      f"{PROMPT_READ_MAX >> 20} MiB read limit is used]")
+            break
+        else:
+            try:
+                with open(full, "rb") as f:
+                    data = f.read(READ_MAX + 1)
+            except OSError:
+                continue
             read += len(data)
+            lines = data.count(b"\n") + (0 if data.endswith(b"\n") or not data else 1)
+            if lines <= small_lines and len(data) <= small_bytes:
+                continue
+            header = f"{name} ({lines:,} lines, {len(data):,} bytes):"
             try:
                 text = data.decode("utf-8")
             except UnicodeDecodeError:
-                raise Skip("not UTF-8") from None
-            lines = text.count("\n") + (0 if text.endswith("\n") or not text else 1)
-            header = f"{name} ({lines:,} lines, {len(data):,} bytes):"
-            part = [header] + _cap(["  " + line for line in summarize(text, added)], FILE_CHARS - len(header) - 1)
-        except Skip as e:
-            part = [f"{name}: not summarized: {e}"]
-        except OSError:
-            part = [f"{name}: not summarized: it could not be read"]
-        text = "\n".join(part)
-        if size + len(text) + 1 > BLOCK_CHARS:
-            rest = len(files) - n
-            parts.append(f"[{rest} more large JSON file{'s' if rest != 1 else ''} not summarized: "
-                         f"this block's {BLOCK_CHARS:,} characters are used]")
+                part = [f"{name}: not summarized: not UTF-8"]
+            else:
+                try:
+                    part = [header] + ["  " + line for line in summarize(text, added)]
+                except Skip as e:
+                    part = [f"{name}: not summarized: {_safe(str(e))}"]
+        room = min(FILE_BYTES, BLOCK_BYTES - NOTICE_ROOM - used)
+        if room < MIN_PART:
+            rest = sum(1 for p, _ in files[n:] if p.lower().endswith(".json"))
+            notice = (f"[{rest} more changed JSON file{'s' if rest != 1 else ''} not checked: this block's "
+                      f"{BLOCK_BYTES:,} bytes are used]")
             break
+        part = part[:1] + _cap(part[1:], room - _size(part[0])) if len(part) > 1 else part
+        text = "\n".join(part)
         parts.append(text)
-        size += len(text) + 1
+        used += _size(text)
+        shown += 1
+    if notice and parts:
+        parts.append(notice)
     return "\n".join(parts)

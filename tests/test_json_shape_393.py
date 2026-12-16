@@ -113,37 +113,98 @@ def test_without_offsets_the_summary_drops_only_the_line_numbers(monkeypatch):
         jsonshape.summarize("[" * 200_000 + "]" * 200_000, [])
 
 
+def block(copy, files):
+    return jsonshape.block(str(copy), files, 150, 24_000)
+
+
 def test_the_block_picks_large_json_files_and_caps_them(tmp_path):
     big = text_of(dashboard())
     (tmp_path / "a.json").write_text(big)
     (tmp_path / "small.json").write_text('{"a": 1}\n')
     (tmp_path / "long.json").write_text("[\n" + "1,\n" * 160 + "1\n]\n")
+    # 151 lines with no newline at the end: over 150 lines too (codex-6 of t-8c97d8).
+    (tmp_path / "unended.json").write_text("[\n" + "1,\n" * 149 + "1]")
     (tmp_path / "bad.json").write_text("{" + " " * 30_000 + "\n")
     (tmp_path / "b.yaml").write_text(big)
     os.symlink(tmp_path / "a.json", tmp_path / "link.json")
-    files = ["a.json", "small.json", "long.json", "bad.json", "b.yaml", "link.json", "gone.json"]
-    assert jsonshape.candidates(str(tmp_path), files, 150, 24_000) == ["a.json", "long.json", "bad.json"]
-    out = jsonshape.block(str(tmp_path), [("a.json", []), ("long.json", []), ("bad.json", [])])
+    names = ["a.json", "small.json", "long.json", "unended.json", "bad.json", "b.yaml", "link.json", "gone.json"]
+    out = block(tmp_path, [(n, []) for n in names])
     lines = out.split("\n")
     assert lines[0] == f"a.json ({big.count(chr(10)):,} lines, {len(big):,} bytes):"
     assert lines[1].startswith('  repeated in /panels: "id" 6 at /panels/5 (line ')
     assert "long.json (163 lines, " in out and "  shape (root): array(161) of number" in out
+    assert "unended.json (151 lines, " in out
     assert lines[-1].startswith("bad.json: not summarized: not strict JSON (Expecting property name")
-    # One file's lines are cut whole, with a count; a fifth file isn't read.
-    wide = {"panels": [{"id": i // 2} for i in range(60)]}  # 30 repeat rows
-    (tmp_path / "w.json").write_text(json.dumps(wide))
-    out = jsonshape.block(str(tmp_path), [("w.json", [])] * 5)
+    assert "small.json" not in out and "b.yaml" not in out and "link.json" not in out
+    assert block(tmp_path, []) == ""
+
+
+def test_caps_are_bytes_with_room_for_their_notices(tmp_path):
+    """codex-2, codex-6 and codex-7 of t-8c97d8: whole lines within FILE_BYTES of UTF-8 a file and
+    BLOCK_BYTES a block, the notices included; at most MAX_FILES files; cut in one pass."""
+    wide = {"panels": [{"id": f"\U0001F600{i // 2}"} for i in range(60)]}  # 30 repeat rows, 4-byte emoji
+    (tmp_path / "w.json").write_text(json.dumps(wide) + "\n" * 200)
+    out = block(tmp_path, [("w.json", [])] * 6)
+    assert len(out.encode()) <= jsonshape.BLOCK_BYTES
+    parts = out.split("\nw.json (")
+    assert all(len(("w.json (" + p).encode()) <= jsonshape.FILE_BYTES for p in parts[1:])
     assert out.count(" more lines of this summary not shown]") == 4
-    assert out.endswith("[1 more large JSON file not summarized: at most 4 a prompt]")
-    assert all(len("w.json (" + p) <= 1024 for p in out.split("\nw.json (")[1:])
+    assert out.endswith("[2 more changed JSON files not checked: at most 4 summarized a prompt]")
+    many = {"a": [{"id": i % 20_000} for i in range(40_000)]}  # 20,000 repeats, a few kept
+    (tmp_path / "many.json").write_text(json.dumps(many))
+    out = block(tmp_path, [("many.json", [])])
+    assert "[" + str(20_000 - jsonshape.MAX_ROWS) + " more repeated values not listed]" not in out  # cut before it
+    assert out.endswith(" more lines of this summary not shown]") and len(out.encode()) <= jsonshape.FILE_BYTES
     (tmp_path / "huge.json").write_text("[" + "1," * (jsonshape.READ_MAX // 2) + "1]")
-    assert jsonshape.block(str(tmp_path), [("huge.json", [])]).startswith("huge.json: not summarized: over 1 MiB")
-    assert jsonshape.block(str(tmp_path), []) == ""
+    assert block(tmp_path, [("huge.json", [])]).startswith("huge.json: not summarized: over 1 MiB")
+
+
+def test_the_read_budget_counts_the_files_read_to_size_them(tmp_path, monkeypatch):
+    monkeypatch.setattr(jsonshape, "PROMPT_READ_MAX", 50_000)
+    for i in range(5):
+        (tmp_path / f"s{i}.json").write_text("[" + "1," * 10_000 + "1]")  # 20 KB, one line: small
+    (tmp_path / "a.json").write_text(text_of(dashboard()))
+    out = block(tmp_path, [(f"s{i}.json", []) for i in range(5)] + [("a.json", [])])
+    assert out == ""  # two small files' reads leave too little for the third: nothing summarized
+    out = block(tmp_path, [("a.json", [])] + [(f"s{i}.json", []) for i in range(5)])
+    assert out.startswith("a.json (") and out.endswith(
+        "[4 more changed JSON files not checked: this prompt's 0 MiB read limit is used]")
+
+
+def test_hostile_inputs_get_a_reason_or_a_bounded_summary(tmp_path):
+    # codex-3: an integer past Python's digit limit is a reason, and the next file is still summarized.
+    (tmp_path / "num.json").write_text('{"a": ' + "9" * 5000 + "}" + " " * 30_000)
+    (tmp_path / "a.json").write_text(text_of(dashboard()))
+    out = block(tmp_path, [("num.json", []), ("a.json", [])])
+    assert out.startswith("num.json: not summarized: a number too long to convert\na.json (")
+    # codex-4: a lone surrogate from an escape comes out escaped, so the block encodes.
+    (tmp_path / "sur.json").write_text('{"\\ud800": [{"id": "\\udc00"}, {"id": "\\udc00"}]}' + " " * 30_000)
+    out = block(tmp_path, [("sur.json", [])])
+    out.encode("utf-8")
+    assert '"id" "\\udc00" at /\\ud800/0 (line 1), /\\ud800/1 (line 1)' in out
+    (tmp_path / "dup.json").write_text('{"\\ud800": 1, "\\ud800": 2}' + " " * 30_000)
+    assert block(tmp_path, [("dup.json", [])]).encode("utf-8")
+    # codex-1: a long key over a long array: pointers are spelled out only for what is shown, cut.
+    key = "k" * 100_000
+    (tmp_path / "long.json").write_text(json.dumps({key: [{"id": 1}] * 2 + [0] * 100_000}))
+    out = block(tmp_path, [("long.json", [1])])
+    assert f'repeated in /{"k" * 40}...: "id" 1 at /{"k" * 40}.../0 (line 1), /{"k" * 40}.../1 (line 1)' in out
+    assert len(out.encode()) <= jsonshape.FILE_BYTES
+
+
+def test_a_line_siblings_share_is_not_given_to_one_of_them():
+    """codex-5 of t-8c97d8: on a minified line, the changed range is placed only where no sibling
+    shares a line of it."""
+    text = '[\n{"id": 1}, {"id": 2},\n{"id": 3}\n]\n'
+    assert "changed line 2" in jsonshape.summarize(text, [2])
+    assert 'changed line 3: in /2 (lines 3-3, id 3)' in jsonshape.summarize(text, [3])
+    nested = '{"a": [{"b": [1, 2], "id": 7}]}'
+    assert jsonshape.summarize(nested, [1])[0] == "changed line 1: in /a/0 (lines 1-1, id 7)"
 
 
 def test_the_same_file_and_diff_give_the_same_text(tmp_path):
     (tmp_path / "a.json").write_text(text_of(dashboard()))
-    runs = {jsonshape.block(str(tmp_path), [("a.json", [12, 13, 40])]) for _ in range(3)}
+    runs = {block(tmp_path, [("a.json", [12, 13, 40])]) for _ in range(3)}
     assert len(runs) == 1
 
 
