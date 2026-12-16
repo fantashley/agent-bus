@@ -53,7 +53,7 @@ run are left out of it (see [Wiring up clients](#wiring-up-clients)).
 | `reply` | your say on a thread, as the human user |
 | `resume` | a stuck thread moving again: more rounds, or a retry of what failed |
 | `cancel` | threads stopped and dismissed, several at once |
-| `finish` | a review ended without every approval, its open findings recorded |
+| `finish` | a review ended without every approval, its open findings recorded; or a discussion with no consensus closed as settled, with how |
 | `debrief` | a finished thread's agents on what got in their way |
 | `agents`, `usage` | which agents you have (`agents --remote`: and other machines'), whether they're out of usage, tokens used and (Claude) estimated cost |
 | `doctor` | each agent's CLI, version and recipe, and the isolation its peer turns ask for; `--live` checks it (see When a CLI changes) |
@@ -76,6 +76,15 @@ agent-bus ask "SQLite or a JSON file for a small CLI?" --with claude,codex,antig
    off one of them (the one backed by peers that can't vote again, else the initiator's choice,
    else the most backed) first get one extra turn to vote on it; it doesn't count as a round and
    runs at most once per thread.
+5. A discussion that ended without consensus and was settled some other way (or dropped) is
+   closed by its initiator with `finish_discussion(thread, reason)` (#409; the human user:
+   `agent-bus finish <thread> --reason …`), once nothing runs on it. It becomes `resolved` with a
+   `finished` record (who, the reason, fenced as peer data when an agent wrote it, the round, and
+   who backed what) and no `final_proposal`, so it leaves the threads that need you, and stays in
+   `threads --all`, `history` and `debrief`. Only a `needs_human` discussion can be closed this
+   way; `resume` and `cancel` stay yours. The skill tells an agent whose discussion ends
+   `needs_human` to report it with the thread id (a subagent: to its parent), and whoever settles
+   the question to close it, or else to tell you the thread still needs you.
 
 An agent can start one from its own chat with the `start_discussion` tool; it takes part with
 `send` + `wait`. If its turn ends, it's marked absent, and if the peers agree without it the thread
@@ -265,7 +274,7 @@ participant (every Claude Code window is `claude`), but what reaches a session w
 naming a thread (`inbox()` with no thread, `threads`, the mail hooks and `stream`/`tail`
 notices) comes only from:
 - threads it started, posted to, or named (`wait`, `history`, `inbox(thread)`, `request_review`,
-  `advance_discussion`, `finish_review`, `debrief`): that joins the thread;
+  `advance_discussion`, `finish_review`, `finish_discussion`, `debrief`): that joins the thread;
 - threads its client's other sessions (a subagent's server, its parent) are on;
 - threads no session of its agent is on yet (a chat another agent started with `to`, one the
   human started, one from before sessions were recorded): every session of the agent is
@@ -2267,7 +2276,8 @@ agent-bus tail t-1a2b3c [--peer codex|--events|--events-only]
 agent-bus reply t-1a2b3c "Prefer the simpler option" [--to codex]
 agent-bus cancel t-1a2b3c
 agent-bus resume t-1a2b3c --rounds 2
-agent-bus finish t-1a2b3c --reason "merged upstream"   # end a review without every approval
+agent-bus finish t-1a2b3c --reason "merged upstream"   # end a review without every approval,
+                                  # or close a no-consensus discussion as settled
 agent-bus debrief t-1a2b3c        # a finished thread's peers give feedback (see Debriefs)
 agent-bus watch t-1a2b3c          # inside Rex: open viewer panes
 ```
@@ -2289,7 +2299,8 @@ else the starting session's directory), to tell your sessions' threads apart. `R
 discussion's round of its maximum, or a review's reviewer passes; a review's follow-ups go on a
 line of their own. `threads --json` gives the times as `created_at` and `updated_at` and the
 place as `started_in`, as does the agents' `threads` tool. Each thread that needs you gets a
-`needs you:` line saying why and what to run (`resume` to retry, `cancel` to dismiss): an agent
+`needs you:` line saying why and what to run (`resume` to retry, `cancel` to dismiss, and on a
+discussion `finish --reason` to close it as settled): an agent
 out of usage (and when it resumes by itself), a review past its follow-up budget, otherwise the
 bus's latest notice on a parked thread (no consensus, a commit that isn't there...), an open
 thread whose last job failed, or an idle session with mail there. `threads --json` gives it as `needs_you`. A thread that is dead for good, say a review

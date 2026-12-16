@@ -18,8 +18,8 @@ from . import config as cfg
 from . import autoresume, changes, evidence as ev, headbuild, provenance, quota, snapshot
 from . import rex, unvotable, upstream, worker
 from .peers import ADAPTERS
-from .db import (HUMAN, PR_ACTORS, PR_AGENT, PR_RELAY, SYSTEM, Bus, BusError, deadline_message, head_build_attempt, is_quiet,
-                 over_followup_limit, overdue, past_deadline, review_progress, wrap_peer)
+from .db import (HUMAN, PR_ACTORS, PR_AGENT, PR_RELAY, SYSTEM, Bus, BusError, deadline_message, format_dissent, head_build_attempt,
+                 is_quiet, over_followup_limit, overdue, past_deadline, review_progress, wrap_peer)
 
 # A pinned commit id: the full 40 hex digits, or a prefix of at least 7 that request_review
 # resolves to one commit in the repo (#73).  Upper case is accepted and lowered.
@@ -86,12 +86,12 @@ def thread_summary(t: dict, goal: bool = True) -> dict:
         out["deadline"] = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(t["deadline"]))
     if t["final_proposal"]:
         out["final_proposal"] = t["final_proposal"]
-    if t["kind"] == "review":
-        refs = t["refs"] or {}
-        if refs.get("review_only"):
-            out["review_only"] = True
-        if refs.get("finished"):
-            out["finished"] = finished_summary(t)
+    refs = t["refs"] or {}
+    if t["kind"] == "review" and refs.get("review_only"):
+        out["review_only"] = True
+    if t["kind"] in ("review", "discussion") and refs.get("finished"):
+        # A review finished without every approval (#145), a discussion without consensus (#409).
+        out["finished"] = finished_summary(t)
     return out
 
 
@@ -119,7 +119,12 @@ def finished_summary(t: dict) -> dict:
 
 
 def finished_line(f: dict) -> str:
-    """One line on a finished review's open business (#145), for next_action and the CLI."""
+    """One line on a finished review's open business (#145), or on a discussion closed without
+    consensus (#409), for next_action and the CLI."""
+    if "backing" in f:  # a discussion's record (#409): no head, no findings
+        backs = "; ".join(f"{pid} backed by {', '.join(who)}" for pid, who in sorted(f["backing"].items()))
+        return (f"finished by {f.get('by')} without consensus after round {f.get('round')}"
+                + (f" ({backs})" if backs else ""))
     left = []
     # #393: the open findings that wait on another change, by id only: which change is the
     # reviewer's text, so it stays in its fenced verdict, out of this trusted line (codex-1).
@@ -2343,6 +2348,62 @@ class Service:
         t = self.bus.thread(thread)
         return {"thread": thread_summary(t), **self.review_state(t),
                 "next": f"Call debrief(\"{thread}\") to ask the reviewers what got in their way."}
+
+    @joins
+    def finish_discussion(self, thread: str, reason: str) -> dict:
+        """Close a discussion that ended without consensus (#409): its initiator (or the human
+        user) has settled the question some other way, or moved on.  Only a ``needs_human``
+        discussion can be closed, with nothing queued or running on it.  It becomes ``resolved``
+        with no ``final_proposal`` (that stays for unanimous agreement) and a ``finished`` record
+        (who, why, when, the round and who backed what), so it leaves the human's "needs you"
+        list but stays in ``threads --all`` and ``history``, and can be debriefed.  Resume and
+        cancel stay the human's (settled with codex in t-48b39e)."""
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("reason is required: say how the question was settled, or why it was dropped")
+        if len(reason) > MAX_TESTING_NOTE:
+            raise ValueError(f"reason must be at most {MAX_TESTING_NOTE} characters")
+        reason = " ".join(reason.split())
+        self.bus.expire_discussion(thread)  # an overdue open discussion is parked first (#74)
+        t = self.bus.thread(thread)
+        if t["kind"] != "discussion":
+            raise ValueError(f"{thread} is a {t['kind']} thread; only discussions can be closed with "
+                             "finish_discussion" + (" (use finish_review)" if t["kind"] == "review" else ""))
+        if self.agent not in (t["initiator"], HUMAN):
+            raise BusError("NOT_INITIATOR", "only the discussion's initiator (or the human user) can finish it")
+        self.bus.reap()
+        with self.bus.tx():
+            t = self.bus.thread(thread)  # decided again inside the transaction
+            if t["status"] == "cancelled":
+                raise BusError("THREAD_CANCELLED", f"{thread} was cancelled")
+            if t["status"] == "resolved":
+                raise BusError("THREAD_CLOSED", f"{thread} is already resolved"
+                               + (" (finished without consensus)" if (t["refs"] or {}).get("finished")
+                                  else f" on {t['final_proposal']}"))
+            if t["status"] != "needs_human":
+                raise BusError("THREAD_BUSY", f"{thread} is still open: only a discussion that ended without "
+                               "consensus (needs_human) can be finished; wait for it to end")
+            if self.bus._one("SELECT 1 FROM jobs WHERE thread_id=? AND status IN ('queued','running')", thread):
+                raise BusError("THREAD_BUSY", f"{thread} has a job queued or running (a debrief, or a round a "
+                               "resume started); wait for it, then finish it")
+            d = self.bus.dissent(thread)
+            finished = {"by": self.agent, "reason": reason, "round": t["round"],
+                        "backing": d["backing"], "at": round(time.time())}
+            note = provenance.peer_note(self.bus.human_provenance) if self.agent == HUMAN else ""
+            if note:  # the marker a flagged human message gets (#108), never the provenance itself
+                finished["reason_provenance"] = note
+            autoresume.forget(self.bus, thread)  # closed: no automatic resume either
+            if not self.bus.transition(thread, "resolved", frm=("needs_human",)):
+                raise BusError("THREAD_BUSY", f"{thread} changed while it was being finished; check it again")
+            self.bus.set_thread(thread, refs=json.dumps({**(t["refs"] or {}), "finished": finished}))
+            by = "the human user" if self.agent == HUMAN else self.agent
+            self.bus.post(thread, SYSTEM, f"Discussion {finished_line({**finished, 'by': by})}.\n"
+                          f"{format_dissent(d)}\nIt is resolved now and can be debriefed.", kind="status",
+                          recipient=None if t["initiator"] in (HUMAN, self.agent) else t["initiator"])
+            if self.agent == HUMAN:
+                self.bus.record_human_action(thread, detail={"finish": reason, "actor": self.agent})
+        t = self.bus.thread(thread)
+        return {"thread": thread_summary(t),
+                "next": f"Call debrief(\"{thread}\") to ask the peers what got in their way, if it helps."}
 
     def _record_finish(self, t: dict, st: dict, reason: str, accepted: list[str] = ()) -> None:
         """Resolve ``t`` as finished without every approval (#145), inside the caller's

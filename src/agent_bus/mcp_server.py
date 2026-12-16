@@ -49,12 +49,15 @@ discussion, request a review or debrief a thread.
 - Don't ping-pong: reply only when you have something new. Threads have hard message and round caps.
 - On THREAD_LIMIT_REACHED, REVIEW_LIMIT_REACHED or DEADLINE_REACHED, stop and tell the user rather
   than starting over; a needs_human thread waits for them.
+- A discussion of yours that ends needs_human (no consensus): report it with its thread id. Once the
+  question is settled some other way (or dropped), call finish_discussion(thread, reason) saying how,
+  so it stops waiting for the human; if it still needs them, tell them the thread id.
 """
 
 
 # Service methods behind tools that change threads (see call()).
 ACTING_TOOLS = frozenset({"send", "reply", "request_review", "start_discussion", "advance_discussion", "debrief",
-                          "finish_review"})
+                          "finish_review", "finish_discussion"})
 
 
 def build(agent: str, role: str | None = None, bus: Bus | None = None, participant: str | None = None,
@@ -480,6 +483,20 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
         other open findings. It is no approval.
         """
         return flag_stale(call(svc.finish_review, thread=thread, reason=reason, accepted_risk=accepted_risk))
+
+    @mcp.tool()
+    def finish_discussion(thread: str, reason: str) -> dict[str, Any]:
+        """Close a discussion you started that ended without consensus (needs_human), once the
+        question is settled some other way or dropped: say how in `reason`.
+
+        The thread becomes resolved with a `finished` record (who, the reason, the round and who
+        backed what), with no final proposal, so it stops waiting for the human user; it stays in
+        threads(include_closed=true) and history, and can be debriefed. Only a needs_human
+        discussion can be closed (an open one: wait for it to end), and not while a job runs on
+        it (THREAD_BUSY). Resume and cancel stay the human user's. If the question still needs the
+        human, don't close it: tell them the thread id and what they must decide.
+        """
+        return flag_stale(call(svc.finish_discussion, thread=thread, reason=reason))
 
     @mcp.tool()
     def debrief(thread: str, question: str | None = None, peers: list[str] | None = None) -> dict[str, Any]:
