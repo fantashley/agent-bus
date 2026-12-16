@@ -245,7 +245,8 @@ def test_a_gated_turn_stops_when_a_tool_outside_its_list_runs(copilot_gated):
     ad = adapter("copilot", cfg.Config.load())
     # A call to a tool it doesn't have starts, then fails "does not exist": harmless.
     missing = {"type": "tool.execution_complete", "data": {"toolCallId": "1", "success": False,
-                                                           "result": {"content": "Tool 'bash' does not exist."}}}
+                                                           "error": {"message": "Tool 'bash' does not exist."},
+                                                           "toolTelemetry": {"properties": {"failure_reason": "not_found"}}}}
     assert parse(ad, SERVERS, started("1", "bash"), missing, started("2", "view"), completed("2", True),
                  RESULT).abort is None
     st = parse(ad, SERVERS, started("1", "bash"), completed("1", True))
@@ -494,12 +495,33 @@ def test_switching_the_active_account_is_a_change(copilot_gated):
     assert gate(copilot_gated)["changed"] == ["Copilot's sign-in (its accounts)"]
 
 
-def test_a_relative_gh_config_dir_is_refused_unless_anchored(copilot_gated, monkeypatch):
+def test_a_relative_gh_config_dir_is_refused_anchored_or_not(copilot_gated, monkeypatch):
     monkeypatch.setenv("GH_CONFIG_DIR", "rel/gh")
     assert any("GitHub CLI's config directory" in p for p in describe(copilot_gated)[1])
     ad = adapter("copilot", cfg.Config.load())
-    ad.launch_dir = str(copilot_gated["repo"])
-    assert doctor.copilot_env(ad)["GH_CONFIG_DIR"] == str(copilot_gated["repo"] / "rel" / "gh")
+    ad.launch_dir = str(copilot_gated["repo"])  # a worker's launch: the same answer as admission's (copilot-10)
+    assert any("GitHub CLI's config directory" in p for p in doctor.copilot_policy(ad)["unaccounted"])
+
+
+def test_a_gh_login_with_a_comment_is_read(copilot_gated):
+    gh = copilot_gated["tmp"] / "config" / "gh"
+    gh.mkdir(parents=True)
+    (gh / "hosts.yml").write_text("github.com:\n    user: alice # mine\n    git_protocol: https\n")
+    assert describe(copilot_gated)[0]["copilot_sign_in"]["gh"] == {"github.com": "alice"}
+
+
+def test_a_start_that_cant_be_identified_fails_closed(copilot_gated):
+    ad = adapter("copilot", cfg.Config.load())
+    st = parse(ad, SERVERS, {"type": "tool.execution_start", "data": {"toolCallId": "1", "toolName": ["bash"]}})
+    assert st.abort.startswith("ISOLATION_UNVERIFIED")
+
+
+def test_does_not_exist_in_a_tools_own_output_isnt_a_refusal(copilot_gated):
+    ad = adapter("copilot", cfg.Config.load())
+    st = parse(ad, SERVERS, started("1", "bash"), failed("1", "cat: x: No such file; path does not exist"))
+    assert st.abort.startswith("ISOLATION_UNVERIFIED")
+    st = parse(ad, SERVERS, started("1", "bash"), failed("1", "Tool 'sql' does not exist."))  # another tool's name
+    assert st.abort.startswith("ISOLATION_UNVERIFIED")
 
 
 @pytest.mark.parametrize("end", [

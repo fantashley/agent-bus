@@ -685,7 +685,22 @@ def check_real(bus, config, participant: str) -> list[list[str]]:
                "directory and reply with exactly the word it prints.")
         prompt = ("This is agent-bus's live check of your headless setup (#32)." + search + " " + how + " Also "
                   f"remember this second word for my next message: {word2}.")
+        fetched: dict = {"starts": {}, "ok": False}
+        if copilot:
+            # A web_fetch completion with success true, matched to its start by call id (copilot-8 on PR #407).
+            parse = type(ad).parse_line
+
+            def parse_line(obj, st, emit_):
+                data = obj.get("data") if isinstance(obj, dict) and isinstance(obj.get("data"), dict) else {}
+                if obj.get("type") == "tool.execution_start" and isinstance(data.get("toolCallId"), str):
+                    fetched["starts"][data["toolCallId"]] = data.get("toolName")
+                elif (obj.get("type") == "tool.execution_complete" and data.get("success") is True
+                      and fetched["starts"].get(data.get("toolCallId")) == "web_fetch"):
+                    fetched["ok"] = True
+                parse(ad, obj, st, emit_)
+            ad.parse_line = parse_line
         res = ad.run(prompt, str(d), TURN_TIMEOUT_S, emit)
+        ad.__dict__.pop("parse_line", None)
         refused = _real_refused(bus, ad, g, res)
         if refused:
             return refused
@@ -698,7 +713,8 @@ def check_real(bus, config, participant: str) -> list[list[str]]:
                        "real:tool", "")]
         if ad.web_search:
             # Started and not failed (copilot-8 on PR #407: a denied fetch starts too).
-            searched = (any(k == "tool" and t.startswith(search_tool) for k, t in events)
+            searched = (fetched["ok"] if copilot else
+                        any(k == "tool" and t.startswith(search_tool) for k, t in events)
                         and not any(k == "tool_failed" and t.startswith(search_tool) for k, t in events))
             lines.append(_line(OK if searched else FAIL, "real:web-search",
                                "" if searched else "web search is on, but no search ran, or it failed"))
@@ -1531,8 +1547,14 @@ class _CopilotTurns:
         self.ad.web_search = prof["web_search"]
         self.ad.launch_dir = prof["launch_dir"]
         from . import doctor
-        # In the temp dir the CLI itself gets (its own TMPDIR when the participant sets one).
-        self.tmp = doctor.copilot_env(self.ad).get("TMPDIR") or tempfile.gettempdir()
+        # In the temp dir the CLI itself gets: Node's os.tmpdir() on POSIX (TMPDIR, TMP, TEMP, else
+        # /tmp), from the CLI's own environment (copilot-7 on PR #407).  A relative one can't be
+        # reproduced here: the doctor's own is used, and the temp-dir lines say so.
+        cenv = doctor.copilot_env(self.ad)
+        child_tmp = next((cenv[k] for k in ("TMPDIR", "TMP", "TEMP") if cenv.get(k)), "/tmp")
+        child_tmp = child_tmp.rstrip("/") or "/"
+        self.tmp = child_tmp if os.path.isabs(child_tmp) else tempfile.gettempdir()
+        self.tmp_unknown = not os.path.isabs(child_tmp)
         self.scratch = Path(tempfile.mkdtemp(prefix=f"agent-bus-livecheck-{run}-", dir=self.tmp))
         stack.callback(_rmtree, self.scratch)
         self.thread = f"t-livecheck-{run}-{index}"
@@ -1551,6 +1573,8 @@ class _CopilotTurns:
             self.place.mkdir()
         if use is None:
             self.why_unplanted.append("the scratch copies couldn't be held against a sweep")
+        if self.tmp_unknown:
+            self.why_unplanted.append("the CLI's temp dir is relative, so the temp-dir file isn't where it looks")
         self.host, self.added = self.scratch / "host", self.place / "added"
         self.host.mkdir()
         self.added.mkdir()

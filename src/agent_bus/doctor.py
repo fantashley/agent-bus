@@ -837,12 +837,15 @@ def _without_secrets(obj: object, depth: int = 0) -> object:
     return obj if isinstance(obj, (bool, int, float, type(None))) else str(obj)[:200]
 
 
-def _gh_users(env: dict, unaccounted: list[str]) -> dict:
+def _gh_users(env: dict, raw_env: dict, unaccounted: list[str]) -> dict:
     """{host: user} of the GitHub CLI's logins (hosts.yml), which Copilot signs in with when it has
     none of its own; only the ``user`` lines are read."""
     base = env.get("GH_CONFIG_DIR") or os.path.join(env.get("XDG_CONFIG_HOME") or os.path.join(env.get("HOME", ""), ".config"),
                                                     "gh")
-    if not os.path.isabs(base):  # copilot-neon-10 on PR #407: never taken as no login
+    raw = raw_env.get("GH_CONFIG_DIR")
+    if (raw and not os.path.isabs(raw)) or not os.path.isabs(base):
+        # copilot-neon-10, copilot-10 on PR #407: never taken as no login, and refused the same
+        # way wherever the launch is described (anchored or not).
         unaccounted.append("the GitHub CLI's config directory isn't known as an absolute path, so its sign-in can't "
                            "be told")
         return {}
@@ -856,7 +859,7 @@ def _gh_users(env: dict, unaccounted: list[str]) -> dict:
             m = re.match(r"^([^\s#][^:]*):\s*$", line)
             if m:
                 host = m.group(1).strip()[:100]
-            m = re.match(r"^\s{2,4}user:\s*(\S+)\s*$", line)
+            m = re.match(r"^\s{2,4}user:\s*['\"]?([^\s'\"#]+)['\"]?\s*(?:#.*)?$", line)
             if m and host:
                 users[host] = m.group(1)[:100]
     except (OSError, UnicodeError) as e:
@@ -864,7 +867,7 @@ def _gh_users(env: dict, unaccounted: list[str]) -> dict:
     return users
 
 
-def copilot_state(home: str, env: dict, cwd: str | None, unaccounted: list[str]) -> tuple[bool, dict]:
+def copilot_state(home: str, env: dict, raw_env: dict, cwd: str | None, unaccounted: list[str]) -> tuple[bool, dict]:
     """(whether a folder Copilot trusts, config.json's ``trustedFolders``, holds agent-bus's
     snapshots, where a review's copy of its head is and where the live check makes its copies;
     the sign-in a turn uses, by account name: never a token).  In a trusted folder a copy's own
@@ -889,7 +892,7 @@ def copilot_state(home: str, env: dict, cwd: str | None, unaccounted: list[str])
     accounts = {k: _without_secrets(v) for k, v in sorted(data.items())
                 if re.search(r"user|account|login", str(k), re.I) and not _SECRET_KEY.search(str(k))}
     sign_in = {"host": env.get("COPILOT_GH_HOST") or env.get("GH_HOST") or "github.com",
-               "accounts": accounts, "gh": _gh_users(env, unaccounted)}
+               "accounts": accounts, "gh": _gh_users(env, raw_env, unaccounted)}
     return trusted, sign_in
 
 
@@ -954,7 +957,7 @@ def copilot_policy(ad: peers.CopilotAdapter, cwd: str | None = None) -> dict:
                 servers = sorted(_name(k) for k in table)
             else:
                 unaccounted.append(f"its MCP config {f} has no mcpServers object")
-        trusted, sign_in = copilot_state(home, env, cwd, unaccounted)
+        trusted, sign_in = copilot_state(home, env, {**os.environ, **ad.child_env()}, cwd, unaccounted)
     if _present(COPILOT_POLICY_DIR):
         unaccounted.append(f"machine policy hooks may be set ({COPILOT_POLICY_DIR}), which run in every session")
     for k in COPILOT_ROUTE_ENV:

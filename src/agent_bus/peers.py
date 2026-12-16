@@ -197,6 +197,7 @@ class StreamState:
     abort: str | None = None
     mcp_seen: bool = False  # Copilot listed the MCP servers it loaded (#32)
     unlisted: set = field(default_factory=set)  # Copilot calls of tools outside the turn's list, still open (#32)
+    unlisted_names: dict = field(default_factory=dict)  # their tool names, as started
     # Set by the parser on the line where a tool call ended (#292): a "resume" check-in stops the
     # CLI there.  ``done``: the turn's result arrived (a stream-json stdin is closed then).
     boundary: bool = False
@@ -3893,9 +3894,13 @@ class CopilotAdapter(Adapter):
         if call not in st.unlisted:
             return False
         st.unlisted.discard(call)
-        result = data.get("result") if isinstance(data.get("result"), dict) else {}
+        # Only the CLI's own refusal of that very tool: its exact error, and its telemetry's
+        # not_found where it reports one (1.0.127), never a substring of a tool's output (copilot-4).
         err = data.get("error") if isinstance(data.get("error"), dict) else {}
-        missing = any("does not exist" in x for x in (result.get("content"), err.get("message")) if isinstance(x, str))
+        tel = data.get("toolTelemetry") if isinstance(data.get("toolTelemetry"), dict) else {}
+        props = tel.get("properties") if isinstance(tel.get("properties"), dict) else {}
+        missing = (err.get("message") == f"Tool '{st.unlisted_names.get(call)}' does not exist."
+                   and props.get("failure_reason", "not_found") == "not_found")
         return not (data.get("success") is False and missing)
 
     def isolation_request(self):
@@ -3993,11 +3998,17 @@ class CopilotAdapter(Adapter):
             args = data.get("arguments") if isinstance(data.get("arguments"), dict) else {}
             hint = next((args[k] for k in ("path", "pattern", "query", "url") if isinstance(args.get(k), str)), "")
             emit("tool", _short(f"{_safe_name(data.get('toolName'))} {hint}".strip()))
-            call = data.get("toolCallId")
+            call, name = data.get("toolCallId"), data.get("toolName")
+            if gated and not (isinstance(call, str) and isinstance(name, str)):
+                # A start that doesn't say which call of which tool (copilot-9 on PR #407).
+                st.abort = ("ISOLATION_UNVERIFIED: copilot started a tool call agent-bus can't identify; refusing to "
+                            "use the turn")
+                return
             if isinstance(call, str):
-                st.tool_names[call] = _safe_name(data.get("toolName"))
-            if gated and data.get("toolName") not in self.allowed_tools():
-                st.unlisted.add(call if isinstance(call, str) else "")
+                st.tool_names[call] = _safe_name(name)
+            if gated and name not in self.allowed_tools():
+                st.unlisted.add(call)
+                st.unlisted_names[call] = name
         elif typ == "tool.execution_complete" and gated and self.unlisted_ran(data, st):
             # Only the tools the turn asked for can run (--available-tools).  A call to any other
             # starts and then fails as "does not exist" (1.0.127); one that succeeds or fails any
