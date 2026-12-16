@@ -815,6 +815,10 @@ class Adapter:
             return rc
         return proc.wait()
 
+    def end_check(self, st: StreamState) -> None:
+        """Once the stream has ended, however it ended: set ``st.abort`` when what it showed rules
+        the turn out (Copilot's, #32).  Nothing by default."""
+
     def _result(self, st: StreamState, rc: int, timed_out: bool, stderr_tail: list[str], emit: Emit) -> TurnResult:
         """The turn's result, from what its stream and exit showed."""
         if not isinstance(st.external_id, str) or not st.external_id.strip():
@@ -837,6 +841,8 @@ class Adapter:
         except Exception as e:  # noqa: BLE001 - the windows are a hint; never fail a turn on them
             emit("format", f"could not read {self.participant}'s usage limits: {e!r}"[:300])
             limits = None
+        if not st.abort:
+            self.end_check(st)
         # The refusal first: the deadline can pass while _killpg waits on an aborted turn, and a
         # timeout would let the worker retry it or pin the aborted attempt's session (#120).
         if st.abort:
@@ -3572,7 +3578,9 @@ _COPILOT_DROP = {
 # Where copilot finds its user configuration (COPILOT_HOME, else $HOME/.copilot, documented in
 # GitHub's CLI config-dir reference) and the XDG base directories: anchored, never relative to a
 # review's copy of the head (#225, #401 review t-1a996f).
-_COPILOT_HOME_VARS = ("COPILOT_HOME", "HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME")
+# GH_CONFIG_DIR too: the GitHub CLI's logins, which Copilot can sign in with (copilot-neon-10 on PR #407).
+_COPILOT_HOME_VARS = ("COPILOT_HOME", "HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
+                      "GH_CONFIG_DIR")
 _COPILOT_DROP_ENV = ("COPILOT_ALLOW_ALL", "COPILOT_ASSISTED_APPROVAL",
                      "GITHUB_COPILOT_PROMPT_MODE_REPO_HOOKS", "GITHUB_COPILOT_PROMPT_MODE_WORKSPACE_MCP",
                      "GITHUB_COPILOT_PROMPT_MODE_EXTENSIONS",
@@ -3863,6 +3871,14 @@ class CopilotAdapter(Adapter):
         from . import isolation
         return self.agent in isolation.GATED
 
+    def end_check(self, st) -> None:
+        """A gated turn that ends, however it ends (a result of any code, an error, an exit with no
+        result), with a call of a tool outside its list that never came back as unavailable can't
+        be shown to have run as its evidence says (copilot-neon-11 on PR #407)."""
+        if self.gated() and st.unlisted and not st.abort:
+            st.abort = ("ISOLATION_UNVERIFIED: copilot started a tool outside the turn's tool list that never came "
+                        "back as unavailable; refusing to use the turn")
+
     def allowed_tools(self) -> set:
         return set(self.tool_list()) | set(self.extra_tools)
 
@@ -4008,9 +4024,7 @@ class CopilotAdapter(Adapter):
             code = obj.get("exitCode")
             if isinstance(code, int) and code != 0 and not st.error:
                 st.error = f"copilot reported exit code {code}"
-            elif gated and st.unlisted and not st.error:
-                st.abort = ("ISOLATION_UNVERIFIED: copilot started a tool outside the turn's tool list that never "
-                            "came back as unavailable; refusing to use the turn")
+            self.end_check(st)
 
 
 def _copilot_usage(data: dict) -> dict | None:

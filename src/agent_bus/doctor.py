@@ -821,19 +821,20 @@ def _covers(folders: list, path: str) -> bool:
     return False
 
 
-def _logins(obj: object, out: set, depth: int = 0) -> None:
-    """Every ``login`` string under an account-like key of Copilot's CLI state (never a token)."""
+_SECRET_KEY = re.compile(r"token|secret|password|credential|key", re.I)
+
+
+def _without_secrets(obj: object, depth: int = 0) -> object:
+    """An account record of Copilot's CLI state as it is (which key, each login and host, the
+    active one), less anything that could be a credential: kept whole, so switching the active
+    account among stored ones is a change (copilot-neon-9 on PR #407)."""
     if depth > 6:
-        return
+        return "..."
     if isinstance(obj, dict):
-        for k, v in obj.items():
-            if k == "login" and isinstance(v, str):
-                out.add(v[:100])
-            elif k not in ("token", "accessToken", "oauthToken"):
-                _logins(v, out, depth + 1)
-    elif isinstance(obj, list):
-        for v in obj:
-            _logins(v, out, depth + 1)
+        return {k: _without_secrets(v, depth + 1) for k, v in obj.items() if not _SECRET_KEY.search(str(k))}
+    if isinstance(obj, list):
+        return [_without_secrets(v, depth + 1) for v in obj]
+    return obj if isinstance(obj, (bool, int, float, type(None))) else str(obj)[:200]
 
 
 def _gh_users(env: dict, unaccounted: list[str]) -> dict:
@@ -841,8 +842,12 @@ def _gh_users(env: dict, unaccounted: list[str]) -> dict:
     none of its own; only the ``user`` lines are read."""
     base = env.get("GH_CONFIG_DIR") or os.path.join(env.get("XDG_CONFIG_HOME") or os.path.join(env.get("HOME", ""), ".config"),
                                                     "gh")
+    if not os.path.isabs(base):  # copilot-neon-10 on PR #407: never taken as no login
+        unaccounted.append("the GitHub CLI's config directory isn't known as an absolute path, so its sign-in can't "
+                           "be told")
+        return {}
     f = Path(base) / "hosts.yml"
-    if not os.path.isabs(base) or not _regular_file(f, unaccounted, "the GitHub CLI's logins"):
+    if not _regular_file(f, unaccounted, "the GitHub CLI's logins"):
         return {}
     users: dict = {}
     host = None
@@ -873,7 +878,7 @@ def copilot_state(home: str, env: dict, cwd: str | None, unaccounted: list[str])
     for k, v in data.items():
         if "plugin" in str(k).lower() and v:
             unaccounted.append(f"its CLI state records plugins ({_name(k)}), which aren't accounted for yet")
-    folders = data.get("trustedFolders") if isinstance(data.get("trustedFolders"), list) else []
+    folders = [f for k in ("trustedFolders", "trusted_folders") if isinstance(data.get(k), list) for f in data[k]]
     trusted = _covers(folders, str(snapshot.root()))
     if cwd and cwd != "/" and not trusted and _covers(folders, cwd):
         unaccounted.append("Copilot trusts the turn's working directory but not agent-bus's snapshots, where the live "
@@ -881,10 +886,10 @@ def copilot_state(home: str, env: dict, cwd: str | None, unaccounted: list[str])
     for k in COPILOT_TOKEN_ENV:
         if str(env.get(k) or "").strip():
             unaccounted.append(f"{k} is set in its environment: only a stored sign-in can be bound to evidence so far")
-    accounts: set = set()
-    _logins({k: v for k, v in data.items() if re.search(r"user|account|login", str(k), re.I)}, accounts)
+    accounts = {k: _without_secrets(v) for k, v in sorted(data.items())
+                if re.search(r"user|account|login", str(k), re.I) and not _SECRET_KEY.search(str(k))}
     sign_in = {"host": env.get("COPILOT_GH_HOST") or env.get("GH_HOST") or "github.com",
-               "accounts": sorted(accounts), "gh": _gh_users(env, unaccounted)}
+               "accounts": accounts, "gh": _gh_users(env, unaccounted)}
     return trusted, sign_in
 
 
@@ -1193,7 +1198,7 @@ def inspect(bus, conf: Config, participant: str, repo: str) -> dict:
         mcp["note"] = ("its servers are listed with `copilot mcp list` at launch, which doctor doesn't run, and each "
                        "is switched off by name")
         _check(failed, "write", "checkout's Copilot hooks", lambda: peers._copilot_repo_hooks_check(repo))
-        pol = copilot_policy(ad)
+        pol = copilot_policy(ad, repo)
         out["copilot_policy"] = {"home": pol["home"], "mcp_servers": pol["mcp_servers"],
                                  "unaccounted": pol["unaccounted"]}
     for f in failed:

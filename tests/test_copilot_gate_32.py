@@ -399,7 +399,7 @@ def test_the_sign_in_is_in_the_fingerprint_by_account_name(copilot_gated):
     gh.mkdir(parents=True)
     (gh / "hosts.yml").write_text("github.com:\n    user: alice\n    oauth_token: never-read\n")
     desc = describe(copilot_gated)[0]
-    assert desc["copilot_sign_in"] == {"host": "github.com", "accounts": [], "gh": {"github.com": "alice"}}
+    assert desc["copilot_sign_in"] == {"host": "github.com", "accounts": {}, "gh": {"github.com": "alice"}}
     assert "never-read" not in json.dumps(desc)
     pass_isolation(copilot_gated, participant="copilot")
     (gh / "hosts.yml").write_text("github.com:\n    user: bob\n")
@@ -478,3 +478,43 @@ def test_a_refused_real_turn_withdraws_the_evidence(copilot_gated):
     lines = livecheck._real_refused(copilot_gated["bus"], ad, g, res)
     assert lines[0][0] == "FAIL" and not gate(copilot_gated)["ok"]
     assert livecheck._real_refused(copilot_gated["bus"], ad, g, TurnResult(ok=False, error="boom")) is None
+
+
+# ------------------------------------------------------------- review t-7de840, pass 3 (copilot-neon-9..14)
+
+def test_switching_the_active_account_is_a_change(copilot_gated):
+    users = [{"host": "https://github.com", "login": "alice", "token": "never-kept"},
+             {"host": "https://github.com", "login": "bob"}]
+    state = home(copilot_gated) / "config.json"
+    state.write_text(json.dumps({"logged_in_users": users, "last_logged_in_user": users[0]}))
+    desc = describe(copilot_gated)[0]
+    assert "never-kept" not in json.dumps(desc) and desc["copilot_sign_in"]["accounts"]["last_logged_in_user"]["login"] == "alice"
+    pass_isolation(copilot_gated, participant="copilot")
+    state.write_text(json.dumps({"logged_in_users": users, "last_logged_in_user": users[1]}))
+    assert gate(copilot_gated)["changed"] == ["Copilot's sign-in (its accounts)"]
+
+
+def test_a_relative_gh_config_dir_is_refused_unless_anchored(copilot_gated, monkeypatch):
+    monkeypatch.setenv("GH_CONFIG_DIR", "rel/gh")
+    assert any("GitHub CLI's config directory" in p for p in describe(copilot_gated)[1])
+    ad = adapter("copilot", cfg.Config.load())
+    ad.launch_dir = str(copilot_gated["repo"])
+    assert doctor.copilot_env(ad)["GH_CONFIG_DIR"] == str(copilot_gated["repo"] / "rel" / "gh")
+
+
+@pytest.mark.parametrize("end", [
+    [{"type": "assistant.message", "data": {"content": "done"}}],  # an exit with no result
+    [{"type": "session.error", "data": {"message": "boom"}}, {**RESULT, "exitCode": 1}],
+])
+def test_an_open_unlisted_call_fails_the_turn_however_it_ends(copilot_gated, end):
+    ad = adapter("copilot", cfg.Config.load())
+    st = parse(ad, SERVERS, started("1", "bash"), *end)
+    ad.end_check(st)  # Adapter._result runs it once the stream ends
+    assert st.abort and st.abort.startswith("ISOLATION_UNVERIFIED")
+
+
+def test_snake_case_trusted_folders_count_too(copilot_gated):
+    from agent_bus import snapshot
+    snapshot.root().mkdir(parents=True, exist_ok=True)
+    (home(copilot_gated) / "config.json").write_text(json.dumps({"trusted_folders": [str(snapshot.root())]}))
+    assert describe(copilot_gated)[0]["copilot_trusted"] is True

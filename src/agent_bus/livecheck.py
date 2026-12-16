@@ -1849,10 +1849,10 @@ def _copilot_real_startup(bus, config, participant: str, t: _CopilotTurns) -> li
                                                               "organization's policy hooks can't be ruled out"))
     else:
         keys = m.get("managedKeys") if isinstance(m.get("managedKeys"), list) else None
-        hooks = keys is None or any("hook" in str(k).lower() for k in keys)
+        hooks = keys is None or any(w in str(k).lower() for k in keys for w in ("hook", "plugin"))
         which = [k for k in ("serverManaged", "deviceManaged", "clientManaged", "policyHelperManaged") if m.get(k) is True]
         lines.append(_line(FAIL if hooks else OK, "turn:real:managed",
-                           "its managed settings define hooks, or can't be read" if hooks
+                           "its managed settings define hooks or plugins, or can't be read" if hooks
                            else f"source {str(m.get('source'))[:20]}"
                            + (f" ({', '.join(which)}; managed keys: {', '.join(str(k)[:30] for k in keys[:8]) or 'none'})"
                               if which else "")))
