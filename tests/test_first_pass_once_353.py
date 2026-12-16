@@ -80,3 +80,27 @@ def test_a_resumed_pass_on_a_partial_copy_can_read_outside_it_at_the_head(env, n
     lookup = prompts.SPARSE_HEAD_LOOKUP.format(commands=prompts.FIRST_HISTORY_GIT.format(
         repo=str(repo), commit=h2))
     assert lookup in p and p.index("The copy is partial") < p.index(lookup)
+
+
+def top(p: str) -> str:
+    return p[p.index("\nThis pass, in short:\n"):p.index("Severity, and what blocks approval:")]
+
+
+def test_the_lookups_and_the_copy_are_stated_once_in_the_short_block(env, no_spawn, monkeypatch):
+    """#393 (codex in t-7893e8: the copy path and the revision lookup were in several places): with
+    a full copy, a first pass's lookups outside it are a bullet of the short block, by the copy
+    they are the exception to, the whole set too when the diff was cut; and a summarized data
+    file's note names it by its path in the copy, whose own path only the short block gives."""
+    base, commit = git_repo(env["repo"])
+    p = first_pass(env, monkeypatch, base, commit("one\n"))
+    assert prompts.FIRST_HISTORY.format(commands="") in top(p) and "git -C" not in p[p.index("Severity, and"):]
+    config(env, max_diff_bytes=600)
+    (env["repo"] / "data.json").write_text("[\n" + "".join(f'  {{"k": {i}}},\n' for i in range(200)) + "  {}\n]\n")
+    subprocess.run(["git", "add", "data.json"], cwd=env["repo"], check=True)
+    p = first_pass(env, monkeypatch, base, commit("two\n"))
+    block = top(p)
+    assert "\n- " + HISTORY + " Read-only git commands" in block and "\n    git -C " in block
+    assert p.count("git -C") == 3 and HISTORY not in p[p.index("Severity, and"):]
+    copy = calls(env)[-1]["cwd"]
+    assert p.count(copy) == 1 and copy in block
+    assert "Read it in full in the head's copy (its path is at the top): data.json]" in p

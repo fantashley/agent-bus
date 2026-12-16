@@ -66,7 +66,8 @@ def test_large_new_data_files_are_summarized():
     section = out[len(code):-len(small)]
     assert "new file mode 100644" in section and "+++ b/tests/data/streams/big.json" in section
     assert ("[agent-bus: new data file tests/data/streams/big.json summarized: 385 lines" in section
-            and "/copy/tests/data/streams/big.json]" in section)
+            and "Read it in full in the head's copy (its path is at the top): tests/data/streams/big.json]" in section
+            and "/copy" not in section)
     assert section.count("\n+  \"k") == DATA_HEAD and "[... 373 more added lines" in section
     # Code is never cut, however long; nor a file the copy lacks, nor a changed or deleted one (codex-1).
     long_code = file_diff("src/gen.py", 400)

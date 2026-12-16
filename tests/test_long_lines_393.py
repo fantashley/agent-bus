@@ -82,7 +82,7 @@ def test_a_long_added_run_in_a_changed_data_file_is_collapsed():
     assert out.startswith('diff --git a/dash/d.json b/dash/d.json\n--- a/dash/d.json\n+++ b/dash/d.json\n'
                           '@@ -10,3 +10,202 @@\n {\n-  "old": 1,\n+  "k0": 0,\n')
     assert out.count('\n+  "k') == DATA_HEAD and '+  "k11": 11,\n' in out
-    assert out.endswith("[agent-bus: 188 more added lines not shown: lines 23-210 of /copy/dash/d.json]\n }\n")
+    assert out.endswith("[agent-bus: 188 more added lines not shown: lines 23-210 of dash/d.json in the head's copy]\n }\n")
 
 
 def test_what_a_collapse_leaves_alone():

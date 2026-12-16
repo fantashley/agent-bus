@@ -80,7 +80,11 @@ def test_codex_leads_with_the_head_its_copy_and_its_checks(env, no_spawn, monkey
     assert "run_in_copy" not in p and "rm -f" not in p and "(Commands, above)" not in p
     after = p[p.index("Severity, and what blocks approval:"):]
     assert c["cwd"] not in after and "Reading the pinned head" not in after and "loses its" not in after
-    assert prompts.FIRST_HISTORY.format(commands="").strip() in after and after.count("git -C") == 1
+    # The one lookup outside the copy is in the block too, right after the copy's lines and before
+    # the time (#393: codex in t-7893e8 found the copy and the lookup in several places).
+    assert prompts.FIRST_HISTORY.format(commands="").strip() in top and "git -C" not in after
+    assert top.index("- Network:") < top.index("- Other commits, only if") < top.index("- Time: about")
+    assert p.count("git -C") == 1
 
 
 def test_a_brokered_turn_has_its_how_line_and_may_call_run_in_copy(env, no_spawn, monkeypatch, host_bwrap):  # noqa: F811
