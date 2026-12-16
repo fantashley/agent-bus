@@ -68,7 +68,7 @@ def test_the_checklist_shows_a_still_blocking_entry_with_its_text_and_line(env, 
     p = c["prompt"]
     lead = p[p.index("Before your verdict:"):]  # since #371 at the end, not in the lead
     # One example (#361): the first fixed, the last still blocking with its text and line.
-    line = lead.split("the verdict is \"approve\"):\n", 1)[1].split("\n", 1)[0]
+    line = lead.split("For example, with codex-2 still blocking:\n", 1)[1].split("\n", 1)[0]
     example = json.loads(line)
     assert example["verdict"] == "request_changes" and example["findings"] == []
     fixed, entry = example["earlier"]
@@ -147,7 +147,7 @@ def test_the_third_pass_keeps_the_short_verdict_rules_at_the_end(env, no_spawn, 
     for p in (second, third):
         assert p.count("This pass, in short") == 1
         # The settling rules in the checklist after the diff (#348): in short once it settled before.
-        assert p.rindex('only when each is "fixed"') > p.index("```diff")
+        assert p.count("Which field goes where:") == 1 and p.index("Which field goes where:") > p.index("```diff")
     assert "as your last verdict did" in third and "as your last verdict did" not in second
 
 

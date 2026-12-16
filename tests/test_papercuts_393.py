@@ -20,8 +20,10 @@ def flat(text: str) -> str:
 def test_a_still_blocking_entry_alone_requests_changes_with_findings_empty():
     # A reviewer reread the schema to see that an open blocker goes only in "earlier".
     prior = {"codex-1": {"id": "codex-1"}}
+    from agent_bus.worker import followup_checklist
     for text in (verdict_format(prior), verdict_format(prior, brief=True, settled=True),
-                 prompts.FOLLOWUP_SETTLE, prompts.FOLLOWUP_SETTLE_BRIEF):
+                 followup_checklist({"data": {"verdict": "request_changes"}}, prior, None, False),
+                 followup_checklist({"data": {"earlier": [{"id": "codex-1"}]}}, prior, None, False)):
         assert re.search(r'"request_changes", even (when|with) "findings" (is )?empty', flat(text)), text
     assert prompts.VERDICT_FORMAT_VERSION >= 11
 
@@ -178,7 +180,7 @@ def test_the_checklist_severity_line_names_a_still_blocking_entry():
     # while the settle line and the example request them with "findings" empty.
     from agent_bus.worker import followup_checklist
     mine = {"data": {"verdict": "request_changes"}}
-    still = 'or an "earlier" entry is "still_blocking" (then even with "findings" empty).'
+    still = 'or an "earlier" entry is "still_blocking".'
     some = flat(followup_checklist(mine, {"codex-1": {"id": "codex-1"}}, None, False))
     assert f"\"request_changes\" if and only if a high or medium finding isn't pre_existing, {still}" in some
     approved = flat(followup_checklist({"data": {"verdict": "approve"}}, {}, "h" * 40, False))
@@ -199,3 +201,37 @@ def test_requesters_may_show_shared_rendered_wording_once():
     # codex in t-b2f21a: five evidence items each rendered the same new sentence.
     skill = flat((ROOT / "skills" / "agent-bus" / "SKILL.md").read_text())
     assert "Where several paths render the same new wording, one item can show it once and list those paths." in skill
+
+
+# ---------------------------------------------------------------- which field goes where (t-682e0c, t-499750)
+
+def test_every_path_with_open_findings_ends_with_which_field_goes_where():
+    # codex took care over "findings" versus "earlier", above all for a finding that still blocks:
+    # one checklist right after the example, on a fresh session, a resumed one and the checklist.
+    from agent_bus.worker import earlier_where, followup_checklist
+    prior = {"codex-1": {"id": "codex-1"}, "codex-2": {"id": "codex-2"}}
+    where = earlier_where(list(prior))
+    first_settle = followup_checklist({"data": {"verdict": "request_changes"}}, prior, None, False)
+    settled = followup_checklist({"data": {"earlier": [{"id": "codex-1"}]}}, prior, None, False)
+    for text in (verdict_format(prior), verdict_format(prior, brief=True),
+                 verdict_format(prior, brief=True, settled=True, example=True), first_settle, settled):
+        flat_text = flat(text)
+        assert flat_text.count(flat(where)) == 1, text
+        assert flat_text.index("For example") < flat_text.index("Which field goes where:")
+        # The rules it states aren't repeated around it.
+        for rule in ("Approve only when", "the verdict is then", '"depends_on" naming', "A new finding has no"):
+            assert rule not in text, (rule, text)
+        assert flat_text.count("Prior low findings need no entry") == 1
+    # The checklist's new-findings line leaves where they go to it (codex-1 of t-7893e8).
+    assert "- New findings: one blocks" in first_settle and prompts.FOLLOWUP_NEW_WHERE not in settled
+    # Under the checklist's Verdict line, indented.
+    assert "\n  Which field goes where:\n  - Every \"earlier\" entry:" in first_settle
+    # Nothing open: none of it.
+    for text in (verdict_format({}, followup=True), followup_checklist({"data": {"verdict": "approve"}}, {}, "h" * 40,
+                                                                       False)):
+        assert "Which field goes where" not in text
+    assert '- New findings (in "findings", with no "id"): one blocks' in text  # the checklist, nothing open
+    assert ('Every "earlier" entry: "id", "status" and "note". A "still_blocking" one may add "comment", '
+            '"file" with "line"') in flat(where)
+    assert ('A prior blocking finding goes only in "earlier", a new problem only in "findings" (with no "id").'
+            in flat(where))

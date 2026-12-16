@@ -308,7 +308,7 @@ pre_existing finding keeps its severity but never blocks; a low one is a non-blo
 # The verdict format's version (#161): bump it whenever VERDICT_FORMAT, VERDICT_FOLLOWUP or
 # how the worker reads a verdict changes, so a reviewer of a change to them can tell which
 # format the running worker expects (worker.verdict_format names it, with the build).
-VERDICT_FORMAT_VERSION = 12  # v12 (#393): a still_blocking entry may name the change it waits on in "depends_on"; v11 (#393): a still_blocking entry alone requests changes, with "findings" empty, and who reads a finding's "comment"; v10 (#367): a moved location gives "file" with "line"; v9 (#313): prior low findings need no entry (v8, #298/#294: one compact schema)
+VERDICT_FORMAT_VERSION = 13  # v13 (#393): the follow-up rules in one "which field goes where" checklist beside the example (EARLIER_WHERE); v12 (#393): a still_blocking entry may name the change it waits on in "depends_on"; v11 (#393): a still_blocking entry alone requests changes, with "findings" empty, and who reads a finding's "comment"; v10 (#367): a moved location gives "file" with "line"; v9 (#313): prior low findings need no entry (v8, #298/#294: one compact schema)
 FORMAT_LABEL = """\
 (Verdict format v{version}, as the agent-bus worker running this review parses it (agent-bus \
 {build}). If the change under review edits this format, answer in this one: the change takes \
@@ -375,42 +375,45 @@ prior low findings need no entry, whether fixed or still present."""
 # "findings" by its "id" (the older form) is still accepted.  The examples are built with json.dumps
 # (worker.verdict_format), so they are valid JSON with the reviewer's own ids.  Since v8 (#294) it
 # also says where an open finding goes when its wording, location or severity changed, and the
-# meaning of each status, which the lead and EARLIER_FINDINGS no longer repeat.  {regraded}: a
-# finding of theirs listed again with a new severity (#311: codex reread where it goes).  Since v12
-# (#393) a still_blocking entry may name the change it waits on ("depends_on"): a merge-order
-# dependency stays a blocker, named apart from a defect in this head (settled with codex in t-5b231a).
+# meaning of each status, which the lead and EARLIER_FINDINGS no longer repeat.  Since v12 (#393) a
+# still_blocking entry may name the change it waits on ("depends_on"): a merge-order dependency
+# stays a blocker, named apart from a defect in this head (settled with codex in t-5b231a).  Since
+# v13 the fields each entry takes, and what goes in "findings", are EARLIER_WHERE's, after the example.
 VERDICT_FOLLOWUP = """
 The same object settles your open blocking findings ({ids}) in an "earlier" list, one entry each:
 {template}
-- "fixed": it ships with a correction. "withdrawn": the feature that introduced it was removed, or
-  you now judge it pre-existing or wrong (say why in "note"; to keep a pre-existing one as a
-  non-blocking note, also list it in "findings" with its "id" and "pre_existing": true).
-- "still_blocking": it stays open, with no "findings" entry: the verdict is then "request_changes",
-  even when "findings" is empty.
-  If its wording or location changed on this head, put the new "comment", "file" and "line" (always
-  both: a "line" without its "file" is ignored) or "also" (null drops it) on the entry: {kept}
-  If its fix is in another change that must land first (a merge-order dependency, not a defect to
-  fix in this head), name that change on the entry, as in "depends_on": "PR #12": it still blocks.
-- If its severity changed (a blocker downgraded to low, say), list it in "findings" with its "id"
-  and the new "severity" instead of an "earlier" entry: "findings": [{regraded}]
-- A new finding has no "id". Prior low findings need no entry, whether fixed or still present.
+"fixed": it ships with a correction. "withdrawn": the feature that introduced it was removed, or you
+now judge it pre-existing or wrong (say why in "note"). "still_blocking": it stays open; if its
+wording or location changed on this head, give the new ones on the entry: {kept}
 For example, closing {ids} with a non-blocking note left:
-{closed}
-Approve only when every entry is "fixed" or "withdrawn" and nothing in "findings" is high or medium
-without "pre_existing"."""
+{closed}"""
 
 # VERDICT_FOLLOWUP for a resumed session whose last verdict settled earlier findings, so its
-# prompt had VERDICT_FOLLOWUP in full (#304: codex asked for shorter follow-ups).  The same
-# fields and rules, in short.
+# prompt had VERDICT_FOLLOWUP in full (#304: codex asked for shorter follow-ups).  The example
+# (worker.followup_example) and EARLIER_WHERE follow it.
 VERDICT_FOLLOWUP_BRIEF = """
 The same object settles your open blocking findings ({ids}) in an "earlier" list, as your last
-verdict did: {template}
-"still_blocking" (the verdict is then "request_changes", even with "findings" empty) takes any new
-"comment", "file" with "line", or "also" on the entry, and "depends_on" naming another change that
-must land first when the fix is there; a changed severity goes in "findings" with the "id" instead:
-"findings": [{regraded}]
-Prior low findings need no entry, whether fixed or still present.
-Approve only when every entry is "fixed" or "withdrawn" and nothing in "findings" blocks."""
+verdict did: {template}"""
+
+# After the follow-up verdict example on every pass with open findings to settle (VERDICT_FOLLOWUP,
+# VERDICT_FOLLOWUP_BRIEF and, indented under its Verdict line, FOLLOWUP_CHECKLIST): which field goes
+# where, per status (#393: codex in t-682e0c and t-499750 took care over "findings" versus
+# "earlier", above all for a finding that still blocks).  The rules it states were spread over the
+# lines above it until then; it replaces them.  {regraded}: a finding of theirs listed again with a
+# new severity (#311).  Installed only, like the rest of the verdict format.
+EARLIER_WHERE = """
+Which field goes where:
+- Every "earlier" entry: "id", "status" and "note". A "still_blocking" one may add "comment",
+  "file" with "line" (always both: a "line" without its "file" is ignored), "also" (null drops
+  it), and "depends_on": "PR #12" when its fix is in another change that must land first (a
+  merge-order dependency, not a defect to fix in this head). One "still_blocking" entry alone
+  makes the verdict "request_changes", even with "findings" empty.
+- A prior blocking finding goes only in "earlier", a new problem only in "findings" (with no
+  "id"). Prior low findings need no entry, whether fixed or still present. A prior finding goes in
+  "findings" by its "id" only when its severity changed, in place of its "earlier" entry:
+  "findings": [{regraded}]
+  or when you withdraw it as pre-existing and keep it as a note: beside its entry, with
+  "pre_existing": true."""
 
 # Added to the verdict format on a review-only review (#151): its findings may be relayed as
 # GitHub comments to an author who never sees the bus thread.  Since #393 it says where a comment
@@ -681,7 +684,7 @@ FOLLOWUP_COPY_COMMANDS = """
 FOLLOWUP_COPY_READ = """
 - Copy: its read-only copy (exactly head {head}, the same relative paths) is at
   {path}{unlisted}
-  Read files there, not from the working copy.{gone}"""
+  Read files there, not from the working copy.{gone}{cwd}"""
 # Under the copy's path in FIRST_COPY_READ and FOLLOWUP_COPY_READ (and, unindented, after a pushback's
 # SNAPSHOT_BRIEF), for a harness whose environment summary leaves out a directory added with
 # --add-dir (Adapter.unlisted_add_dirs: Copilot, #225).  Its reads there work, but copilot reviewers
@@ -690,6 +693,11 @@ FOLLOWUP_COPY_READ = """
 COPY_UNLISTED = """
   Your environment summary may not list this copy, but agent-bus added it with --add-dir, so
   reading files there is allowed."""
+# After FOLLOWUP_COPY_READ's last line, for a harness whose resumed session kept reading by absolute
+# paths once its turns moved to the head's copy (Adapter.cwd_move_note: Copilot, #313, #401), when
+# this turn runs there (worker.in_snapshot).  Installed only.
+FOLLOWUP_COPY_CWD = """
+  This pass now runs in this head's copy: read its files by relative path."""
 # The wording of SNAPSHOT_GONE, which the tail had before #339.
 FOLLOWUP_COPY_GONE = """
   The copy from your earlier pass was deleted when that pass ended, so its path no longer exists."""
@@ -719,31 +727,25 @@ FOLLOWUP_VERDICT_NONE_OPEN = """one JSON object at the end ("verdict", "summary"
 # only: a head that edits the rules it stands for gets the full tail (worker.checklist_ok).
 FOLLOWUP_CHECKLIST = """
 Before your verdict:{settle}
-- New findings (in "findings", with no "id"): one blocks only if it comes from behavior introduced
+- New findings{new}: one blocks only if it comes from behavior introduced
   or exposed since your last pass, or is a newly substantiated high, and says why it wasn't visible
   on the earlier head; anything else is low.
 - Severity: "request_changes" if and only if a high or medium finding isn't pre_existing{still}.
 - Verdict: one JSON object at the end, as on your first pass, and nothing after it:
   {fields}.{example}"""
+# FOLLOWUP_CHECKLIST's {new} with nothing open to settle; with open findings EARLIER_WHERE, after the
+# example, says where a new one goes (codex-1 of t-7893e8).
+FOLLOWUP_NEW_WHERE = ' (in "findings", with no "id")'
 # FOLLOWUP_CHECKLIST's {still} with open findings to settle (#393: codex in t-b2f21a read the severity
 # line as contradicting the settle line and the example, which request changes with "findings" empty).
 FOLLOWUP_SEVERITY_STILL = """, or an
-  "earlier" entry is "still_blocking" (then even with "findings" empty)"""
+  "earlier" entry is "still_blocking\""""
 FOLLOWUP_SETTLE = """
-- Settle each open finding ({ids}) by its "earlier" entry, as in the example below: "fixed";
-  "withdrawn" (removed, or you now judge it pre-existing or wrong: say why in "note"; to keep a
-  pre-existing one as a note, also list it in "findings" with its "id" and "pre_existing": true);
-  or "still_blocking" (the verdict is then "request_changes", even with "findings" empty: it has no
-  "findings" entry; any new "comment", "file" with "line", or "also" on it, and "depends_on":
-  "PR #12" when its fix is in another change that must land first). A changed severity goes in
-  "findings" with its "id" instead: {regraded}
-  Approve only when each is "fixed" or "withdrawn"; prior low findings need no entry."""
+- Settle each open finding ({ids}) by its "earlier" entry: "fixed"; "withdrawn" (removed, or you
+  now judge it pre-existing or wrong: say why in "note"); or "still_blocking"."""
 FOLLOWUP_SETTLE_BRIEF = """
 - Settle each open finding ({ids}) by its "earlier" entry, as your last verdict did: "fixed",
-  "withdrawn" (say why) or "still_blocking" (then "request_changes", even with "findings" empty;
-  any new "comment", "file" with "line", "also" or "depends_on" on it). A changed severity goes in
-  "findings" with its "id" instead. Approve only when each is "fixed" or "withdrawn"; prior low findings need
-  no entry."""
+  "withdrawn" (say why) or "still_blocking"."""
 FOLLOWUP_APPROVED = """
 - You approved this change at {prev}, so you have no blocking findings of your own to settle.
   {why}Do not re-open code you already approved. Prior low findings need no entry."""
@@ -1004,8 +1006,8 @@ CHECKIN_LATE = """ Leave yourself time to write the verdict: start wrapping up n
 # checklist: CONFIRM_LEAD (which a head may supply) doesn't name it (codex-1 of t-2089e7).
 FOLLOWUP_EXAMPLE = """ For example, {case}:
   {example}"""
-FOLLOWUP_CASE_SOME = 'with {kept} still blocking (with each "fixed" or "withdrawn", the verdict is "approve")'
-FOLLOWUP_CASE_ONE = 'approving (still blocking, the verdict is "request_changes" and the entry {kept})'
+FOLLOWUP_CASE_SOME = 'with {kept} still blocking'
+FOLLOWUP_CASE_ONE = 'approving (to keep it blocking, its entry is {kept})'
 
 # The order (#159): a short block with the head's copy (#186), the time limit and the verdict's
 # shape (#339), then the open findings to settle (together at the top: #212), the interdiff, then

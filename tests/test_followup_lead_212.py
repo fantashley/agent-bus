@@ -140,8 +140,8 @@ def test_a_changed_commit_message_is_shown_again(env, no_spawn, monkeypatch):
 def test_the_verdict_format_says_still_blocking_means_request_changes():
     text = verdict_format({"codex-1": {"id": "codex-1"}}, brief=True)
     # #393: with "findings" empty, too (a reviewer reread to see that).
-    assert ('"still_blocking": it stays open, with no "findings" entry: the verdict is then "request_changes",\n'
-            '  even when "findings" is empty.') in text
+    # Since #393 in the checklist after the example (EARLIER_WHERE).
+    assert ('One "still_blocking" entry alone\n  makes the verdict "request_changes", even with "findings" empty.') in text
     assert "still_blocking" not in verdict_format({})
 
 

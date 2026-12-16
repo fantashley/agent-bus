@@ -79,6 +79,7 @@ def test_a_follow_up_and_a_pushback_tell_copilot_too(env, no_spawn, monkeypatch,
     copy = next(d for d in flag_after(later["argv"], "--add-dir") if "/snapshots/" in d)
     assert f"\n  {copy}{prompts.COPY_UNLISTED}\n  Read files there" in later["prompt"]
     assert later["prompt"].count(NOTE) == 1
+    assert prompts.FOLLOWUP_COPY_CWD not in later["prompt"]  # it stays in the checkout
 
 
 def test_other_reviewers_follow_ups_are_unchanged(env, no_spawn, monkeypatch):
@@ -90,6 +91,7 @@ def test_other_reviewers_follow_ups_are_unchanged(env, no_spawn, monkeypatch):
     later = calls(env)[-1]
     assert later["agent"] == "claude" and "--resume" in later["argv"]
     assert "Read files there, not from the working copy." in later["prompt"]  # the copy line it shares
+    assert prompts.FOLLOWUP_COPY_CWD not in later["prompt"]
     assert all(NOTE not in c["prompt"] for c in calls(env))
 
 
@@ -113,3 +115,22 @@ def test_copilot_in_the_copy_resumes_there_with_no_note(env, no_spawn, monkeypat
     assert later["cwd"] == os.path.realpath(p2) and flag_after(later["argv"], "-C") == [p2]
     assert "/snapshots/" not in " ".join(flag_after(later["argv"], "--add-dir"))
     assert p2 in later["prompt"] and NOTE not in later["prompt"]
+    # Resumed there, it still read by absolute paths (#401's rerun): the copy line says it moved.
+    assert f"{prompts.FOLLOWUP_COPY_GONE}{prompts.FOLLOWUP_COPY_CWD}\n- Time:" in later["prompt"]
+    assert later["prompt"].count(prompts.FOLLOWUP_COPY_CWD) == 1
+    assert prompts.FOLLOWUP_COPY_CWD not in first["prompt"]  # a first pass: only the resumed follow-up
+
+
+def test_codex_in_its_copy_gets_no_cwd_note(env, no_spawn, monkeypatch):
+    """Only Copilot's resumed follow-up names the move (#313): codex's runs in its copy too."""
+    bus, codex, tid, base, h1, commit = followup(env, monkeypatch, ["claude"])
+    claude = Service(bus, "claude", bus.register_session("claude"))
+    h2 = commit("two\n")
+    tid2 = claude.request_review("codex", str(env["repo"]), base, h1)["thread"]["id"]
+    run_job(bus, tid2)
+    claude.send("codex-1: fixed.", thread=tid2)
+    claude.request_review("codex", str(env["repo"]), base, h2, prev_head_commit_id=h1, thread=tid2)
+    run_job(bus, tid2)
+    later = calls(env)[-1]
+    assert later["agent"] == "codex" and later["cwd"] == os.path.realpath(snapshot.root() / tid2 / h2)
+    assert "This pass, in short" in later["prompt"] and prompts.FOLLOWUP_COPY_CWD not in later["prompt"]

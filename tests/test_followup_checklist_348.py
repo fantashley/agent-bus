@@ -75,7 +75,7 @@ def test_a_third_pass_has_the_short_settling_rules(env, no_spawn, monkeypatch):
     from test_papercuts_304 import _three_passes
     _, second, third = _three_passes(env, monkeypatch)
     assert prompts.FOLLOWUP_SETTLE.split("{")[0] in second and "as your last verdict did" not in second
-    assert prompts.FOLLOWUP_SETTLE_BRIEF.split("{")[0] in third and '"pre_existing": true' not in third
+    assert prompts.FOLLOWUP_SETTLE_BRIEF.split("{")[0] in third and 'or wrong: say why in "note"' not in third
     assert len(third) < len(second)
 
 
@@ -144,5 +144,5 @@ def test_the_checklist_keeps_the_rules_a_verdict_turns_on():
     checklist = flat(prompts.FOLLOWUP_CHECKLIST)
     assert "introduced or exposed since your last pass, or is a newly substantiated high" in checklist
     assert "only on code changed" not in checklist
-    assert '"still_blocking" (the verdict is then "request_changes"' in flat(prompts.FOLLOWUP_SETTLE)
-    assert '"still_blocking" (then "request_changes"' in flat(prompts.FOLLOWUP_SETTLE_BRIEF)
+    # Since #393 in EARLIER_WHERE, which follows the checklist's example.
+    assert 'One "still_blocking" entry alone makes the verdict "request_changes"' in flat(prompts.EARLIER_WHERE)

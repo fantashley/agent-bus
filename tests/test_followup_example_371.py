@@ -35,8 +35,8 @@ def test_the_example_sits_with_the_rules_at_the_end(env, no_spawn, monkeypatch, 
         assert gone not in head, gone
     assert "its rules\n  and an example are in the checklist at the end" in head
     # The end: settle, new findings, severity, then the Verdict line with the example, once.
-    order = ["Before your verdict:", f"- Settle each open finding ({', '.join(ids)})", "as in the example below",
-             "- New findings", "- Severity:", "- Verdict:", "For example,", '{"verdict"', "(Verdict format v"]
+    order = ["Before your verdict:", f"- Settle each open finding ({', '.join(ids)})", "- New findings", "- Severity:",
+             "- Verdict:", "For example,", '{"verdict"', "Which field goes where:", "(Verdict format v"]
     assert [tail.index(s) for s in order] == sorted(tail.index(s) for s in order)
     assert second.count("For example,") == 1 and '"file" with "line"' in tail
     example = json.loads(tail[tail.index('{"verdict"'):].split("\n")[0])
@@ -73,7 +73,7 @@ def test_a_head_that_edits_the_rules_has_the_full_tail_and_its_example_there(env
 def test_the_example_is_installed_only_and_confirm_lead_still_loads():
     for name in ("FOLLOWUP_EXAMPLE", "FOLLOWUP_CASE_SOME", "FOLLOWUP_CASE_ONE", "FOLLOWUP_CHECKLIST"):
         assert name not in headprompts.NAMES
-    assert set(headprompts.fields(prompts.FOLLOWUP_CHECKLIST)) == {"settle", "still", "fields", "example"}
+    assert set(headprompts.fields(prompts.FOLLOWUP_CHECKLIST)) == {"settle", "new", "still", "fields", "example"}
     # CONFIRM_LEAD, which a head may supply, keeps its fields; an older head's still names "the end".
     assert set(headprompts.fields(prompts.CONFIRM_LEAD)) == {"prev", "findings"}
     assert not hasattr(prompts, "LEAD_VERDICT")

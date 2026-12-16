@@ -82,4 +82,4 @@ def test_the_follow_up_format_shows_a_regraded_finding():
         assert [g["id"] for g in v["findings"]] == ["codex-1"]
     # A first pass has no such example.
     assert "Now a non-blocking note" not in verdict_format({})
-    assert "{regraded}" in prompts.VERDICT_FOLLOWUP and "{regraded}" in prompts.VERDICT_FOLLOWUP_BRIEF
+    assert "{regraded}" in prompts.EARLIER_WHERE  # after both VERDICT_FOLLOWUP and VERDICT_FOLLOWUP_BRIEF (#393)
