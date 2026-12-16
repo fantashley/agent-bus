@@ -34,8 +34,8 @@ from typing import Iterator
 from . import __version__
 from . import config as cfg
 from . import evidence as ev
-from . import (autoresume, broker, doctor, headbuild, headprompts, isolation, procinfo, provenance, quota, snapshot,
-               unvotable, upstream, usages, writable)
+from . import (autoresume, broker, doctor, headbuild, headprompts, isolation, jsonshape, procinfo, provenance, quota,
+               snapshot, unvotable, upstream, usages, writable)
 from . import changes
 from . import remote
 from . import remotetree
@@ -296,6 +296,7 @@ class Worker:
         self._slot: snapshot.Slot | None = None  # the read slot its command turns read the copies in (#17)
         self._slot_why: str | None = None  # why its reviewers can't run commands with the read copies (#17)
         self._review_dirs: dict[str, list[str]] = {}  # each repo's usable review_path (#307), once a job
+        self._json_shapes: dict[tuple[str, str, str, bool], str] = {}  # json_shapes' blocks, once a job
         # Each reviewer's review_path plan (#319, tools_plan), once a job.
         self._tools_plans: dict[str, tuple[list[str], bool, str | None]] = {}
         self._broker_why: dict[str, str | None] = {}  # why a brokered reviewer can't run commands (#17), once a job
@@ -2955,7 +2956,8 @@ class Worker:
                 where=self.followup_top(reviewer, snap, refs["repo"], bool(prior), moved), rebase=rebase_note,
                 reading=reading, overview=overview, converge=converge, severity=severity,
                 budget="\n" + budget if (budget := budget_note(t)) else "", time_limit="",
-                diff_heading=inter_heading, diff=bare_hunks(inter), verdict_format=verdict)
+                diff_heading=inter_heading, diff=bare_hunks(inter),
+                verdict_format=self.json_shapes(inter, snap, reviewer, "interdiff", marked=False) + verdict)
         else:
             prompt = fresh
         asked = requested_note(t, refs)
@@ -3234,7 +3236,9 @@ class Worker:
             diff_heading=f"{before}{nl}{prompts.section_slot('DIFF')}\n{own}", diff=bare_hunks(diff),
             # The evidence after the diff (#393: codex in t-141648), at its section markers
             # (#390); in the verdict format's value, so a head's own REVIEW template takes it.
-            verdict_format=(ev.full(t, marks=True).strip("\n") + "\n\n" if ev.of(t) else "")
+            # The large JSON files' structure first (#393, t-e0a251), then the evidence.
+            verdict_format=self.json_shapes(diff, snap, refs["reviewer"], "change")
+            + (ev.full(t, marks=True).strip("\n") + "\n\n" if ev.of(t) else "")
             + prompts.section_slot("VERDICT FORMAT") + "\n" + verdict_format(
                 prior or {}, bool(refs.get("review_only")), followup=bool(earlier)))
         # Outside the diff, nothing but a marker holds a marker's text (a file's name in the list
@@ -4211,6 +4215,41 @@ class Worker:
             return diff
         return Diff(self._cap_diff(short), diff.overview, raw=diff.raw,
                     plain=None if short == summed else self._cap_diff(summed))
+
+    def json_shapes(self, diff, snap: snapshot.Snapshot | None, reviewer: str, what: str, marked: bool = True) -> str:
+        """The structure of the large ``.json`` files ``diff`` changes (jsonshape, #393, settled
+        with codex in t-e0a251), from the head's copy ``snap``, under its section marker, for the
+        prompt's value after the diff; "" when there are none, or for a reviewer on another machine
+        (whose copy is elsewhere).  From the diff before any cap or summary: every changed file,
+        with its added lines' numbers at the head.  ``what``: "change" or "interdiff"."""
+        if snap is None or not snap.path or cfg.is_remote(reviewer):
+            return ""
+        raw = getattr(diff, "raw", None) or str(diff)
+        key = (snap.path, hashlib.sha256(raw.encode("utf-8", "surrogateescape")).hexdigest(), what, marked)
+        if key not in self._json_shapes:
+            have = set(snap.files)
+            changed: dict[str, list[int]] = {}
+            for _section, lines, paths in _sections(raw):
+                start = next((i for i, l in enumerate(lines) if l.startswith("@@")), len(lines))
+                if not paths or paths[1] not in have or \
+                        any(l.startswith("deleted file mode ") for l in lines[:start]):
+                    continue
+                nums = _head_lines(lines)
+                changed.setdefault(paths[1], []).extend(
+                    n for l, n in zip(lines, nums) if n is not None and l.startswith("+"))
+            try:
+                body = jsonshape.block(snap.path, list(changed.items()), DATA_LINES, DATA_BYTES)
+            except Exception as e:  # noqa: BLE001 (never what fails a review)
+                body = ""
+                self.event("json_shapes", f"no JSON structure: {e!r}")
+            out = ""
+            if body:
+                fence = "`" * max(3, 1 + max((len(m) for m in re.findall(r"`+", body)), default=0))
+                out = prompts.JSON_SHAPE.format(marker=prompts.section_slot("JSON STRUCTURE") + "\n" if marked else "",
+                                                what=what,
+                                                fence=fence, body=body)
+            self._json_shapes[key] = out
+        return self._json_shapes[key]
 
     def _cap_diff(self, diff: str) -> str:
         limit = self.config.max_diff_bytes
