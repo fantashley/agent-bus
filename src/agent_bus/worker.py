@@ -3233,7 +3233,7 @@ class Worker:
                      if any(m["kind"] == "review_verdict" and m["sender"] != refs["reviewer"]
                             for m in [*replies, *(earlier or [])]) else "")
                   if refs.get("reviewers") else "") + self.first_top(
-                      refs, snap, prior, self.focus_place(t, refs, notes, focus, lone)),
+                      refs, snap, prior, self.focus_place(t, refs, notes, focus, lone, bool(self.commit_log(refs)))),
             focus="" if lone else self.review_notes(t, refs, notes, focus),
             overview=overview, reading=reading,
             time_limit="",  # in first_top
@@ -3960,14 +3960,16 @@ class Worker:
         return focus if focus and focus.strip() else None
 
     @staticmethod
-    def focus_place(t: dict, refs: dict, notes: str, focus: str | None, lone: str | None) -> str:
+    def focus_place(t: dict, refs: dict, notes: str, focus: str | None, lone: str | None,
+                    logged: bool = True) -> str:
         """FIRST_FOCUS for the short block (#415): the heading the requester's focus is under, as
-        review_overview (``lone``) or review_notes places it; "" when the prompt shows none."""
+        review_overview (``lone``) or review_notes places it; "" when the prompt shows none.
+        ``logged``: whether the overview shows commit messages, which a lone focus follows."""
         who = t["initiator"]
         place = lambda label, where=prompts.FOCUS_BEFORE_DIFF: prompts.FIRST_FOCUS.format(  # noqa: E731
             who=who, label=label, where=where)
         if lone:
-            return place(f"Focus from {who}", prompts.FOCUS_AFTER_COMMITS)
+            return place(f"Focus from {who}", prompts.FOCUS_AFTER_COMMITS if logged else prompts.FOCUS_AFTER_FILES)
         opening = refs.get("opening_focus") if refs.get("reviewers") else None
         opening = opening if opening and opening.strip() else None
         if "last_focus" in refs:

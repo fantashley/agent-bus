@@ -1151,6 +1151,8 @@ This pass, in short:
 FIRST_FOCUS = """
 - Focus: {who}'s note on what to check, under "{label}" {where}."""
 FOCUS_AFTER_COMMITS = "after the commit messages"
+# With no commit messages to show, the overview's focus follows the changed files (codex-1 on #416).
+FOCUS_AFTER_FILES = "after the list of changed files"
 FOCUS_BEFORE_DIFF = "just before the diff"
 # In one line, what commands a turn that may not run checks may use (#415), right after its copy's
 # path: with a shell of its own (Codex, in its read-only sandbox), or with file tools only.
