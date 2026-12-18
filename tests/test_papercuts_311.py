@@ -4,6 +4,8 @@ follow-up verdict format shows where an open finding goes when its severity chan
 import json
 import re
 
+import pytest
+
 from agent_bus import prompts, worker
 from agent_bus.db import HUMAN
 from agent_bus.service import Service
@@ -81,5 +83,28 @@ def test_the_follow_up_format_shows_a_regraded_finding():
         assert worker.settlement_problem(v, prior) is None
         assert [g["id"] for g in v["findings"]] == ["codex-1"]
     # A first pass has no such example.
-    assert "Now a non-blocking note" not in verdict_format({})
+    assert "now a non-blocking note" not in verdict_format({})
     assert "{regraded}" in prompts.EARLIER_WHERE  # after both VERDICT_FOLLOWUP and VERDICT_FOLLOWUP_BRIEF (#393)
+
+
+@pytest.mark.parametrize("ids", [["codex-1"], ["codex-1", "codex-2"], ["codex-1", "codex-2", "codex-3"]])
+def test_the_regraded_example_shows_both_lists_and_the_worker_accepts_them(ids):
+    """#422 (codex in t-15023b and t-2456f1): the example of a downgraded finding shows which list
+    each open finding is in, "earlier" and "findings" both, and a verdict built from them is taken
+    as it is."""
+    prior = {i: {"id": i, "file": "a.py", "line": 1, "severity": "medium", "comment": "x"} for i in ids}
+    where = worker.earlier_where(ids)
+    lists = json.loads("{" + where.strip().splitlines()[-1].strip() + "}")
+    assert [f["id"] for f in lists["findings"]] == ["codex-1"] and lists["findings"][0]["severity"] == "low"
+    assert [e["id"] for e in lists["earlier"]] == ids[1:]
+    rest = ", ".join(ids[1:])
+    flat_where = " ".join(where.split())
+    assert ("Say codex-1 is downgraded to low" + (f" and {rest} {'is' if len(ids) == 2 else 'are'} fixed" if rest else "")
+            + ': codex-1 is only in "findings", with its "id" and its new "severity", and has no "earlier" entry'
+            + (f'; {rest} only in "earlier":' if rest else ":")) in flat_where
+    v = worker.settle_earlier(worker.normalize_verdict({"verdict": "approve", "summary": "s", **lists}), prior)
+    assert worker.settlement_problem(v, prior) is None and worker.verdict_problem(v) is None
+    assert [f["id"] for f in v["findings"]] == ["codex-1"]
+    # Under the rule #404's checklist states, and not a second whole verdict (#361).
+    assert flat_where.index("only when its severity changed") < flat_where.index("Say codex-1")
+    assert '"verdict"' not in where and "For example" not in where

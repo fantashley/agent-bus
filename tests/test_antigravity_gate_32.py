@@ -458,3 +458,27 @@ def test_a_failed_reap_in_a_real_turn_stops_the_pair(agy_gated, monkeypatch, whi
         t = livecheck._AgyTurns(agy_gated["bus"], conf, "antigravity", prof, stack, "r", 0)
         lines = livecheck._agy_real_startup(agy_gated["bus"], conf, "antigravity", t)
     assert turns[-1] == f"real-{which}" and lines[-1][:2] == ["INCONCLUSIVE", "turn:reap"]
+
+
+def test_a_switched_off_plugin_is_skipped_with_or_without_a_plugin_json(agy_gated):
+    """#422 (codex-4 remnant on #421): a plugin config.json switches off counts for nothing, its
+    agent-bus entry included, whether or not it has a plugin.json; one switched off by its folder's
+    name isn't read at all, so even a plugin.json that isn't a regular file doesn't refuse it."""
+    import os
+    (base(agy_gated) / "mcp_config.json").write_text(json.dumps(
+        {"mcpServers": {"agent-bus": {"command": "/bin/agent-bus", "args": ["mcp"]}}}))
+    bare = plugin(agy_gated, "bare", hooks=HOOK, mcp={"agent-bus": {"command": "/bin/agent-bus", "args": ["x"]}})
+    (bare / "plugin.json").unlink()
+    named = plugin(agy_gated, "named", hooks=HOOK, mcp={"agent-bus": {"command": "/bin/agent-bus", "args": ["y"]}})
+    (named / "plugin.json").write_text(json.dumps({"name": "other", "version": "1"}))
+    pol = doctor.antigravity_policy(adapter("antigravity", cfg.Config.load()))
+    assert any("enables 3 agent-bus MCP servers" in u for u in pol["unaccounted"])  # both plugins are on
+    assert pol["hooks"] == ["plugin bare", "plugin named"]
+    fifo = base(agy_gated) / "plugins" / "fifo"
+    fifo.mkdir()
+    os.mkfifo(fifo / "plugin.json")
+    (base(agy_gated) / "config.json").write_text(json.dumps(
+        {"plugins": {"bare": {"enabled": False}, "other": {"enabled": False}, "fifo": {"enabled": False}}}))
+    pol = doctor.antigravity_policy(adapter("antigravity", cfg.Config.load()))
+    assert pol["mcp_server"]["source"] == "mcp_config.json" and not pol["unaccounted"], pol
+    assert pol["plugins"] == [] and pol["hooks"] == []

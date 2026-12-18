@@ -96,7 +96,8 @@ def test_a_changed_open_finding_and_an_omitted_earlier_are_spelled_out():
     assert ('A "still_blocking" one may add "comment", "file" with "line" (always both: a "line" without its "file" is '
             'ignored)') in text
     assert ('A prior finding goes in "findings" by its "id" only when its severity changed, in place of its "earlier" '
-            'entry: "findings": [{"id": "codex-1", ') in text
+            'entry, or when') in text
+    assert '"earlier": [], "findings": [{"id": "codex-1", ' in text  # the worked case (#422)
     assert prompts.VERDICT_NONE_OPEN not in verdict_format({"codex-1": {"id": "codex-1"}})
     # Nothing open: "earlier" is left out, said on a follow-up, not on a first pass.
     assert prompts.VERDICT_NONE_OPEN in verdict_format({}, brief=True)

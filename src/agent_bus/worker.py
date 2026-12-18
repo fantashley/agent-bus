@@ -5534,9 +5534,20 @@ def followup_checklist(mine: dict, prior: dict[str, dict], prev: str | None, oth
 
 def earlier_where(ids: list[str]) -> str:
     """prompts.EARLIER_WHERE, after the follow-up verdict example (#393): which field goes where,
-    with a regraded finding of the first open id as its example (#311)."""
-    return prompts.EARLIER_WHERE.format(regraded=json.dumps(
-        {"id": ids[0], "file": "src/app.py", "line": 12, "severity": "low", "comment": "Now a non-blocking note."}))
+    with a regraded finding of the first open id as its example (#311): since #422 the
+    "earlier" and "findings" of a verdict that downgrades it to low and settles the rest as
+    fixed, each a valid JSON list."""
+    first, rest = ids[0], ids[1:]
+    names = ", ".join(rest)
+    earlier = [{"id": i, "status": "fixed", "note": "How it was fixed."} for i in rest]
+    findings = [{"id": first, "file": "src/app.py", "line": 12, "severity": "low",
+                 "comment": "Was blocking; now a non-blocking note."}]
+    return prompts.EARLIER_WHERE.format(
+        first=first,
+        rest_case=prompts.EARLIER_WHERE_REST_CASE.format(rest=names, verb="is" if len(rest) == 1 else "are")
+        if rest else "",
+        rest_where=prompts.EARLIER_WHERE_REST_WHERE.format(rest=names) if rest else "",
+        regraded=f'"earlier": {json.dumps(earlier)}, "findings": {json.dumps(findings)}')
 
 
 def settled_before(mine: dict | None) -> bool:
