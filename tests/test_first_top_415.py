@@ -109,3 +109,13 @@ def test_the_pointer_follows_review_notes(env):
         assert label in Worker.review_notes(t, refs, notes, focus), (refs, notes)
     assert Worker.focus_place(t, {}, "an earlier verdict", None, None) == ""
     assert Worker.focus_place(t, {"last_focus": ""}, "", "look at x", None) == ""
+
+
+def test_a_lone_focus_with_no_commit_messages_is_placed_after_the_changed_files():
+    # The overview leaves the commit messages out when the log can't be read, so the pointer
+    # must not send the reviewer there (codex-1 on #416).
+    from agent_bus.worker import Worker
+    t = {"initiator": "human"}
+    assert Worker.focus_place(t, {}, "", None, "check x", logged=False) == "\n" + focus_line(
+        "Focus from human", prompts.FOCUS_AFTER_FILES)
+    assert Worker.focus_place(t, {}, "", None, "check x") == "\n" + focus_line("Focus from human", prompts.FOCUS_AFTER_COMMITS)
