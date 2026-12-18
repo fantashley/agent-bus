@@ -3024,7 +3024,8 @@ def _agy_json(f: Path, what: str) -> dict:
 def agy_plugins(base: Path) -> list[Path]:
     """The plugin folders agy loads from its config directory ``base`` ($HOME/.gemini/config):
     each folder under plugins/, but those config.json's ``plugins`` switches off
-    (``{"name": {"enabled": false}}``; agy 1.6.0 enables a plugin unless it says so)."""
+    (``{"name": {"enabled": false}}``, by its folder's name or its plugin.json's; agy 1.6.0
+    enables a plugin unless it says so)."""
     plugins_dir = base / "plugins"
     if not plugins_dir.exists():
         return []
@@ -3034,20 +3035,19 @@ def agy_plugins(base: Path) -> list[Path]:
         found = sorted(p for p in plugins_dir.iterdir() if p.is_dir())
     except OSError as e:
         raise PeerSetupError(f"can't list {plugins_dir} to check Antigravity's plugins ({e.strerror})") from e
+    off = lambda n: isinstance(switches.get(n), dict) and switches[n].get("enabled") is False  # noqa: E731
     out = []
     for p in found:
-        names = {p.name}
-        if not _agy_regular(p / "plugin.json", "plugins"):
-            out.append(p)  # agy names it by its folder then
+        # Switched off by its folder's name: skipped unread, with or without a plugin.json (#422).
+        if off(p.name):
             continue
-        try:
-            meta = json.loads((p / "plugin.json").read_text())
-            if isinstance(meta, dict) and isinstance(meta.get("name"), str):
-                names.add(meta["name"])
-        except (OSError, UnicodeError, ValueError):
-            pass
-        if any(isinstance(switches.get(n), dict) and switches[n].get("enabled") is False for n in names):
-            continue
+        if _agy_regular(p / "plugin.json", "plugins"):  # without one, agy names it by its folder
+            try:
+                meta = json.loads((p / "plugin.json").read_text())
+                if isinstance(meta, dict) and isinstance(meta.get("name"), str) and off(meta["name"]):
+                    continue
+            except (OSError, UnicodeError, ValueError):
+                pass
         out.append(p)
     return out
 

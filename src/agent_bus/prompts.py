@@ -308,7 +308,7 @@ pre_existing finding keeps its severity but never blocks; a low one is a non-blo
 # The verdict format's version (#161): bump it whenever VERDICT_FORMAT, VERDICT_FOLLOWUP or
 # how the worker reads a verdict changes, so a reviewer of a change to them can tell which
 # format the running worker expects (worker.verdict_format names it, with the build).
-VERDICT_FORMAT_VERSION = 13  # v13 (#393): the follow-up rules in one "which field goes where" checklist beside the example (EARLIER_WHERE); v12 (#393): a still_blocking entry may name the change it waits on in "depends_on"; v11 (#393): a still_blocking entry alone requests changes, with "findings" empty, and who reads a finding's "comment"; v10 (#367): a moved location gives "file" with "line"; v9 (#313): prior low findings need no entry (v8, #298/#294: one compact schema)
+VERDICT_FORMAT_VERSION = 14  # v14 (#422): a worked follow-up example of a finding downgraded to low (EARLIER_WHERE); v13 (#393): the follow-up rules in one "which field goes where" checklist beside the example (EARLIER_WHERE); v12 (#393): a still_blocking entry may name the change it waits on in "depends_on"; v11 (#393): a still_blocking entry alone requests changes, with "findings" empty, and who reads a finding's "comment"; v10 (#367): a moved location gives "file" with "line"; v9 (#313): prior low findings need no entry (v8, #298/#294: one compact schema)
 FORMAT_LABEL = """\
 (Verdict format v{version}, as the agent-bus worker running this review parses it (agent-bus \
 {build}). If the change under review edits this format, answer in this one: the change takes \
@@ -400,7 +400,11 @@ verdict did: {template}"""
 # where, per status (#393: codex in t-682e0c and t-499750 took care over "findings" versus
 # "earlier", above all for a finding that still blocks).  The rules it states were spread over the
 # lines above it until then; it replaces them.  {regraded}: a finding of theirs listed again with a
-# new severity (#311).  Installed only, like the rest of the verdict format.
+# new severity (#311), since v14 both lists of a worked case (#422: codex in t-15023b and t-2456f1
+# found moving a downgraded finding from "earlier" to "findings" fiddly from the bare entry): the
+# first open finding downgraded to low and the rest fixed, which list each is in spelled out.  Not
+# a whole verdict: the example before it is the one (#361).
+# Installed only, like the rest of the verdict format.
 EARLIER_WHERE = """
 Which field goes where:
 - Every "earlier" entry: "id", "status" and "note". A "still_blocking" one may add "comment",
@@ -410,10 +414,14 @@ Which field goes where:
   makes the verdict "request_changes", even with "findings" empty.
 - A prior blocking finding goes only in "earlier", a new problem only in "findings" (with no
   "id"). Prior low findings need no entry, whether fixed or still present. A prior finding goes in
-  "findings" by its "id" only when its severity changed, in place of its "earlier" entry:
-  "findings": [{regraded}]
-  or when you withdraw it as pre-existing and keep it as a note: beside its entry, with
-  "pre_existing": true."""
+  "findings" by its "id" only when its severity changed, in place of its "earlier" entry, or when
+  you withdraw it as pre-existing and keep it as a note: beside its entry, with "pre_existing": true.
+  Say {first} is downgraded to low{rest_case}:
+  {first} is only in "findings", with its "id" and its new "severity", and has no "earlier" entry{rest_where}:
+  {regraded}"""
+# EARLIER_WHERE's {rest_case} and {rest_where} with more than one open finding: the others, fixed.
+EARLIER_WHERE_REST_CASE = " and {rest} {verb} fixed"
+EARLIER_WHERE_REST_WHERE = "; {rest} only in \"earlier\""
 
 # Added to the verdict format on a review-only review (#151): its findings may be relayed as
 # GitHub comments to an author who never sees the bus thread.  Since #393 it says where a comment

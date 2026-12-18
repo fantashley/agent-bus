@@ -155,8 +155,8 @@ def test_the_follow_up_format_shows_a_kept_entry_and_how_to_settle_a_pre_existin
     assert kept["id"] == "codex-2" and kept["status"] == "still_blocking" and {"comment", "line"} <= set(kept)
     assert '"withdrawn": the feature that introduced it was removed, or you\nnow judge it pre-existing or wrong' in text
     # Since #393 the checklist after the example says where such a note goes.
-    assert ('or when you withdraw it as pre-existing and keep it as a note: beside its entry, with\n'
-            '  "pre_existing": true.') in text
+    assert ('or when\n  you withdraw it as pre-existing and keep it as a note: beside its entry, with "pre_existing": '
+            'true.') in text
     # Settled that way, it approves, and the finding stays as a pre-existing note with its id.
     prior = {"codex-2": {"id": "codex-2", "file": "a.py", "line": 3, "severity": "high", "comment": "c"}}
     v = worker.settle_earlier(normalize_verdict({
