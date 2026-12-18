@@ -92,7 +92,7 @@ def test_a_brokered_turn_has_its_how_line_and_may_call_run_in_copy(env, no_spawn
         c, p = command_turn(env, monkeypatch, agent)
         top = block(p)
         plain = [x for x in ORDER if x != "- Output:"]  # no shell of its own
-        order = plain[:4] + ["- How: with agent-bus's run_in_copy tool"] + plain[4:]
+        order = plain[:4] + ["- How: "] + plain[4:]
         assert [top.index(s) for s in order] == sorted(top.index(s) for s in order), agent
         assert prompts.BROKER_HOW[agent] in top and "- Network: none." in top
         assert "- Output:" not in top  # no shell of its own

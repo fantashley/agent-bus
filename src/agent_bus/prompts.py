@@ -526,16 +526,16 @@ read the repository only in this copy."""
 # owner's rule, 2026-12-03: targeted checks only, never the whole suite, which the author and CI
 # already run) is in FIRST_COPY_COMMANDS, once (#343).
 # Where the diff is, the short block's Review line says, once (#390).
-ACCESS_READ_ONLY = """You are read-only. Do not edit files or run builds; read files in the
-  repository if you need more context."""
+# ACCESS_READ_ONLY points at the short block too (#419: codex in t-1b7f37 and t-1d4f68), whose Copy
+# and Commands lines say where to read and that there are no builds, tests or edits: it said both
+# again here, and "read files in the repository" sent a reviewer with a copy to the wrong place.
+ACCESS_READ_ONLY = "You are read-only: the short block under the head commit says where to read and what you may run."
 # For a reviewer on another machine (#18 stage 2, t-d9e1d6 P2): the head's files were sent to it
 # and are at head/ in its working directory (``remotetree``); it has no repository.  Installed
 # only, like the texts below for it (none is in headprompts.NAMES: such a review uses the
-# installed prompts).
-ACCESS_REMOTE = """You are read-only. Do not edit files or run builds or tests. For more context read the
-  head's files in head/, in your working directory. The repository itself is on
-  the requester's machine, not this one: there is no checkout and no history here, so git and jj
-  have nothing to read."""
+# installed prompts).  Since #419 the same pointer: the short block's Copy, Commands and Other
+# commits lines (FIRST_COPY_REMOTE) say what this line said, and the Repository line where it is.
+ACCESS_REMOTE = ACCESS_READ_ONLY
 REPO_REMOTE = "{name} (on the requester's machine; this machine has only the copy of the head)"
 # FIRST_TOP's {copy}.  {left_out}: REMOTE_LEFT_OUT, when the copy leaves files out.
 FIRST_COPY_REMOTE = """
@@ -543,8 +543,9 @@ FIRST_COPY_REMOTE = """
   {head},
   at the same relative paths, with no untracked or ignored files. Read them there, as
   head/<path>.{left_out}{commands}
-- Other commits: none can be read on this machine. What the base had is what the diff removes or
-  keeps as context; if a finding depends on more of the base than that, say so in it.{output}"""
+- Other commits: none can be read on this machine (no checkout or history: git and jj have nothing
+  to read). What the base had is what the diff removes or keeps as context; if a finding depends
+  on more of the base than that, say so in it.{output}"""
 REMOTE_LEFT_OUT = """ The copy leaves out agent tool configuration (such as .github/, .claude/,
   AGENTS.md, CLAUDE.md and .mcp.json, at any depth), symlinks and submodules: {n} file{s} here,
   which you can judge only from the diff."""
@@ -564,15 +565,18 @@ this machine)."""
 
 # Since #390 it only points at the short block, which holds the copy and the checks (codex in
 # t-2a8a8b found the sandbox rules spread out), and no longer says where the diff is.
-ACCESS_COMMANDS = """You may run commands, only in this pass's copy of the head: the short block under the head
-  commit says which. Nothing outside the copy is writable, and your verdict is on the head as
-  committed, not on files you change."""
+# Since #419 it no longer says "only in this pass's copy" before the pointer: the block's Commands line
+# says where ("there", the working directory), and the sandbox rule follows here.
+ACCESS_COMMANDS = """You may run commands as the short block under the head commit says. Nothing outside this
+  pass's copy is writable, and your verdict is on the head as committed, not on files you change."""
 # After ACCESS_COMMANDS on a turn whose commands agent-bus runs (codex in t-c5ddf2): the one
 # exception to the Rules' "Do not call agent-bus tools yourself", which since #343 (codex-1 of
 # t-8b7bf0) comes right before it.  It names the rule rather than its place, so it reads the same
 # under a head's own REVIEW from before (headprompts), whose {access} comes first.
-ACCESS_BROKER = """ Your commands run through agent-bus's run_in_copy tool: it is the
-  one exception to the rule against calling agent-bus tools yourself."""
+# Since #419 it no longer says the commands run through run_in_copy: the Commands line does.
+ACCESS_BROKER = """
+  The run_in_copy tool that runs them is the one exception to the rule against calling
+  agent-bus tools yourself."""
 
 # FIRST_COPY_COMMANDS's {tools}: what the commands' PATH holds.  COMMANDS_TOOLS_NONE without a
 # review_path for the repo (#306's wording).  With one (#307): directories the owner set up (a
@@ -581,20 +585,22 @@ ACCESS_BROKER = """ Your commands run through agent-bus's run_in_copy tool: it i
 # broker's), so a test runs as it is; {example}: pytest's or a placeholder (example_command).
 # COMMANDS_TOOLS_PREFIX otherwise: a prefix the confined shell evaluates, never the CLI's own
 # environment (codex looks up its sandbox launcher on that PATH before confinement: codex in
-# t-d5a832).  {prefix}: PATH=<dirs>:"$PATH".
+# t-d5a832).  {prefix}: PATH=<dirs>:"$PATH".  Each ends with the one fallback for a check that can't
+# run here, whatever stops it (a missing tool, the network): since #419 the Network line no longer
+# repeats "say what couldn't run", and "ad hoc script" is the Ad hoc check line's (FIRST_ADHOC).
 COMMANDS_TOOLS_NONE = """
 - PATH: agent-bus's, not the project's dev shell, so its test runner may be missing (that Python
-  has no pytest), and nix develop or nix build can't reach the Nix daemon here. Then check with a
-  short script or by reading the test, and say what you couldn't run."""
+  has no pytest), and nix develop or nix build can't reach the Nix daemon here. If a check can't
+  run here, check with an ad hoc script or by reading the test, and say what you couldn't run."""
 COMMANDS_TOOLS = """
 - PATH: the project's test tools come first, so run a check as it is, e.g. `{example}`.
-  nix develop and nix build can't reach the Nix daemon here. If a tool is still missing, check
-  with a short script or by reading the test, and say what you couldn't run."""
+  nix develop and nix build can't reach the Nix daemon here. If a check can't run here, check
+  with an ad hoc script or by reading the test, and say what you couldn't run."""
 COMMANDS_TOOLS_PREFIX = """
 - PATH: the project's test tools are in directories the owner set up; put them first by starting
   a command with {prefix}
   e.g. `{prefix} <test runner> <one test file>`. nix develop and nix build can't reach the Nix
-  daemon here. If a tool is still missing, check with a short script or by reading the test, and
+  daemon here. If a check can't run here, check with an ad hoc script or by reading the test, and
   say what you couldn't run."""
 
 # FIRST_COPY_COMMANDS's {network} (#17).  Loopback as codex 0.175.0's sandbox does it (live probe,
@@ -611,13 +617,12 @@ COMMANDS_TOOLS_PREFIX = """
 # set to the loopback names (CodexAdapter.command_args' startup file); sh -c reads no startup
 # file (codex-1 of t-a64ecf: codex may run sh), so the line still gives the explicit form.
 PEER_COMMANDS_NET = """
-- Network: public hosts only (documentation, a git clone of a public repo into the copy); the
-  host's local and private addresses are blocked, no credentials are available, and Unix sockets
-  are blocked. A test's own server on 127.0.0.1 works: bash and zsh set NO_PROXY for loopback
-  (with sh, or if it is empty, start the command with both
-  NO_PROXY=localhost,127.0.0.1 no_proxy=localhost,127.0.0.1). A client
+- Network: public hosts only (documentation, a git clone of a public repo into the copy), with no
+  credentials; the host's local and private addresses and Unix sockets are blocked. A test's own
+  server on 127.0.0.1 works: bash and zsh set NO_PROXY for loopback (with sh, or if it is empty,
+  start the command with both NO_PROXY=localhost,127.0.0.1 no_proxy=localhost,127.0.0.1). A client
   that ignores NO_PROXY fails the whole command and loses its output ("Network access to
-  "127.0.0.1" was blocked"): don't retry it; run a narrower test, or say what couldn't run."""
+  "127.0.0.1" was blocked"): don't retry it; run a narrower test."""
 
 PEER_COMMANDS_NO_NET = """
 - Network: none. No socket can be opened, so a test that starts its own server can't run here."""
@@ -651,12 +656,12 @@ BROKER_COMMANDS = """
 # BROKER_COMMANDS's {how}, by harness: agy reaches the tool through call_mcp_tool and reads with
 # read_file; Claude Code has the tool as mcp__agent-bus__run_in_copy and no shell of its own
 # (ClaudeAdapter: --tools has no Bash), and reads with Read, Grep and Glob.
+# Since #419 neither repeats that the commands go through run_in_copy (the Commands line says so)
+# nor, for agy, that its terminal is denied (AGY_HEADLESS_COMMANDS says so, ahead of the prompt).
 BROKER_HOW = {
-    "antigravity": """with agent-bus's run_in_copy tool (through call_mcp_tool), not the terminal
-  (denied). Read files with read_file by their absolute paths in the copy.""",
-    "claude": """with agent-bus's run_in_copy tool (mcp__agent-bus__run_in_copy): you have no Bash
-  or other shell of your own, and no file edits. Read and search the copy with Read, Grep and
-  Glob.""",
+    "antigravity": "run_in_copy, through call_mcp_tool; read the copy with read_file, by absolute path.",
+    "claude": """call run_in_copy as mcp__agent-bus__run_in_copy; you have no Bash or other shell
+  of your own, and no file edits. Read and search the copy with Read, Grep and Glob.""",
 }
 BROKER_COMMANDS_BRIEF = """
 - How: agent-bus's run_in_copy tool (`sh -c` in the copy, up to {limit} s a call; no network, no
@@ -1218,7 +1223,7 @@ FIRST_OUTPUT = """
 # SNAPSHOT_HISTORY's whole set, as a bullet there too (worker.Worker.first_top).
 FIRST_HISTORY = """
 - Other commits, only if you need a file as it was there (at the base, say): a read-only lookup in
-  the repository, the one read outside the copy (read and check the head itself in the copy).{commands}"""
+  the repository, the one read outside the copy.{commands}"""
 FIRST_HISTORY_GIT = """
   git -C {repo} --no-replace-objects show {commit}:<path> | nl -ba"""
 FIRST_HISTORY_JJ = """

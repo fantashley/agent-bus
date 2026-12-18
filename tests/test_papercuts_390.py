@@ -176,7 +176,7 @@ def test_the_top_block_holds_the_scope_the_commands_and_the_verdict_shape_once(e
     flat = re.sub(r"\s+", " ", top)
     # In order, with nothing between them but the commit lines: the rules, what to review, the
     # copy and its commands, the verdict's shape, what blocks, and the first-pass rule.
-    order = ["Rules:", "- You may run commands, only in this pass's copy of the head", "Head commit: ",
+    order = ["Rules:", "- You may run commands as the short block under the head commit says", "Head commit: ",
              "This pass, in short:", f'- Review: the change from base to head {h1[:12]} (under "=== DIFF ===")',
              '- Focus: claude\'s note on what to check, under "Focus from claude" after the commit messages.',
              "- Working directory: a writable copy", "- Commands: only targeted checks", "- Ad hoc check:", "- Output:",
@@ -188,7 +188,8 @@ def test_the_top_block_holds_the_scope_the_commands_and_the_verdict_shape_once(e
     # Each said once in the whole prompt: where the diff is, where commands run, what is
     # writable, that nothing needs cleaning up, and what the verdict is on.
     whole = re.sub(r"\s+", " ", p)
-    for once in ("only in this pass's copy of the head", "Nothing outside the copy is writable",
+    # Since #419 the Commands line alone says where commands run ("there", the working directory).
+    for once in ("only targeted checks there", "Nothing outside this pass's copy is writable",
                  "your verdict is on the head as committed", "nothing to clean up", "never the whole test suite",
                  "Read files there, not in the live checkout", "end your reply with one JSON object",
                  "Severity, and what blocks approval:"):
@@ -210,7 +211,10 @@ def test_a_read_only_first_pass_says_where_the_diff_is_once(env, no_spawn):
     Service(bus, "claude", bus.register_session("claude")).request_review("codex", str(repo), base, h1)
     run_job(bus, bus.threads()[0]["id"])
     p = calls(env)[0]["prompt"]
-    assert "- You are read-only. Do not edit files or run builds; read files in the\n  repository if you need more context.\n" in p
+    # Since #419 the Rules line points at the short block, whose Copy and Commands lines say where to
+    # read and that there are no builds, tests or edits, once.
+    assert "- " + prompts.ACCESS_READ_ONLY + "\n" in p and "read files in the\n  repository" not in p
+    assert re.sub(r"\s+", " ", p).count("no builds, tests or edits") == 1
     assert "diff is below" not in p and p.count('(under "=== DIFF ===")') == 1 and p.count("=== DIFF ===") == 2
 
 
