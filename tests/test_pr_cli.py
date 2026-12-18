@@ -1188,7 +1188,7 @@ def test_a_stale_head_copy_is_refused_where_it_could_mislead(env, gh, capsys, mo
     assert run(capsys, "pr", "update", URL)[0] == 0
     run_job(bus, tid)
     rc, _, err = post_stale()
-    assert rc == 2 and "newer pass" in err
+    assert rc == 2 and "a newer pass (4) has finished" in err
     # A newer pass already posted.
     _, dig2 = draft(capsys)
     assert run(capsys, "pr", "post", URL, "--approved", dig2)[0] == 0
@@ -1253,7 +1253,9 @@ def test_a_stale_head_copy_waits_for_no_pass_but_yields_to_a_finished_one(env, g
     assert run(capsys, "pr", "update", URL)[0] == 0
     assert bus.active_job(tid)  # pass 3 running
     rc, _, err = run(capsys, "pr", "post", URL, "--approved", sdig, "--allow-stale-head")
-    assert rc == 2 and "newer pass" in err and posts(gh) == []
+    # It names the finished pass, not the running one; with two reviewers each takes a thread round:
+    # pass 2 was rounds 3-4, and pass 3 is at round 5.
+    assert rc == 2 and "a newer pass (4) has finished" in err and posts(gh) == []
 
 
 def test_an_abandoned_post_has_no_stale_head_copy(env, gh, capsys):

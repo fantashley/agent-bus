@@ -138,7 +138,8 @@ def one_pass(env, monkeypatch, agent="codex"):
 def test_with_no_copy_the_block_says_where_reading_is_explained(env, no_spawn, monkeypatch):
     config(env, max_snapshot_bytes=0)
     top = block(one_pass(env, monkeypatch))
-    assert prompts.FIRST_COPY_NONE.format(output=prompts.FIRST_OUTPUT.format(file="<file>")) in top and "- Copy:" not in top
+    assert prompts.FIRST_COPY_NONE.format(commands=prompts.FIRST_COMMANDS_READ_SHELL,
+                                          output=prompts.FIRST_OUTPUT.format(file="<file>")) in top and "- Copy:" not in top
 
 
 def test_a_partial_copy_is_marked_as_such(env, no_spawn, monkeypatch):

@@ -3230,7 +3230,8 @@ class Worker:
                       "those findings are fixed" + ("." if earlier else " and look for problems not already raised."))
                      if any(m["kind"] == "review_verdict" and m["sender"] != refs["reviewer"]
                             for m in [*replies, *(earlier or [])]) else "")
-                  if refs.get("reviewers") else "") + self.first_top(refs, snap, prior),
+                  if refs.get("reviewers") else "") + self.first_top(
+                      refs, snap, prior, self.focus_place(t, refs, notes, focus, lone)),
             focus="" if lone else self.review_notes(t, refs, notes, focus),
             overview=overview, reading=reading,
             time_limit="",  # in first_top
@@ -3331,12 +3332,15 @@ class Worker:
             return prompts.PEER_COMMANDS_NET_BRIEF if ad.web_search else prompts.PEER_COMMANDS_NO_NET_BRIEF
         return prompts.PEER_COMMANDS_NET if ad.web_search else prompts.PEER_COMMANDS_NO_NET
 
-    def first_top(self, refs: dict, snap: snapshot.Snapshot | None, prior: dict[str, dict] | None = None) -> str:
+    def first_top(self, refs: dict, snap: snapshot.Snapshot | None, prior: dict[str, dict] | None = None,
+                  focus: str = "") -> str:
         """A first pass's short block under the commit lines (#265, #343): what to review, this
         pass's copy (on a turn that may run commands, its working directory, which checks, PATH
         and network or the broker's how-line, #17), with a full copy the lookups outside it that
         reading_note worked out (``top_history``, #393), the time limit (in place of TIME_LIMIT) and
-        a compact verdict example (#325), with an "earlier" list for ``prior``'s open ids."""
+        a compact verdict example (#325), with an "earlier" list for ``prior``'s open ids.  Its
+        first lines are the task's own (#415): the head, ``focus`` (FIRST_FOCUS, see focus_place),
+        the copy and in a line what commands may run, ahead of the general command guide."""
         reviewer = refs["reviewer"]
         try:
             ad = ADAPTERS[self.config.harness_of(reviewer)]
@@ -3344,12 +3348,15 @@ class Worker:
             ad = None
         shell = ad is not None and ad.shell
         inside = self.in_snapshot(reviewer, snap, refs["repo"])
+        # What a turn that runs no checks may use, in a line (#415).
+        commands = prompts.FIRST_COMMANDS_READ_SHELL if shell else prompts.FIRST_COMMANDS_READ_TOOLS
         if cfg.is_remote(reviewer):
             copy = prompts.FIRST_COPY_REMOTE.format(
-                head=refs["head_commit_id"], left_out=self.remote_left_out(snap),
+                head=refs["head_commit_id"], left_out=self.remote_left_out(snap), commands=commands,
                 output=prompts.FIRST_OUTPUT.format(file=f"{remotetree.NAME}/<path>") if shell else "")
         elif inside and self.commands_on(reviewer, snap, refs["repo"]):
             copy = prompts.FIRST_COPY_COMMANDS.format(path=snap.path,
+                                                      brokered=prompts.FIRST_COMMANDS_BROKERED if ad.brokered else "",
                                                       adhoc=prompts.FIRST_ADHOC.format(
                                                           rm=prompts.ADHOC_NO_RM if shell else ""),
                                                       output=prompts.FIRST_OUTPUT.format(file="<path>") if shell else "",
@@ -3360,12 +3367,13 @@ class Worker:
             cwd = inside and (ad is None or ad.lists_files)
             copy = prompts.FIRST_COPY_READ.format(
                 path=snap.path, unlisted=self.unlisted_note(reviewer, snap, refs["repo"]), partial=prompts.FIRST_PARTIAL if snap.mode == "sparse" else "",
-                where=prompts.FIRST_WHERE_CWD if cwd else prompts.FIRST_WHERE_PATHS,
+                where=prompts.FIRST_WHERE_CWD if cwd else prompts.FIRST_WHERE_PATHS, commands=commands,
                 output=prompts.FIRST_OUTPUT.format(file="<path>" if cwd else "<copy>/<path>") if shell else "")
             copy += getattr(self, "top_history", "")
         else:
-            copy = prompts.FIRST_COPY_NONE.format(output=prompts.FIRST_OUTPUT.format(file="<file>") if shell else "")
-        return prompts.FIRST_TOP.format(copy=copy, limit=self.time_limit(clock=True),
+            copy = prompts.FIRST_COPY_NONE.format(commands=commands, output=prompts.FIRST_OUTPUT.format(file="<file>") if shell else "")
+        return prompts.FIRST_TOP.format(head=refs["head_commit_id"][:12], focus=focus, copy=copy,
+                                        limit=self.time_limit(clock=True),
                                         example=verdict_skeleton(list(prior or {})),
                                         earlier=prompts.SHORT_EARLIER if prior else "")
 
@@ -3948,6 +3956,30 @@ class Worker:
             return None
         focus = refs["last_focus"] if "last_focus" in refs else focus
         return focus if focus and focus.strip() else None
+
+    @staticmethod
+    def focus_place(t: dict, refs: dict, notes: str, focus: str | None, lone: str | None) -> str:
+        """FIRST_FOCUS for the short block (#415): the heading the requester's focus is under, as
+        review_overview (``lone``) or review_notes places it; "" when the prompt shows none."""
+        who = t["initiator"]
+        place = lambda label, where=prompts.FOCUS_BEFORE_DIFF: prompts.FIRST_FOCUS.format(  # noqa: E731
+            who=who, label=label, where=where)
+        if lone:
+            return place(f"Focus from {who}", prompts.FOCUS_AFTER_COMMITS)
+        opening = refs.get("opening_focus") if refs.get("reviewers") else None
+        opening = opening if opening and opening.strip() else None
+        if "last_focus" in refs:
+            focus = refs["last_focus"]
+        focus = focus if focus and focus.strip() else None
+        if notes and focus and focus.strip() != (opening or "").strip():
+            if prompts.as_fenced(focus.strip()) not in notes:
+                return place(f"Focus from {who}, as last given")
+            return place("Earlier activity on this review thread")
+        if opening:
+            return place(f"Note from {who} when requesting this review")
+        if focus and not notes:
+            return place(f"Note from {who}")
+        return ""
 
     @staticmethod
     def review_notes(t: dict, refs: dict, notes: str, focus: str | None) -> str:

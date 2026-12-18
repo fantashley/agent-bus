@@ -542,7 +542,7 @@ FIRST_COPY_REMOTE = """
 - Copy: head/ in your working directory holds the head's files, read-only: exactly head
   {head},
   at the same relative paths, with no untracked or ignored files. Read them there, as
-  head/<path>.{left_out}
+  head/<path>.{left_out}{commands}
 - Other commits: none can be read on this machine. What the base had is what the diff removes or
   keeps as context; if a finding depends on more of the base than that, say so in it.{output}"""
 REMOTE_LEFT_OUT = """ The copy leaves out agent tool configuration (such as .github/, .claude/,
@@ -1130,11 +1130,15 @@ findings still apply and that nothing on the new base breaks it."""
 # network or the run_in_copy how-line), the time limit and progress notes, and a compact verdict
 # example (#325).  It replaces #265's "In short" list and #17's Commands block, which repeated each
 # other's limits.  Installed only, and in a value (REVIEW's {team}), so the head's REVIEW takes it.
+# Since #415 (codex in t-0b83b0 and t-65daa5) its first lines are the task's own details, ahead of
+# the general command guide: the head ({head}, 12 characters), where the requester's focus is
+# ({focus}: FIRST_FOCUS, when there is one), the copy, and in a line what commands may run there
+# (FIRST_COMMANDS_* or FIRST_COPY_COMMANDS's own Commands line).
 FIRST_TOP = """
 
 This pass, in short:
-- Review: the change from base to head (under "=== DIFF ==="), for blocking problems:
-  correctness bugs first, then risky design choices; skip style nits unless asked.{copy}
+- Review: the change from base to head {head} (under "=== DIFF ==="), for blocking
+  problems: correctness bugs first, then risky design choices; skip style nits unless asked.{focus}{copy}
 - Time: about {limit}; near the limit, give your verdict from what you have.
 - Progress: before your first tool call, and when a check-in asks, one line of its own,
   "Progress: <what is done>; <what is left>". agent-bus shows the latest one to the requester.
@@ -1142,6 +1146,20 @@ This pass, in short:
   {example}
   Each finding has "file", "line", "severity" and "comment".{earlier} Its rules are the last
   section, "=== VERDICT FORMAT ==="."""
+# FIRST_TOP's {focus} (#415): where the requester's focus is shown (worker.Worker.focus_place):
+# {who}, the requester; {label}, the heading it is under; {where}, where that heading is.
+FIRST_FOCUS = """
+- Focus: {who}'s note on what to check, under "{label}" {where}."""
+FOCUS_AFTER_COMMITS = "after the commit messages"
+FOCUS_BEFORE_DIFF = "just before the diff"
+# In one line, what commands a turn that may not run checks may use (#415), right after its copy's
+# path: with a shell of its own (Codex, in its read-only sandbox), or with file tools only.
+FIRST_COMMANDS_READ_SHELL = """
+- Commands: read-only ones (rg, sed -n, nl and the like); no builds, tests or edits."""
+FIRST_COMMANDS_READ_TOOLS = """
+- Commands: none (no shell): read the copy with your file tools; no builds, tests or edits."""
+# On a brokered command turn, after the Commands line's own text (#415): how they run, in short.
+FIRST_COMMANDS_BROKERED = " Run them with run_in_copy (How, below)."
 # {copy} on a turn that may run commands (#17).  {adhoc}: FIRST_ADHOC (#374); {output}: FIRST_OUTPUT
 # for a peer with a shell;
 # {tools}: COMMANDS_TOOLS(_NONE, _PREFIX); {network}: PEER_COMMANDS_(NO_)NET or, brokered,
@@ -1155,7 +1173,7 @@ FIRST_COPY_COMMANDS = """
   {path}
 - Commands: only targeted checks there that confirm or rule out a specific finding (one test file
   or test, a small repro script, rg/grep, a quick build of one target), never the whole test suite
-  or `nix flake check`: the author and CI already run them.{adhoc}{output}{tools}{network}"""
+  or `nix flake check`: the author and CI already run them.{brokered}{adhoc}{output}{tools}{network}"""
 # FIRST_COPY_COMMANDS's {adhoc} (#374: codex in t-6e9285 wanted an example of an ad hoc Python
 # check, which needed PYTHONPATH; in t-2837e6 its cleanup of a temp test file was refused; and in
 # t-5d6e6a and t-42ecc3 a test's subprocess found no usable temporary directory).  The commands'
@@ -1172,14 +1190,14 @@ ADHOC_NO_RM = """
 FIRST_COPY_READ = """
 - Copy: the head's read-only copy (its files at the same relative paths, with no untracked or
   ignored files){partial}{where}:
-  {path}{unlisted}{output}"""
+  {path}{unlisted}{commands}{output}"""
 FIRST_PARTIAL = " (partial: the reading notes below say what it holds)"
 FIRST_WHERE_CWD = """, your working directory, so relative paths and searches read the head
   (the live checkout is not in your workspace)"""
 FIRST_WHERE_PATHS = "; read files there by absolute path"
 # With no copy.
 FIRST_COPY_NONE = """
-- Read files: at the head commit, as the reading notes below say.{output}"""
+- Read files: at the head commit, as the reading notes below say.{commands}{output}"""
 # For a peer with a shell (Codex): the output cap and how to read within it, once (#353: it was
 # both a clause here and READ_TIP_SHELL's paragraph).  The cap, live probe of codex-cli 0.175.0
 # (#327): see READ_TIP_SHELL.  {file}: "<path>" in a copy that is the working directory.
