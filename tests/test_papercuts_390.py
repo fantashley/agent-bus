@@ -177,7 +177,8 @@ def test_the_top_block_holds_the_scope_the_commands_and_the_verdict_shape_once(e
     # In order, with nothing between them but the commit lines: the rules, what to review, the
     # copy and its commands, the verdict's shape, what blocks, and the first-pass rule.
     order = ["Rules:", "- You may run commands, only in this pass's copy of the head", "Head commit: ",
-             "This pass, in short:", '- Review: the change from base to head (under "=== DIFF ===")',
+             "This pass, in short:", f'- Review: the change from base to head {h1[:12]} (under "=== DIFF ===")',
+             '- Focus: claude\'s note on what to check, under "Focus from claude" after the commit messages.',
              "- Working directory: a writable copy", "- Commands: only targeted checks", "- Ad hoc check:", "- Output:",
              "- PATH:", "- Network:", "- Time: about", "- Progress:", "- Verdict: end your reply with one JSON object",
              'Its rules are the last section, "=== VERDICT FORMAT ===".', "Severity, and what blocks approval:",

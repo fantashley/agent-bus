@@ -1109,7 +1109,11 @@ pinned head (issue #17). It is off unless a `repos` entry covering the repo sets
   check`, which the author and CI already run; then the commands' `PATH` (with a test example),
   their network (or, brokered, how to call `run_in_copy`), the time limit and progress notes, and
   a compact example verdict. A read-only first pass gets the same block with its read-only copy
-  (marked partial when it is) or a pointer to the reading notes. The block says what the copy
+  (marked partial when it is) or a pointer to the reading notes. The block's first lines are
+  the task's own (#415): the head's short id, a pointer to the requester's focus (the heading
+  it is under and where) when there is one, the copy's path and, right after it, one line on
+  what commands may run there (targeted checks; on a read-only turn, read-only commands for a
+  peer with a shell, else none but its file tools), ahead of the general command guide. The block says what the copy
   holds, and a shell's output limit with how to read within it, so the reading notes after it
   don't describe the copy again (#353). With a full copy, the block also has the reads outside
   it, as one bullet right after the copy's lines (#393): one read-only lookup of a file at

@@ -984,11 +984,12 @@ def post(store: Store, draft_dir: Path, approved: str, forget_attempt: bool = Fa
                 if (history.get("thread") or {}).get("id") != state["thread"]:
                     raise Fail("the review thread has changed since this draft: draft again")
                 # Every pass before the latest has finished; the latest has unless a job runs.
-                latest = history_pass(history)
-                if admission and (latest - 1 > draft["pass"]
-                                  or (latest > draft["pass"] and not bus.active_job(state["thread"]))):
-                    raise Fail(f"a newer pass ({history_pass(history)}) has finished on {state['thread']} since this "
-                               "draft: draft and post that one instead (`agent-bus pr draft`)")
+                if admission:
+                    latest = history_pass(history)
+                    finished = latest - 1 if bus.active_job(state["thread"]) else latest
+                    if finished > draft["pass"]:
+                        raise Fail(f"a newer pass ({finished}) has finished on {state['thread']} since this "
+                                   "draft: draft and post that one instead (`agent-bus pr draft`)")
             elif (((history.get("thread") or {}).get("id"), history_pass(history),
                    (history.get("review") or {}).get("head_commit_id")) != (state["thread"], draft["pass"], draft["head"])):
                 raise Fail("the review thread has moved on since this draft (a newer pass or head): draft again, or, "

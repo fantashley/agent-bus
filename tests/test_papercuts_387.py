@@ -50,7 +50,8 @@ def test_a_long_first_pass_has_an_index_closing_the_top_block(env, no_spawn):
     # After the short block and the checklist, before any of the data: the top block's last part.
     assert (p.index("\nThis pass, in short:\n") < p.index("Severity, and what blocks approval:")
             < p.index("This is your first pass on this change:") < p.index(START) < p.index("\nChanged files in"))
-    assert p.count("\nIndex of") == 1 and p[:p.index(START)].count("\n") < 60 < len(lines) // 2
+    # (#415 added the focus's and the commands' lines to the short block.)
+    assert p.count("\nIndex of") == 1 and p[:p.index(START)].count("\n") < 62 < len(lines) // 2
     assert len(index.strip().split("\n")) == 9 and max(map(len, index.split("\n"))) <= 100
     # The evidence items by title (a long one cut), each with its size, in the requester's fence.
     cut = "pytest -q " + "x" * 69 + "…"

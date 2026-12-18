@@ -86,7 +86,7 @@ def test_a_command_turn_gets_the_prefix_and_the_cli_its_own_path(env, no_spawn, 
     tid, by = run_review(env, monkeypatch)
     codex, claude = by["codex"], by["claude"]
     prefix = path_prefix([os.path.realpath(d)])
-    block = prompts.FIRST_COPY_COMMANDS.format(path=codex["cwd"], network=prompts.PEER_COMMANDS_NET,
+    block = prompts.FIRST_COPY_COMMANDS.format(brokered="", path=codex["cwd"], network=prompts.PEER_COMMANDS_NET,
                                                adhoc=prompts.FIRST_ADHOC.format(rm=prompts.ADHOC_NO_RM),
                                                output=prompts.FIRST_OUTPUT.format(file="<path>"),
                                                tools=prompts.COMMANDS_TOOLS_PREFIX.format(prefix=prefix))
