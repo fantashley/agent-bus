@@ -1095,3 +1095,182 @@ def test_another_pr_cant_adopt_a_restarted_reviews_earlier_thread(env, gh, capsy
     with pytest.raises(prbridge.Fail, match="another pull request"):
         prbridge.Store.of(bus, other).insert(prbridge.new_state("github.com", "octo/widgets", 8, tid, co, "main",
                                                                 gh["base"], gh["h1"]))
+
+
+# ------------------------------------------------------------------ posting on a stale head (#412)
+
+
+def stale_copy(capsys, d) -> tuple[Path, str, str]:
+    rc, out, err = run(capsys, "pr", "show", str(d), "--stale-head")
+    assert rc == 0, err
+    lines = out.splitlines()
+    return Path(lines[0]).parent, lines[1].split()[1], out
+
+
+def test_a_stale_head_copy_posts_on_the_head_it_reviewed(env, gh, capsys, monkeypatch):
+    """An author who pushes while the reviewers work: the user may post the reviewed pass on the
+    head it reviewed, by an explicit flag and the digest of a copy that says so."""
+    bus = env["bus"]
+    tid = start(env, gh, capsys)
+    run_job(bus, tid)  # both ask for changes at a.txt:1
+    d, dig = draft(capsys)
+    assert json.loads((d / "draft.json").read_text())["base_ref"] == "main"
+    h2 = gh["push"]("hello world\nline two\n", "fix")
+    rc, _, err = run(capsys, "pr", "post", URL, "--approved", dig)
+    assert rc == 2 and "--stale-head" in err
+    # The flag never applies to a draft by itself: only to a copy the user approved as such.
+    rc, _, err = run(capsys, "pr", "post", URL, "--approved", dig, "--allow-stale-head")
+    assert rc == 2 and "only a stale-head copy" in err and f"pr show {d} --stale-head" in err
+    sd, sdig, out = stale_copy(capsys, d)
+    assert sd == d.with_name(d.name + "-stale") and sdig != dig
+    assert f"--approved {sdig} --allow-stale-head" in out
+    md = (sd / "draft.md").read_text()
+    assert "(stale head)" in md and f"--approved {sdig} --allow-stale-head" in md
+    sj = json.loads((sd / "draft.json").read_text())
+    note = prbridge.STALE_NOTE.format(gh["h1"])
+    assert sj["stale_head"] is True and sj["review"]["body"].split("\n")[2] == note
+    assert json.loads((d / "draft.json").read_text()).get("stale_head") is None  # the original is untouched
+    rc, _, err = run(capsys, "pr", "show", str(sd), "--stale-head")
+    assert rc == 2 and "already" in err
+    rc, _, err = run(capsys, "pr", "post", URL, "--approved", sdig)
+    assert rc == 2 and "--allow-stale-head" in err and posts(gh) == []
+
+    # The update requests a pass for the new head; while it runs, the reviewed pass can be posted.
+    rc, out, err = run(capsys, "pr", "update", URL)
+    assert rc == 0 and "follow-up" in out, err
+    assert bus.active_job(tid)
+    rc, out, err = run(capsys, "pr", "post", URL, "--approved", sdig, "--allow-stale-head")
+    assert rc == 0, err
+    [review] = gh["read"]()["reviews"]
+    assert review["commit_id"] == gh["h1"] and note in review["body"]
+    state = state_of(bus)
+    assert state["findings"]["codex-1"]["comment_id"] == 1000 and state["findings"]["codex-1"]["head"] == gh["h1"]
+    assert state["posted"] == [sj["key"]] and state["posted_pass"] == sj["pass"] and state["posting"] is None
+    # Never twice: neither the copy nor its original.
+    for again in ([sdig, "--allow-stale-head"], [dig]):
+        rc, _, err = run(capsys, "pr", "post", URL, "--approved", *again)
+        assert rc == 2 and ("already posted" in err or "earlier revision" in err), err
+
+    # The newer pass finds the comments it posted by their markers: replies and resolves them.
+    monkeypatch.setenv("FAKE_APPROVE", "codex,antigravity")
+    run_job(bus, tid)
+    d2, dig2 = draft(capsys)
+    dj = json.loads((d2 / "draft.json").read_text())
+    assert dj["head"] == h2 and {(r["finding"], r["comment_id"], r["status"]) for r in dj["replies"]} == {
+        ("codex-1", 1000, "fixed"), ("antigravity-1", 1000, "fixed")}
+    assert dj["review"]["comments"] == []
+    rc, out, err = run(capsys, "pr", "post", URL, "--approved", dig2)
+    assert rc == 0, err
+    assert json.loads(out)["resolved"] and gh["read"]()["threads"][0]["isResolved"] is True
+
+
+def test_a_stale_head_copy_is_refused_where_it_could_mislead(env, gh, capsys, monkeypatch):
+    bus = env["bus"]
+    tid = start(env, gh, capsys)
+    run_job(bus, tid)
+    d, dig = draft(capsys)
+    sd, sdig, _ = stale_copy(capsys, d)
+    post_stale = lambda: run(capsys, "pr", "post", URL, "--approved", sdig, "--allow-stale-head")  # noqa: E731
+    # The PR hasn't moved on: the original is the one to post.
+    rc, _, err = post_stale()
+    assert rc == 2 and "hasn't moved on" in err
+    gh["push"]("hello world\nline two\n", "fix")
+    # A retarget, or the reviewed head's merge base moving (a base branch force-pushed).
+    s = gh["read"]()
+    gh["write"](pr={**s["pr"], "baseRefName": "dev"})
+    rc, _, err = post_stale()
+    assert rc == 2 and "now targets dev" in err
+    gh["write"](pr={**s["pr"], "baseRefName": "main"}, merge_base="f" * 40)
+    rc, _, err = post_stale()
+    assert rc == 2 and "merge base" in err
+    gh["write"](merge_base=gh["base"])
+    # A newer pass that has finished: that one is the one to draft and post.
+    assert run(capsys, "pr", "update", URL)[0] == 0
+    run_job(bus, tid)
+    rc, _, err = post_stale()
+    assert rc == 2 and "newer pass" in err
+    # A newer pass already posted.
+    _, dig2 = draft(capsys)
+    assert run(capsys, "pr", "post", URL, "--approved", dig2)[0] == 0
+    n = len(posts(gh))
+    rc, _, err = post_stale()
+    assert rc == 2 and "already posted" in err and len(posts(gh)) == n
+    # A finished review posts nothing more.
+    assert run(capsys, "pr", "finish", URL, "--reason", "merged")[0] == 0
+    rc, _, err = post_stale()
+    assert rc == 2 and "finished" in err
+
+
+def test_a_stale_head_copy_keeps_its_note_and_needs_a_recorded_base_branch(env, gh, capsys):
+    bus = env["bus"]
+    tid = start(env, gh, capsys)
+    run_job(bus, tid)
+    d, _ = draft(capsys)
+    sd, _, _ = stale_copy(capsys, d)
+    sj = json.loads((sd / "draft.json").read_text())
+    sj["review"]["body"] = sj["review"]["body"].replace(prbridge.STALE_NOTE.format(gh["h1"]), "")
+    (sd / "draft.json").write_text(json.dumps(sj))
+    rc, _, err = run(capsys, "pr", "show", str(sd))
+    assert rc == 2 and "which commit it covers" in err
+    # A draft from before drafts recorded their base branch keeps its digest, but has no copy.
+    dj = json.loads((d / "draft.json").read_text())
+    del dj["base_ref"]
+    assert prbridge.digest(dj) == prbridge.digest({**dj})  # (no key, no change)
+    (d / "draft.json").write_text(json.dumps(dj))
+    rc, _, err = run(capsys, "pr", "show", str(d), "--stale-head")
+    assert rc == 2 and "base branch" in err
+
+
+def test_a_landed_stale_head_review_finishes_after_the_newer_pass(env, gh, capsys):
+    """Only the review's start needs no newer finished pass: once it landed, the rerun finishes."""
+    bus = env["bus"]
+    tid = start(env, gh, capsys)
+    run_job(bus, tid)
+    d, _ = draft(capsys)
+    _, sdig, _ = stale_copy(capsys, d)
+    gh["push"]("hello world\nline two\n", "fix")
+    assert run(capsys, "pr", "update", URL)[0] == 0
+    gh["write"](fail_review="lost")
+    rc, _, err = run(capsys, "pr", "post", URL, "--approved", sdig, "--allow-stale-head")
+    assert rc == 2 and "connection reset" in err
+    run_job(bus, tid)  # the newer pass finishes meanwhile
+    rc, out, err = run(capsys, "pr", "post", URL, "--approved", sdig, "--allow-stale-head")
+    assert rc == 0, err
+    assert len(gh["read"]()["reviews"]) == 1 and state_of(bus)["posting"] is None
+
+
+def test_a_stale_head_copy_waits_for_no_pass_but_yields_to_a_finished_one(env, gh, capsys, monkeypatch):
+    """Pass 1's copy, with pass 2 finished and pass 3 running: pass 2 is the one to post."""
+    bus = env["bus"]
+    tid = start(env, gh, capsys)
+    run_job(bus, tid)
+    d, _ = draft(capsys)
+    _, sdig, _ = stale_copy(capsys, d)
+    gh["push"]("hello world\nline two\n", "fix")
+    assert run(capsys, "pr", "update", URL)[0] == 0
+    run_job(bus, tid)  # pass 2 finished
+    gh["push"]("hello world!\nline two\n", "more")
+    assert run(capsys, "pr", "update", URL)[0] == 0
+    assert bus.active_job(tid)  # pass 3 running
+    rc, _, err = run(capsys, "pr", "post", URL, "--approved", sdig, "--allow-stale-head")
+    assert rc == 2 and "newer pass" in err and posts(gh) == []
+
+
+def test_an_abandoned_post_has_no_stale_head_copy(env, gh, capsys):
+    """Abandoning an unfinished post forgets which account sent it, so its pass is never posted
+    again, a stale-head copy (made before or after) included."""
+    bus = env["bus"]
+    tid = start(env, gh, capsys)
+    run_job(bus, tid)
+    d, dig = draft(capsys)
+    _, before, _ = stale_copy(capsys, d)
+    gh["write"](fail_review="lost")
+    assert run(capsys, "pr", "post", URL, "--approved", dig)[0] == 2
+    gh["push"]("hello world\nline two\n", "fix")
+    assert run(capsys, "pr", "update", URL, "--abandon-unfinished")[0] == 0
+    gh["write"](me="someone-else")
+    _, after, _ = stale_copy(capsys, d)
+    for sdig in (before, after):
+        rc, _, err = run(capsys, "pr", "post", URL, "--approved", sdig, "--allow-stale-head")
+        assert rc == 2 and "abandoned" in err
+    assert len(gh["read"]()["reviews"]) == 1

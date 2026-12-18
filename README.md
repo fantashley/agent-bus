@@ -684,6 +684,8 @@ Run them from your own terminal, or let an agent run them for you (see
 agent-bus pr review https://github.com/OWNER/NAME/pull/N --checkout ~/src/NAME-pr-review
 agent-bus pr draft  https://github.com/OWNER/NAME/pull/N     # once every reviewer has a verdict
 agent-bus pr post   https://github.com/OWNER/NAME/pull/N --approved <digest>
+agent-bus pr show   <draft dir> --stale-head                # the PR moved on: a copy to post on the reviewed head
+agent-bus pr post   https://github.com/OWNER/NAME/pull/N --approved <its digest> --allow-stale-head
 agent-bus pr update https://github.com/OWNER/NAME/pull/N     # after the author pushes or replies
 agent-bus pr finish https://github.com/OWNER/NAME/pull/N --reason "merged"
 agent-bus pr watch  https://github.com/OWNER/NAME/pull/N     # optional: update and draft after each push
@@ -713,6 +715,16 @@ agent-bus pr list
   it under `replies_refused`, and later drafts report that finding in the review body while it
   stays open (a skipped settlement isn't sent again). Any other
   refusal (a rate limit or a permission, say) leaves the post unfinished, for a rerun.
+  An author who pushes often can outrun the reviewers, so that no draft is ever current when
+  you want to post it. `pr show <draft dir> --stale-head` then writes a copy of the draft
+  (`<dir>-stale`) whose review body says which commit it covers and that the PR has moved on;
+  `pr post <url> --approved <its digest> --allow-stale-head` posts it on the head it reviewed
+  (GitHub shows its inline comments as outdated), and later drafts reply on those comments and
+  resolve them as usual (#412). The copy has its own digest, and the flag posts nothing else.
+  It still refuses a finished review, a pass older than one already posted, a pass whose post
+  was abandoned unfinished, a PR that hasn't moved on (post the original), a retarget, and a reviewed head whose merge base with the base
+  branch changed (a force-pushed base); the author's rebases are fine. A newer pass that is
+  still running doesn't block it; once a newer pass has finished, draft and post that one.
 - **`update`** relays new replies on the finding threads to the reviewers. They arrive from
   `github:pr`, fenced as untrusted data and never with your trust. `update` then requests the
   follow-up for the author's new head, or the same head again so the reviewers reconsider.
