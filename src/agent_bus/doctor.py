@@ -920,9 +920,11 @@ def copilot_policy(ad: peers.CopilotAdapter, cwd: str | None = None) -> dict:
     # A relative directory a turn finds its configuration or sign-in from is refused as given,
     # before any anchoring, so admission, doctor and a worker's launch all agree (copilot-10 on
     # PR #407); a turn's own launch anchors it at the checkout all the same.
+    # No ``~`` expansion: an environment value is never tilde-expanded, so ``~/x`` is relative,
+    # as ``CopilotAdapter.anchored`` treats it (copilot-neon-16 on PR #407).
     raw = {**os.environ, **ad.child_env()}
     for k in ("COPILOT_HOME", "HOME", "XDG_CONFIG_HOME", "GH_CONFIG_DIR"):
-        if raw.get(k) and not os.path.isabs(os.path.expanduser(raw[k])):
+        if raw.get(k) and not os.path.isabs(raw[k]):
             unaccounted.append(f"{k} {_name(raw[k])!r} is relative, so which configuration or sign-in a turn reads "
                                "depends on where it starts")
     settings: dict = {}
