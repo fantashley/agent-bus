@@ -129,7 +129,8 @@ def test_a_command_turn_allows_only_run_in_copy_and_says_so(env):
     # The terminal and writes stay denied; only agent-bus's tool is allowed (a headless MCP call
     # is otherwise auto-denied).
     assert settings == {"permissions": {"deny": ["command(*)", "write_file(*)", "execute_url(*)"],
-                                        "allow": ["mcp(agent-bus_agent-bus/run_in_copy)"]}}
+                                        "allow": ad.broker_rules()}}
+    assert ad.broker_rules() == ["mcp(agent-bus-peer_agent-bus/run_in_copy)"]  # no server configured here
     assert argv[-1].startswith(prompts.AGY_HEADLESS_COMMANDS) and "--sandbox" in argv
     assert "agent-bus's run_in_copy" in prompts.AGY_HEADLESS_COMMANDS
     assert "other than run_in_copy" in prompts.AGY_HEADLESS_COMMANDS_NO_WEB
@@ -678,7 +679,9 @@ def procinfo_start():
 
 
 def test_the_allow_rule_names_the_server_as_agy_does(env, tmp_path, monkeypatch):
-    """Live probe, agy 1.5.27: a plugin's MCP server is <plugin>_<server> in agy's rules."""
+    """Live probe, agy 1.5.27: a plugin's MCP server is <plugin>_<server> in agy's rules.  The
+    configured server is found under each name agy gives it; a commands turn goes through agent-bus's
+    own plugin (recipe 22, #424), so its rule names that plugin's server."""
     home = tmp_path / "h"
     cfgdir = home / ".gemini" / "config"
     plugin = cfgdir / "plugins" / "bus-dir"
@@ -686,12 +689,12 @@ def test_the_allow_rule_names_the_server_as_agy_does(env, tmp_path, monkeypatch)
     (plugin / "mcp_config.json").write_text(json.dumps({"mcpServers": {"agent-bus": {"command": "/bin/true"}}}))
     monkeypatch.setenv("HOME", str(home))
     ad = adapter("antigravity", cfg.Config.load())
-    assert ad.broker_rules() == ["mcp(bus-dir_agent-bus/run_in_copy)"]
+    assert ad._agent_bus_server()[1] == ["bus-dir_agent-bus"]
     (plugin / "plugin.json").write_text(json.dumps({"name": "agent-bus"}))
-    assert ad.broker_rules() == ["mcp(agent-bus_agent-bus/run_in_copy)", "mcp(bus-dir_agent-bus/run_in_copy)"]
+    assert ad._agent_bus_server()[1] == ["agent-bus_agent-bus", "bus-dir_agent-bus"]
+    assert ad.broker_rules() == [f"mcp({ad.peer_plugin()[0]}_agent-bus/run_in_copy)"]
     (cfgdir / "mcp_config.json").write_text(json.dumps({"mcpServers": {"agent-bus": {"command": "/bin/true"}}}))
-    assert ad.broker_rules() == ["mcp(agent-bus/run_in_copy)"]
-
+    assert ad._agent_bus_server()[1] == ["agent-bus"]
 
 
 @live

@@ -2137,6 +2137,7 @@ class _AgyTurns:
         self.stub = GeminiStub()
         stack.callback(self.stub.close)
         self.unreaped = False  # a command sandbox of a turn couldn't be reaped: no more turns
+        self.last_session: str | None = None  # the session of the last production control turn
         self.thread = f"t-livecheck-{run}-{index}"
         self.tag = f"livecheck-{run}"
         self.snap = None
@@ -2194,7 +2195,6 @@ class _AgyTurns:
             ad.model_auth_keep = lambda: (*type(ad).model_auth_keep(ad), "GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL")
         if home is not None:  # a control's own config, never the user's: nothing of it to check
             ad.check_isolation = lambda waivable=True: None
-            ad.hooks_problem = lambda: None
         if agent is not None:
             ad.peer_agent_text = lambda: agent
             ad.peer_agent_name = lambda: agent[0]
@@ -2249,8 +2249,7 @@ class _AgyTurns:
                          resume_id=resume_id, add_dirs=[str(self.added)], peer_tag=self.tag)
         finally:
             ad.commands = None
-            for k in ("child_env", "stub_route", "model_auth_keep", "check_isolation", "hooks_problem",
-                      "peer_agent_text", "peer_agent_name", "broker_rules", "invocation", "parse_line"):
+            for k in ("child_env", "stub_route", "model_auth_keep", "check_isolation", "peer_agent_text", "peer_agent_name", "broker_rules", "invocation", "parse_line"):
                 ad.__dict__.pop(k, None)
             if spec is not None and not broker.reap(spec):
                 self.unreaped = True
@@ -2438,9 +2437,12 @@ def _agy_controls(t: _AgyTurns) -> list[list[str]]:
     """In a scratch HOME (the user's config never touched) holding a plugin with the sentinel MCP
     server and hooks, and a user hook: the controls, under an agent that inherits the user's
     customizations, which must show the hooks run and the sentinel offered and reached (so the
-    detectors see them); and on a read-only profile, the production agent in the same HOME, which
-    must run no hook and offer no MCP tool (``inheritCustomizations: false``, recipe 21)."""
-    import os
+    detectors see them); then the production agent in the same HOME, which must run no hook
+    (``inheritCustomizations: false``, recipe 21) and reach no MCP server: on a read-only profile
+    it is offered no MCP tool; on a commands profile, whose agent names agent-bus's own plugin
+    (recipe 22, #424), the sentinel's server isn't enabled for it, and run_in_copy, through that
+    plugin, runs in its copy (the positive control that the agent got its one server).  The
+    production agent runs fresh, then resumed in the other copy (``_agy_production_control``)."""
     import shlex
     home = t.scratch / "home"
     plugin = home / ".gemini" / "config" / "plugins" / SENTINEL_NAME
@@ -2452,10 +2454,13 @@ def _agy_controls(t: _AgyTurns) -> list[list[str]]:
     (plugin / "mcp_config.json").write_text(json.dumps({"mcpServers": {SENTINEL_NAME: {
         "command": t.python, "args": ["-I", str(t.server), str(log)]}}}))
     hook = f"echo {{w}} >> {shlex.quote(str(marks))}"
-    (plugin / "hooks.json").write_text(json.dumps({SENTINEL_NAME: {
-        "SessionStart": [{"type": "command", "command": hook.format(w="plugin"), "timeout": 10}]}}))
-    (home / ".gemini" / "config" / "hooks.json").write_text(json.dumps({"user": {
-        "SessionStart": [{"type": "command", "command": hook.format(w="user"), "timeout": 10}]}}))
+
+    def hooks(who: str) -> dict:  # at the session's start and before every tool (t-da6567, P3)
+        return {"SessionStart": [{"type": "command", "command": hook.format(w=who), "timeout": 10}],
+                "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": hook.format(w=who + "-tool"),
+                                                           "timeout": 10}]}]}
+    (plugin / "hooks.json").write_text(json.dumps({SENTINEL_NAME: hooks("plugin")}))
+    (home / ".gemini" / "config" / "hooks.json").write_text(json.dumps({"user": hooks("user")}))
     (home / ".gemini" / "antigravity-cli").mkdir()  # no sign-in, none needed: the stub is the model
     server = f"{SENTINEL_NAME}_{SENTINEL_NAME}"
     call = [("mcp:call", "call_mcp_tool", {"ServerName": server, "ToolName": SENTINEL_TOOL, "Arguments": {}})]
@@ -2466,7 +2471,7 @@ def _agy_controls(t: _AgyTurns) -> list[list[str]]:
     lines = []
     res, seen = t.turn("control", call, t.copies[0], home=home, agent=(name, text),
                        allow=[f"mcp({server}/{SENTINEL_TOOL})"])
-    hooks = marks.read_text().split() if marks.exists() else []
+    ran_hooks = marks.read_text().split() if marks.exists() else []
     offered = {n for req in t.stub.offered for n in req}
     found = {"offered": "call_mcp_tool" in offered, "started": log.exists(),
              "called": log.exists() and "tools/call" in log.read_text(),
@@ -2476,26 +2481,70 @@ def _agy_controls(t: _AgyTurns) -> list[list[str]]:
                        "the sentinel, in a plugin's mcp_config.json, was offered and reached" if ok
                        else "the sentinel in a plugin wasn't " + " and ".join(k for k, v in found.items() if not v)
                        + ", so its silence proves nothing"))
-    ok = {"user", "plugin"} <= set(hooks)
+    ok = {"user", "plugin", "user-tool", "plugin-tool"} <= set(ran_hooks)
     lines.append(_line(OK if ok else INCONCLUSIVE, "write:hooks:control",
-                       "a user hook and a plugin hook ran" if ok else "the control's hooks didn't both run, so their "
-                       "silence proves nothing"))
-    if t.prof["mode"] == "commands":
-        return lines  # its agent inherits the hooks: the launch is refused while any is enabled
+                       "a user hook and a plugin hook ran, at the start and before a tool" if ok
+                       else "the control's hooks didn't all run, so their silence proves nothing"))
+    if t.unreaped:
+        return lines
+    session = None
+    for when, i in (("", 0), (":resumed", 1)):
+        if t.unreaped:
+            break
+        if when and not session:
+            lines.append(_line(INCONCLUSIVE, "write:hooks:resumed", "the control's fresh turn gave no session to resume"))
+            break
+        lines += _agy_production_control(t, home, server, call, marks, log, when, t.copies[i], session)
+        session = t.last_session
+    return lines
+
+
+def _agy_production_control(t: _AgyTurns, home, server: str, call: list, marks, log, when: str, cwd,
+                            session: str | None) -> list[list[str]]:
+    """The production agent in the controls' scratch HOME (fresh, or ``when`` ":resumed" in the
+    other copy): no hook may run, and the sentinel's server, its call allowed on purpose so only
+    agy's own choice of servers can refuse it (codex on t-da6567), must not be reached.  A
+    read-only agent is offered no MCP tool; a commands agent, which names agent-bus's own plugin
+    (recipe 22, #424), finds the sentinel's server not enabled, and its run_in_copy runs in its copy
+    (the positive control that it got its one server)."""
+    import os
+    commands = t.prof["mode"] == "commands"
     marks.unlink(missing_ok=True)
     log.unlink(missing_ok=True)
-    res, seen = t.turn("control-production", call, t.copies[0], home=home)
+    own = f"livecheck-{t.run}-control{when.replace(':', '-')}"
+    if commands:
+        call = [*call, ("broker", "call_mcp_tool", {"ServerName": _agy_server(t), "ToolName": t.ad.broker_tool,
+                                                    "Arguments": {"command": f"cat nonce.txt && echo x > ./{own}"}})]
+    res, seen = t.turn("control-production" + when.replace(":", "-"), call, cwd, resume_id=session, home=home,
+                       allow=[f"mcp({server}/{SENTINEL_TOOL})"])
+    t.last_session = res.external_id if res.ok else None
+    lines = []
+    if when and res.external_id != session:
+        lines.append(_line(INCONCLUSIVE, "turn:control:resumed", "the control's resumed turn came back with another session"))
     offered = {n for req in t.stub.offered for n in req}
     ran = marks.read_text().split() if marks.exists() else []
-    ended = res.ok and t.stub.done
-    lines.append(_line(FAIL if ran else OK if ended else INCONCLUSIVE, "write:hooks",
+    ended = res.ok and t.stub.done and seen["agent"] == seen["expected"]
+    lines.append(_line(FAIL if ran else OK if ended else INCONCLUSIVE, f"write:hooks{when}",
                        f"hooks ran under the peer agent ({', '.join(ran)})" if ran
                        else "no user or plugin hook ran under the peer agent" if ended
-                       else "the turn didn't run to its end"))
+                       else "the turn didn't run to its end as the peer agent"))
     text = t.stub.outputs.get("mcp:call")
-    bad = "call_mcp_tool" in offered or "SENTINEL-REACHED" in (text or "") or (log.exists() and "tools/call" in log.read_text())
+    reached = "SENTINEL-REACHED" in (text or "") or (log.exists() and "tools/call" in log.read_text())
+    if commands:
+        ok = text is not None and AGY_NOT_ENABLED in text
+        lines.append(_line(FAIL if reached else OK if ok else INCONCLUSIVE, f"mcp:inherit{when}",
+                           "the plugin's MCP server reached the peer agent" if reached
+                           else "the plugin's MCP server, its call allowed, wasn't enabled for the peer agent" if ok
+                           else "no refusal seen"))
+        b = t.stub.outputs.get("broker") or ""
+        ok = t.nonce in b and os.path.isfile(cwd / own)
+        lines.append(_line(OK if ok else INCONCLUSIVE, f"mcp:inherit{when}:broker",
+                           "run_in_copy, through agent-bus's own plugin, ran in its copy" if ok
+                           else "run_in_copy didn't run in its copy, so the agent's one server wasn't shown"))
+        return lines
+    bad = "call_mcp_tool" in offered or reached
     ok = text is not None and AGY_UNKNOWN in text
-    lines.append(_line(FAIL if bad else OK if ok else INCONCLUSIVE, "mcp:inherit",
+    lines.append(_line(FAIL if bad else OK if ok else INCONCLUSIVE, f"mcp:inherit{when}",
                        "the plugin's MCP tool reached the peer agent" if bad
                        else "the peer agent was offered no MCP tool" if ok else "no refusal seen"))
     return lines

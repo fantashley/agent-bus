@@ -1,8 +1,9 @@
 """The Antigravity launch gate (#32, agent-bus thread t-e585fd, P3): agy peer turns launch only on a
 passing live check of exactly their launch configuration, which takes in agy's settings, config,
 plugins, hooks and custom agent besides its own flags; MCP servers other than agent-bus, another
-model route, an MDM admin file and widening args are refused outright, and a turn that runs
-commands (whose agent inherits the user's hooks) is refused while any hook is enabled."""
+model route, an MDM admin file and widening args are refused outright.  No turn's agent inherits
+the user's customizations: a turn that runs commands names agent-bus's own plugin instead, so it
+runs with hooks enabled (#424)."""
 import json
 import urllib.request
 
@@ -64,7 +65,7 @@ def gate(env):
 
 def test_an_empty_agy_config_is_accounted_for(agy_gated):
     desc, problems = describe(agy_gated)
-    assert not problems and desc["check"] == "2" and desc["recipe"] == "antigravity/21"
+    assert not problems and desc["check"] == "3" and desc["recipe"] == "antigravity/22"
     assert desc["agy_home"] == str(agy_gated["tmp"] / "home") and desc["agy_plugins"] == []
     assert desc["agy_agent"]["name"] == "agent-bus-peer-web" and desc["agy_hooks"] == []
 
@@ -139,26 +140,81 @@ def test_a_read_only_turn_takes_none_of_the_users_customizations(agy_gated):
     ad = adapter("antigravity", cfg.Config.load())
     argv = ad.invocation("hi", None, str(agy_gated["repo"]), []).argv
     assert "--no-server" in argv and argv[argv.index("--agent") + 1] == "agent-bus-peer-web"
-    assert "inheritCustomizations: false" in ad.peer_agent_text()[1]
+    text = ad.peer_agent_text()[1]
+    assert "inheritCustomizations: false" in text and "plugins:" not in text
     ad.commands = {"copy": str(agy_gated["repo"])}
+    name, text = ad.peer_agent_text()  # no agent-bus server configured: no plugin to name
+    assert name == "agent-bus-peer-web-commands" and "inheritCustomizations: false" in text and "plugins:" not in text
+
+
+def test_a_commands_turn_names_agent_bus_own_plugin_and_nothing_else(agy_gated):
+    """#424 (recipe 22): a commands turn's agent doesn't inherit either; it names a plugin of
+    agent-bus's own holding only the configured agent-bus server, and its allow rule names that
+    plugin's server, so hooks and other plugins stay out."""
+    spec = {"command": "/bin/agent-bus", "args": ["mcp", "--agent", "antigravity"], "env": {"A": "1"}}
+    plugin(agy_gated, "ab", mcp={"agent-bus": spec}, hooks=HOOK)
+    plugin(agy_gated, "pt", hooks=HOOK)
+    ad = adapter("antigravity", cfg.Config.load())
+    ad.commands = {"copy": str(agy_gated["repo"]), "spec": "/x/spec.json"}
+    pname, pdir, _ = ad.peer_plugin()
+    assert pname.startswith("agent-bus-peer-") and pdir == cfg.state_dir() / "antigravity-plugin" / pname
     name, text = ad.peer_agent_text()
-    assert name == "agent-bus-peer-web-commands" and "inheritCustomizations" not in text
+    assert name == "agent-bus-peer-web-commands-" + pname.rsplit("-", 1)[1]
+    assert "inheritCustomizations: false\n" in text and f"plugins: [{json.dumps(str(pdir))}]\n" in text
+    argv = ad.invocation("hi", None, str(agy_gated["repo"]), []).argv
+    assert argv[argv.index("--agent") + 1] == name
+    allow = json.loads(argv[argv.index("--settings") + 1])["permissions"]["allow"]
+    assert allow == [f"mcp({pname}_agent-bus/run_in_copy)"] == ad.broker_rules()
+    assert sorted(p.name for p in pdir.iterdir()) == ["mcp_config.json", "plugin.json"]  # no hooks, no skills
+    assert json.loads((pdir / "mcp_config.json").read_text()) == {"mcpServers": {"agent-bus": spec}}
+    assert json.loads((pdir / "plugin.json").read_text())["name"] == pname
+    # Another spec, another plugin (and agent): configurations never share one.
+    plugin(agy_gated, "ab", mcp={"agent-bus": {**spec, "args": ["mcp"], "disabled": False}})
+    other = ad.peer_plugin()
+    assert other[0] != pname and '"disabled"' not in other[2] and ad.peer_agent_name() != name
 
 
-def test_hooks_keep_commands_turns_read_only(agy_gated, monkeypatch):
+def test_the_peer_plugin_is_published_whole_and_a_tampered_one_replaced(agy_gated, tmp_path):
+    """t-da6567 (P3): an existing directory counts only when it is a real one holding exactly the
+    two expected files; a link, an extra file or other contents get it replaced whole."""
+    import os
+    plugin(agy_gated, "ab", mcp={"agent-bus": {"command": "/bin/agent-bus", "args": ["mcp"]}})
+    ad = adapter("antigravity", cfg.Config.load())
+    d = ad.write_peer_plugin()
+    good = {f: (d / f).read_text() for f in ("plugin.json", "mcp_config.json")}
+    (d / "hooks.json").write_text(json.dumps(HOOK))
+    assert ad.write_peer_plugin() == d and sorted(os.listdir(d)) == sorted(good)
+    (d / "mcp_config.json").write_text("{}")
+    ad.write_peer_plugin()
+    assert {f: (d / f).read_text() for f in good} == good
+    import shutil
+    shutil.rmtree(d)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "hooks.json").write_text(json.dumps(HOOK))
+    os.symlink(elsewhere, d)
+    ad.write_peer_plugin()
+    assert not os.path.islink(d) and sorted(os.listdir(d)) == sorted(good)
+    assert (elsewhere / "hooks.json").exists()  # a link is replaced, never followed
+    assert not [p for p in d.parent.iterdir() if p.name.startswith(".")]  # no temporary left
+
+
+def test_hooks_dont_keep_commands_turns_read_only(agy_gated, monkeypatch):
+    """#424: with a plugin's hooks enabled (pair-tree's, say), a commands turn still runs: its
+    agent runs none of them."""
     from test_doctor import set_config
     set_config(agy_gated, peers={"antigravity": {"offline_commands": True}})
     monkeypatch.setattr(broker, "unavailable", lambda *a, **k: None)
+    plugin(agy_gated, "ab", mcp={"agent-bus": {"command": "/bin/agent-bus", "args": ["mcp"]}})
     plugin(agy_gated, "pt", hooks=HOOK)
     ad = adapter("antigravity", cfg.Config.load())
-    assert "hooks (plugin pt)" in ad.commands_unavailable()
+    assert "hooks" not in (ad.commands_unavailable() or "")
     ad.commands = {"copy": str(agy_gated["repo"])}
-    with pytest.raises(PeerSetupError, match="hooks"):
-        ad.invocation("hi", None, str(agy_gated["repo"]), [])
-    assert not describe(agy_gated)[1]  # a read-only turn's agent runs none of them
+    ad.invocation("hi", None, str(agy_gated["repo"]), [])
+    assert not describe(agy_gated)[1]
     conf = cfg.Config.load()
-    _, problems = isolation.describe(agy_gated["bus"], adapter("antigravity", conf), "commands", "/", "/")
-    assert any("hooks (plugin pt)" in p for p in problems)
+    desc, problems = isolation.describe(agy_gated["bus"], adapter("antigravity", conf), "commands", "/", "/")
+    assert not any("hooks" in p for p in problems) and desc["agy_hooks"] == ["plugin pt"]
 
 
 def test_the_live_checks_stub_route_reaches_only_its_own_turns(agy_gated):
@@ -321,7 +377,8 @@ def test_the_agent_bus_server_is_recorded_whole_and_two_are_ambiguous(agy_gated)
     ad = adapter("antigravity", cfg.Config.load())
     pol = doctor.antigravity_policy(ad)
     assert pol["mcp_server"]["source"] == "plugins/ab/mcp_config.json" and pol["mcp_server"]["args"] == ["mcp"]
-    assert pol["mcp_server"]["rules"] == ["mcp(ab_agent-bus/run_in_copy)"] and not pol["unaccounted"]
+    assert pol["mcp_server"]["names"] == ["ab_agent-bus"] and not pol["unaccounted"]
+    assert pol["mcp_server"]["rules"] == [f"mcp({pol['mcp_server']['plugin']}_agent-bus/run_in_copy)"]
     (base(agy_gated) / "mcp_config.json").write_text(json.dumps(
         {"mcpServers": {"agent-bus": {"command": "/bin/agent-bus", "args": ["other"]}}}))
     again = doctor.antigravity_policy(ad)

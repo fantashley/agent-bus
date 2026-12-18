@@ -987,8 +987,10 @@ def copilot_policy(ad: peers.CopilotAdapter, cwd: str | None = None) -> dict:
 #   ``modelProvider`` (another model route) refused;
 # - .gemini/config: config.json key by key, each loaded plugin by the content of its folder,
 #   hooks.json; MCP servers other than agent-bus refused (``check_isolation``, whatever allow_mcp
-#   says), and hooks refused for a turn that runs commands (``AntigravityAdapter.hooks_problem``);
-# - the agent-bus MCP server agy loads, by identity and digest where it runs commands;
+#   says); hooks listed, though no peer turn runs them (every turn's agent has
+#   ``inheritCustomizations: false``; a commands turn's names agent-bus's own plugin, #424);
+# - the agent-bus MCP server agy loads, by identity and digest where it runs commands, and the
+#   plugin of agent-bus's own that a commands turn's agent names (``peer_plugin``);
 # - an MDM admin_settings.json (agentControls, mcpControls ...): refused, not read;
 # - another model route or sign-in in the turn's environment (``route_env``): refused.
 # Not covered: the account a turn signs in as (agy keeps its token in the keyring), which the
@@ -1066,7 +1068,7 @@ def antigravity_policy(ad: peers.AntigravityAdapter, cwd: str | None = None, com
     [{"name", "digest"}] of each plugin agy loads; "hooks": the hook sources it would run;
     "mcp_server": the agent-bus server agy loads ({"command", "args", "env"}) or None;
     "unaccounted": reasons the gate refuses the launch}.  ``commands``: a turn that runs commands,
-    whose agent inherits the user's hooks.  Local reads only."""
+    whose agent names agent-bus's own plugin (``peer_plugin``) for that server.  Local reads only."""
     unaccounted: list[str] = []
     home = agy_home(ad)
     out: dict = {"home": home, "settings": {}, "config": {}, "plugins": [], "hooks": [], "mcp_server": None,
@@ -1098,9 +1100,6 @@ def antigravity_policy(ad: peers.AntigravityAdapter, cwd: str | None = None, com
                                "digest": _tree_digest(p, unaccounted, f"agy plugin {_name(p.name)}")})
     if (base / "hooks.json").is_file():
         out["config"]["hooks.json"] = _json_digest(_json_file(str(base / "hooks.json"), unaccounted, "agy's hooks"))
-    if commands and out["hooks"]:
-        unaccounted.append(f"agy runs hooks ({', '.join(out['hooks'])}) in a turn that runs commands, whose agent "
-                           "inherits the user's customizations; disable them to let such turns run")
     if _regular_file(base / "mcp_config.json", unaccounted, "agy's mcp_config.json"):
         text = None
         try:
@@ -1122,7 +1121,9 @@ def antigravity_policy(ad: peers.AntigravityAdapter, cwd: str | None = None, com
     usable = [x for x in servers if not x.get("problem")]
     if usable:
         sv = usable[0]
+        plugin = ad.peer_plugin()
         out["mcp_server"] = {"source": str(Path(sv["source"]).relative_to(base)), "names": sv["names"],
+                             "plugin": plugin[0] if plugin else None,
                              "command": sv["command"], "spec": _json_digest(sv["spec"]),
                              "args": sv["spec"].get("args"), "env": _json_digest(sv["spec"].get("env")),
                              "rules": ad.broker_rules()}

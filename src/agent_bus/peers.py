@@ -3052,6 +3052,21 @@ def agy_plugins(base: Path) -> list[Path]:
     return out
 
 
+def _peer_plugin_intact(d: Path, want: dict[str, str]) -> bool:
+    """Whether ``d`` is a real directory (no link) holding exactly ``want``'s files, each a regular
+    file with that text (``AntigravityAdapter.write_peer_plugin``)."""
+    try:
+        if not stat.S_ISDIR(os.lstat(d).st_mode) or sorted(os.listdir(d)) != sorted(want):
+            return False
+        for fname, body in want.items():
+            f = d / fname
+            if not stat.S_ISREG(os.lstat(f).st_mode) or f.read_text() != body:
+                return False
+    except (OSError, UnicodeError):
+        return False
+    return True
+
+
 def agy_hooks(base: Path) -> list[str]:
     """The hook sources agy runs in a session that inherits the user's customizations, from its
     config directory ``base``: its own hooks.json and each loaded plugin's (``agy_plugins``),
@@ -3227,7 +3242,12 @@ class AntigravityAdapter(Adapter):
     # commands turn's agent, which keeps them for run_in_copy, is named apart and refused while any
     # user or plugin hook is enabled; configured args that widen a turn, and another model route in
     # its environment, refuse it.
-    recipe = "21"
+    # 22: a commands turn's agent doesn't inherit the user's customizations either: it names one
+    # plugin of agent-bus's own (``peer_plugin``: the configured agent-bus server's spec, and
+    # nothing else) in its ``plugins:`` list, so agy offers that server's tools and runs no user or
+    # plugin hook (stub probes, agy 1.6.0, 2026-12-18, #424); such a turn is no longer refused
+    # while a hook is enabled, and its allow rule names that plugin's server.
+    recipe = "22"
     snapshot_cwd = True
     # agy looks a conversation up by id in its own store and takes the turn's directories afresh
     # (recipe note 16; #344).
@@ -3280,7 +3300,8 @@ class AntigravityAdapter(Adapter):
     # The broker's tool, as agy's permission rules name an MCP tool: mcp(<server>/<tool>), where a
     # plugin's server is named <plugin>_<server> (live probe, agy 1.5.27, 2026-12-11: the rule
     # mcp(agent-bus/run_in_copy) left a call to agent-bus's plugin server auto-denied, and
-    # mcp(agent-bus_agent-bus/run_in_copy) let it run).  ``broker_rules`` names the server agy loads.
+    # mcp(agent-bus_agent-bus/run_in_copy) let it run).  ``broker_rules`` names the server of
+    # agent-bus's own plugin, the one a commands turn's agent names (``peer_plugin``, recipe 22).
     broker_tool = "run_in_copy"
     web_tool_names = ("search_web",)
     # Session-only permission rules (Deny wins over any Allow or Ask, in agy's own settings
@@ -3374,11 +3395,6 @@ class AntigravityAdapter(Adapter):
         why = broker.unavailable(self.config, participant=self.participant)
         if why:
             return why
-        # Its agent inherits the user's customizations, hooks included (recipe 21): with a hook
-        # enabled, its turns stay read-only (t-e585fd).
-        why = self.hooks_problem()
-        if why:
-            return why
         server = self.agent_bus_server()
         if server is None:
             return "Antigravity's MCP config has no agent-bus server to run the commands"
@@ -3454,10 +3470,72 @@ class AntigravityAdapter(Adapter):
         return out
 
     def broker_rules(self) -> list[str]:
-        """The allow rules for agent-bus's run_in_copy on the server agy loads."""
-        found = self._agent_bus_server()
-        names = found[1] if found else ["agent-bus_agent-bus"]
-        return [f"mcp({n}/{self.broker_tool})" for n in names]
+        """The allow rule for agent-bus's run_in_copy on the server a commands turn goes through:
+        the one of agent-bus's own plugin (``peer_plugin``), named as agy names a plugin's server."""
+        plugin = self.peer_plugin()
+        name = plugin[0] if plugin else self.peer_plugin_prefix
+        return [f"mcp({name}_agent-bus/{self.broker_tool})"]
+
+    # The plugin a commands turn's agent names (recipe 22): agent-bus's own, under its state
+    # directory, named by a digest of what it holds.
+    peer_plugin_prefix = "agent-bus-peer"
+
+    def peer_plugin(self) -> tuple[str, Path, str] | None:
+        """(name, directory, its mcp_config.json text) of the plugin a commands turn's agent names
+        in its ``plugins:`` list (recipe 22): the agent-bus MCP server agy loads from the turn's
+        HOME (``_agent_bus_server``'s entry, its spec as configured, ``disabled`` aside) and
+        nothing else, so no hook, skill or other server.  An agent with
+        ``inheritCustomizations: false`` that names such a plugin is offered call_mcp_tool for its
+        server only, and runs no user or plugin hook (stub probes, agy 1.6.0, 2026-12-18, #424).
+        Named by a digest of its server's spec, so participants with different HOMEs never share
+        one.  None when agy loads no usable agent-bus server."""
+        found = [x for x in self.agent_bus_servers() if not x.get("problem")]
+        if not found:
+            return None
+        spec = {k: v for k, v in found[0]["spec"].items() if k != "disabled"}
+        text = json.dumps({"mcpServers": {"agent-bus": spec}}, sort_keys=True, indent=2) + "\n"
+        name = f"{self.peer_plugin_prefix}-{hashlib.sha256(text.encode()).hexdigest()[:12]}"
+        return name, cfg.state_dir() / "antigravity-plugin" / name, text
+
+    def write_peer_plugin(self) -> Path | None:
+        """Publish ``peer_plugin``'s directory and return it, or None when there is none.  An
+        existing one counts only as a real directory (not a link) holding exactly its plugin.json
+        and mcp_config.json, as regular files with the expected text; anything else is replaced
+        whole: a new directory, filled beside it, renamed over it (t-da6567, P3)."""
+        plugin = self.peer_plugin()
+        if plugin is None:
+            return None
+        name, d, text = plugin
+        meta = json.dumps({"name": name, "version": "1",
+                           "description": "agent-bus: the MCP server of a headless peer turn that runs commands"},
+                          indent=2) + "\n"
+        want = {"plugin.json": meta, "mcp_config.json": text}
+        if _peer_plugin_intact(d, want):
+            return d
+        d.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        tmp = d.parent / f".{name}.{new_uuid()}.tmp"
+        tmp.mkdir(mode=0o700)
+        try:
+            for fname, body in want.items():
+                (tmp / fname).write_text(body)
+            if os.path.islink(d) or (os.path.lexists(d) and not os.path.isdir(d)):
+                os.unlink(d)
+            elif os.path.lexists(d):
+                old = d.parent / f".{name}.{new_uuid()}.old"
+                try:
+                    os.rename(d, old)
+                except FileNotFoundError:  # a concurrent turn moved it first
+                    old = None
+                if old is not None:
+                    shutil.rmtree(old, ignore_errors=True)
+            try:
+                os.rename(tmp, d)
+            except OSError:
+                if not _peer_plugin_intact(d, want):  # a concurrent turn published it first
+                    raise
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        return d
 
     def workspace_dirs(self, cwd: str, add_dirs: list[str] = ()) -> list[str]:
         """The turn's workspace directories: its own, the added ones, and any in the configured
@@ -3473,22 +3551,29 @@ class AntigravityAdapter(Adapter):
 
     def peer_agent_name(self) -> str:
         """The custom agent a turn runs as: one per web mode, and a commands turn's apart (recipe
-        21), since only its agent inherits the user's customizations (for run_in_copy)."""
-        return f"agent-bus-peer-{'web' if self.web_search else 'noweb'}{'-commands' if self.commands else ''}"
+        21), since only its agent names agent-bus's plugin (recipe 22), and by that plugin's
+        name, so two configurations never share one file."""
+        base = f"agent-bus-peer-{'web' if self.web_search else 'noweb'}"
+        if not self.commands:
+            return base
+        plugin = self.peer_plugin()
+        return f"{base}-commands" + (f"-{plugin[0].rsplit('-', 1)[1]}" if plugin else "")
 
     def peer_agent_text(self) -> tuple[str, str]:
         """(name, the file's text) of the custom agent a turn runs as (``peer_agent``): only
-        ``agent_tools`` (and search_web while web search is on).  A read-only turn's agent takes
-        none of the user's customizations (``inheritCustomizations: false``, recipe 21): agy 1.6.0
-        then runs no user or plugin hook and declares no MCP tool (stub probes, 2026-12-18,
-        t-e585fd), though a configured MCP server's process still starts (so check_isolation
-        stays).  A commands turn's agent inherits them: its MCP tool, run_in_copy, comes from the
-        agent-bus plugin, so its launch is refused while a hook is enabled (``agy_hooks``)."""
+        ``agent_tools`` (and search_web while web search is on).  It takes none of the user's
+        customizations (``inheritCustomizations: false``, recipe 21): agy 1.6.0 then runs no user
+        or plugin hook and declares no MCP tool (stub probes, 2026-12-18, t-e585fd), though a
+        configured MCP server's process still starts (so check_isolation stays).  A commands
+        turn's agent also names agent-bus's own plugin (``peer_plugin``, recipe 22), by its
+        absolute path: agy then offers call_mcp_tool for that plugin's server alone, for
+        run_in_copy, and still runs no hook (#424)."""
         tools = list(self.agent_tools) + (list(self.web_tool_names) if self.web_search else [])
         name = self.peer_agent_name()
-        inherit = "" if self.commands else "inheritCustomizations: false\n"
+        plugin = self.peer_plugin() if self.commands else None
+        plugins = f"plugins: [{json.dumps(str(plugin[1]))}]\n" if plugin else ""
         text = (f"---\nname: {name}\ndescription: agent-bus headless read-only peer\nmainAgent: true\n"
-                f"subagent: false\n{inherit}tools: [{', '.join(tools)}]\n---\n"
+                f"subagent: false\ninheritCustomizations: false\n{plugins}tools: [{', '.join(tools)}]\n---\n"
                 "You are a headless, read-only peer in an agent-bus discussion or review. Follow the "
                 "instructions in the user's message.\n")
         return name, text
@@ -3513,6 +3598,8 @@ class AntigravityAdapter(Adapter):
         repo's .agents doesn't win over it (live probe, agy 1.5.13), and an unknown --agent
         name fails the turn ("unknown agent") rather than falling back to the default."""
         name, text = self.peer_agent_text()
+        if self.commands:
+            self.write_peer_plugin()
         base = cfg.state_dir() / "antigravity-agent"
         agents = base / ".agents" / "agents"
         agents.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -3566,23 +3653,6 @@ class AntigravityAdapter(Adapter):
         own = set((self.stub_route or {}).get("env") or ())
         return sorted(k for k in self.route_env if env.get(k) and k not in own)
 
-    def hooks_problem(self) -> str | None:
-        """Why a commands turn, whose agent inherits the user's customizations, can't run here:
-        the user or plugin hooks agy would run in it (``agy_hooks``), or None."""
-        home = self.config.effective_env(self.participant, "HOME")
-        home = str(Path.home()) if home is None else home
-        if not os.path.isabs(home):
-            return "HOME isn't an absolute path, so agent-bus can't check Antigravity's hooks"
-        try:
-            found = agy_hooks(Path(home) / ".gemini" / "config")
-        except PeerSetupError as e:
-            return str(e)
-        if found:
-            return (f"Antigravity runs hooks ({', '.join(found)}) in every session that inherits the user's "
-                    "customizations, as a turn that runs commands must (for run_in_copy); disable them (`agy plugin "
-                    "disable <name>`, or \"enabled\": false) to let such turns run")
-        return None
-
     def invocation(self, prompt, resume_id, cwd, add_dirs):
         self.check_isolation()
         _agy_workspace_check(self.workspace_dirs(cwd, add_dirs))
@@ -3594,10 +3664,6 @@ class AntigravityAdapter(Adapter):
         if route:
             raise PeerSetupError(f"PEER_SETUP: {', '.join(route)} would give the Antigravity turn another model "
                                  "route or sign-in than its own; refusing to run the turn")
-        if self.commands:
-            why = self.hooks_problem()
-            if why:
-                raise PeerSetupError(f"PEER_SETUP: {why}; refusing to run the turn")
         name, agent_dir = self.peer_agent()
         # --disable-slash-commands: in print mode, no slash command or skill expands from the
         # prompt (peer text included), and no /plan meta-prompt asks for plan and walkthrough
