@@ -549,3 +549,12 @@ def test_a_relative_config_directory_is_refused_wherever_described(copilot_gated
     assert any(f"{var} 'rel/dir' is relative" in p for p in doctor.copilot_policy(ad)["unaccounted"])
     ad.launch_dir = str(copilot_gated["repo"])  # anchored, as doctor's and a worker's launches are (copilot-10)
     assert any(f"{var} 'rel/dir' is relative" in p for p in doctor.copilot_policy(ad)["unaccounted"])
+
+
+@pytest.mark.parametrize("var", ["XDG_CONFIG_HOME", "COPILOT_HOME", "GH_CONFIG_DIR"])
+def test_a_tilde_config_directory_counts_as_relative(copilot_gated, monkeypatch, var):
+    # An environment value is never tilde-expanded, so the turn anchors ``~/dir`` like any
+    # relative directory; the gate must not read it as $HOME/dir (copilot-neon-16).
+    monkeypatch.setenv(var, "~/dir")
+    ad = adapter("copilot", cfg.Config.load())
+    assert any(f"{var} '~/dir' is relative" in p for p in doctor.copilot_policy(ad)["unaccounted"])
