@@ -108,6 +108,12 @@ with a new deadline.
 To collect feedback from peers, use `debrief` (see [Debriefs](#debriefs)), not a one-round
 discussion: a discussion always ends in consensus or `needs_human`.
 
+Consensus means every participant agrees. When a discussion parks with one proposal backed by a
+strict majority of all its participants (silent ones count), its notice and the `threads` line
+say so, `No unanimous agreement. 2 of 3 participants back P2`, followed by who backs what and
+who gave no position. `agent-bus stream --kinds needs_human` can alert you when a discussion parks
+(see [Hearing about discussions that need you](#hearing-about-discussions-that-need-you)).
+
 An agent on another machine can be a peer or a reviewer too, named `agent@host`: see
 [Agents on other machines](#agents-on-other-machines).
 
@@ -2414,7 +2420,7 @@ requested with a commit id that doesn't exist and since redone on another thread
 
 `agent-bus stream [t-1a2b3c …]` (for notification hooks, see
 [Notifications](#notifications-agent-bus-stream)) prints one line per verdict, final answer or
-failure as each arrives.
+failure as each arrives, and with `--kinds needs_human`, one per discussion parked for you.
 
 ### Commands only you can run
 
@@ -2581,6 +2587,54 @@ wrote for you to read (`PR_DRAFT`, see [Reviewing GitHub pull requests](#reviewi
 `PROGRESS <thread> <agent>: [peer_data from <agent>; …] <note> [/peer_data]`. With thread ids it exits once they're
 all closed, failed or (a review) waiting for the author's fix; `--from-start` also reports
 messages from before it started.
+
+### Hearing about discussions that need you
+
+With `needs_human` in `--kinds` (off by default), `stream` prints a line for each discussion
+parked for you with no automatic resume planned:
+
+```text
+NEEDS_HUMAN t-1a2b3c — see agent-bus threads
+```
+
+The line is fixed text and the thread id, never a peer's words or the thread's goal; `agent-bus
+threads` says why it waits and what to run. On startup it lists every discussion already
+waiting, then each new one once. A discussion you resume that parks again is announced again. One
+waiting for an agent's usage to reset is left out while its automatic resume is planned, and
+announced if that resume is given up. It reads the bus itself, so it hears about a discussion
+whose starting session has long exited. Nothing is remembered between runs: a restarted stream
+lists the backlog again.
+
+A desktop notification for each, with `notify-send`:
+
+```sh
+agent-bus stream --kinds needs_human \
+  | grep --line-buffered '^NEEDS_HUMAN ' \
+  | while read -r _ thread _; do
+      notify-send "agent-bus" "Discussion $thread needs you: agent-bus threads"
+    done
+```
+
+To keep it running, a systemd user unit, `~/.config/systemd/user/agent-bus-needs-human.service`
+(it needs the same `PATH`, and `AGENT_BUS_DB` or `AGENT_BUS_CONFIG` if you set them, as your shell; `notify-send`
+needs your session's D-Bus, which a user unit started from a graphical session has):
+
+```ini
+[Unit]
+Description=Notify when an agent-bus discussion needs me
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/env bash -c 'set -o pipefail; agent-bus stream --kinds needs_human | grep --line-buffered "^NEEDS_HUMAN " | while read -r _ thread _; do notify-send agent-bus "Discussion $thread needs you: agent-bus threads"; done'
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=graphical-session.target
+```
+
+Then `systemctl --user daemon-reload && systemctl --user enable --now agent-bus-needs-human`.
 
 ## Rex sessions and wake-ups
 

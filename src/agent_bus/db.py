@@ -1414,8 +1414,8 @@ class Bus:
             self.conn.execute("UPDATE jobs SET status='cancelled', error='the discussion deadline passed before "
                               "it started', updated_at=? WHERE thread_id=? AND status='queued'", (_now(), thread_id))
             self.set_thread(thread_id, blind=0)
-            self._post(thread_id, SYSTEM, "No consensus (deadline reached). Needs the human user.\n"
-                       + format_dissent(self.dissent(thread_id)), "status", None,
+            self._post(thread_id, SYSTEM, no_consensus(self.dissent(thread_id), t["participants"],
+                                                       "deadline reached"), "status", None,
                        None if t["initiator"] == HUMAN else t["initiator"], {})
         return True
 
@@ -2392,6 +2392,25 @@ def deadline_message(t: dict, parked: bool, refused: str = "takes no more propos
              else "its worker is wrapping up and will park it as needs_human")
     return (f"the deadline of discussion {t['id']} passed at {when}, so it {refused}; "
             f"{state}. The human user can run `agent-bus resume {t['id']}` to reopen it with a new deadline.")
+
+
+def majority(d: dict, participants: list[str]) -> str:
+    """"No unanimous agreement. 2 of 3 participants back P2." when one proposal has a strict
+    majority of all the discussion's participants, silent and missing ones included, but not
+    all of them (#409); otherwise ""."""
+    leader = d["leading_proposal"]
+    n, total = len(d["backing"].get(leader) or []), len(participants)
+    if not leader or not 2 * n > total or n >= total:
+        return ""
+    return f"No unanimous agreement. {n} of {total} participants back {leader}."
+
+
+def no_consensus(d: dict, participants: list[str], why: str) -> str:
+    """A discussion's notice when it is parked without consensus for ``why`` (deadline
+    reached, rounds used), with the breakdown of positions and missing votes."""
+    head = majority(d, participants)
+    head = f"{head[:-1]} ({why})." if head else f"No consensus ({why})."
+    return f"{head} Needs the human user.\n{format_dissent(d)}"
 
 
 def format_dissent(d: dict) -> str:
