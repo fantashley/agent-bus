@@ -181,6 +181,31 @@ new yes.
 Resolving a thread needs write access to the repo (or being the PR's author); if GitHub refuses,
 the reply stands and `post` says which threads it couldn't resolve.
 
+**The PR moved on and the user still wants this pass posted.** An author who pushes often can
+outrun the reviewers, so that the draft is stale by the time the user reads it. Only when the
+user asks to post the reviewed pass anyway (on the head it reviewed, as outdated comments), run:
+
+```sh
+agent-bus pr show <draft dir> --stale-head
+```
+
+It writes a copy next to the draft (`<draft dir>-stale`) whose review body adds "This review
+covers commit `<sha>`. The PR has moved on since this review.", and prints its `draft.md`, its
+digest and the post command. That copy is a new draft: show it and get a yes for it, as in
+**Approval before posting** (a yes to the original isn't one), then run the printed command:
+
+```sh
+agent-bus pr post "$PR" --approved <the copy's digest> --allow-stale-head
+```
+
+Never add `--allow-stale-head` on your own: it posts only such a copy, and the copy only with
+it. Later drafts reply on its comments and resolve them as usual. It refuses a PR that hasn't
+moved on (post the original), a retarget, a reviewed head whose merge base changed (a
+force-pushed base branch), a pass older than one already posted or whose post was abandoned
+unfinished, and, before the review is
+sent, a newer pass that has finished: draft and post that one instead. A newer pass that is
+still running doesn't block it.
+
 ## 5. Update (the author pushed or replied)
 
 Re-review when the user asks ("update the review of PR N"). Run:
@@ -242,7 +267,7 @@ keeps its edits; only if it doesn't, run `pr draft`. For any draft you edited, `
 | `a v1 state file exists` | `agent-bus pr import`, once the user agrees to take over every v1 state file |
 | `import` skips a file: `a post didn't finish` | a v1 post of that PR is in flight: the user finishes it with the helper's last version (the README says where), or, if the author has pushed since, reruns that post and then the helper's `reviewed --abandon-unfinished`; then imports again |
 | `draft` says no verdict on the head yet | `wait` for the review first |
-| `post` says the draft is stale or the PR moved on | run `pr update`; then wait, draft, show and get a new yes |
+| `post` says the draft is stale or the PR moved on | run `pr update`; then wait, draft, show and get a new yes (or, if the user asks to post this pass anyway, see **The PR moved on** in section 4) |
 | `gh` refuses a comment's line | the line moved or isn't in the diff: move that finding into the review body |
 | the PR was force-pushed | fine: the follow-up diff is rebase-aware, and old heads stay pinned |
 | `the review ... was finished` | if the user wants it reviewed again, `pr review` starts a new review on a new thread; no draft of the finished one can be posted |

@@ -600,7 +600,7 @@ def build_draft(state: dict, history: dict, diff: str, ai_label: str | None = No
                  for fid in pending]
     return {"host": state["host"], "repo": state["repo"], "pr": state["pr"], "thread": state["thread"],
             "key": key, "revision": state["revision"], "pass": rv["passes"], "head": head, "base": state["base"],
-            "review": review, "replies": replies, "resolve": resolve, "resolve_threads": resolve_threads,
+            "base_ref": state.get("base_ref") or None, "review": review, "replies": replies, "resolve": resolve, "resolve_threads": resolve_threads,
             "unresolve": unresolve, "settled_in_body": {fid: st for fid, st, _ in settled_in_body},
             "reopen": reopen}
 
@@ -619,19 +619,27 @@ def one_line(text: str) -> str:
 
 
 def payload(draft: dict) -> dict:
-    """Exactly what `post` sends: what the digest covers."""
+    """Exactly what `post` sends: what the digest covers.  The base branch and the stale-head mark
+    (#412) only when the draft has them, so a draft made before them keeps its digest."""
     return {k: draft[k] for k in ("host", "repo", "pr", "thread", "key", "revision", "pass", "base", "head", "review",
                                   "replies", "resolve", "resolve_threads", "unresolve", "settled_in_body",
-                                  "reopen")}
+                                  "reopen", "base_ref", "stale_head") if k in draft}
 
 
 def digest(draft: dict) -> str:
     return hashlib.sha256(json.dumps(payload(draft), sort_keys=True).encode()).hexdigest()[:16]
 
 
+STALE_NOTE = "This review covers commit `{}`. The PR has moved on since this review."
+
+
 def validate(draft: dict) -> None:
     if draft["review"]["commit_id"] != draft["head"]:
         raise Fail("the review's commit_id isn't the draft's head: don't edit it")
+    if "stale_head" in draft and (draft["stale_head"] is not True
+                                  or STALE_NOTE.format(draft["head"]) not in draft["review"]["body"]):
+        raise Fail("a stale-head draft's review body must keep the line saying which commit it covers: "
+                   "make the copy again with `agent-bus pr show <draft> --stale-head`")
     checked(draft["review"]["body"], "review body")
     for c in draft["review"]["comments"]:
         checked(c["body"], f"comment on {c['path']}:{c['line']}")
@@ -641,11 +649,16 @@ def validate(draft: dict) -> None:
 
 def render_markdown(draft: dict) -> str:
     """What the human reads before approving, rendered from the payload `post` sends."""
-    url = f"https://{draft['host']}/{draft['repo']}/pull/{draft['pr']}"
-    out = [f"# Draft review for {draft['host']}/{draft['repo']}#{draft['pr']} at {draft['head'][:12]}",
+    url = draft_url(draft)
+    stale = draft.get("stale_head")
+    out = [f"# Draft review for {draft['host']}/{draft['repo']}#{draft['pr']} at {draft['head'][:12]}"
+           + (" (stale head)" if stale else ""),
            "", f"Nothing has been posted. Digest: `{digest(draft)}`. Only once the human user has read and "
-           f"approved exactly this draft is it posted, with `agent-bus pr post {url} --approved {digest(draft)}`.", "",
-           f"## Review ({draft['review']['event']})", "", draft["review"]["body"], ""]
+           f"approved exactly this draft is it posted, with `{post_command(draft, url)}`.", ""]
+    if stale:
+        out += [f"The PR has moved on since this pass reviewed {draft['head'][:12]}: this copy is posted on that "
+                "commit, where GitHub shows its inline comments as outdated.", ""]
+    out += [f"## Review ({draft['review']['event']})", "", draft["review"]["body"], ""]
     if draft["review"]["comments"]:
         out += ["## Inline comments", ""]
         for c in draft["review"]["comments"]:
@@ -664,6 +677,42 @@ def render_markdown(draft: dict) -> str:
         out += ["## Threads to unresolve (reopened)", ""]
         out += [f"- {u['finding']} (on comment {u['comment_id']})" for u in draft["unresolve"]] + [""]
     return "\n".join(out)
+
+
+def draft_url(draft: dict) -> str:
+    return f"https://{draft['host']}/{draft['repo']}/pull/{draft['pr']}"
+
+
+def draft_dir_name(draft: dict) -> str:
+    """One directory per revision, pass and head, so a newer draft never overwrites an older one."""
+    return f"{draft['revision']}-{draft['pass']}-{draft['head'][:12]}"
+
+
+def post_command(draft: dict, url: str) -> str:
+    return f"agent-bus pr post {url} --approved {digest(draft)}" + (" --allow-stale-head" if draft.get("stale_head") else "")
+
+
+def stale_copy(src: Path) -> tuple[Path, str]:
+    """A copy of the draft in `src` for posting after the PR has moved on (#412): its review body
+    says which commit it covers and that the PR has moved on, and it is marked, so its digest is
+    another one the human approves as such.  The original stays as it was."""
+    try:
+        draft = json.loads((src / "draft.json").read_text())
+        validate(draft)
+    except (OSError, KeyError, TypeError, ValueError) as e:
+        raise Fail(f"can't read the draft in {src}: {e}") from e
+    if draft.get("stale_head"):
+        raise Fail(f"the draft in {src} is already a stale-head copy")
+    if not draft.get("base_ref"):
+        raise Fail("the draft doesn't record its base branch (it was made by an older agent-bus): it can't be "
+                   "posted on a stale head")
+    first, _, rest = draft["review"]["body"].partition("\n")
+    body = f"{first}\n\n{STALE_NOTE.format(draft['head'])}" + (f"\n{rest}" if rest else "")
+    copy = {**draft, "review": {**draft["review"], "body": body}, "stale_head": True}
+    # Next to the drafts `post` looks among, also when `src` is a posted draft's kept copy.
+    root = src.parent.parent if src.parent.name == "approved" else src.parent
+    out = root / f"{draft_dir_name(draft)}-stale"
+    return out, write_draft(out, copy)
 
 
 def write_draft(out: Path, draft: dict) -> str:
@@ -851,11 +900,15 @@ def history_of(bus: Bus, thread: str) -> dict:
 # ------------------------------------------------------------------ post
 
 
-def post(store: Store, draft_dir: Path, approved: str, forget_attempt: bool = False) -> dict:
+def post(store: Store, draft_dir: Path, approved: str, forget_attempt: bool = False,
+         allow_stale_head: bool = False) -> dict:
     """Post an approved draft: the review, then the replies, then the thread changes.
 
     Every write is preceded by a freshness check (the draft is still the thread's latest pass,
-    and the PR still has its head and merge base).  Each step first looks for its own marker
+    and the PR still has its head and merge base).  A stale-head copy (`pr show --stale-head`),
+    posted only with ``allow_stale_head`` (#412), needs only that the PR kept its base branch and
+    the reviewed head's merge base, and that no newer pass was posted; the review starts only if
+    the PR has moved on and no newer pass has finished.  Each step first looks for its own marker
     among the posting account's posts, so rerunning a post that failed midway (or whose response
     was lost) only does what is left.  An attempt whose outcome is unknown stays bound to its
     draft and account; only a write GitHub refused (HTTP 4xx) frees it for an edited draft."""
@@ -866,6 +919,14 @@ def post(store: Store, draft_dir: Path, approved: str, forget_attempt: bool = Fa
             raise Fail(f"the draft's digest is {digest(draft)}, not {approved}: it changed since it was shown; "
                        "run `agent-bus pr show`, read it again, and post with that digest")
         validate(draft)
+        stale = bool(draft.get("stale_head"))
+        if stale and not allow_stale_head:
+            raise Fail("this draft is a stale-head copy: it is posted only with --allow-stale-head, once the user "
+                       "approved it as such")
+        if allow_stale_head and not stale:
+            raise Fail(f"--allow-stale-head posts only a stale-head copy: run `agent-bus pr show "
+                       f"{store.drafts / draft_dir_name(draft)} --stale-head`, show the user that copy, and post "
+                       "its digest")
         # Keep a copy for retries (redrafting or editing can't change what one sends), written whole
         # and renamed; this draft, whose digest was just checked, is what gets posted.
         kept = store.drafts / "approved" / approved / "draft.json"
@@ -887,12 +948,18 @@ def post(store: Store, draft_dir: Path, approved: str, forget_attempt: bool = Fa
             raise Fail("the draft is for another PR or review thread")
         if not state.get("base_ref"):
             raise Fail("this review was imported without its base branch: run `agent-bus pr update` first")
-        if ((draft["revision"], draft["base"], draft["head"])
-                != (state["revision"], state["base"], state["last_reviewed_head"])
-                or draft["pass"] < state.get("posted_pass", 0)):
-            raise Fail("the draft is for an earlier revision or pass than the latest one: draft again")
+        if draft["pass"] < state.get("posted_pass", 0):
+            raise Fail("the draft is for an earlier revision or pass than one already posted: draft again")
+        if not stale and ((draft["revision"], draft["base"], draft["head"])
+                          != (state["revision"], state["base"], state["last_reviewed_head"])):
+            raise Fail("the draft is for an earlier revision or pass than the latest one: draft again (or, to post "
+                       "this pass on the head it reviewed, see `agent-bus pr show <draft> --stale-head`)")
         if key in (state.get("posted") or []):
             raise Fail(f"a review for {key} was already posted")
+        if key in (state.get("abandoned") or []):
+            # Its review may have landed under another account, unseen by the marker lookup.
+            raise Fail(f"a post of {key} was abandoned unfinished (`update --abandon-unfinished`): what it sent "
+                       "isn't known, so no draft of that pass is posted")
         if draft["revision"] == 0 and draft["head"] in (state.get("posted_heads") or []):
             # Imported from the oldest v1 state files, which recorded posted heads only.
             raise Fail(f"the v1 helper already posted a review at {draft['head'][:12]}: post again once the "
@@ -906,17 +973,38 @@ def post(store: Store, draft_dir: Path, approved: str, forget_attempt: bool = Fa
         base = f"repos/{state['repo']}/pulls/{state['pr']}"
         findings = state.setdefault("findings", {})
 
-        def fresh() -> None:
+        def fresh(admission: bool = False) -> None:
             """Still the thread's latest pass, and the PR still at this head and merge base (a
-            push, retarget or base merge while the draft waited makes it stale)."""
+            push, retarget or base merge while the draft waited makes it stale).  A stale-head
+            copy needs only the same base branch and the reviewed head's merge base, and, before
+            its review (``admission``), a PR that has moved on and no newer finished pass: once
+            the review has landed, the rest of the post follows it whatever the thread does."""
             history = history_of(bus, state["thread"])
-            if (((history.get("thread") or {}).get("id"), history_pass(history),
-                 (history.get("review") or {}).get("head_commit_id")) != (state["thread"], draft["pass"], draft["head"])):
-                raise Fail("the review thread has moved on since this draft (a newer pass or head): draft again")
+            if stale:
+                if (history.get("thread") or {}).get("id") != state["thread"]:
+                    raise Fail("the review thread has changed since this draft: draft again")
+                # Every pass before the latest has finished; the latest has unless a job runs.
+                latest = history_pass(history)
+                if admission and (latest - 1 > draft["pass"]
+                                  or (latest > draft["pass"] and not bus.active_job(state["thread"]))):
+                    raise Fail(f"a newer pass ({history_pass(history)}) has finished on {state['thread']} since this "
+                               "draft: draft and post that one instead (`agent-bus pr draft`)")
+            elif (((history.get("thread") or {}).get("id"), history_pass(history),
+                   (history.get("review") or {}).get("head_commit_id")) != (state["thread"], draft["pass"], draft["head"])):
+                raise Fail("the review thread has moved on since this draft (a newer pass or head): draft again, or, "
+                           "to post this pass on the head it reviewed, see `agent-bus pr show <draft> --stale-head`")
             pr = json.loads(api(["api", base]))
-            if (pr["head"]["sha"], pr["base"]["ref"]) != (draft["head"], state["base_ref"]):
+            if stale:
+                if pr["base"]["ref"] != draft["base_ref"]:
+                    raise Fail(f"the PR now targets {pr['base']['ref']}, not the draft's {draft['base_ref']}: "
+                               "a stale-head draft isn't posted across a retarget")
+                if admission and pr["head"]["sha"] == draft["head"]:
+                    raise Fail(f"the PR is still at the draft's head {draft['head'][:12]}: it hasn't moved on, so "
+                               "post the original draft, without --allow-stale-head")
+            elif (pr["head"]["sha"], pr["base"]["ref"]) != (draft["head"], state["base_ref"]):
                 raise Fail(f"the PR is now at {pr['head']['sha'][:12]} on {pr['base']['ref']}, not the draft's "
-                           f"{draft['head'][:12]} on {state['base_ref']}: run `agent-bus pr update`")
+                           f"{draft['head'][:12]} on {state['base_ref']}: run `agent-bus pr update` (or, to post "
+                           "this pass on the head it reviewed, see `agent-bus pr show <draft> --stale-head`)")
             # By commit ids, not the branch name (which may hold characters an endpoint can't).
             cmp = json.loads(api(["api", f"repos/{state['repo']}/compare/{full_sha(pr['base']['sha'], 'base')}"
                                          f"...{draft['head']}"]))
@@ -997,7 +1085,7 @@ def post(store: Store, draft_dir: Path, approved: str, forget_attempt: bool = Fa
                                                               "login": me, "step": "retry", "actor": actor(bus)})
             readback(review_id)  # recover what landed before anything else, stale or not
         else:
-            fresh()
+            fresh(admission=True)
             new = {fid for c in draft["review"]["comments"] for fid in own_markers(c["body"])} | body_findings(draft)
             clash = sorted(new & set(findings))
             if clash:
@@ -1297,7 +1385,9 @@ def update_locked(bus: Bus, store: Store, abandon_unfinished: bool = False,
         if (base, head, info["baseRefName"]) == (state["base"], state["last_reviewed_head"], state.get("base_ref")):
             raise Fail(f"a post of {state['posting']['key']} didn't finish and the PR hasn't changed: rerun that "
                        "`agent-bus pr post` (with --forget-attempt only if GitHub shows no review from it)")
-        # In the same write as a new revision, which makes the attempt's draft unpostable at once.
+        # In the same write as a new revision, which makes the attempt's draft unpostable at once
+        # (its stale-head copies, which skip the revision check, by its key).
+        state["abandoned"] = sorted(set(state.get("abandoned") or []) | {state["posting"]["key"]})
         state["posting"] = None
         state["revision"] = state.get("revision", 0) + 1
         store.save(state)
@@ -1387,8 +1477,7 @@ def make_draft(bus: Bus, store: Store, state: dict, ai_label: str | None = None,
     if (state.get("posting") or {}).get("key") == draft["key"]:
         raise Fail(f"a post of this pass didn't finish: rerun `agent-bus pr post {store.url} --approved "
                    f"{state['posting']['digest']}` instead of drafting again")
-    # One directory per revision and pass, so a newer draft never overwrites an older one.
-    return store.drafts / f"{draft['revision']}-{draft['pass']}-{draft['head'][:12]}", draft
+    return store.drafts / draft_dir_name(draft), draft
 
 
 def find_draft(store: Store, approved: str) -> Path:
@@ -1404,11 +1493,11 @@ def find_draft(store: Store, approved: str) -> Path:
                "prints the digest to approve")
 
 
-def cmd_post(bus: Bus, url: str, approved: str, forget_attempt: bool = False) -> dict:
+def cmd_post(bus: Bus, url: str, approved: str, forget_attempt: bool = False, allow_stale_head: bool = False) -> dict:
     store = Store.of(bus, url)
     if not re.fullmatch(r"[0-9a-f]{16}", approved or ""):
         raise Fail("--approved takes the 16-character digest of the draft you read and approved")
-    return post(store, find_draft(store, approved), approved, forget_attempt)
+    return post(store, find_draft(store, approved), approved, forget_attempt, allow_stale_head)
 
 
 def cmd_finish(bus: Bus, url: str, reason: str) -> str:
@@ -1607,11 +1696,16 @@ def add_parser(sub) -> None:
     c.add_argument("--no-resolve", action="store_true", help="reply on settled threads but don't resolve them")
     c = s.add_parser("show", help="re-render a draft after editing its draft.json, and print its digest")
     c.add_argument("draft", help="the draft's directory")
+    c.add_argument("--stale-head", action="store_true",
+                   help="write a copy to post after the PR has moved on, on the head it reviewed (its own digest)")
     c = s.add_parser("post", help="post a draft you read and approved, by its digest")
     c.add_argument("url")
     c.add_argument("--approved", metavar="DIGEST", required=True, help="the digest of the draft you approved")
     c.add_argument("--forget-attempt", action="store_true",
                    help="drop an earlier attempt of this post whose outcome is unknown (check GitHub first)")
+    c.add_argument("--allow-stale-head", action="store_true",
+                   help="post a stale-head copy (`pr show --stale-head`) on the head it reviewed, though the PR "
+                        "has moved on")
     c = s.add_parser("finish", help="end the review (the PR merged or closed, or you've seen enough)")
     c.add_argument("url")
     c.add_argument("--reason", required=True)
@@ -1639,6 +1733,12 @@ def run(bus: Bus, a: argparse.Namespace) -> int:
         out, dig = cmd_draft(bus, a.url, a.ai_label, a.event, not a.no_resolve)
         print(f"{out / 'draft.md'}\ndigest {dig}\nshow it to the user; only once they approve exactly this draft, post it with:\n"
               f"  agent-bus pr post {Store.of(bus, a.url).url} --approved {dig}")
+    elif a.pr_cmd == "show" and a.stale_head:
+        out, dig = stale_copy(Path(a.draft))
+        draft = json.loads((out / "draft.json").read_text())
+        print(f"{out / 'draft.md'}\ndigest {dig}\nshow it to the user; only once they approve exactly this draft, "
+              f"posted on the head it reviewed, post it with:\n  "
+              f"{post_command(draft, draft_url(draft))}")
     elif a.pr_cmd == "show":
         out = Path(a.draft)
         try:
@@ -1647,7 +1747,7 @@ def run(bus: Bus, a: argparse.Namespace) -> int:
         except (OSError, KeyError, TypeError, ValueError) as e:
             raise Fail(f"can't show the draft in {out}: {e}") from e
     elif a.pr_cmd == "post":
-        print(json.dumps(cmd_post(bus, a.url, a.approved, a.forget_attempt)))
+        print(json.dumps(cmd_post(bus, a.url, a.approved, a.forget_attempt, a.allow_stale_head)))
     elif a.pr_cmd == "finish":
         print(cmd_finish(bus, a.url, a.reason))
     elif a.pr_cmd == "watch":
