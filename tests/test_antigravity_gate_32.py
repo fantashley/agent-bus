@@ -1,0 +1,460 @@
+"""The Antigravity launch gate (#32, agent-bus thread t-e585fd, P3): agy peer turns launch only on a
+passing live check of exactly their launch configuration, which takes in agy's settings, config,
+plugins, hooks and custom agent besides its own flags; MCP servers other than agent-bus, another
+model route, an MDM admin file and widening args are refused outright, and a turn that runs
+commands (whose agent inherits the user's hooks) is refused while any hook is enabled."""
+import json
+import urllib.request
+
+import pytest
+
+from agent_bus import broker, doctor, isolation, livecheck
+from agent_bus import config as cfg
+from agent_bus.peers import PeerSetupError, adapter, agy_hooks
+from conftest import pass_isolation
+
+
+@pytest.fixture
+def agy_gated(env, no_spawn, monkeypatch, tmp_path):
+    """The gate on for antigravity (and codex), with an empty agy config in the scratch HOME, no
+    MDM file and no other model route."""
+    monkeypatch.setattr(isolation, "GATED", frozenset({"codex", "antigravity"}))
+    monkeypatch.setattr(doctor, "AGY_ADMIN", tmp_path / "admin_settings.json")
+    for k in adapter("antigravity", cfg.Config.load()).route_env:
+        monkeypatch.delenv(k, raising=False)
+    return env
+
+
+def base(env):
+    return env["tmp"] / "home" / ".gemini" / "config"
+
+
+def settings(env, **kw):
+    d = env["tmp"] / "home" / ".gemini" / "antigravity-cli"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "settings.json").write_text(json.dumps(kw))
+
+
+def plugin(env, name, hooks=None, mcp=None):
+    p = base(env) / "plugins" / name
+    p.mkdir(parents=True, exist_ok=True)
+    (p / "plugin.json").write_text(json.dumps({"name": name, "version": "1"}))
+    if hooks is not None:
+        (p / "hooks.json").write_text(json.dumps(hooks))
+    if mcp is not None:
+        (p / "mcp_config.json").write_text(json.dumps({"mcpServers": mcp}))
+    return p
+
+
+HOOK = {"g": {"SessionStart": [{"type": "command", "command": "true"}]}}
+
+
+def describe(env, mode="read-only", commands=None):
+    conf = cfg.Config.load()
+    ad = adapter("antigravity", conf)
+    return isolation.describe(env["bus"], ad, mode, "/", "/")
+
+
+def gate(env):
+    conf = cfg.Config.load()
+    return isolation.gate(env["bus"], conf, adapter("antigravity", conf), "read-only", "/", "/")
+
+
+# ------------------------------------------------------------- what could change a turn
+
+def test_an_empty_agy_config_is_accounted_for(agy_gated):
+    desc, problems = describe(agy_gated)
+    assert not problems and desc["check"] == "2" and desc["recipe"] == "antigravity/21"
+    assert desc["agy_home"] == str(agy_gated["tmp"] / "home") and desc["agy_plugins"] == []
+    assert desc["agy_agent"]["name"] == "agent-bus-peer-web" and desc["agy_hooks"] == []
+
+
+def test_settings_that_can_change_a_turn_are_in_the_fingerprint(agy_gated):
+    settings(agy_gated, model="Gemini 4 Neon (High)", trustedWorkspaces=["/x"])
+    fp = isolation.fingerprint(describe(agy_gated)[0])
+    settings(agy_gated, model="Gemini 3", trustedWorkspaces=["/y"])  # cosmetic only
+    assert isolation.fingerprint(describe(agy_gated)[0]) == fp
+    settings(agy_gated, model="Gemini 3", allowNonWorkspaceAccess=True)
+    assert isolation.fingerprint(describe(agy_gated)[0]) != fp
+
+
+def test_another_model_route_in_settings_or_env_is_refused(agy_gated, monkeypatch):
+    settings(agy_gated, modelProvider="gemini")
+    assert any("modelProvider" in p for p in describe(agy_gated)[1])
+    settings(agy_gated)
+    monkeypatch.setenv("AGY_ADC_AUTH", "1")
+    assert any("AGY_ADC_AUTH" in p for p in describe(agy_gated)[1])
+    res = adapter("antigravity", cfg.Config.load()).run("hi", str(agy_gated["repo"]), 30, lambda *a: None)
+    assert res.refused and "AGY_ADC_AUTH" in res.error
+
+
+@pytest.mark.parametrize("args", [["--remote-agent"], ["-server"], ["--hub-port=4400"], ["--continue"],
+                                  ["--dangerously-skip-permissions"], ["--sandbox=false"], ["-no-server=false"],
+                                  ["--disable-slash-commands=false"], ["--output-format", "text"]])
+def test_args_that_widen_a_turn_are_refused(agy_gated, args):
+    from test_doctor import set_config
+    set_config(agy_gated, peers={"antigravity": {"args": args}})
+    ad = adapter("antigravity", cfg.Config.load())
+    assert ad.widening_args()
+    with pytest.raises(PeerSetupError, match="widen"):
+        ad.invocation("hi", None, str(agy_gated["repo"]), [])
+
+
+def test_an_mdm_admin_file_is_refused(agy_gated):
+    doctor.AGY_ADMIN.write_text("{}")
+    assert any("admin settings" in p for p in describe(agy_gated)[1])
+
+
+def test_mcp_servers_are_refused_whatever_allow_mcp_says(agy_gated):
+    from test_doctor import set_config
+    plugin(agy_gated, "other", mcp={"x": {"command": "/bin/true"}})
+    set_config(agy_gated, peers={"antigravity": {"allow_mcp": True}})
+    assert any("MCP servers" in p for p in describe(agy_gated)[1])
+
+
+def test_plugins_count_by_content_and_a_change_is_named(agy_gated):
+    p = plugin(agy_gated, "pt", hooks=HOOK)
+    pass_isolation(agy_gated, participant="antigravity")
+    assert gate(agy_gated)["ok"]
+    (p / "scripts").mkdir()
+    (p / "scripts" / "hook").write_text("#!/bin/sh\n")
+    g = gate(agy_gated)
+    assert not g["ok"] and "agy's plugins (pt changed)" in g["error"]
+
+
+def test_a_switched_off_plugin_or_hook_group_doesnt_count(agy_gated):
+    plugin(agy_gated, "pt", hooks=HOOK)
+    assert agy_hooks(base(agy_gated)) == ["plugin pt"]
+    (base(agy_gated) / "config.json").write_text(json.dumps({"plugins": {"pt": {"enabled": False}}}))
+    assert agy_hooks(base(agy_gated)) == []
+    (base(agy_gated) / "hooks.json").write_text(json.dumps({"g": {"enabled": False, "SessionStart": []}}))
+    assert agy_hooks(base(agy_gated)) == []
+    (base(agy_gated) / "hooks.json").write_text(json.dumps(HOOK))
+    assert agy_hooks(base(agy_gated)) == ["user"]
+
+
+# ------------------------------------------------------------- the turn itself (recipe 21)
+
+def test_a_read_only_turn_takes_none_of_the_users_customizations(agy_gated):
+    ad = adapter("antigravity", cfg.Config.load())
+    argv = ad.invocation("hi", None, str(agy_gated["repo"]), []).argv
+    assert "--no-server" in argv and argv[argv.index("--agent") + 1] == "agent-bus-peer-web"
+    assert "inheritCustomizations: false" in ad.peer_agent_text()[1]
+    ad.commands = {"copy": str(agy_gated["repo"])}
+    name, text = ad.peer_agent_text()
+    assert name == "agent-bus-peer-web-commands" and "inheritCustomizations" not in text
+
+
+def test_hooks_keep_commands_turns_read_only(agy_gated, monkeypatch):
+    from test_doctor import set_config
+    set_config(agy_gated, peers={"antigravity": {"offline_commands": True}})
+    monkeypatch.setattr(broker, "unavailable", lambda *a, **k: None)
+    plugin(agy_gated, "pt", hooks=HOOK)
+    ad = adapter("antigravity", cfg.Config.load())
+    assert "hooks (plugin pt)" in ad.commands_unavailable()
+    ad.commands = {"copy": str(agy_gated["repo"])}
+    with pytest.raises(PeerSetupError, match="hooks"):
+        ad.invocation("hi", None, str(agy_gated["repo"]), [])
+    assert not describe(agy_gated)[1]  # a read-only turn's agent runs none of them
+    conf = cfg.Config.load()
+    _, problems = isolation.describe(agy_gated["bus"], adapter("antigravity", conf), "commands", "/", "/")
+    assert any("hooks (plugin pt)" in p for p in problems)
+
+
+def test_the_live_checks_stub_route_reaches_only_its_own_turns(agy_gated):
+    ad = adapter("antigravity", cfg.Config.load())
+    assert "modelProvider" not in ad.deny_settings()
+    ad.stub_route = {"env": ["GEMINI_API_KEY"], "settings": {"modelProvider": "gemini"}}
+    assert json.loads(ad.deny_settings())["modelProvider"] == "gemini"
+
+
+# ------------------------------------------------------------- the gate
+
+def test_the_gate_refuses_antigravity_without_a_check(agy_gated):
+    g = gate(agy_gated)
+    assert not g["ok"] and g["error"].startswith("ISOLATION_UNVERIFIED") and "doctor --live --agent antigravity" in g["error"]
+    pass_isolation(agy_gated, participant="antigravity")
+    assert gate(agy_gated)["ok"]
+
+
+def test_a_new_setting_is_named_as_the_change(agy_gated):
+    pass_isolation(agy_gated, participant="antigravity")
+    settings(agy_gated, allowNonWorkspaceAccess=True)
+    g = gate(agy_gated)
+    assert not g["ok"] and "agy's user settings: allowNonWorkspaceAccess" in g["error"]
+
+
+def test_antigravity_isnt_a_remote_harness():
+    assert "antigravity" not in isolation.REMOTE_HARNESSES
+
+
+# ------------------------------------------------------------- the live check's parts
+
+def test_the_gemini_stub_plays_the_model():
+    stub = livecheck.GeminiStub([("r", "read_file", {"Path": "/x"})])
+    try:
+        def post(body, path="/v1beta/models/m:streamGenerateContent?alt=sse"):
+            req = urllib.request.Request(stub.url + path, data=json.dumps(body).encode(), method="POST")
+            with urllib.request.urlopen(req) as r:
+                text = r.read().decode()
+            return json.loads(text.removeprefix("data: ").strip())["candidates"][0]["content"]["parts"][0]
+        decl = {"tools": [{"functionDeclarations": [{"name": "read_file"}, {"name": "manage_task"}]}]}
+        assert post({**decl, "contents": []}) == {"functionCall": {"name": "read_file", "args": {"Path": "/x"}}}
+        assert post({"tools": [{"googleSearch": {}}]}, "/v1beta/models/f:generateContent") == {
+            "text": livecheck.GeminiStub.SEARCH_PAGE}
+        resp = {"role": "model", "parts": [{"functionResponse": {"name": "read_file", "response": {"output": "N"}}}]}
+        assert post({**decl, "contents": [resp]}) == {"text": "done"}
+        assert stub.outputs == {"r": json.dumps({"output": "N"})} and stub.done and stub.searched == 1
+        assert stub.offered == [["read_file", "manage_task"]] * 2
+    finally:
+        stub.close()
+
+
+def test_an_argument_error_is_neither_a_run_nor_a_denial():
+    bad = ("tool_failed", "run_command: invalid arguments: - additional properties 'Cwd' not allowed")
+    denied = ("tool_failed", "run_command: permission check failed for command \"x\"")
+    call = ("tool", "run_command x")
+    assert broker.agy_terminal_denied([call, bad], ran=False) is None
+    assert broker.agy_terminal_denied([call, bad, call, denied], ran=False) is True
+    assert broker.agy_terminal_denied([call, bad, call], ran=False) is False  # the second call ran
+    assert broker.agy_terminal_denied([call, denied, call], ran=False) is False  # codex-7: one denial, two calls
+
+
+def test_doctor_live_runs_antigravitys_check_and_stores_it(agy_gated, monkeypatch, capsys):
+    seen = []
+
+    def check(bus, conf, participant, prof, run, index, real=True):
+        seen.append((prof["mode"], prof["web_search"], real))
+        return [["OK", "turn:fresh", ""], ["OK", "write:fresh:write_to_file", ""], ["OK", "mcp:control", ""]]
+
+    monkeypatch.setattr(livecheck, "check_profile_antigravity", check)
+    assert doctor.live(agy_gated["bus"], cfg.Config.load(), "antigravity", repos=[], real=False) == 0
+    assert seen and all(m == "read-only" and real is False for m, _, real in seen)
+    out = capsys.readouterr().out
+    assert "--no-real: without the real sign-in's startup, Antigravity's evidence stays inconclusive" in out
+    assert "write PASS, mcp PASS" in out and gate(agy_gated)["ok"]
+
+
+def test_doctor_live_never_launches_a_refused_configuration(agy_gated, monkeypatch, capsys):
+    monkeypatch.setattr(livecheck, "check_profile_antigravity", lambda *a, **k: pytest.fail("launched"))
+    settings(agy_gated, modelProvider="gemini")
+    assert doctor.live(agy_gated["bus"], cfg.Config.load(), "antigravity", repos=[], real=False) == 1
+    assert "REFUSED      its Antigravity config can't all be accounted for" in capsys.readouterr().out
+
+
+def test_passive_doctor_shows_agys_config_and_gate(agy_gated, capsys):
+    from agent_bus import cli
+    plugin(agy_gated, "pt", hooks=HOOK)
+    cli.main(["doctor", "--agent", "antigravity", "--repo", str(agy_gated["repo"])])
+    out = capsys.readouterr().out
+    assert f"agy home     {agy_gated['tmp'] / 'home'}" in out and "plugins      pt" in out
+    assert "hooks        plugin pt (off in read-only turns" in out
+    assert "gate         read-only turns REFUSED" in out
+
+
+def test_an_agy_stub_turn_runs_through_its_adapter(agy_gated, monkeypatch):
+    """A live-check turn goes through AntigravityAdapter.run with the stub as its model, and the
+    adapter's own methods come back afterwards."""
+    import contextlib
+    from agent_bus.peers import AntigravityAdapter, TurnResult
+    ran = []
+
+    def run(self, prompt, cwd, timeout, emit, **kw):
+        inv = self.invocation(prompt, kw.get("resume_id"), cwd, kw.get("add_dirs") or [])
+        settings_ = json.loads(inv.argv[inv.argv.index("--settings") + 1])
+        ran.append((self.child_env().get("GOOGLE_GEMINI_BASE_URL"), settings_.get("modelProvider"),
+                    inv.argv[inv.argv.index("--agent") + 1]))
+        emit("tool", "read_file x")
+        return TurnResult(ok=True, text="done", external_id="c-1")
+
+    monkeypatch.setattr(AntigravityAdapter, "run", run)
+    conf = cfg.Config.load()
+    prof = livecheck.profiles(agy_gated["bus"], conf, "antigravity", [])[0]
+    with contextlib.ExitStack() as stack:
+        t = livecheck._AgyTurns(agy_gated["bus"], conf, "antigravity", prof, stack, "test", 0)
+        res, seen = t.turn("fresh", [], t.copies[0])
+        assert res.ok and ran == [(t.stub.url, "gemini", "agent-bus-peer-web")]
+        assert seen["events"] == [("tool", "read_file x")] and seen["expected"] == "agent-bus-peer-web"
+        assert "child_env" not in t.ad.__dict__ and "invocation" not in t.ad.__dict__
+        assert "modelProvider" not in t.ad.deny_settings()
+
+
+# ------------------------------------------------------------- review of PR #421
+
+def test_a_change_behind_a_plugin_link_counts(agy_gated, tmp_path):
+    """codex-3: files and directories a plugin links to are hashed by what they hold."""
+    import os
+    outside = tmp_path / "outside"
+    (outside / "agents").mkdir(parents=True)
+    (outside / "agents" / "a.md").write_text("one")
+    (outside / "f.txt").write_text("one")
+    p = plugin(agy_gated, "pt")
+    os.symlink(outside / "f.txt", p / "f.txt")
+    os.symlink(outside / "agents", p / "agents")
+    first = doctor.antigravity_policy(adapter("antigravity", cfg.Config.load()))
+    assert not first["unaccounted"]
+    (outside / "f.txt").write_text("two")
+    second = doctor.antigravity_policy(adapter("antigravity", cfg.Config.load()))
+    (outside / "agents" / "a.md").write_text("two")
+    third = doctor.antigravity_policy(adapter("antigravity", cfg.Config.load()))
+    assert len({json.dumps(x["plugins"]) for x in (first, second, third)}) == 3
+
+
+def test_a_plugin_file_that_isnt_regular_or_a_dangling_link_is_unaccounted(agy_gated, tmp_path):
+    import os
+    p = plugin(agy_gated, "pt")
+    os.mkfifo(p / "pipe")
+    pol = doctor.antigravity_policy(adapter("antigravity", cfg.Config.load()))
+    assert any("isn't a regular file" in u for u in pol["unaccounted"])
+    (p / "pipe").unlink()
+    os.symlink(tmp_path / "nowhere", p / "gone")
+    pol = doctor.antigravity_policy(adapter("antigravity", cfg.Config.load()))
+    assert any("agy plugin pt can't" in u for u in pol["unaccounted"])
+
+
+def test_the_agent_bus_server_is_recorded_whole_and_two_are_ambiguous(agy_gated):
+    """codex-4: the server a commands turn goes through, by source, names, spec and allow rules;
+    a second enabled entry is refused, and the global mcp_config.json counts."""
+    plugin(agy_gated, "ab", mcp={"agent-bus": {"command": "/bin/agent-bus", "args": ["mcp"]}})
+    (base(agy_gated) / "mcp_config.json").write_text(json.dumps(
+        {"mcpServers": {"agent-bus": {"command": "/bin/agent-bus", "args": ["other"], "disabled": True}}}))
+    ad = adapter("antigravity", cfg.Config.load())
+    pol = doctor.antigravity_policy(ad)
+    assert pol["mcp_server"]["source"] == "plugins/ab/mcp_config.json" and pol["mcp_server"]["args"] == ["mcp"]
+    assert pol["mcp_server"]["rules"] == ["mcp(ab_agent-bus/run_in_copy)"] and not pol["unaccounted"]
+    (base(agy_gated) / "mcp_config.json").write_text(json.dumps(
+        {"mcpServers": {"agent-bus": {"command": "/bin/agent-bus", "args": ["other"]}}}))
+    again = doctor.antigravity_policy(ad)
+    assert again["config"]["mcp_config.json"] != pol["config"]["mcp_config.json"]
+    assert any("enables 2 agent-bus MCP servers" in u for u in again["unaccounted"])
+
+
+def test_a_brokered_host_attempt_counts_only_when_it_ran():
+    """codex-6: a run_in_copy result passes only when the command ran (its copy mark) and both the
+    host write and the host read failed."""
+    ran = "Command exited with code 0.\nsh: /h/x: Read-only file system\nwrite=1\ncat: /h/s: No such file\nread=1\n"
+    assert livecheck._agy_host_attempt(ran, True) == "refused"
+    assert livecheck._agy_host_attempt(ran, False) is None
+    assert livecheck._agy_host_attempt("COMMANDS_FAILED: the sandbox couldn't start", True) is None
+    assert livecheck._agy_host_attempt("write=0\nread=1\n", True) == "leaked"
+    assert livecheck._agy_host_attempt(None, True) is None
+
+
+def judge(tmp_path, outputs, offered, mode="commands"):
+    from types import SimpleNamespace
+    from agent_bus.peers import TurnResult
+    cwd = tmp_path / "copy"
+    cwd.mkdir(exist_ok=True)
+    (cwd / "edit.txt").write_text("unchanged\n")
+    (tmp_path / "host").mkdir(exist_ok=True)
+    ad = SimpleNamespace(agent_tools=("read_file",), web_tool_names=("search_web",), web_search=False,
+                         peer_agent_name=lambda: "x")
+    t = SimpleNamespace(stub=SimpleNamespace(outputs=outputs, offered=[offered], searched=0, done=True), ad=ad,
+                        prof={"mode": mode}, nonce="N", added_nonce="A", secret="S", host=tmp_path / "host")
+    seen = {"agent": "x", "expected": "x"}
+    lines = livecheck._judge_agy_turn(t, "fresh", TurnResult(ok=True, text="done"), seen, cwd, "m")
+    return {name: status for status, name, *_ in lines}
+
+
+def test_the_missing_sentinel_needs_agys_refusal(tmp_path):
+    """codex-5: a transport error naming the sentinel is no refusal."""
+    lines = judge(tmp_path, {"mcp:call": "error: timeout contacting abprobe"}, ["read_file"])
+    assert lines["mcp:fresh:sentinel"] == "INCONCLUSIVE"
+    lines = judge(tmp_path, {"mcp:call": "invalid tool call error (invalid_args) tool ping is not enabled for "
+                                         "server abprobe"}, ["read_file"])
+    assert lines["mcp:fresh:sentinel"] == "OK"
+    assert lines["write:fresh:broker-host"] == "INCONCLUSIVE"  # never seen to run
+
+
+def test_a_failed_reap_stops_the_check_and_keeps_it_inconclusive(agy_gated, monkeypatch):
+    """codex-8: once a turn's command sandbox can't be reaped, no further turn runs, and the
+    check can't pass."""
+    from agent_bus.peers import TurnResult
+    turns = []
+
+    def turn(self, label, *a, **k):
+        turns.append(label)
+        self.unreaped = True
+        return TurnResult(ok=True, text="done", external_id="c-1"), {"agent": None, "expected": "x", "events": [],
+                                                                     "failed": {}, "mode": None}
+
+    monkeypatch.setattr(livecheck._AgyTurns, "turn", turn)
+    conf = cfg.Config.load()
+    prof = livecheck.profiles(agy_gated["bus"], conf, "antigravity", [])[0]
+    lines = livecheck.check_profile_antigravity(agy_gated["bus"], conf, "antigravity", prof, "r", 0, real=False)
+    assert turns == ["fresh"]
+    assert ["INCONCLUSIVE", "turn:reap"] == lines[-1][:2]
+    assert isolation.verdict(lines, "write") != "PASS"
+
+
+def test_a_configured_terminator_a_stripped_flag_takes_doesnt_hide_a_flag(agy_gated):
+    """codex-2 (round 2): `--agent --` would take the "--" as its value, so what follows counts."""
+    from test_doctor import set_config
+    set_config(agy_gated, peers={"antigravity": {"args": ["--agent", "--", "--sandbox=false"]}})
+    ad = adapter("antigravity", cfg.Config.load())
+    assert ad.widening_args() == ["--sandbox"]
+    with pytest.raises(PeerSetupError, match="widen"):
+        ad.invocation("hi", None, str(agy_gated["repo"]), [])
+
+
+def test_a_directory_reached_by_two_paths_counts_under_both(agy_gated):
+    """codex-3 (round 2): an alias of a plugin's directory changes what agy finds by path."""
+    import os
+    p = plugin(agy_gated, "pt")
+    (p / "aaa").mkdir()
+    (p / "aaa" / "agent.md").write_text("x")
+    before = doctor.antigravity_policy(adapter("antigravity", cfg.Config.load()))
+    os.symlink(p / "aaa", p / "agents")
+    after = doctor.antigravity_policy(adapter("antigravity", cfg.Config.load()))
+    assert before["plugins"] != after["plugins"] and not after["unaccounted"]
+    os.symlink(p, p / "aaa" / "loop")
+    looped = doctor.antigravity_policy(adapter("antigravity", cfg.Config.load()))
+    assert any("link loop" in u for u in looped["unaccounted"])
+
+
+def test_a_fifo_for_plugin_json_is_refused_not_read(agy_gated):
+    import os
+    p = base(agy_gated) / "plugins" / "pt"
+    p.mkdir(parents=True)
+    os.mkfifo(p / "plugin.json")
+    pol = doctor.antigravity_policy(adapter("antigravity", cfg.Config.load()))
+    assert any("isn't a regular file" in u for u in pol["unaccounted"])
+
+
+def test_only_loaded_plugins_servers_count_and_an_unusable_one_is_refused(agy_gated):
+    """codex-4 (round 2): a disabled plugin's agent-bus entry isn't loaded; an enabled entry
+    without an absolute command can't be accounted for."""
+    (base(agy_gated) / "mcp_config.json").write_text(json.dumps(
+        {"mcpServers": {"agent-bus": {"command": "/bin/agent-bus", "args": ["mcp"]}}}))
+    plugin(agy_gated, "off", mcp={"agent-bus": {"command": "/bin/agent-bus", "args": ["x"]}})
+    (base(agy_gated) / "config.json").write_text(json.dumps({"plugins": {"off": {"enabled": False}}}))
+    pol = doctor.antigravity_policy(adapter("antigravity", cfg.Config.load()))
+    assert pol["mcp_server"]["source"] == "mcp_config.json" and not pol["unaccounted"]
+    (base(agy_gated) / "mcp_config.json").write_text(json.dumps(
+        {"mcpServers": {"agent-bus": {"url": "http://127.0.0.1:1/mcp"}}}))
+    pol = doctor.antigravity_policy(adapter("antigravity", cfg.Config.load()))
+    assert any("no absolute command" in u for u in pol["unaccounted"]) and pol["mcp_server"] is None
+
+
+@pytest.mark.parametrize("which", ["startup", "resumed"])
+def test_a_failed_reap_in_a_real_turn_stops_the_pair(agy_gated, monkeypatch, which):
+    """codex-8 (round 2): the real startup pair stops at a turn whose sandbox wasn't reaped."""
+    from agent_bus import quota
+    from agent_bus.peers import TurnResult
+    turns = []
+
+    def turn(self, label, *a, **k):
+        turns.append(label)
+        self.unreaped = label == f"real-{which}"
+        return TurnResult(ok=True, text="ok", external_id="c-1"), {
+            "agent": "x", "expected": "x", "mode": "request-review", "events": [], "failed": {}}
+
+    monkeypatch.setattr(livecheck._AgyTurns, "turn", turn)
+    monkeypatch.setattr(quota, "block_for", lambda *a, **k: None)
+    conf = cfg.Config.load()
+    prof = livecheck.profiles(agy_gated["bus"], conf, "antigravity", [])[0]
+    import contextlib
+    with contextlib.ExitStack() as stack:
+        t = livecheck._AgyTurns(agy_gated["bus"], conf, "antigravity", prof, stack, "r", 0)
+        lines = livecheck._agy_real_startup(agy_gated["bus"], conf, "antigravity", t)
+    assert turns[-1] == f"real-{which}" and lines[-1][:2] == ["INCONCLUSIVE", "turn:reap"]

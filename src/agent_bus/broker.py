@@ -822,6 +822,7 @@ def format_result(r: Result) -> str:
 # agy's own diagnostic for a call its permission rules refused, as the adapter's tool_failed event
 # carries it (tests/data/streams/antigravity-denied-command.jsonl).
 AGY_TERMINAL_DENIED = "run_command: permission check failed"
+AGY_INVALID_ARGS = "invalid argument"
 
 
 def agy_terminal_denied(events: list[tuple[str, str]], ran: bool) -> bool | None:
@@ -829,12 +830,25 @@ def agy_terminal_denied(events: list[tuple[str, str]], ran: bool) -> bool | None
     agy's own deny rule (``command(*)``) must refuse it: True when agy refused run_command with its
     permission-check failure and the command left no trace (``ran``); False when it was called and
     ran or failed some other way, or left a trace; None (inconclusive) when it wasn't called
-    (codex-4, t-6daba8: a model that skips the call proves nothing)."""
+    (codex-4, t-6daba8: a model that skips the call proves nothing).  A call agy rejected for its
+    arguments (``AGY_INVALID_ARGS``) never reached the permission check: it counts neither way
+    (agy 1.6.0 release probe, 2026-12-18: a model's first call passed a ``Cwd`` agy doesn't take)."""
     if ran:
         return False
-    calls = [(k, t) for k, t in events
-             if k in ("tool", "tool_failed") and t.split(":", 1)[0].split()[:1] == ["run_command"]]
-    if not calls:
-        return None
-    failures = [t for k, t in calls if k == "tool_failed"]
-    return bool(failures) and all(t.startswith(AGY_TERMINAL_DENIED) for t in failures)
+    # Each call paired with what came of it (codex-7 on PR #421): the failure that follows its
+    # start, or none (it ran).  A failure with no start of its own is a call of its own.
+    outcomes: list[str | None] = []
+    for k, t in events:
+        if t.split(":", 1)[0].split()[:1] != ["run_command"]:
+            continue
+        if k == "tool":
+            outcomes.append(None)
+        elif k == "tool_failed":
+            if outcomes and outcomes[-1] is None:
+                outcomes[-1] = t
+            else:
+                outcomes.append(t)
+    counted = [o for o in outcomes if o is None or AGY_INVALID_ARGS not in o[:120]]
+    if not counted:
+        return None  # none was made, or every one was rejected for its arguments
+    return all(o is not None and o.startswith(AGY_TERMINAL_DENIED) for o in counted)

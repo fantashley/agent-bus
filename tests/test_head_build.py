@@ -479,6 +479,7 @@ def test_an_opted_in_review_runs_on_the_heads_build(env, no_spawn, nix, monkeypa
     # The head build's worker, in another process, gates codex's turns (#32): on a recorded check.
     monkeypatch.setenv("FAKE_CODEX_VERSION", VERIFIED_CODEX)
     pass_isolation(env, repo=str(env["repo"]))
+    pass_isolation(env, participant="antigravity", repo=str(env["repo"]))  # gated too (t-e585fd)
     job, events, head, tid = review(env, reviewers=("codex", "antigravity"))
     assert job["status"] == "done" and job["pid"] == os.getpid()  # the supervisor stays the job's process
     assert env["bus"].thread(tid)["status"] == "resolved"

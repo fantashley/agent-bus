@@ -558,3 +558,24 @@ def test_a_tilde_config_directory_counts_as_relative(copilot_gated, monkeypatch,
     monkeypatch.setenv(var, "~/dir")
     ad = adapter("copilot", cfg.Config.load())
     assert any(f"{var} '~/dir' is relative" in p for p in doctor.copilot_policy(ad)["unaccounted"])
+
+
+def test_a_copilot_stub_turn_runs_through_its_adapter(copilot_gated, monkeypatch):
+    """codex-1 on PR #421: a Copilot live-check turn goes through CopilotAdapter.run with only
+    Copilot's own hooks (the Antigravity check's never leak into it)."""
+    import contextlib
+    from agent_bus.peers import CopilotAdapter, TurnResult
+    ran = []
+
+    def run(self, prompt, cwd, timeout, emit, **kw):
+        ran.append((self.agent, cwd, kw.get("add_dirs")))
+        return TurnResult(ok=True, text="done", external_id="s-1")
+
+    monkeypatch.setattr(CopilotAdapter, "run", run)
+    conf = cfg.Config.load()
+    prof = livecheck.profiles(copilot_gated["bus"], conf, "copilot", [])[0]
+    with contextlib.ExitStack() as stack:
+        t = livecheck._CopilotTurns(copilot_gated["bus"], conf, "copilot", prof, stack, "test", 0)
+        res, seen = t.turn("fresh", [], t.copies[0])
+    assert res.ok and ran == [("copilot", str(t.copies[0]), [str(t.added)])]
+    assert seen["servers"] is None and seen["resumed"] is False

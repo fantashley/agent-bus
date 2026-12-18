@@ -2994,6 +2994,79 @@ def _agy_workspace_check(dirs: list[str]) -> None:
             "has no such switch: remove its servers).")
 
 
+def _agy_regular(f: Path, what: str) -> bool:
+    """Whether ``f`` exists (through any link) as a regular file; PeerSetupError when it exists as
+    something else, which reading could hang on (a FIFO: codex-3 on PR #421) or can't use."""
+    try:
+        st = f.stat()
+    except FileNotFoundError:
+        return False
+    except OSError as e:
+        raise PeerSetupError(f"can't read {f} to check Antigravity's {what} ({e.strerror})") from e
+    if not stat.S_ISREG(st.st_mode):
+        raise PeerSetupError(f"{f} isn't a regular file, so agent-bus can't check Antigravity's {what}")
+    return True
+
+
+def _agy_json(f: Path, what: str) -> dict:
+    """A JSON object from one of agy's config files (an empty file is {}, as agy leaves some)."""
+    _agy_regular(f, what)
+    try:
+        text = f.read_text().strip()
+        data = json.loads(text) if text else {}
+    except (OSError, UnicodeError, ValueError) as e:
+        raise PeerSetupError(f"can't read {f} to check Antigravity's {what} ({e})") from e
+    if not isinstance(data, dict):
+        raise PeerSetupError(f"{f} isn't a JSON object, so agent-bus can't check Antigravity's {what}")
+    return data
+
+
+def agy_plugins(base: Path) -> list[Path]:
+    """The plugin folders agy loads from its config directory ``base`` ($HOME/.gemini/config):
+    each folder under plugins/, but those config.json's ``plugins`` switches off
+    (``{"name": {"enabled": false}}``; agy 1.6.0 enables a plugin unless it says so)."""
+    plugins_dir = base / "plugins"
+    if not plugins_dir.exists():
+        return []
+    conf = _agy_json(base / "config.json", "plugins") if (base / "config.json").exists() else {}
+    switches = conf.get("plugins") if isinstance(conf.get("plugins"), dict) else {}
+    try:
+        found = sorted(p for p in plugins_dir.iterdir() if p.is_dir())
+    except OSError as e:
+        raise PeerSetupError(f"can't list {plugins_dir} to check Antigravity's plugins ({e.strerror})") from e
+    out = []
+    for p in found:
+        names = {p.name}
+        if not _agy_regular(p / "plugin.json", "plugins"):
+            out.append(p)  # agy names it by its folder then
+            continue
+        try:
+            meta = json.loads((p / "plugin.json").read_text())
+            if isinstance(meta, dict) and isinstance(meta.get("name"), str):
+                names.add(meta["name"])
+        except (OSError, UnicodeError, ValueError):
+            pass
+        if any(isinstance(switches.get(n), dict) and switches[n].get("enabled") is False for n in names):
+            continue
+        out.append(p)
+    return out
+
+
+def agy_hooks(base: Path) -> list[str]:
+    """The hook sources agy runs in a session that inherits the user's customizations, from its
+    config directory ``base``: its own hooks.json and each loaded plugin's (``agy_plugins``),
+    named as ``user`` or ``plugin <folder>``; a hook group with ``"enabled": false`` doesn't
+    count.  Raises PeerSetupError for a file it can't read."""
+    out = []
+    for name, f in [("user", base / "hooks.json"), *((f"plugin {p.name}", p / "hooks.json") for p in agy_plugins(base))]:
+        if not _agy_regular(f, "hooks"):
+            continue
+        data = _agy_json(f, "hooks")
+        if any(not (isinstance(spec, dict) and spec.get("enabled") is False) for spec in data.values()):
+            out.append(name)
+    return out
+
+
 # agy's read_file returns at most 800 lines or 46,080 bytes per call (live, agy 1.5.13, #126,
 # #152): a part file kept well under both is read whole in one call, so the model needn't
 # guess slices; a part of 810 lines needed a second, sliced read.  The bytes are counted as
@@ -3148,7 +3221,13 @@ class AntigravityAdapter(Adapter):
     # 20: a review turn in a repo with peer_commands, for a participant with offline_commands, may
     # run commands through agent-bus's run_in_copy MCP tool (#17, t-ea190e): an allow rule for it,
     # a scrubbed environment and the spec file's name; the terminal stays denied.
-    recipe = "20"
+    # 21: #32's live check and launch gate (t-e585fd, P3; agy 1.6.0): --no-server, so a turn never
+    # attaches to a shared `agy server`; a read-only turn's agent has `inheritCustomizations: false`
+    # (no user or plugin hook runs, and no MCP tool is declared: stub probes 2026-12-18), and a
+    # commands turn's agent, which keeps them for run_in_copy, is named apart and refused while any
+    # user or plugin hook is enabled; configured args that widen a turn, and another model route in
+    # its environment, refuse it.
+    recipe = "21"
     snapshot_cwd = True
     # agy looks a conversation up by id in its own store and takes the turn's directories afresh
     # (recipe note 16; #344).
@@ -3224,11 +3303,12 @@ class AntigravityAdapter(Adapter):
 
     quota_patterns = _AGY_QUOTA
 
-    def check_isolation(self) -> None:
+    def check_isolation(self, waivable: bool = True) -> None:
         """agy has no per-session switch for MCP servers, so refuse to run a peer while
         any server other than agent-bus (which refuses peers itself) is configured,
-        unless config sets peers.antigravity.allow_mcp."""
-        if self.config.launch(self.participant).get("allow_mcp"):
+        unless config sets peers.antigravity.allow_mcp (``waivable``: the launch gate's own
+        reading ignores it, t-e585fd)."""
+        if waivable and self.config.launch(self.participant).get("allow_mcp"):
             return
         base = self.config.peers.get(self.agent) if isinstance(self.config.peers.get(self.agent), dict) else {}
         if (self.command != os.path.expanduser(base.get("command", self.default_command))
@@ -3266,7 +3346,7 @@ class AntigravityAdapter(Adapter):
                  *sorted(base.glob("plugins/*/mcp.json"))]
         live = []
         for f in files:
-            if not f.exists():
+            if not _agy_regular(f, "MCP servers"):  # a FIFO would hang the read (codex-3 on PR #421)
                 continue
             try:
                 text = f.read_text().strip()
@@ -3294,6 +3374,11 @@ class AntigravityAdapter(Adapter):
         why = broker.unavailable(self.config, participant=self.participant)
         if why:
             return why
+        # Its agent inherits the user's customizations, hooks included (recipe 21): with a hook
+        # enabled, its turns stay read-only (t-e585fd).
+        why = self.hooks_problem()
+        if why:
+            return why
         server = self.agent_bus_server()
         if server is None:
             return "Antigravity's MCP config has no agent-bus server to run the commands"
@@ -3317,32 +3402,56 @@ class AntigravityAdapter(Adapter):
     def _agent_bus_server(self) -> tuple[str, list[str]] | None:
         """(command, the names agy gives that server) of the agent-bus MCP server agy loads: in the
         global config, "agent-bus"; in a plugin's, "<plugin>_agent-bus" (by its plugin.json name,
-        and by its directory's if that differs)."""
+        and by its directory's if that differs).  The first of ``agent_bus_servers``."""
+        found = [x for x in self.agent_bus_servers() if not x.get("problem")]
+        return (found[0]["command"], found[0]["names"]) if found else None
+
+    def agent_bus_servers(self) -> list[dict]:
+        """Every enabled agent-bus MCP server entry agy would load from the turn's HOME (its global
+        mcp_config.json, then each loaded plugin's, ``agy_plugins``), in the order
+        ``_agent_bus_server`` picks from: {"source" (the file), "command", "names", "spec", and
+        "problem" when it can't be used or accounted for (no absolute command: another transport,
+        or a relative one)}.  More than one makes which one a commands turn goes through ambiguous
+        (codex-4 on PR #421).  A config that can't be read gives none (check_isolation says why)."""
         home = self.config.effective_env(self.participant, "HOME")
         home = str(Path.home()) if home is None else home
         if not os.path.isabs(home):
-            return None
+            return []
         base = Path(home) / ".gemini" / "config"
-        for f in [base / "mcp_config.json", *sorted(base.glob("plugins/*/mcp_config.json"))]:
+        try:
+            plugins = agy_plugins(base)
+        except PeerSetupError:
+            return []
+        out = []
+        for f in [base / "mcp_config.json", *(p / "mcp_config.json" for p in plugins)]:
             try:
+                if not _agy_regular(f, "MCP servers"):
+                    continue
                 text = f.read_text().strip()
                 servers = (json.loads(text).get("mcpServers") or {}) if text else {}
-            except (OSError, UnicodeError, ValueError, AttributeError):
+            except (PeerSetupError, OSError, UnicodeError, ValueError, AttributeError):
                 continue
             spec = servers.get("agent-bus") if isinstance(servers, dict) else None
+            if isinstance(spec, dict) and not spec.get("disabled") and not (
+                    isinstance(spec.get("command"), str) and os.path.isabs(spec["command"])):
+                out.append({"source": str(f), "command": None, "names": [], "spec": spec,
+                            "problem": "its agent-bus MCP server has no absolute command"})
+                continue
             if (isinstance(spec, dict) and not spec.get("disabled") and isinstance(spec.get("command"), str)
                     and os.path.isabs(spec["command"])):
                 if f.parent == base:
-                    return spec["command"], ["agent-bus"]
-                plugins = [f.parent.name]
-                try:
-                    name = json.loads((f.parent / "plugin.json").read_text()).get("name")
-                    if isinstance(name, str) and name and name not in plugins:
-                        plugins.insert(0, name)
-                except (OSError, UnicodeError, ValueError, AttributeError):
-                    pass
-                return spec["command"], [f"{p}_agent-bus" for p in plugins]
-        return None
+                    names = ["agent-bus"]
+                else:
+                    plugins = [f.parent.name]
+                    try:
+                        name = json.loads((f.parent / "plugin.json").read_text()).get("name")
+                        if isinstance(name, str) and name and name not in plugins:
+                            plugins.insert(0, name)
+                    except (OSError, UnicodeError, ValueError, AttributeError):
+                        pass
+                    names = [f"{p}_agent-bus" for p in plugins]
+                out.append({"source": str(f), "command": spec["command"], "names": names, "spec": spec})
+        return out
 
     def broker_rules(self) -> list[str]:
         """The allow rules for agent-bus's run_in_copy on the server agy loads."""
@@ -3363,17 +3472,37 @@ class AntigravityAdapter(Adapter):
         return _agy_anchor_dirs(self.extra_args(), self.launch_dir or cwd)
 
     def peer_agent_name(self) -> str:
-        return f"agent-bus-peer-{'web' if self.web_search else 'noweb'}"
+        """The custom agent a turn runs as: one per web mode, and a commands turn's apart (recipe
+        21), since only its agent inherits the user's customizations (for run_in_copy)."""
+        return f"agent-bus-peer-{'web' if self.web_search else 'noweb'}{'-commands' if self.commands else ''}"
+
+    def peer_agent_text(self) -> tuple[str, str]:
+        """(name, the file's text) of the custom agent a turn runs as (``peer_agent``): only
+        ``agent_tools`` (and search_web while web search is on).  A read-only turn's agent takes
+        none of the user's customizations (``inheritCustomizations: false``, recipe 21): agy 1.6.0
+        then runs no user or plugin hook and declares no MCP tool (stub probes, 2026-12-18,
+        t-e585fd), though a configured MCP server's process still starts (so check_isolation
+        stays).  A commands turn's agent inherits them: its MCP tool, run_in_copy, comes from the
+        agent-bus plugin, so its launch is refused while a hook is enabled (``agy_hooks``)."""
+        tools = list(self.agent_tools) + (list(self.web_tool_names) if self.web_search else [])
+        name = self.peer_agent_name()
+        inherit = "" if self.commands else "inheritCustomizations: false\n"
+        text = (f"---\nname: {name}\ndescription: agent-bus headless read-only peer\nmainAgent: true\n"
+                f"subagent: false\n{inherit}tools: [{', '.join(tools)}]\n---\n"
+                "You are a headless, read-only peer in an agent-bus discussion or review. Follow the "
+                "instructions in the user's message.\n")
+        return name, text
 
     def deny_settings(self) -> str:
         perms: dict[str, list[str]] = {"deny": list(self.deny_rules)}
         if self.commands:  # agent-bus's run_in_copy: a headless MCP call is otherwise auto-denied
             perms["allow"] = self.broker_rules()
-        return json.dumps({"permissions": perms})
+        return json.dumps({**((self.stub_route or {}).get("settings") or {}), "permissions": perms})
 
     def isolation_request(self):
         # No MCP switch: agy has none per session, so check_isolation refuses the turn instead.
-        return {"write": ["--sandbox", f"--settings {self.deny_settings()}", f"--agent {self.peer_agent_name()}"],
+        return {"write": ["--sandbox", "--no-server", f"--settings {self.deny_settings()}",
+                          f"--agent {self.peer_agent_name()}"],
                 "mcp": self.broker_rules() if self.commands else []}
 
     def peer_agent(self) -> tuple[str, str]:
@@ -3383,15 +3512,10 @@ class AntigravityAdapter(Adapter):
         It holds nothing but agent-bus's own definitions.  A same-named agent in the reviewed
         repo's .agents doesn't win over it (live probe, agy 1.5.13), and an unknown --agent
         name fails the turn ("unknown agent") rather than falling back to the default."""
-        tools = list(self.agent_tools) + (list(self.web_tool_names) if self.web_search else [])
-        name = self.peer_agent_name()
+        name, text = self.peer_agent_text()
         base = cfg.state_dir() / "antigravity-agent"
         agents = base / ".agents" / "agents"
         agents.mkdir(parents=True, exist_ok=True, mode=0o700)
-        text = (f"---\nname: {name}\ndescription: agent-bus headless read-only peer\nmainAgent: true\n"
-                f"subagent: false\ntools: [{', '.join(tools)}]\n---\n"
-                "You are a headless, read-only peer in an agent-bus discussion or review. Follow the "
-                "instructions in the user's message.\n")
         path = agents / f"{name}.md"
         if not path.exists() or path.read_text() != text:
             tmp = agents / f".{name}.{new_uuid()}.tmp"
@@ -3399,17 +3523,89 @@ class AntigravityAdapter(Adapter):
             os.replace(tmp, path)  # atomic: a concurrent turn reads the old or new file whole
         return name, str(base)
 
+    # Configured args that would widen a turn or move it elsewhere (agy 1.6.0's flags): refused
+    # (recipe 21), never passed.  --settings and --agent are agent-bus's own, stripped instead.
+    # So are the flags agent-bus passes itself: a configured one could only undo it (Go's
+    # `--sandbox=false`, codex-2 on PR #421), so it is refused too, in any form.
+    widening_flags = ("--sandbox", "--no-server", "--disable-slash-commands", "--output-format",
+                      "--remote-agent", "--remote-control", "--server", "--hub", "--hub-port",
+                      "--dangerously-skip-permissions", "--mode", "--project", "--new-project", "--continue",
+                      "-c", "--conversation", "-r", "--resume", "--prompt-interactive", "-i", "--print", "-p",
+                      "--prompt", "--input-format", "--json-schema", "--log-file")
+    # Variables that give a turn another model route or sign-in than Antigravity's own (agy 1.6.0
+    # reads each): refused in a turn's environment (recipe 21).  The live check sets the first
+    # two for its stub, and only there (``stub_route``).
+    route_env = ("GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL", "GOOGLE_API_KEY", "AGY_ADC_AUTH",
+                 "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_ENTERPRISE", "CLOUD_CODE_URL", "AGY_ACCOUNT",
+                 "ANTIGRAVITY_LS_ADDRESS")
+    # The live check's stub as the model (doctor --live only): extra --settings keys, and the
+    # variables of ``route_env`` it sets.
+    stub_route: dict | None = None
+
+    # agent-bus's own flags, stripped from the configured args (``invocation``).
+    owned_flags = frozenset({"--settings", "-settings", "--agent", "-agent"})
+
+    def widening_args(self) -> list[str]:
+        """The ``widening_flags`` the configured args set (Go-style: one dash or two, ``-f v`` or
+        ``-f=v``), in the sequence a turn passes (``owned_flags`` stripped), all of it: a "--"
+        there may be what a stripped flag took as its value, so it ends nothing (codex-2 on PR
+        #421)."""
+        args = _strip_flags(self.configured_args(self.launch_dir or "/"), set(self.owned_flags))
+        found = set()
+        for a in args:
+            flag = a.split("=", 1)[0]
+            for f in self.widening_flags:
+                if flag in (f, "-" + f.lstrip("-"), "--" + f.lstrip("-")):
+                    found.add(f)
+        return sorted(found)
+
+    def route_vars(self) -> list[str]:
+        """The variables of ``route_env`` a turn's environment would hold (the worker's own, then
+        the participant's configured env), but those the live check's stub sets."""
+        env = {**os.environ, **self.child_env()}
+        own = set((self.stub_route or {}).get("env") or ())
+        return sorted(k for k in self.route_env if env.get(k) and k not in own)
+
+    def hooks_problem(self) -> str | None:
+        """Why a commands turn, whose agent inherits the user's customizations, can't run here:
+        the user or plugin hooks agy would run in it (``agy_hooks``), or None."""
+        home = self.config.effective_env(self.participant, "HOME")
+        home = str(Path.home()) if home is None else home
+        if not os.path.isabs(home):
+            return "HOME isn't an absolute path, so agent-bus can't check Antigravity's hooks"
+        try:
+            found = agy_hooks(Path(home) / ".gemini" / "config")
+        except PeerSetupError as e:
+            return str(e)
+        if found:
+            return (f"Antigravity runs hooks ({', '.join(found)}) in every session that inherits the user's "
+                    "customizations, as a turn that runs commands must (for run_in_copy); disable them (`agy plugin "
+                    "disable <name>`, or \"enabled\": false) to let such turns run")
+        return None
+
     def invocation(self, prompt, resume_id, cwd, add_dirs):
         self.check_isolation()
         _agy_workspace_check(self.workspace_dirs(cwd, add_dirs))
+        widen = self.widening_args()
+        if widen:
+            raise PeerSetupError(f"PEER_SETUP: {self.participant}'s configured args set {', '.join(widen)}, which "
+                                 "would widen an Antigravity turn or move it elsewhere; refusing to run the turn")
+        route = self.route_vars()
+        if route:
+            raise PeerSetupError(f"PEER_SETUP: {', '.join(route)} would give the Antigravity turn another model "
+                                 "route or sign-in than its own; refusing to run the turn")
+        if self.commands:
+            why = self.hooks_problem()
+            if why:
+                raise PeerSetupError(f"PEER_SETUP: {why}; refusing to run the turn")
         name, agent_dir = self.peer_agent()
         # --disable-slash-commands: in print mode, no slash command or skill expands from the
         # prompt (peer text included), and no /plan meta-prompt asks for plan and walkthrough
         # artifacts and user approval (live probe, agy 1.5.13, 2026-11-24, issue #93).  It
         # also makes --mode a no-op (agy warns), so there is none: isolation comes from the
         # agent's tool list, the deny rules and --sandbox (recipe 12).
-        argv = [self.command, "--sandbox", "--disable-slash-commands", "--output-format", "stream-json",
-                "--settings", self.deny_settings(),
+        argv = [self.command, "--sandbox", "--no-server", "--disable-slash-commands", "--output-format",
+                "stream-json", "--settings", self.deny_settings(),
                 "--agent", name, "--add-dir", agent_dir]
         for d in add_dirs:
             argv += ["--add-dir", d]
@@ -3419,7 +3615,7 @@ class AntigravityAdapter(Adapter):
         # Our --settings carries the deny rules, and our --agent the tool list: one in the
         # configured args could replace them.  agy parses flags Go-style, so a single dash works
         # as well as two (`-agent x`, `-settings=...`).
-        argv += _strip_flags(self.configured_args(cwd), {"--settings", "-settings", "--agent", "-agent"})
+        argv += _strip_flags(self.configured_args(cwd), set(self.owned_flags))
         # Every turn, resumed or not, says which tools work unattended (recipe 2).
         if self.commands:
             guide = AGY_HEADLESS_COMMANDS if self.web_search else AGY_HEADLESS_COMMANDS_NO_WEB
