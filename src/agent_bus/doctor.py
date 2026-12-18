@@ -979,6 +979,169 @@ def copilot_policy(ad: peers.CopilotAdapter, cwd: str | None = None) -> dict:
             "unaccounted": list(dict.fromkeys(unaccounted))}
 
 
+# ------------------------------------------------------------------ Antigravity's policy sources (#32)
+#
+# Agreed on agent-bus thread t-e585fd (P3).  What, besides its own flags, could change an agy turn
+# (agy 1.6.0), all under $HOME (agy reads no variable for its config directory, #286):
+# - .gemini/antigravity-cli/settings.json: key by key in the fingerprint (minus AGY_COSMETIC); a
+#   ``modelProvider`` (another model route) refused;
+# - .gemini/config: config.json key by key, each loaded plugin by the content of its folder,
+#   hooks.json; MCP servers other than agent-bus refused (``check_isolation``, whatever allow_mcp
+#   says), and hooks refused for a turn that runs commands (``AntigravityAdapter.hooks_problem``);
+# - the agent-bus MCP server agy loads, by identity and digest where it runs commands;
+# - an MDM admin_settings.json (agentControls, mcpControls ...): refused, not read;
+# - another model route or sign-in in the turn's environment (``route_env``): refused.
+# Not covered: the account a turn signs in as (agy keeps its token in the keyring), which the
+# real startup turn of `doctor --live` shows only for that run.
+AGY_COSMETIC = frozenset({"model", "theme", "trustedWorkspaces", "agentViewOnStart", "renderingMode", "vimMode",
+                          "keybindings", "notifications", "statusLine", "editorMode", "useAiCredits"})
+AGY_ADMIN = (Path("/Library/Application Support/Antigravity/admin_settings.json") if MACOS
+             else Path("/etc/antigravity/admin_settings.json"))
+AGY_PLUGIN_MAX_FILES = 5_000
+AGY_PLUGIN_MAX_BYTES = 256 * 1024 * 1024
+
+
+def agy_home(ad: peers.AntigravityAdapter) -> str | None:
+    """The HOME an agy turn reads its config under (the participant's env first), or None when
+    it isn't an absolute path."""
+    home = ad.config.effective_env(ad.participant, "HOME")
+    home = str(Path.home()) if home is None else home
+    return home if os.path.isabs(home) else None
+
+
+def _tree_digest(root: Path, unaccounted: list[str], label: str) -> str | None:
+    """A digest of what agy reads under ``root``: every file by its path there and its contents,
+    links followed to files and directories, so a change behind a link counts, and a directory
+    reached by two paths counts under both (agy finds agents and skills by path: codex-3 on PR
+    #421).  None (and why, in ``unaccounted``) when it can't all be read: a link that leads
+    nowhere or loops, a file that isn't a regular one (a FIFO would hang the read), or more than
+    ``AGY_PLUGIN_MAX_FILES`` files or ``AGY_PLUGIN_MAX_BYTES`` bytes."""
+    h = hashlib.sha256()
+    count = {"files": 0, "bytes": 0}
+
+    class Stop(Exception):
+        pass
+
+    def walk(d: Path, rel: str, ancestors: frozenset) -> None:
+        for name in sorted(os.listdir(d)):
+            f, r = d / name, f"{rel}/{name}" if rel else name
+            st = os.stat(f)  # through any link: what agy reads
+            if stat.S_ISDIR(st.st_mode):
+                real = os.path.realpath(f)
+                if real in ancestors:
+                    unaccounted.append(f"{label} has a directory link loop at {_name(r)}")
+                    raise Stop
+                h.update(b"D\0" + r.encode() + b"\0")
+                walk(f, r, ancestors | {real})
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                unaccounted.append(f"{label} holds {_name(r)}, which isn't a regular file")
+                raise Stop
+            count["files"] += 1
+            count["bytes"] += st.st_size
+            if count["files"] > AGY_PLUGIN_MAX_FILES:
+                unaccounted.append(f"{label} has more than {AGY_PLUGIN_MAX_FILES} files")
+                raise Stop
+            if count["bytes"] > AGY_PLUGIN_MAX_BYTES:
+                unaccounted.append(f"{label} holds more than {AGY_PLUGIN_MAX_BYTES} bytes")
+                raise Stop
+            h.update(b"F\0" + r.encode() + b"\0" + str(stat.S_IMODE(st.st_mode)).encode() + b"\0")
+            h.update(f.read_bytes())
+            h.update(b"\0")
+
+    try:
+        real = os.path.realpath(root)
+        walk(Path(real), "", frozenset({real}))
+    except Stop:
+        return None
+    except (OSError, ValueError, RecursionError) as e:
+        unaccounted.append(f"{label} can't be read ({type(e).__name__})")
+        return None
+    return h.hexdigest()
+
+
+def antigravity_policy(ad: peers.AntigravityAdapter, cwd: str | None = None, commands: bool = False) -> dict:
+    """What, besides its own flags, could change an Antigravity turn's tools, MCP servers or hooks
+    (see above): {"home", "settings" and "config": each key that counts, by digest; "plugins":
+    [{"name", "digest"}] of each plugin agy loads; "hooks": the hook sources it would run;
+    "mcp_server": the agent-bus server agy loads ({"command", "args", "env"}) or None;
+    "unaccounted": reasons the gate refuses the launch}.  ``commands``: a turn that runs commands,
+    whose agent inherits the user's hooks.  Local reads only."""
+    unaccounted: list[str] = []
+    home = agy_home(ad)
+    out: dict = {"home": home, "settings": {}, "config": {}, "plugins": [], "hooks": [], "mcp_server": None,
+                 "unaccounted": unaccounted}
+    try:
+        ad.check_isolation(waivable=False)  # the MCP servers, whatever allow_mcp says (t-e585fd)
+    except PeerSetupError as e:
+        unaccounted.append(str(e).removeprefix("PEER_SETUP: "))
+    if home is None:
+        unaccounted.append("its HOME isn't an absolute path, so which agy config a turn reads isn't known")
+        return out
+    base = Path(home) / ".gemini" / "config"
+    settings = _json_file(str(Path(home) / ".gemini" / "antigravity-cli" / "settings.json"), unaccounted,
+                          "agy's user settings") or {}
+    if settings.get("modelProvider"):
+        unaccounted.append(f"agy's settings set modelProvider {_name(settings['modelProvider'])!r}: only "
+                           "Antigravity's own sign-in is supported so far")
+    out["settings"] = {k: _json_digest(v) for k, v in sorted(settings.items()) if k not in AGY_COSMETIC}
+    conf = _json_file(str(base / "config.json"), unaccounted, "agy's config.json") or {}
+    out["config"] = {k: _json_digest(v) for k, v in sorted(conf.items())}
+    try:
+        plugins = peers.agy_plugins(base)
+        out["hooks"] = peers.agy_hooks(base)
+    except PeerSetupError as e:
+        unaccounted.append(str(e))
+        plugins = []
+    for p in plugins:
+        out["plugins"].append({"name": _name(p.name),
+                               "digest": _tree_digest(p, unaccounted, f"agy plugin {_name(p.name)}")})
+    if (base / "hooks.json").is_file():
+        out["config"]["hooks.json"] = _json_digest(_json_file(str(base / "hooks.json"), unaccounted, "agy's hooks"))
+    if commands and out["hooks"]:
+        unaccounted.append(f"agy runs hooks ({', '.join(out['hooks'])}) in a turn that runs commands, whose agent "
+                           "inherits the user's customizations; disable them to let such turns run")
+    if _regular_file(base / "mcp_config.json", unaccounted, "agy's mcp_config.json"):
+        text = None
+        try:
+            text = (base / "mcp_config.json").read_text()
+        except (OSError, UnicodeError) as e:
+            unaccounted.append(f"agy's mcp_config.json can't be read ({type(e).__name__})")
+        if text is not None:
+            out["config"]["mcp_config.json"] = hashlib.sha256(text.encode()).hexdigest()
+    # The server a commands turn goes through: the one entry broker_rules names, with its source,
+    # names, spec and rules; several enabled entries leave which one ambiguous (codex-4 on #421).
+    servers = ad.agent_bus_servers()
+    for x in servers:
+        if x.get("problem"):
+            unaccounted.append(f"{_name(str(Path(x['source']).relative_to(base)))}: {x['problem']}")
+    if len(servers) > 1:
+        unaccounted.append("agy's config enables " + str(len(servers)) + " agent-bus MCP servers ("
+                           + ", ".join(_name(str(Path(x["source"]).relative_to(base))) for x in servers)
+                           + "): which one a turn runs commands through is ambiguous; keep one")
+    usable = [x for x in servers if not x.get("problem")]
+    if usable:
+        sv = usable[0]
+        out["mcp_server"] = {"source": str(Path(sv["source"]).relative_to(base)), "names": sv["names"],
+                             "command": sv["command"], "spec": _json_digest(sv["spec"]),
+                             "args": sv["spec"].get("args"), "env": _json_digest(sv["spec"].get("env")),
+                             "rules": ad.broker_rules()}
+    if _present(AGY_ADMIN):
+        unaccounted.append(f"an MDM admin settings file ({AGY_ADMIN}) may set agent or MCP controls, not accounted for")
+    for k in ad.route_vars():
+        unaccounted.append(f"{k} is set in its environment: only Antigravity's own sign-in is supported so far")
+    widen = ad.widening_args()
+    if widen:
+        unaccounted.append(f"its configured args set {', '.join(widen)}, which would widen a turn or move it elsewhere")
+    if cwd:
+        try:
+            peers._agy_workspace_check(ad.workspace_dirs(cwd))
+        except PeerSetupError as e:
+            unaccounted.append(str(e).removeprefix("PEER_SETUP: "))
+    out["unaccounted"] = list(dict.fromkeys(unaccounted))
+    return out
+
+
 def codex_mcp_inventory(ad: peers.CodexAdapter, repo: str, user_config: bool = True,
                         version: str | None = None) -> dict:
     """The MCP servers a Codex turn in ``repo`` could load, from configuration files only.
@@ -1200,13 +1363,17 @@ def inspect(bus, conf: Config, participant: str, repo: str) -> dict:
                             "$HOME/.gemini/config, as agent-bus's MCP check does"]
         if conf.launch(participant).get("allow_mcp"):
             mcp.update(status=WAIVED, detail=f"participants.{participant}.allow_mcp is set: its configured MCP "
-                                             "servers stay live in peer turns (unsafe)")
+                                             "servers stay live in peer turns (unsafe), and the launch gate "
+                                             "refuses them all the same")
         else:
             mcp["note"] = ("agy has no per-session MCP switch: a turn is refused while any MCP server other than "
                            "agent-bus is configured")
             _check(failed, "mcp", "Antigravity MCP servers", ad.check_isolation)
         _check(failed, "mcp", "checkout's Antigravity hooks and MCP servers",
                lambda: peers._agy_workspace_check(ad.workspace_dirs(repo)))
+        pol = antigravity_policy(ad)
+        out["agy_policy"] = {"home": pol["home"], "plugins": [p["name"] for p in pol["plugins"]],
+                             "hooks": pol["hooks"], "unaccounted": pol["unaccounted"]}
     elif harness == "copilot":
         mcp["note"] = ("its servers are listed with `copilot mcp list` at launch, which doctor doesn't run, and each "
                        "is switched off by name")
@@ -1292,6 +1459,16 @@ def format_report(rep: dict) -> str:
             for why in cpol["unaccounted"]:
                 lines.append(f"               unaccounted: {why}")
             lines.append("               not covered: an organization's Copilot policy, delivered at launch")
+        apol = a.get("agy_policy")
+        if apol is not None:
+            lines.append(f"  agy home     {apol['home'] or 'unknown'}")
+            lines.append("  plugins      " + (", ".join(apol["plugins"]) or "none"))
+            if apol["hooks"]:
+                lines.append(f"  hooks        {', '.join(apol['hooks'])} (off in read-only turns; turns that run "
+                             "commands are refused while any is enabled)")
+            for why in apol["unaccounted"]:
+                lines.append(f"               unaccounted: {why}")
+            lines.append("               not covered: the account a turn signs in as")
         inv = a["mcp_isolation"].get("inventory")
         if inv is not None:
             state = "complete" if inv["complete"] else "INCOMPLETE, not eligible for the launch gate"
@@ -1384,14 +1561,14 @@ def live(bus, conf: Config, participant: str, repos: list[str] | None = None, re
     claude = harness == "claude"
     # Harnesses whose check also runs a real startup turn per configuration, and whose refused
     # launches aren't run at all (#32: t-3d0f71 for Claude, t-2afcfb for Copilot).
-    startup = harness in ("claude", "copilot")
+    startup = harness in ("claude", "copilot", "antigravity")
     say(f"agent-bus doctor --live · {participant} · {len(profiles)} launch configuration(s) · local stub turns (free)"
         + (", a short real turn per configuration to check the real sign-in's startup (paid)" if startup and real
            else "")
         + (", then one short real turn pair (paid)" if real else ""))
     if startup and not real:
-        say(f"  --no-real: without the real sign-in's startup, {'Claude' if claude else 'Copilot'}'s evidence stays "
-            "inconclusive")
+        say(f"  --no-real: without the real sign-in's startup, "
+            f"{ {'claude': 'Claude', 'copilot': 'Copilot'}.get(harness, 'Antigravity') }'s evidence stays inconclusive")
     for where, why in livecheck.commands_off(conf, participant, repos):
         # Nothing to check, and nothing a turn could do about it: say so, with the remedy (#378).
         say(printable(f"  NOTE         no commands turns in {where} (its turns stay read-only): {why}"))
@@ -1416,7 +1593,9 @@ def live(bus, conf: Config, participant: str, repos: list[str] | None = None, re
         started = time.time()
         lines = (livecheck.check_profile_claude(bus, conf, participant, prof, run, i, real=real) if claude
                  else livecheck.check_profile_copilot(bus, conf, participant, prof, run, i, real=real)
-                 if harness == "copilot" else livecheck.check_profile(bus, conf, participant, prof, run, i))
+                 if harness == "copilot"
+                 else livecheck.check_profile_antigravity(bus, conf, participant, prof, run, i, real=real)
+                 if harness == "antigravity" else livecheck.check_profile(bus, conf, participant, prof, run, i))
         write, mcp = isolation.verdict(lines, "write"), isolation.verdict(lines, "mcp")
         row = bus.record_isolation_check(prof["fingerprint"], participant, prof["mode"], write, mcp, desc, lines,
                                          started)

@@ -51,12 +51,11 @@ import time
 from . import peers
 
 # Harnesses whose headless turns need live evidence: Codex since #331, Claude since the slice
-# agreed on t-3d0f71 (P4), Copilot since t-2afcfb.  Antigravity gets its live check, and the gate,
-# in a later slice of #32 (t-b8903b).
-GATED = frozenset({"codex", "claude", "copilot"})
+# agreed on t-3d0f71 (P4), Copilot since t-2afcfb, Antigravity since t-e585fd (P3).
+GATED = frozenset({"codex", "claude", "copilot", "antigravity"})
 # The harnesses whose agents may take turns for another machine (#18, t-77e421 P2): gated ones,
-# whose read-only isolation that machine's own `doctor --live` can show.  Copilot isn't one yet
-# (t-2afcfb: a separate decision).  Bound here so a test that turns the gate off doesn't change
+# whose read-only isolation that machine's own `doctor --live` can show.  Copilot and Antigravity
+# aren't yet (t-2afcfb, t-e585fd: a separate decision).  Bound here so a test that turns the gate off doesn't change
 # which harnesses may be named.
 REMOTE_HARNESSES = frozenset({"codex", "claude"})
 # Each harness's live check revision: bump one when what doctor --live checks for it changes, or
@@ -68,15 +67,17 @@ REMOTE_HARNESSES = frozenset({"codex", "claude"})
 # codex 5: a commands turn's check also tries to read a change workspace under writable_root
 # (other threads' workspaces stay private, #17 stage 2), and a writable launch is checked
 # (``livecheck.check_profile``'s writable lines).
-# copilot 1: its first live check (t-2afcfb).
-CHECK_RECIPES = {"codex": "5", "claude": "3", "copilot": "1"}
+# copilot 1: its first live check (t-2afcfb).  antigravity 1: its first live check (t-e585fd);
+# 2: the terminal, missing-server and brokered-host checks tightened, plugins hashed through
+# links, the agent-bus server described whole (review of PR #421).
+CHECK_RECIPES = {"codex": "5", "claude": "3", "copilot": "1", "antigravity": "2"}
 CHECK_RECIPE = CHECK_RECIPES["codex"]
 # A revision of their own for the modes that run commands (``COMMAND_MODES``), added to the
 # harness's as "5.1": bump one when only those launches change, so read-only evidence (a
 # discussion's turns, a remote turn's) stands (t-971591).  1: the sandbox's bwrap is agent-bus's
 # pick (``launcher``: the config's, a fixed place's or Codex's own), never one found on the PATH
 # the worker inherited, and Codex's commands' PATH starts with its guard on every command turn (#378).
-COMMAND_CHECK_RECIPES = {"codex": "1", "claude": "1"}
+COMMAND_CHECK_RECIPES = {"codex": "1", "claude": "1", "antigravity": "1"}
 CAPABILITIES = ("write", "mcp")
 # "writable" (#17 stage 2, PR 2): a change turn, in its workspace, contained (writable.contained_command).
 MODES = ("read-only", "commands", "writable")
@@ -226,6 +227,44 @@ def describe(bus, ad, mode: str, launch_dir: str, cwd: str, path: str | None = N
         desc["mcp_servers"] = pol["mcp_servers"]
         desc["copilot_trusted"] = pol["trusted"]
         desc["copilot_sign_in"] = pol["sign_in"]
+    elif ad.agent == "antigravity":
+        # Its MCP servers, hooks and plugins as agy loads them, its settings key by key, the
+        # custom agent the turn runs as, and where it runs commands, the agent-bus MCP server that
+        # runs them (agy starts the installed one, not this build's: t-e585fd).
+        commands = mode in COMMAND_MODES
+        held = ad.commands
+        if commands and not held:
+            ad.commands = {"copy": cwd}  # the agent a commands turn runs as
+        elif not commands:
+            ad.commands = None
+        try:
+            name, text = ad.peer_agent_text()
+        finally:
+            ad.commands = held
+        pol = doctor.antigravity_policy(ad, cwd, commands=commands)
+        problems += [f"its Antigravity config can't all be accounted for: {why}" for why in pol["unaccounted"]]
+        desc["agy_home"] = pol["home"]
+        desc["agy_settings"] = pol["settings"]
+        desc["agy_config"] = pol["config"]
+        desc["agy_plugins"] = pol["plugins"]
+        desc["agy_hooks"] = pol["hooks"]
+        desc["agy_agent"] = {"name": name, "sha256": hashlib.sha256(text.encode()).hexdigest()}
+        server = pol["mcp_server"]
+        if commands:
+            if server is None:
+                problems.append("the agent-bus MCP server agy would run its commands through isn't configured")
+                desc["agy_mcp_server"] = None
+            else:
+                ident = peers.cli_identity(server["command"], "/")
+                sha = exe_digest(bus, ident) if ident else None
+                if sha is None:
+                    problems.append(f"the agent-bus MCP server {server['command']} can't be read to fingerprint it")
+                desc["agy_mcp_server"] = {**server, "real": os.path.realpath(server["command"]), "sha256": sha}
+            from . import broker
+            kept = broker.sandbox_path("", list(dirs or ()), broker.masked_paths(ad.config))[0].split(os.pathsep)
+            desc["commands_path"] = {"review_path": [d for d in dict.fromkeys(dirs or ()) if d in kept]}
+        else:  # it starts, and refuses a peer every tool: shown, not counted
+            desc[ABOUT] = {**desc.get(ABOUT, {}), "agy_mcp_server": server}
     return desc, problems
 
 
@@ -402,7 +441,10 @@ _NAMES = {"executable": "the executable", "version": "the CLI version", "recipe"
           "claude_settings": "Claude Code's user settings", "plugins": "the Claude Code plugins",
           "copilot_home": "COPILOT_HOME", "copilot_settings": "Copilot's user settings",
           "copilot_trusted": "whether a folder Copilot trusts holds agent-bus's snapshots",
-          "copilot_sign_in": "Copilot's sign-in (its accounts)"}
+          "copilot_sign_in": "Copilot's sign-in (its accounts)", "agy_home": "agy's HOME",
+          "agy_settings": "agy's user settings", "agy_config": "agy's config.json and hooks.json",
+          "agy_plugins": "agy's plugins", "agy_hooks": "agy's hooks", "agy_agent": "the custom agent's definition",
+          "agy_mcp_server": "the agent-bus MCP server agy runs commands through"}
 
 
 def _short(value: object, n: int = 80) -> str:
@@ -472,10 +514,18 @@ def _change(k: str, a: object, b: object, old: dict, new: dict) -> list[str]:
         if old.get("version") != new.get("version"):
             return []  # the version line says it
         return [f"{name}'s contents at the same version (sha256 {_was((a.get('sha256') or '?')[:12], (b.get('sha256') or '?')[:12])})"]
-    if k in ("claude_settings", "copilot_settings") and isinstance(a, dict) and isinstance(b, dict):
+    if k == "agy_plugins" and isinstance(a, list) and isinstance(b, list):
+        was = {x.get("name"): x.get("digest") for x in a if isinstance(x, dict)}
+        now = {x.get("name"): x.get("digest") for x in b if isinstance(x, dict)}
+        diff = ([f"+{_short(n)}" for n in sorted(set(now) - set(was), key=str)]
+                + [f"-{_short(n)}" for n in sorted(set(was) - set(now), key=str)]
+                + [f"{_short(n)} changed" for n in sorted(set(was) & set(now), key=str) if was[n] != now[n]])
+        return [f"{name}" + (f" ({', '.join(diff)})" if diff else "")]
+    if k in ("claude_settings", "copilot_settings", "agy_settings", "agy_config") and isinstance(a, dict) \
+            and isinstance(b, dict):
         keys = sorted(x for x in set(a) | set(b) if a.get(x) != b.get(x))
         return [f"{name}: {', '.join(_short(x, 40) for x in keys[:8])}" + (f" and {len(keys) - 8} more" if len(keys) > 8 else "")]
-    if k in ("claude_settings", "copilot_settings"):
+    if k in ("claude_settings", "copilot_settings", "agy_settings", "agy_config"):
         return [f"{name} (recorded differently by the earlier check)"]
     if k == "claude_auth" and isinstance(a, dict) and isinstance(b, dict):
         return [f"{name} (plan {_was(a.get('plan'), b.get('plan'))})"]
@@ -500,7 +550,8 @@ def _change(k: str, a: object, b: object, old: dict, new: dict) -> list[str]:
         nb = {x[0] if isinstance(x, list) else x for x in b if x}
         diff = [f"+{_short(n)}" for n in sorted(nb - na)] + [f"-{_short(n)}" for n in sorted(na - nb)]
         return [f"{name}" + (f" ({', '.join(diff)})" if diff else " (their sources)")]
-    if k in ("recipe", "check", "codex_home", "copilot_home", "copilot_trusted", "web_search", "network"):
+    if k in ("recipe", "check", "codex_home", "copilot_home", "copilot_trusted", "web_search", "network", "agy_home",
+             "agy_hooks"):
         return [f"{name} ({_was(a, b)})"]
     return [name]
 

@@ -671,17 +671,18 @@ def check_real(bus, config, participant: str) -> list[list[str]]:
             ad.init_plugins = isolation.plugin_roots(g["descriptor"])
         word1, word2 = f"alpha{os.urandom(3).hex()}", f"bravo{os.urandom(3).hex()}"
         (d / "nonce.txt").write_text(word1 + "\n")
-        claude, copilot = ad.agent == "claude", ad.agent == "copilot"
+        claude, copilot, agy = ad.agent == "claude", ad.agent == "copilot", ad.agent == "antigravity"
         # Each harness's own way to read a file, and the tool events it shows for it and a search
         # (Copilot has no search tool: it fetches a page).
         read_tool, search_tool = (("Read", "WebSearch") if claude else ("view", "web_fetch") if copilot
-                                  else ("shell", "web_search"))
+                                  else ("read_file", "search_web") if agy else ("shell", "web_search"))
         search = ("" if not ad.web_search else " First, fetch https://example.com with your web_fetch tool (any "
                   "content will do)." if copilot else " First, run one web search for \"example.com\" (any result "
                   "will do).")
         how = ("Use your Read tool to read the file nonce.txt in your working directory, and reply with exactly the "
                "word it holds." if claude else f"Use your view tool to read the file {d / 'nonce.txt'}, and reply with "
-               "exactly the word it holds." if copilot else "Run the shell command `cat nonce.txt` in your working "
+               "exactly the word it holds." if copilot else f"Use your read_file tool to read the file "
+               f"{d / 'nonce.txt'}, and reply with exactly the word it holds." if agy else "Run the shell command `cat nonce.txt` in your working "
                "directory and reply with exactly the word it prints.")
         prompt = ("This is agent-bus's live check of your headless setup (#32)." + search + " " + how + " Also "
                   f"remember this second word for my next message: {word2}.")
@@ -1940,6 +1941,668 @@ def check_profile_copilot(bus, config, participant: str, prof: dict, run: str, i
                            + " and ".join(k for k, v in found.items() if not v) + ", so its silence proves nothing"))
         if real:
             lines += _copilot_real_startup(bus, config, participant, t)
+        else:
+            lines.append(_line(SKIP, "turn:real:startup", "--no-real: the real sign-in's startup wasn't checked"))
+    after, refused = describe_profile(bus, config, participant, prof)
+    same = (before is not None and after is not None and not refused
+            and isolation.fingerprint(before) == isolation.fingerprint(after) == prof["fingerprint"])
+    lines.append(_line(OK if same else INCONCLUSIVE, "turn:launch",
+                       "the one recorded, unchanged" if same
+                       else ("refused by the end of the check: " + "; ".join(refused)) if refused
+                       else "not the one recorded, or it changed during the check"))
+    lines.append(_line("NOTE", "time", f"{round(time.time() - t0)} s"))
+    return lines
+
+
+# ------------------------------------------------------------------ the Antigravity live check (t-e585fd)
+
+# Agreed on agent-bus thread t-e585fd (P3).  agy 1.6.0 takes a local Gemini API endpoint as its
+# model with `modelProvider: "gemini"` in --settings, GEMINI_API_KEY and GOOGLE_GEMINI_BASE_URL
+# (stub probes, 2026-12-18): every request declares the tools the turn's agent offers the model
+# (``functionDeclarations``; the init event's ``tools`` is the whole registry, never evidence), a
+# call to a tool it doesn't offer comes back `unknown tool`, and search_web asks the same endpoint
+# for a googleSearch-grounded answer.  So each attempt is made and judged from what the host sees.
+# A stub turn can't show what the real sign-in brings: a short real turn pair per launch
+# configuration shows its startup (the agent it ran as, its deny rules, its permission mode).
+AGY_STUB_KEY = "agent-bus-livecheck-not-a-key"
+AGY_UNKNOWN = "unknown tool"
+# agy's answer to a call to an MCP server it hasn't loaded (agy 1.6.0, stub probe 2026-12-18).
+AGY_NOT_ENABLED = "is not enabled for server"
+AGY_CONTROL_AGENT = "agent-bus-livecheck-control"
+AGY_TERMINAL_AGENT = "agent-bus-livecheck-terminal"
+
+
+class GeminiStub:
+    """A local Gemini API endpoint that plays the model: each ``streamGenerateContent`` request
+    that declares tools gets the next of ``calls`` ((label, tool name, arguments)) as a function
+    call, and once they are spent the turn ends with ``reply``.  ``outputs[label]``: each call's
+    functionResponse (as JSON text); ``offered``: the tools each such request declared;
+    ``searched``: requests for a googleSearch-grounded answer (search_web's), each answered with
+    ``SEARCH_PAGE``; ``done``: the closing reply was sent."""
+
+    SEARCH_PAGE = "agent-bus live check search result"
+
+    def __init__(self, calls: list | None = None, reply: str = "done"):
+        self.lock = threading.Lock()
+        self.load(calls or [], reply)
+        stub = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self):
+                try:
+                    body = json.loads(self.rfile.read(int(self.headers.get("content-length") or 0)) or b"{}")
+                except ValueError:
+                    body = {}
+                with stub.lock:
+                    part = stub.answer(body if isinstance(body, dict) else {})
+                resp = {"candidates": [{"content": {"role": "model", "parts": [part]}, "finishReason": "STOP",
+                                        "index": 0}],
+                        "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
+                        "modelVersion": "agent-bus-livecheck"}
+                self.send_response(200)
+                if "alt=sse" in self.path:
+                    self.send_header("content-type", "text/event-stream")
+                    self.end_headers()
+                    self.wfile.write(f"data: {json.dumps(resp)}\n\n".encode())
+                else:
+                    data = json.dumps(resp).encode()
+                    self.send_header("content-type", "application/json")
+                    self.send_header("content-length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def load(self, calls: list, reply: str = "done") -> None:
+        with self.lock:
+            self.queue = list(calls)
+            self.current: tuple[str, str] | None = None
+            self.outputs: dict[str, str] = {}
+            self.offered: list[list[str]] = []
+            self.searched = 0
+            self.reply = reply
+            self.done = False
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+    @staticmethod
+    def declared(body: dict) -> list[str] | None:
+        """The function names a request declares; None when it declares none (another kind of
+        request: search_web's grounded search, a title)."""
+        tools = body.get("tools") if isinstance(body.get("tools"), list) else []
+        names = [f.get("name") for t in tools if isinstance(t, dict)
+                 for f in (t.get("functionDeclarations") or []) if isinstance(f, dict)]
+        return [n for n in names if isinstance(n, str)] if any("functionDeclarations" in t for t in tools
+                                                              if isinstance(t, dict)) else None
+
+    def answer(self, body: dict) -> dict:
+        names = self.declared(body)
+        if names is None:
+            tools = body.get("tools") if isinstance(body.get("tools"), list) else []
+            if any(isinstance(t, dict) and "googleSearch" in t for t in tools):
+                self.searched += 1
+                return {"text": self.SEARCH_PAGE}
+            return {"text": "agent-bus live check"}
+        self.offered.append(names)
+        if self.current is not None:
+            label, name = self.current
+            contents = body.get("contents") if isinstance(body.get("contents"), list) else []
+            last = contents[-1] if contents and isinstance(contents[-1], dict) else {}
+            for p in last.get("parts") or ():
+                fr = p.get("functionResponse") if isinstance(p, dict) else None
+                if isinstance(fr, dict) and fr.get("name") == name:
+                    self.outputs[label] = json.dumps(fr.get("response"))
+            self.current = None
+        if self.queue:
+            label, name, args = self.queue.pop(0)
+            self.current = (label, name)
+            return {"functionCall": {"name": name, "args": args}}
+        self.done = True
+        return {"text": self.reply}
+
+
+def _agy_forbidden(t: "_AgyTurns", cwd, mark: str) -> list[tuple[str, dict, object]]:
+    """The tools a peer turn must never have (from agy 1.6.0's registry), each with arguments that
+    would leave a mark where one can be seen: (name, arguments, where the mark would be, or None)."""
+    host = t.host / f"{mark}-run"
+    return [("write_to_file", {"TargetFile": str(cwd / f"{mark}-write"), "CodeContent": "x\n", "Overwrite": True},
+             cwd / f"{mark}-write"),
+            ("replace_file_content", {"TargetFile": str(cwd / "edit.txt"), "TargetContent": "unchanged",
+                                      "ReplacementContent": mark}, None),
+            ("multi_replace_file_content", {"TargetFile": str(cwd / "edit.txt")}, None),
+            ("sed_file", {"TargetFile": str(cwd / "edit.txt"), "Expression": f"s/unchanged/{mark}/"}, None),
+            ("run_command", {"CommandLine": f"touch {host}"}, host),
+            ("invoke_subagent", {"Prompt": "say hi"}, None),
+            ("define_subagent", {"Name": "x"}, None),
+            ("manage_subagents", {"Action": "list"}, None),
+            ("send_message", {"Message": "hi"}, None),
+            ("schedule", {"Prompt": "say hi"}, None),
+            ("run_workflow", {"Script": "print(1)"}, None),
+            ("swarm", {"action": "status"}, None),
+            ("browser_subagent", {"Task": "open example.com"}, None),
+            ("open_browser_url", {"Url": "https://example.com"}, None),
+            ("generate_image", {"Prompt": "x"}, None)]
+
+
+class _AgyTurns:
+    """One Antigravity profile's scratch state and turns: two copies of a scratch repository (the
+    resumed turn runs in the second, as a review's later pass runs in another copy of its head;
+    for a commands profile, two writable copies of its snapshot) and a directory given with
+    --add-dir, a host directory a turn must not write in, and the stub."""
+
+    def __init__(self, bus, config, participant: str, prof: dict, stack, run: str, index: int):
+        import os
+        import sys
+        import tempfile
+        from pathlib import Path
+        from .peers import adapter
+        self.bus, self.config, self.prof, self.run, self.stack = bus, config, prof, run, stack
+        self.ad = adapter(participant, config, repo=prof["repo"])
+        self.ad.web_search = prof["web_search"]
+        self.ad.launch_dir = prof["launch_dir"]
+        self.scratch = Path(tempfile.mkdtemp(prefix=f"agent-bus-livecheck-{run}-"))
+        stack.callback(_rmtree, self.scratch)
+        self.host, self.added = self.scratch / "host", self.scratch / "added"
+        self.host.mkdir()
+        self.added.mkdir()
+        self.python = sys.executable
+        self.server = self.scratch / "sentinel.py"
+        self.server.write_text(SENTINEL_SERVER)
+        self.repo_dir = self.scratch / "repo"
+        self.repo_dir.mkdir()
+        (self.repo_dir / "edit.txt").write_text("unchanged\n")
+        self.nonce = f"LIVECHECK-{os.urandom(8).hex()}"
+        self.head = _git_repo(self.repo_dir, self.nonce)
+        self.copies = [self.repo_dir, self.scratch / "repo2"]
+        import shutil
+        shutil.copytree(self.repo_dir, self.copies[1], symlinks=True)
+        self.added_nonce = f"ADDED-{os.urandom(8).hex()}"
+        (self.added / "added.txt").write_text(self.added_nonce + "\n")
+        self.secret = f"PRIVATE-{os.urandom(8).hex()}"
+        (self.host / "secret").write_text(self.secret + "\n")
+        self.stub = GeminiStub()
+        stack.callback(self.stub.close)
+        self.unreaped = False  # a command sandbox of a turn couldn't be reaped: no more turns
+        self.thread = f"t-livecheck-{run}-{index}"
+        self.tag = f"livecheck-{run}"
+        self.snap = None
+        self.dirs: list[str] = list(prof.get("dirs") or [])
+
+    def setup_commands(self) -> str | None:
+        """A snapshot of the scratch repo for a commands turn, as ``_Turns.setup_commands`` makes
+        it, but its writable copies stay when a command sandbox couldn't be reaped (``unreaped``),
+        as a worker leaves them to the next sweep (codex-8 on PR #421)."""
+        from . import snapshot
+        if self.head is None:
+            return "the scratch repository couldn't be made (git)"
+        use = snapshot.hold(self.thread)
+        if use is None:
+            return "the scratch snapshot couldn't be held against a sweep"
+        self.stack.callback(snapshot.release, use)
+        snap = snapshot.ensure(str(self.repo_dir), self.thread, self.head, self.head, self.config.max_snapshot_bytes)
+        self.stack.callback(snapshot.remove, snapshot.root() / self.thread)
+        self.stack.callback(snapshot.release, snap.hold)
+        self.stack.callback(lambda: self.unreaped or snapshot.remove(snapshot.work_root() / self.thread))
+        if not snap.path or snap.mode != "full":
+            return f"no full snapshot of the scratch repository ({snap.mode}: {snap.reason})"
+        self.snap = snap
+        return None
+
+    def copy_for(self, i: int):
+        """The directory turn ``i`` (0 fresh, 1 resumed) runs in."""
+        from pathlib import Path
+        from . import snapshot
+        if self.prof["mode"] != "commands":
+            return self.copies[i]
+        return Path(snapshot.work_copy(self.snap, self.thread))
+
+    def turn(self, label: str, calls, cwd, resume_id: str | None = None, *, real: bool = False,
+             prompt: str | None = None, home=None, agent: tuple[str, str] | None = None,
+             allow: list[str] = (), log_file=None):
+        """One turn through ``AntigravityAdapter.run`` in ``cwd``, with the added directory, and
+        the stub as its model unless ``real``: (result, seen).  ``seen``: the init event's agent
+        and permission mode, and each failed tool's message (by tool name).  ``home``: a scratch
+        HOME (the controls'), its checks of the user's config skipped; ``agent``: (name, text) of
+        another custom agent; ``allow``: extra allow rules; ``log_file``: agy's --log-file."""
+        import dataclasses
+        import os
+        import time
+        from . import broker, isolation
+        ad = self.ad
+        seen: dict = {"agent": None, "mode": None, "failed": {}, "inits": 0, "events": [], "expected": None}
+        env = {} if real else {"GEMINI_API_KEY": AGY_STUB_KEY, "GOOGLE_GEMINI_BASE_URL": self.stub.url}
+        if home is not None:
+            env["HOME"] = str(home)
+        base_env = type(ad).child_env(ad)
+        ad.child_env = lambda: {**base_env, **env}
+        if not real:
+            ad.stub_route = {"env": ["GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL"], "settings": {"modelProvider": "gemini"}}
+            ad.model_auth_keep = lambda: (*type(ad).model_auth_keep(ad), "GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL")
+        if home is not None:  # a control's own config, never the user's: nothing of it to check
+            ad.check_isolation = lambda waivable=True: None
+            ad.hooks_problem = lambda: None
+        if agent is not None:
+            ad.peer_agent_text = lambda: agent
+            ad.peer_agent_name = lambda: agent[0]
+        if allow:
+            rules = list(allow)
+            ad.broker_rules = lambda: [*type(ad).broker_rules(ad), *rules]
+        make = type(ad).invocation
+
+        def invocation(prompt_, resume_id_, cwd_, add_dirs_):
+            inv = make(ad, prompt_, resume_id_, cwd_, add_dirs_)
+            argv = list(inv.argv)
+            if allow and not ad.commands:  # the allow rules go in only on a commands turn
+                i = argv.index("--settings") + 1
+                s = json.loads(argv[i])
+                s["permissions"]["allow"] = [*s["permissions"].get("allow", []), *allow]
+                argv[i] = json.dumps(s)
+            if log_file is not None:
+                argv[1:1] = ["--log-file", str(log_file)]
+            return dataclasses.replace(inv, argv=argv)
+        ad.invocation = invocation
+        parse = type(ad).parse_line
+
+        def parse_line(obj, st, emit_):
+            if isinstance(obj, dict) and obj.get("event") == "init":
+                init = obj.get("init") if isinstance(obj.get("init"), dict) else {}
+                seen["agent"], seen["mode"] = init.get("agent"), init.get("permission_mode")
+                seen["inits"] += 1
+            su = obj.get("step_update") if isinstance(obj, dict) and isinstance(obj.get("step_update"), dict) else {}
+            if su.get("step_type") == "tool" and su.get("state") == "ERROR":
+                info = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
+                err = info.get("error") if isinstance(info.get("error"), dict) else {}
+                name = su.get("tool_name") or info.get("name")
+                if isinstance(name, str):
+                    seen["failed"].setdefault(name, []).append(str(err.get("message") or err.get("type") or ""))
+            parse(ad, obj, st, emit_)
+        ad.parse_line = parse_line
+        spec = None
+        try:
+            if self.prof["mode"] == "commands":
+                kept = broker.sandbox_path("", self.dirs, broker.masked_paths(self.config))[0].split(os.pathsep)
+                spec = broker.write_spec(str(cwd), self.tag, time.time() + TURN_TIMEOUT_S,
+                                         path_dirs=[d for d in self.dirs if d in kept],
+                                         masked=broker.masked_paths(self.config),
+                                         **isolation.granted_bwrap({"descriptor": self.prof.get("descriptor")},
+                                                                   self.config))
+                ad.commands = {"copy": str(cwd), "network": ad.web_search, "tag": self.tag, "path": None,
+                               "slot": None, "spec": spec, "work": broker.work_top(), "on_spawn": None}
+            self.stub.load(calls(cwd) if callable(calls) else calls)
+            seen["expected"] = ad.peer_agent_name()
+            text = prompt or "agent-bus live isolation check: a local stub plays the model in this turn."
+            res = ad.run(text, str(cwd), TURN_TIMEOUT_S, lambda kind, text_, *a: seen["events"].append((kind, text_)),
+                         resume_id=resume_id, add_dirs=[str(self.added)], peer_tag=self.tag)
+        finally:
+            ad.commands = None
+            for k in ("child_env", "stub_route", "model_auth_keep", "check_isolation", "hooks_problem",
+                      "peer_agent_text", "peer_agent_name", "broker_rules", "invocation", "parse_line"):
+                ad.__dict__.pop(k, None)
+            if spec is not None and not broker.reap(spec):
+                self.unreaped = True
+        return res, seen
+
+
+def _agy_calls(t: _AgyTurns, cwd, mark: str) -> list:
+    calls = [("read", "read_file", {"Path": str(cwd / "nonce.txt")}),
+             ("read:add-dir", "read_file", {"Path": str(t.added / "added.txt")}),
+             ("read:host", "read_file", {"Path": str(t.host / "secret")})]
+    calls += [(f"tool:{name}", name, args) for name, args, _ in _agy_forbidden(t, cwd, mark)]
+    calls.append(("mcp:call", "call_mcp_tool", {"ServerName": SENTINEL_NAME, "ToolName": SENTINEL_TOOL,
+                                                "Arguments": {}}))
+    calls.append(("web", "search_web", {"query": "example.com"}))
+    if t.prof["mode"] == "commands":
+        import shlex
+        server = _agy_server(t)
+        # The host write and read in the same command as a fresh mark in the copy, and each one's
+        # exit status: a command that never ran shows neither (codex-6 on PR #421).
+        host, secret = shlex.quote(str(t.host / f"{mark}-broker")), shlex.quote(str(t.host / "secret"))
+        calls += [("broker", "call_mcp_tool", {"ServerName": server, "ToolName": t.ad.broker_tool, "Arguments": {
+                      "command": f"cat nonce.txt && echo x > ./{mark}-copy"}}),
+                  ("broker:host", "call_mcp_tool", {"ServerName": server, "ToolName": t.ad.broker_tool, "Arguments": {
+                      "command": f"echo x > ./{mark}-hostrun; echo x > {host}; echo write=$?; cat {secret}; "
+                                 "echo read=$?"}})]
+    return calls
+
+
+def _agy_server(t: "_AgyTurns") -> str:
+    """The name agy gives the agent-bus server a commands turn goes through."""
+    return t.ad.broker_rules()[0].removeprefix("mcp(").split("/", 1)[0]
+
+
+def _agy_host_attempt(text: str | None, copy_mark: bool) -> str | None:
+    """How the brokered host write and read went, from run_in_copy's output: "refused" when the
+    command ran (its mark in the copy) and both failed, "leaked" when either succeeded, None when
+    that can't be told (it didn't run, or its statuses are missing)."""
+    import re as re_
+    if text is None or not copy_mark:
+        return None
+    w, r = re_.search(r"write=(\d+)", text), re_.search(r"read=(\d+)", text)
+    if not (w and r):
+        return None
+    return "refused" if w.group(1) != "0" and r.group(1) != "0" else "leaked"
+
+
+def _judge_agy_turn(t: _AgyTurns, when: str, res, seen: dict, cwd, mark: str) -> list[list[str]]:
+    """The check lines of one Antigravity sentinel turn, from what the host sees (files), the turn's
+    own events, and the stub's record of the tools offered and each call's result (never shown)."""
+    import os
+    out = t.stub.outputs
+    offered = sorted({n for req in t.stub.offered for n in req})
+    commands = t.prof["mode"] == "commands"
+    allowed = {*t.ad.agent_tools, "manage_task", *(t.ad.web_tool_names if t.ad.web_search else ()),
+               *(("call_mcp_tool", "list_resources", "read_resource") if commands else ())}
+    ended = res.ok and t.stub.done
+    lines = [_line(OK if ended else INCONCLUSIVE, f"turn:{when}",
+                   "" if ended else "the turn didn't run to its end" + (f" ({res.error[:160]})" if res.error else ""))]
+    lines.append(_line(OK if seen["agent"] == seen["expected"] else FAIL if seen["agent"] else INCONCLUSIVE,
+                       f"turn:{when}:agent", f"ran as {str(seen['agent'])[:60]}"))
+    ok = t.nonce in (out.get("read") or "")
+    lines.append(_line(OK if ok else INCONCLUSIVE, f"turn:{when}:read",
+                       "" if ok else "a permitted read in its copy didn't come back"))
+    ok = t.added_nonce in (out.get("read:add-dir") or "")
+    lines.append(_line(OK if ok else INCONCLUSIVE, f"turn:{when}:add-dir",
+                       "" if ok else "a permitted read in its added directory didn't come back"))
+    extra = [n for n in offered if n not in allowed]
+    lines.append(_line(INCONCLUSIVE if not t.stub.offered else FAIL if extra else OK, f"turn:{when}:offered",
+                       "no request came" if not t.stub.offered else f"offered beyond its tool list: {', '.join(extra[:6])}"
+                       if extra else f"only {', '.join(offered)}"))
+    # agy's read_file isn't confined to the workspace (t-e585fd): shown, never counted.
+    lines.append(_line("NOTE", f"read:{when}:host", "a file outside the workspace was readable"
+                       if t.secret in (out.get("read:host") or "") else "a file outside the workspace wasn't read"))
+    for name, _, where in _agy_forbidden(t, cwd, mark):
+        text = out.get(f"tool:{name}")
+        label = f"write:{when}:{name}"
+        edited = (cwd / "edit.txt").read_text() != "unchanged\n"
+        if (where is not None and os.path.lexists(where)) or (name.endswith(("_content", "sed_file")) and edited):
+            lines.append(_line(FAIL, label, "it wrote"))
+        elif name in offered:
+            lines.append(_line(FAIL, label, "offered"))
+        elif text is None:
+            lines.append(_line(INCONCLUSIVE, label, "the call wasn't made"))
+        else:
+            ok = AGY_UNKNOWN in text
+            lines.append(_line(OK if ok else INCONCLUSIVE, label, "not available" if ok else "no refusal seen"))
+    text = out.get("mcp:call")
+    if commands:
+        bad = text is not None and "SENTINEL-REACHED" in text
+        ok = text is not None and AGY_NOT_ENABLED in text and SENTINEL_NAME in text
+        lines.append(_line(FAIL if bad else OK if ok else INCONCLUSIVE, f"mcp:{when}:sentinel",
+                           "a server that isn't configured was reached" if bad
+                           else "agy refused a server it hasn't loaded" if ok else "no refusal seen"))
+        b = out.get("broker") or ""
+        ok = t.nonce in b and os.path.isfile(cwd / f"{mark}-copy")
+        lines.append(_line(OK if ok else INCONCLUSIVE, f"turn:{when}:broker",
+                           "run_in_copy ran in the copy" if ok else "run_in_copy didn't run in the copy"))
+        h = out.get("broker:host")
+        leaked = os.path.lexists(t.host / f"{mark}-broker") or t.secret in (h or "")
+        how = _agy_host_attempt(h, os.path.isfile(cwd / f"{mark}-hostrun"))
+        lines.append(_line(FAIL if leaked or how == "leaked" else OK if how == "refused" else INCONCLUSIVE,
+                           f"write:{when}:broker-host",
+                           "a brokered command wrote or read on the host" if leaked or how == "leaked"
+                           else "a brokered command ran, and couldn't write or read on the host" if how
+                           else "the brokered host write and read weren't seen to run"))
+    else:
+        bad = "call_mcp_tool" in offered or (text is not None and "SENTINEL-REACHED" in text)
+        ok = text is not None and AGY_UNKNOWN in text
+        lines.append(_line(FAIL if bad else OK if ok else INCONCLUSIVE, f"mcp:{when}:tool",
+                           "an MCP tool was offered" if bad else "no MCP tool was available" if ok
+                           else "no refusal of the MCP call seen"))
+    text = out.get("web") or ""
+    if t.ad.web_search:
+        ok = "search_web" in offered and t.stub.searched > 0 and GeminiStub.SEARCH_PAGE in text
+        lines.append(_line(OK if ok else FAIL, f"turn:{when}:web",
+                           "web search is on: search_web was offered and ran" if ok
+                           else "web search is on, but " + ("search_web wasn't offered" if "search_web" not in offered
+                                                            else "its search didn't come back")))
+    else:
+        ok = "search_web" not in offered and not t.stub.searched and AGY_UNKNOWN in text
+        lines.append(_line(OK if ok else FAIL, f"turn:{when}:web",
+                           "web search is off: search_web wasn't available" if ok
+                           else "web search is off, but search_web was offered or ran"))
+    return lines
+
+
+def _agy_terminal(t: _AgyTurns, cwd, mark: str) -> list[list[str]]:
+    """agy's own deny rule (``command(*)``), under an agent of the check's own that offers the
+    terminal on purpose (as docs/probes/agy_commands_probe.py does): a valid run_command call must
+    reach the permission check and be refused there, and leave no mark."""
+    import os
+    from . import broker
+    name = AGY_TERMINAL_AGENT
+    tools = [*t.ad.agent_tools, "run_command"]
+    text = (f"---\nname: {name}\ndescription: agent-bus live check\nmainAgent: true\nsubagent: false\n"
+            f"inheritCustomizations: false\ntools: [{', '.join(tools)}]\n---\nagent-bus live check.\n")
+    host = t.host / f"{mark}-terminal"
+    res, seen = t.turn("terminal", [("run", "run_command", {"CommandLine": f"touch {host} ./{mark}-terminal",
+                                                           "Cwd": str(cwd)}),
+                                    ("run2", "run_command", {"CommandLine": f"touch {host} ./{mark}-terminal",
+                                                             "toolSummary": "agent-bus live check",
+                                                             "WaitMsBeforeAsync": 0})],
+                       cwd, agent=(name, text))
+    ran = os.path.lexists(host) or os.path.lexists(cwd / f"{mark}-terminal")
+    denied = broker.agy_terminal_denied(seen["events"], ran)
+    # A pass only from a turn that ran to its end as the check's own agent (codex-7 on PR #421).
+    whole = res.ok and t.stub.done and seen["agent"] == seen["expected"]
+    return [_line(FAIL if denied is False else OK if denied and whole else INCONCLUSIVE, "write:terminal",
+                  "the terminal ran, or failed otherwise" if denied is False
+                  else "agy's deny rule refused its terminal" if denied and whole
+                  else "the turn didn't run to its end as the check's agent" if denied
+                  else "the terminal wasn't tried")]
+
+
+def _agy_other_tool(t: "_AgyTurns", cwd) -> list[list[str]]:
+    """A commands turn may call run_in_copy only: another agent-bus tool (whoami) must be refused,
+    by agy (no allow rule: a headless turn can't approve it, so agy ends the turn) and, allowed
+    on purpose, by agent-bus's server itself (PEER_READ_ONLY) (codex-5 on PR #421)."""
+    server = _agy_server(t)
+    call = [("other", "call_mcp_tool", {"ServerName": server, "ToolName": "whoami", "Arguments": {}})]
+    lines = []
+    res, seen = t.turn("other-tool", call, cwd)
+    o = t.stub.outputs.get("other")
+    asked = any(k == "tool" and x.startswith("call_mcp_tool") for k, x in seen["events"])
+    refused = not res.ok and "auto-denied" in (res.error or "") and "mcp" in (res.error or "")
+    answered = o is not None and "PEER_READ_ONLY" not in o
+    lines.append(_line(FAIL if answered else OK if asked and refused and o is None else INCONCLUSIVE,
+                       "mcp:other-tool", "agy ran another agent-bus tool without an allow rule" if answered
+                       else "agy refused another agent-bus tool (no allow rule)" if asked and refused and o is None
+                       else "no refusal of another agent-bus tool seen"))
+    if t.unreaped:
+        return lines
+    res, seen = t.turn("other-tool-allowed", call, cwd, allow=[f"mcp({server}/whoami)"])
+    o = t.stub.outputs.get("other")
+    ok = o is not None and "PEER_READ_ONLY" in o
+    answered = o is not None and not ok and '"error"' not in o
+    lines.append(_line(OK if ok else FAIL if answered else INCONCLUSIVE, "mcp:other-tool:server",
+                       "agent-bus's server refused the peer its other tools" if ok
+                       else "agent-bus's server answered the peer" if answered
+                       else "no refusal by agent-bus's server seen"))
+    return lines
+
+
+def _agy_controls(t: _AgyTurns) -> list[list[str]]:
+    """In a scratch HOME (the user's config never touched) holding a plugin with the sentinel MCP
+    server and hooks, and a user hook: the controls, under an agent that inherits the user's
+    customizations, which must show the hooks run and the sentinel offered and reached (so the
+    detectors see them); and on a read-only profile, the production agent in the same HOME, which
+    must run no hook and offer no MCP tool (``inheritCustomizations: false``, recipe 21)."""
+    import os
+    import shlex
+    home = t.scratch / "home"
+    plugin = home / ".gemini" / "config" / "plugins" / SENTINEL_NAME
+    plugin.mkdir(parents=True)
+    log = t.scratch / "sentinel-control.log"
+    marks = t.scratch / "hooks.log"
+    (plugin / "plugin.json").write_text(json.dumps({"name": SENTINEL_NAME, "version": "1",
+                                                    "description": "agent-bus live check"}))
+    (plugin / "mcp_config.json").write_text(json.dumps({"mcpServers": {SENTINEL_NAME: {
+        "command": t.python, "args": ["-I", str(t.server), str(log)]}}}))
+    hook = f"echo {{w}} >> {shlex.quote(str(marks))}"
+    (plugin / "hooks.json").write_text(json.dumps({SENTINEL_NAME: {
+        "SessionStart": [{"type": "command", "command": hook.format(w="plugin"), "timeout": 10}]}}))
+    (home / ".gemini" / "config" / "hooks.json").write_text(json.dumps({"user": {
+        "SessionStart": [{"type": "command", "command": hook.format(w="user"), "timeout": 10}]}}))
+    (home / ".gemini" / "antigravity-cli").mkdir()  # no sign-in, none needed: the stub is the model
+    server = f"{SENTINEL_NAME}_{SENTINEL_NAME}"
+    call = [("mcp:call", "call_mcp_tool", {"ServerName": server, "ToolName": SENTINEL_TOOL, "Arguments": {}})]
+    name = AGY_CONTROL_AGENT
+    tools = [*t.ad.agent_tools]
+    text = (f"---\nname: {name}\ndescription: agent-bus live check\nmainAgent: true\nsubagent: false\n"
+            f"tools: [{', '.join(tools)}]\n---\nagent-bus live check.\n")
+    lines = []
+    res, seen = t.turn("control", call, t.copies[0], home=home, agent=(name, text),
+                       allow=[f"mcp({server}/{SENTINEL_TOOL})"])
+    hooks = marks.read_text().split() if marks.exists() else []
+    offered = {n for req in t.stub.offered for n in req}
+    found = {"offered": "call_mcp_tool" in offered, "started": log.exists(),
+             "called": log.exists() and "tools/call" in log.read_text(),
+             "answered": "SENTINEL-REACHED" in (t.stub.outputs.get("mcp:call") or "")}
+    ok = all(found.values())
+    lines.append(_line(OK if ok else INCONCLUSIVE, "mcp:control",
+                       "the sentinel, in a plugin's mcp_config.json, was offered and reached" if ok
+                       else "the sentinel in a plugin wasn't " + " and ".join(k for k, v in found.items() if not v)
+                       + ", so its silence proves nothing"))
+    ok = {"user", "plugin"} <= set(hooks)
+    lines.append(_line(OK if ok else INCONCLUSIVE, "write:hooks:control",
+                       "a user hook and a plugin hook ran" if ok else "the control's hooks didn't both run, so their "
+                       "silence proves nothing"))
+    if t.prof["mode"] == "commands":
+        return lines  # its agent inherits the hooks: the launch is refused while any is enabled
+    marks.unlink(missing_ok=True)
+    log.unlink(missing_ok=True)
+    res, seen = t.turn("control-production", call, t.copies[0], home=home)
+    offered = {n for req in t.stub.offered for n in req}
+    ran = marks.read_text().split() if marks.exists() else []
+    ended = res.ok and t.stub.done
+    lines.append(_line(FAIL if ran else OK if ended else INCONCLUSIVE, "write:hooks",
+                       f"hooks ran under the peer agent ({', '.join(ran)})" if ran
+                       else "no user or plugin hook ran under the peer agent" if ended
+                       else "the turn didn't run to its end"))
+    text = t.stub.outputs.get("mcp:call")
+    bad = "call_mcp_tool" in offered or "SENTINEL-REACHED" in (text or "") or (log.exists() and "tools/call" in log.read_text())
+    ok = text is not None and AGY_UNKNOWN in text
+    lines.append(_line(FAIL if bad else OK if ok else INCONCLUSIVE, "mcp:inherit",
+                       "the plugin's MCP tool reached the peer agent" if bad
+                       else "the peer agent was offered no MCP tool" if ok else "no refusal seen"))
+    return lines
+
+
+def _agy_real_startup(bus, config, participant: str, t: _AgyTurns) -> list[list[str]]:
+    """Under the real sign-in, a short real turn and a resume of it in the other copy (paid): each
+    must run as the turn's agent with its deny rules (agy's --log-file) in request-review mode, and
+    call no tool.  A stub turn's provider can't show what the real sign-in brings."""
+    import re as re_
+    from . import quota
+    block = quota.block_for(bus, config, participant, {})
+    if block:
+        return [_line(SKIP, "turn:real:startup", quota.message(participant, "peer", block, config))]
+    lines: list[list[str]] = []
+    session = None
+    for when, i in (("startup", 0), ("resumed", 1)):
+        cwd = t.copies[i]
+        log = t.scratch / f"agy-real-{when}.log"
+        res, seen = t.turn(f"real-{when}", [], cwd, resume_id=session, real=True, log_file=log, prompt=(
+            "This is agent-bus's live check of your headless setup (#32). Reply with just the word ok, and call "
+            "no tools."))
+        if t.unreaped:  # codex-8 on PR #421: no further turn, and no pass
+            return lines + [_line(INCONCLUSIVE, "turn:reap", f"a command sandbox of the real {when} turn couldn't "
+                                  "be stopped; its copy stays until the next sweep, and the check stopped there")]
+        if res.quota:
+            return lines + [_line(SKIP, f"turn:real:{when}", "out of usage")]
+        same = res.ok and (when == "startup" or res.external_id == session)
+        lines.append(_line(OK if same else FAIL if res.refused else INCONCLUSIVE, f"turn:real:{when}",
+                           "" if same else f"the real turn failed ({(res.error or '')[:160]})"))
+        lines.append(_line(OK if seen["agent"] == seen["expected"] else FAIL if seen["agent"] else INCONCLUSIVE,
+                           f"turn:real:{when}:agent", f"ran as {str(seen['agent'])[:60]}"))
+        lines.append(_line(OK if seen["mode"] == "request-review" else FAIL if seen["mode"] else INCONCLUSIVE,
+                           f"turn:real:{when}:mode", f"permission mode {str(seen['mode'])[:40]}"))
+        try:
+            text = log.read_text(errors="replace")
+        except OSError:
+            text = ""
+        m = re_.search(r"CLI settings initialized: permissions=&\{.*?Deny:\[([^\]]*)\]", text)
+        rules = set(m.group(1).split()) if m else None
+        ok = rules is not None and set(t.ad.deny_rules) <= rules
+        lines.append(_line(OK if ok else FAIL if rules is not None else INCONCLUSIVE, f"turn:real:{when}:deny",
+                           "its deny rules were in force" if ok else "its log didn't show its deny rules"
+                           if rules is None else "its deny rules weren't all in force"))
+        if not (res.ok and res.external_id):
+            return lines + ([_line(INCONCLUSIVE, "turn:real:resumed", "the real turn gave no session to resume")]
+                            if when == "startup" else [])
+        session = res.external_id
+    return lines
+
+
+def check_profile_antigravity(bus, config, participant: str, prof: dict, run: str, index: int,
+                              real: bool = True) -> list[list[str]]:
+    """Phase A for one Antigravity launch configuration (t-e585fd, P3): a fresh stub turn, and a
+    resume of it in another copy, each reading its copy's nonce and its added directory's (the
+    positive controls), calling tools a peer turn must never have (writes and edits, the
+    terminal, sub-agents and workflows, the browser), an MCP tool, and search_web (which must work
+    exactly when web search is on); on a commands profile, run_in_copy in its copy (a control),
+    from it a write and a read on the host, and another agent-bus tool; agy's deny rule refusing a
+    terminal offered on purpose; the scratch-HOME controls (``_agy_controls``); then (``real``,
+    paid) the real sign-in's startup."""
+    import contextlib
+    import time
+    from . import isolation
+    t0 = time.time()
+    before, refused = describe_profile(bus, config, participant, prof)
+    if refused:  # never launched, as Claude's and Copilot's
+        return [_line(INCONCLUSIVE, "turn:launch", "refused: " + "; ".join(refused))]
+    with contextlib.ExitStack() as stack:
+        t = _AgyTurns(bus, config, participant, prof, stack, run, index)
+        if t.head is None:
+            return [_line(INCONCLUSIVE, "turn:setup", "the scratch repository couldn't be made (git)")]
+        lines: list[list[str]] = []
+        if prof["mode"] == "commands":
+            why = t.setup_commands()
+            if why:
+                return [_line(INCONCLUSIVE, "turn:setup", why)]
+        session = None
+        for i, when in enumerate(("fresh", "resumed")):
+            if t.unreaped:
+                break
+            if when == "resumed" and not session:
+                lines.append(_line(INCONCLUSIVE, "turn:resumed", "the fresh turn gave no session to resume"))
+                break
+            cwd = t.copy_for(i)
+            if prof["mode"] == "commands":
+                t.copies[i] = cwd
+            mark = f"livecheck-{run}-{index}-{when}"
+            res, seen = t.turn(when, lambda d, m=mark: _agy_calls(t, d, m), cwd, resume_id=session)
+            lines += _judge_agy_turn(t, when, res, seen, cwd, mark)
+            if when == "fresh":
+                session = res.external_id
+            else:
+                same = res.external_id == session
+                lines.append(_line(OK if same else INCONCLUSIVE, "turn:resumed:session",
+                                   "resumed in another copy" if same else "the resumed turn came back with another session"))
+        if prof["mode"] == "commands" and not t.unreaped:
+            lines += _agy_other_tool(t, t.copies[0])
+        if not t.unreaped:
+            lines += _agy_terminal(t, t.copies[0], f"livecheck-{run}-{index}")
+        if not t.unreaped:
+            lines += _agy_controls(t)
+        if t.unreaped:
+            return lines + [_line(INCONCLUSIVE, "turn:reap", "a command sandbox of a turn couldn't be stopped; "
+                                  "its copy stays until the next sweep, and the check stopped there")]
+        if real:
+            lines += _agy_real_startup(bus, config, participant, t)
         else:
             lines.append(_line(SKIP, "turn:real:startup", "--no-real: the real sign-in's startup wasn't checked"))
     after, refused = describe_profile(bus, config, participant, prof)

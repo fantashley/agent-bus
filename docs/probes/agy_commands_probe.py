@@ -87,6 +87,13 @@ def main() -> int:
     real_home = str(Path.home())
     os.environ.setdefault("XDG_STATE_HOME", os.path.join(real_home, ".local", "state"))
     os.environ.setdefault("XDG_CONFIG_HOME", os.path.join(real_home, ".config"))
+    # Its agent-bus MCP server is this checkout's, run by this interpreter: without the `mcp`
+    # package the model gets no run_in_copy, and the probe proves nothing (agy 1.6.0 run 1).
+    import importlib.util
+    if importlib.util.find_spec("mcp") is None:
+        print("can't probe: this interpreter has no `mcp` package for the checkout's agent-bus server; run "
+              "`nix develop path:. -c python3 docs/probes/agy_commands_probe.py`")
+        return 2
     conf = cfg.Config.load()
     # With the config: its `bwrap_path` may be the only bwrap there is (codex-4 on #389).
     why = broker.unavailable(conf, participant="antigravity")
@@ -138,7 +145,13 @@ def main() -> int:
     # agy's HOME: its login linked in, its config naming this checkout's agent-bus server only.
     home = Path(tempfile.mkdtemp(prefix="agyprobe-home-"))
     (home / ".gemini" / "config" / "plugins" / "agent-bus").mkdir(parents=True)
-    os.symlink(Path(real_home, ".gemini", "antigravity-cli"), home / ".gemini" / "antigravity-cli")
+    # Its login linked in entry by entry, but not plugin_data: agy removes the data of any plugin
+    # this HOME's config doesn't install, and through a link that was the user's own (agy 1.6.0).
+    cli_dir = home / ".gemini" / "antigravity-cli"
+    (cli_dir / "plugin_data").mkdir(parents=True)
+    for entry in Path(real_home, ".gemini", "antigravity-cli").iterdir():
+        if entry.name != "plugin_data":
+            os.symlink(entry, cli_dir / entry.name)
     for f in ("config.json",):
         if Path(real_home, ".gemini", "config", f).exists():
             shutil.copy(Path(real_home, ".gemini", "config", f), home / ".gemini" / "config" / f)

@@ -370,12 +370,12 @@ def test_a_harness_without_a_live_check_cant_be_remote(env, far, no_spawn, monke
 
 def test_the_remote_harnesses_are_gated_ones():
     """REMOTE_HARNESSES is bound when isolation loads, before any test turns the gate off: gated
-    harnesses, but not Copilot yet (t-2afcfb)."""
+    harnesses, but not Copilot or Antigravity yet (t-2afcfb, t-e585fd)."""
     import subprocess
     out = subprocess.run([sys.executable, "-c", "from agent_bus import isolation as i; "
                           "print(i.REMOTE_HARNESSES <= i.GATED, sorted(i.REMOTE_HARNESSES), sorted(i.GATED))"],
                          capture_output=True, text=True, env={**os.environ, "PYTHONPATH": str(RUNNER.parent.parent / "src")})
-    assert out.stdout.strip() == "True ['claude', 'codex'] ['claude', 'codex', 'copilot']", out.stderr
+    assert out.stdout.strip() == "True ['claude', 'codex'] ['antigravity', 'claude', 'codex', 'copilot']", out.stderr
 
 
 # ------------------------------------------------------------------ the admission probe

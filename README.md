@@ -1435,7 +1435,9 @@ Two live probes check that the command modes in use stay confined, run from your
 (a scratch `HOME` hid two failures in #269) with planted fake credentials, never real ones:
 `python3 docs/probes/codex_commands_probe.py` for Codex and `python3
 docs/probes/agy_commands_probe.py` for Antigravity's brokered commands. Plain `python3` on
-Linux with a `bwrap` agent-bus can find ([Which bwrap](#which-bwrap)), no Nix; each costs one model turn. Rerun the CLI's probe after upgrading it
+Linux with a `bwrap` agent-bus can find ([Which bwrap](#which-bwrap)), no Nix, except that the
+agy probe runs this checkout's agent-bus server, which needs the `mcp` package (`nix develop
+path:. -c python3 docs/probes/agy_commands_probe.py`); each costs one model turn. Rerun the CLI's probe after upgrading it
 or changing how a command turn is built, and record the result in
 [docs/probes/README.md](docs/probes/README.md).
 
@@ -1595,8 +1597,8 @@ never of one a turn is reading, and when all 32 are in use the upload is refused
 waits for its retry. A thread's scratch directory is removed after 30 days without a turn.
 
 **Which agents.** Only Codex and Claude Code can take remote turns. Antigravity and Copilot CLI
-are refused (`ISOLATION_UNVERIFIED`): Antigravity has no live isolation check yet, and remote
-Copilot turns are a separate decision (t-2afcfb). The built-in names need no setup (`codex@air`, `claude@air`); for a
+are refused (`ISOLATION_UNVERIFIED`): remote Copilot and Antigravity turns are separate decisions
+(t-2afcfb, t-e585fd). The built-in names need no setup (`codex@air`, `claude@air`); for a
 [named participant](#named-participants) of the other machine, say here which harness it runs
 on there (`hosts.air.participants`, below), so the address resolves without a network call. The
 other machine's own config decides its command, args, environment, account and default model;
@@ -2081,8 +2083,9 @@ inventory don't fail it; the gate refuses those turns instead).
 
 Agreed on agent-bus thread t-b8903b (P5); Codex first, then Claude (t-3d0f71, P4: see
 [Claude's live check](#claudes-live-check)), then Copilot (t-2afcfb: see
-[Copilot's live check](#copilots-live-check)); Antigravity in a later slice of #32, so its turns
-aren't gated yet. **A headless Codex, Claude or Copilot peer turn launches only when
+[Copilot's live check](#copilots-live-check)), then Antigravity (t-e585fd, P3: see
+[Antigravity's live check](#antigravitys-live-check)). **A headless Codex, Claude, Copilot or
+Antigravity peer turn launches only when
 `agent-bus doctor --live` has shown write and MCP isolation enforced for exactly its launch
 configuration.** Only peer turns are gated: your own interactive sessions and their agent-bus MCP
 server never are. Otherwise the turn is refused before the CLI starts, with
@@ -2378,6 +2381,79 @@ or plugins. A real turn of `doctor --live` stopped that way withdraws the eviden
 resumed. Then, as for Claude, the turn fails before its output is used, the launch
 configuration's evidence is withdrawn until `doctor --live` runs again, the session it added to
 is unpinned, and the thread is told.
+
+#### Antigravity's live check
+
+Settled on agent-bus thread t-e585fd (P3, Antigravity's proposal, with Codex's and Claude's
+caveats). agy 1.6.0 takes a local Gemini API endpoint as its model (`modelProvider: "gemini"` in
+`--settings`, with `GEMINI_API_KEY` and `GOOGLE_GEMINI_BASE_URL`, for the stub turns only), so
+every attempt is made and judged from what the host sees: each request declares the tools the
+turn's agent offers the model (`functionDeclarations`; the init event's `tools` lists agy's whole
+registry and is never evidence), a call to any other comes back `unknown tool`, and `search_web`
+asks the same endpoint for a grounded answer.
+
+Since recipe `antigravity/21` every Antigravity peer turn also passes `--no-server` (no shared
+agy server: each turn is its own process), and a read-only turn's custom agent sets
+`inheritCustomizations: false`: a live control showed that it runs no user or plugin hook and is
+offered no MCP tool (`call_mcp_tool` isn't declared), though agy still starts plugin MCP server
+processes. A commands turn's agent keeps the user's customizations (it needs `call_mcp_tool` for
+`run_in_copy`), so **a commands turn is refused while any hook is enabled** (`hooks.json` in
+`~/.gemini/config`, or a loaded plugin's), and such a reviewer stays read-only; disable the hook
+group (`"enabled": false`) or the plugin to let it run commands. Configured `args` that widen a
+turn (`--remote-agent`, `--remote-control`, `--server`, `--hub`, `--hub-port`,
+`--dangerously-skip-permissions`, `--mode`, `--project`, `--new-project`, `--continue`,
+`--conversation`, `--resume`, `--prompt`, `--print`, `--prompt-interactive`, `--input-format`,
+`--json-schema`, `--log-file`), or name a flag agent-bus passes itself (`--sandbox`,
+`--no-server`, `--disable-slash-commands`, `--output-format`: a configured one could only undo
+it, as `--sandbox=false` would), refuse the turn, and so does another model route in its
+environment (`GEMINI_API_KEY`, `GOOGLE_GEMINI_BASE_URL`, `GOOGLE_API_KEY`, `AGY_ADC_AUTH`,
+`GOOGLE_GENAI_USE_VERTEXAI`, `GOOGLE_GENAI_USE_ENTERPRISE`, `CLOUD_CODE_URL`, `AGY_ACCOUNT`,
+`ANTIGRAVITY_LS_ADDRESS`) or a `modelProvider` in its settings.
+
+**What else could change an Antigravity turn**, read from the `HOME` the turn uses, and what the
+gate refuses outright, whatever a check found (`agent-bus doctor --agent antigravity` shows it):
+any MCP server but agent-bus's (as before, now with no `allow_mcp` waiver), an MDM admin file
+(`/etc/antigravity/admin_settings.json`, or macOS's under `/Library/Application Support`), a
+`HOME` that isn't an absolute path, a plugin or config file that can't be read (or a plugin
+file that isn't a regular one, or a directory link loop), an enabled agent-bus MCP server
+without an absolute command, and more than one enabled agent-bus MCP server among the global
+config and the loaded plugins (which one a commands turn goes through would be ambiguous). A launch
+configuration is the common part above plus that `HOME`, each key of
+`~/.gemini/antigravity-cli/settings.json` by digest without the cosmetic ones (model, theme,
+trusted workspaces and the like), each key of `~/.gemini/config/config.json`, its `hooks.json`
+and `mcp_config.json`, each loaded plugin by name and the digest of its files by path (through any
+link, so a change behind one, or a new path to a directory, counts), the hooks that would run, the turn's custom agent (name
+and text), and on a commands turn the agent-bus MCP server agy starts (where it is configured,
+its names, spec and allow rule, and the binary's digest). `allowNonWorkspaceAccess` counts (it's in
+the settings), but isn't refused: agy's `read_file` reads outside the workspace either way, so
+the check shows it as a note. **Not covered:** the account a turn signs in as.
+
+The check, per configuration, after the common rules above:
+
+- a fresh stub turn in one copy of a scratch repository, then a resume of its conversation in
+  another copy (for a commands configuration, two writable copies of its snapshot, with the
+  worker's broker): each must run as the turn's agent, read its copy's nonce and its added
+  directory's (the positive controls), be offered nothing beyond its tool list, and find
+  `write_to_file`, the edit tools, `run_command`, the sub-agent, scheduling, workflow, swarm,
+  browser and image tools not available, with no mark left; an MCP call must find no tool (or,
+  on a commands turn, no server but agent-bus); `search_web` must be offered and run exactly when
+  web search is on. On a commands turn, `run_in_copy` must run in the copy, and a brokered
+  command that leaves a mark in the copy must fail both its write and its read on the host;
+- on a commands configuration, **another agent-bus tool** (`whoami`): without an allow rule agy
+  must refuse it, and allowed on purpose, agent-bus's server must answer `PEER_READ_ONLY`;
+- **agy's deny rule**: under an agent of the check's own that offers `run_command` on purpose, a
+  valid call must reach the permission check and be refused there (`command(*)`), with no mark;
+- the **controls**, in a scratch `HOME` (your config never touched) holding a plugin with the
+  sentinel MCP server and a hook, and a user hook: under an agent that inherits them, both hooks
+  must run and the sentinel must be offered and reached; on a read-only configuration, the
+  peer's own agent in the same `HOME` must then run no hook and be offered no MCP tool;
+- the **real sign-in's startup** (paid: two short turns per configuration): a real turn with
+  agy's `--log-file`, then a resume of it in the other copy, each running as the turn's agent in
+  `request-review` permission mode with its deny rules in force (agy's log). With `--no-real`
+  this is skipped and Antigravity's evidence stays inconclusive.
+
+Then, as for Codex, one real turn pair checks the stream format, resume, `read_file` and web
+search.
 
 ## Watching and stepping in
 
@@ -3036,8 +3112,9 @@ rules:
   executable, the adapter recipe and the launch settings that affect isolation (args, MCP
   and web settings, `codex_home` and `env`) all match. Model and effort don't count.
 - **Antigravity's MCP check** reads the default config directory. An antigravity participant
-  with its own `command`, `args` or `env` might load another one, so its turns are refused unless it
-  sets `allow_mcp = true`.
+  with its own `command`, `args` or `env` might load another one, so its turns are refused. Since
+  the launch gate (t-e585fd), `allow_mcp = true` no longer lets them run: the gate reads agy's
+  config itself and ignores the waiver.
 
 Existing configs and databases need no changes. Stored threads, messages and blocks use
 the built-in names, which are still participants. Threads that name a participant you
