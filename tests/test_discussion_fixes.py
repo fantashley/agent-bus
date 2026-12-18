@@ -285,7 +285,7 @@ def test_absent_initiator_isnt_waited_for_past_the_deadline(env, no_spawn, monke
     assert t["status"] == "needs_human"
     bodies = [m["body"] for m in bus.history(tid)["messages"]]
     assert not any(b.startswith("All peers agree") for b in bodies)
-    assert bodies[-1].startswith("No consensus (deadline reached).")
+    assert bodies[-1].startswith("No unanimous agreement. 2 of 3 participants back P1 (deadline reached).")
     with pytest.raises(BusError) as e:  # the worker parked it; the error is the same
         claude.send(thread=tid, kind="vote", on="P1", stance="agree", reasons="late")
     assert e.value.code == "DEADLINE_REACHED"

@@ -16,8 +16,8 @@ import time
 from . import config as cfg
 from . import evidence as ev
 from . import hooks, provenance, rex
-from .db import (HUMAN, SYSTEM, Bus, BusError, format_progress, head_build_attempt, is_quiet, review_progress,
-                 wrap_peer)
+from .db import (HUMAN, SYSTEM, Bus, BusError, format_progress, head_build_attempt, is_quiet, majority,
+                 review_progress, wrap_peer)
 from .service import Service, finished_line, present, thread_summary, thread_times
 from .worker import format_review
 
@@ -287,7 +287,7 @@ def cmd_tail(bus: Bus, args: argparse.Namespace) -> int:
 def cmd_stream(bus: Bus, args: argparse.Namespace) -> int:
     """One line per notable event: verdicts, finals, status changes, failed jobs, the
     push watcher's drafts (#224), and with `progress` in --kinds, a reviewer's progress notes
-    (#289).
+    (#289), and with `needs_human` in --kinds, each discussion parked for the human (#409).
 
     Built for notification hooks (each stdout line is one event).  Starts from now
     unless --from-start; with --threads it exits once all of them are closed, failed or
@@ -326,6 +326,25 @@ def cmd_stream(bus: Bus, args: argparse.Namespace) -> int:
                 told.add((tid, dig))
                 print(_escaped(f"PR_DRAFT {tid} {a['pr']}: {a['dir']}/draft.md ready to read (digest {dig})"),
                       flush=True)
+
+    # Discussions parked for the human (#409): opt in.  The backlog on the first poll, then
+    # each new park once.  A park is keyed on the deadline the discussion had: only a resume
+    # (`agent-bus resume`, or an automatic one) reopens a parked discussion, and it always sets
+    # a new deadline, so a park after a resume alerts again, however quickly it came.
+    parks = "needs_human" in kinds
+    announced: set[tuple[str, float | None]] = set()
+
+    def parked() -> None:
+        # One query, so a park and its planned automatic resume (written in one transaction)
+        # are read from the same snapshot: one that resumes by itself is left out.
+        for r in bus._all("SELECT id, deadline FROM threads t WHERE kind='discussion' AND status='needs_human'"
+                          " AND NOT EXISTS (SELECT 1 FROM auto_resumes a WHERE a.thread_id=t.id)"
+                          " ORDER BY updated_at, id"):
+            if (wanted and r["id"] not in wanted) or (r["id"], r["deadline"]) in announced:
+                continue
+            announced.add((r["id"], r["deadline"]))
+            # Fixed text, the thread id alone: no peer's words or goal reach a notification.
+            print(f"NEEDS_HUMAN {r['id']} — see agent-bus threads", flush=True)
 
     def drain() -> None:
         nonlocal last_msg
@@ -396,6 +415,8 @@ def cmd_stream(bus: Bus, args: argparse.Namespace) -> int:
                     print(one_line(f"MAIL {hooks.describe_mail(w)}", 300), flush=True)
             failures()
             drafts()
+            if parks:
+                parked()
             first = False
             if done:
                 return 0
@@ -637,8 +658,13 @@ def needs_you(bus: Bus, ts: list[dict]) -> dict[str, str]:
             # A discussion settled some other way is closed with the reason recorded (#409).
             close = (f", `agent-bus finish {tid} --reason ...` to close it as settled"
                      if t["kind"] == "discussion" else "")
-            out[tid] = (f"{_one_line(why) or 'parked for the human user'} "
-                        f"({retry}{close}, `agent-bus cancel {tid}` to dismiss)")
+            why = _one_line(why) or "parked for the human user"
+            # A strict majority short of unanimity says so (#409), whatever the notice (an
+            # older build's, or one that parked it for another reason) left out.
+            most = majority(bus.dissent(tid), t["participants"]) if t["kind"] == "discussion" else ""
+            if most and not why.startswith(most[:-1]):
+                why = f"{most} {why}"
+            out[tid] = f"{why} ({retry}{close}, `agent-bus cancel {tid}` to dismiss)"
         elif t["status"] == "open" and tid not in active:
             jobs = [j for j in bus.jobs(tid) if j["kind"] != "debrief"]
             if jobs and jobs[-1]["status"] == "failed":
@@ -1040,14 +1066,16 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--wait", action="store_true", help="(used internally) keep sweeping until none is planned")
 
     s = sub.add_parser("stream", description="Print one line per verdict, final answer, status change, failed "
-                                             "job, idle session with mail or push-watcher draft of a pull "
-                                             "request review, for notification hooks.")
+                                             "job, idle session with mail, push-watcher draft of a pull "
+                                             "request review or (opt in) discussion parked for you, for "
+                                             "notification hooks.")
     s.add_argument("threads", nargs="*", help="only these threads; exit once they're all closed, failed or "
                                               "(a review) waiting for the author's fix")
     s.add_argument("--kinds", default="review_verdict,final,mail,pr_draft",
                    help="message kinds to report, plus `mail` for interactive sessions with unread mail, "
-                        "`pr_draft` for the push watcher's drafts of a pull request review and `progress` "
-                        "for reviewers' one-line progress notes (default: review_verdict,final,mail,pr_draft)")
+                        "`pr_draft` for the push watcher's drafts of a pull request review, `progress` "
+                        "for reviewers' one-line progress notes and `needs_human` for discussions parked for "
+                        "you, the backlog first (default: review_verdict,final,mail,pr_draft)")
     s.add_argument("--from-start", action="store_true", help="also report existing messages")
     s.add_argument("--interval", type=float, default=2.0)
 

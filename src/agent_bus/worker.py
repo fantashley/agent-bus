@@ -40,7 +40,8 @@ from . import changes
 from . import remote
 from . import remotetree
 from .headprompts import view as prompts  # the head's review prompt text, when opted in (#138)
-from .db import HUMAN, PR_ACTORS, PR_RELAY, SYSTEM, Bus, BusError, format_dissent, over_followup_limit, review_progress
+from .db import (HUMAN, PR_ACTORS, PR_RELAY, SYSTEM, Bus, BusError, format_dissent, majority, no_consensus,
+                 over_followup_limit, review_progress)
 from .peers import (ADAPTERS, Adapter, CheckIns, TurnResult, adapter, cli_version, credential_paths, extract_reply,
                     fenced_body, format_cost, format_usage, participant_envs)
 
@@ -1995,8 +1996,11 @@ class Worker:
             for p, r in snapshot.items():
                 self.unvotable_notice(p, r)
             init = t["initiator"]
-            self.system(f"No consensus is possible while {', '.join(snapshot)} can't vote again. Needs the "
-                        f"human user.\n{format_dissent(self.bus.dissent(self.thread_id))}",
+            d = self.bus.dissent(self.thread_id)
+            most = majority(d, t["participants"])
+            self.system((f"{most} Unanimity is not possible while {', '.join(snapshot)} can't vote again."
+                         if most else f"No consensus is possible while {', '.join(snapshot)} can't vote again.")
+                        + f" Needs the human user.\n{format_dissent(d)}",
                         recipient=None if init == HUMAN else init)
             # Only usage limits stand in the way: they reset by themselves.  A stuck peer's
             # quota reason hides any format drift it also has, which doesn't.
@@ -2244,8 +2248,7 @@ class Worker:
         if late:
             # Past the deadline no vote counts any more, the initiator's included (#74).
             if self.finish_thread("needs_human"):
-                self.system(f"No consensus (deadline reached). Needs the human user.\n{format_dissent(d)}",
-                            recipient=to)
+                self.system(no_consensus(d, t["participants"], "deadline reached"), recipient=to)
             return
         leader = d["leading_proposal"] if d["not_backing_leader"] == [init] else None
         s = unvotable.assess(self.bus, self.config, t)
@@ -2277,8 +2280,7 @@ class Worker:
             self.wrap_up()
             return
         if self.finish_thread("needs_human"):
-            self.system(f"No consensus ({t['max_rounds']} rounds used). Needs the human user.\n{format_dissent(d)}",
-                        recipient=to)
+            self.system(no_consensus(d, t["participants"], f"{t['max_rounds']} rounds used"), recipient=to)
 
     def reconcile_plan(self, t: dict) -> dict | None:
         """The reconcile turn's plan (#234), or None when it doesn't apply: the last round is

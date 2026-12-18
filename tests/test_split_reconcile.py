@@ -82,7 +82,8 @@ def test_still_split_after_reconcile_needs_the_human_and_runs_once(env, no_spawn
     t = bus.thread(tid)
     assert t["status"] == "needs_human"
     last = bus.history(tid)["messages"][-1]["body"]
-    assert last.startswith("No consensus (3 rounds used)") and "antigravity objects to P5" in last
+    assert last.startswith("No unanimous agreement. 2 of 3 participants back P5 (3 rounds used).")
+    assert "antigravity objects to P5" in last
     assert len(calls(env)) == 1
     # Reopened (as a resume would, keeping refs) and split again: no second reconcile turn.
     bus.set_thread(tid, status="open")
