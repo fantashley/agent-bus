@@ -2,7 +2,7 @@
 
 python3Packages.buildPythonApplication {
   pname = "agent-bus";
-  version = "0.5.0"; # x-release-please-version
+  version = "0.6.0"; # x-release-please-version
   pyproject = true;
   # Only what the build and its tests read, so a README, docs or CI edit leaves the out path
   # (and a review's head build) as it was. No bytecode a local test run left behind.
