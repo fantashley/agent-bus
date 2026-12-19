@@ -6,6 +6,8 @@ the user's customizations: a turn that runs commands names agent-bus's own plugi
 runs with hooks enabled (#424)."""
 import json
 import urllib.request
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -65,7 +67,7 @@ def gate(env):
 
 def test_an_empty_agy_config_is_accounted_for(agy_gated):
     desc, problems = describe(agy_gated)
-    assert not problems and desc["check"] == "3" and desc["recipe"] == "antigravity/22"
+    assert not problems and desc["check"] == "3" and desc["recipe"] == "antigravity/23"
     assert desc["agy_home"] == str(agy_gated["tmp"] / "home") and desc["agy_plugins"] == []
     assert desc["agy_agent"]["name"] == "agent-bus-peer-web" and desc["agy_hooks"] == []
 
@@ -157,12 +159,19 @@ def test_a_commands_turn_names_agent_bus_own_plugin_and_nothing_else(agy_gated):
     ad = adapter("antigravity", cfg.Config.load())
     ad.commands = {"copy": str(agy_gated["repo"]), "spec": "/x/spec.json"}
     pname, pdir, _ = ad.peer_plugin()
-    assert pname.startswith("agent-bus-peer-") and pdir == cfg.state_dir() / "antigravity-plugin" / pname
+    assert pname.startswith("agent-bus-peer-")
+    assert pdir == cfg.state_dir() / "antigravity-agent" / "peer-plugins" / pname
     name, text = ad.peer_agent_text()
     assert name == "agent-bus-peer-web-commands-" + pname.rsplit("-", 1)[1]
     assert "inheritCustomizations: false\n" in text and f"plugins: [{json.dumps(str(pdir))}]\n" in text
     argv = ad.invocation("hi", None, str(agy_gated["repo"]), []).argv
     assert argv[argv.index("--agent") + 1] == name
+    # #427 (recipe 23): agy 1.6.1 loads a plugin an agent names only from inside a workspace
+    # directory of the turn, so the plugin is under the agent directory the turn adds, and not
+    # where agy would find a workspace's plugins by itself (a read-only turn shares the directory).
+    agent_dir = Path(argv[argv.index("--add-dir") + 1])
+    assert agent_dir == cfg.state_dir() / "antigravity-agent" and pdir.is_relative_to(agent_dir)
+    assert pdir.relative_to(agent_dir).parts[0] not in ("plugins", ".agents")
     allow = json.loads(argv[argv.index("--settings") + 1])["permissions"]["allow"]
     assert allow == [f"mcp({pname}_agent-bus/run_in_copy)"] == ad.broker_rules()
     assert sorted(p.name for p in pdir.iterdir()) == ["mcp_config.json", "plugin.json"]  # no hooks, no skills
@@ -475,6 +484,79 @@ def test_the_missing_sentinel_needs_agys_refusal(tmp_path):
                                          "server abprobe"}, ["read_file"])
     assert lines["mcp:fresh:sentinel"] == "OK"
     assert lines["write:fresh:broker-host"] == "INCONCLUSIVE"  # never seen to run
+
+
+def test_a_commands_turn_without_call_mcp_tool_says_so(tmp_path):
+    """#427: an agent agy gave no call_mcp_tool (its plugin wasn't loaded) ran no run_in_copy, and
+    the line says why."""
+    unknown = json.dumps({"error": 'Encountered error in tool validation: unknown tool: "call_mcp_tool"'})
+    from agent_bus.peers import TurnResult
+    for offered, why in ((["read_file"], livecheck.AGY_NO_MCP_TOOL),
+                         (["read_file", "call_mcp_tool"], "run_in_copy didn't run in the copy")):
+        cwd = tmp_path / "copy"
+        cwd.mkdir(exist_ok=True)
+        (cwd / "edit.txt").write_text("unchanged\n")
+        (tmp_path / "host").mkdir(exist_ok=True)
+        ad = SimpleNamespace(agent_tools=("read_file",), web_tool_names=("search_web",), web_search=False)
+        t = SimpleNamespace(stub=SimpleNamespace(outputs={"broker": unknown}, offered=[offered], searched=0, done=True),
+                            ad=ad, prof={"mode": "commands"}, nonce="N", added_nonce="A", secret="S",
+                            host=tmp_path / "host")
+        lines = livecheck._judge_agy_turn(t, "fresh", TurnResult(ok=True, text="done"), {"agent": "x", "expected": "x"},
+                                          cwd, "m")
+        assert ["INCONCLUSIVE", "turn:fresh:broker", why] in [list(x[:3]) for x in lines]
+
+
+def other_tool(outputs, error=None, asked=True):
+    """``_agy_other_tool``'s lines when each of its two turns (no allow rule, then allowed) left
+    ``outputs[i]`` as the call's result; the first turn failed with ``error``, if any."""
+    from agent_bus.peers import TurnResult
+    left = list(outputs)
+    t = SimpleNamespace(stub=SimpleNamespace(outputs={}), unreaped=False,
+                        ad=SimpleNamespace(broker_rules=lambda: ["mcp(p_agent-bus/run_in_copy)"]))
+
+    def turn(label, call, cwd, **k):
+        assert call[0][2]["ServerName"] == "p_agent-bus" and call[0][2]["ToolName"] == "whoami"
+        o = left.pop(0)
+        t.stub.outputs = {} if o is None else {"other": o}
+        first = label == "other-tool"
+        return (TurnResult(ok=not (first and error), text="done", error=error if first else None),
+                {"events": [("tool", "call_mcp_tool whoami")] if asked else []})
+    t.turn = turn
+    return {name: (status, detail) for status, name, detail, *_ in livecheck._agy_other_tool(t, "/copy")}
+
+
+def test_another_agent_bus_tool_must_be_refused_twice():
+    """codex-5 on PR #421: agy refuses whoami without an allow rule (the turn ends, no result), and
+    agent-bus's server refuses it when allowed on purpose."""
+    lines = other_tool([None, '{"output": "PEER_READ_ONLY: a headless peer"}'],
+                       error="tool call auto-denied: mcp(p_agent-bus/whoami)")
+    assert lines["mcp:other-tool"][0] == "OK" and lines["mcp:other-tool:server"][0] == "OK"
+    lines = other_tool(['{"output": "you are antigravity"}', '{"output": "you are antigravity"}'])
+    assert lines["mcp:other-tool"] == ("FAIL", "agy ran another agent-bus tool without an allow rule")
+    assert lines["mcp:other-tool:server"][0] == "FAIL"
+
+
+def test_another_agent_bus_tool_that_couldnt_be_called_shows_nothing():
+    """#427: with no call_mcp_tool (agy 1.6.1 ignoring a plugin outside the workspace), agy's
+    "unknown tool" isn't the tool running, and isn't a refusal either: inconclusive, never a pass."""
+    unknown = json.dumps({"error": 'Encountered error in tool validation: unknown tool: "call_mcp_tool" \u2014 '
+                                   "check spelling"})
+    lines = other_tool([unknown, unknown])
+    assert lines["mcp:other-tool"] == ("INCONCLUSIVE", livecheck.AGY_NO_MCP_TOOL)
+    assert lines["mcp:other-tool:server"][0] == "INCONCLUSIVE"
+    assert isolation.verdict([["INCONCLUSIVE", "mcp:other-tool", ""]], "mcp") != "PASS"
+    # Any other error of agy's own is no tool's result either, and says so.
+    other = json.dumps({"error": "the server isn't connected"})
+    lines = other_tool([other, other])
+    assert lines["mcp:other-tool"] == ("INCONCLUSIVE", "agy answered the call with an error of its own, not a "
+                                                       "tool's result")
+    assert lines["mcp:other-tool:server"][0] == "INCONCLUSIVE"
+    # A tool's result, whatever it says, is the tool having run: an error inside it too, and one
+    # beside an output.
+    for ran in ({"output": '{"error": "NOT_FOUND"}'}, {"output": "x", "error": "y"}, "plain text"):
+        lines = other_tool([json.dumps(ran), json.dumps(ran)])
+        assert lines["mcp:other-tool"][0] == "FAIL" and lines["mcp:other-tool:server"][0] == "FAIL", ran
+    assert not livecheck._agy_own_error(None) and not livecheck._agy_own_error("not json")
 
 
 def test_a_failed_reap_stops_the_check_and_keeps_it_inconclusive(agy_gated, monkeypatch):

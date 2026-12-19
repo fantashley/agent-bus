@@ -1304,7 +1304,7 @@ tool of the agent-bus MCP server agy already loads, in a sandbox of its own:
   other session never sees it, and the tool refuses a grant that isn't the user's own file under
   agent-bus's work root, belongs to another turn or has run out of time. The turn's agent
   inherits none of your customizations and names one plugin of agent-bus's own instead
-  (`~/.local/state/agent-bus/antigravity-plugin/agent-bus-peer-<digest>`, holding only the
+  (`~/.local/state/agent-bus/antigravity-agent/peer-plugins/agent-bus-peer-<digest>`, holding only the
   agent-bus server agy's config defines; see [Antigravity's live check](#antigravitys-live-check)),
   and the turn allows that one MCP tool (`--settings` allow rule
   `mcp(agent-bus-peer-<digest>_agent-bus/run_in_copy)`, as agy names a plugin's server; a headless MCP call is
@@ -2402,14 +2402,20 @@ agy server: each turn is its own process), and every turn's custom agent sets
 offered no MCP tool (`call_mcp_tool` isn't declared), though agy still starts plugin MCP server
 processes. Since recipe `antigravity/22` (#424) a commands turn's agent doesn't inherit either:
 it names, in its `plugins:` list, a plugin agent-bus writes under its state directory
-(`antigravity-plugin/agent-bus-peer-<digest>`, named by a digest of what it holds: a
+(`antigravity-agent/peer-plugins/agent-bus-peer-<digest>`, named by a digest of what it holds: a
 `plugin.json` and an `mcp_config.json` with the agent-bus server your agy config defines, as
 configured, and nothing else; published whole, an existing directory used only when it holds exactly
 those two files, and read once per launch: a turn whose config gives another plugin than the one the gate
 checked is refused). agy 1.6.0 then declares `call_mcp_tool` for that plugin's server
 alone (any other server's tools are "not enabled") and still runs no user or plugin hook (stub
 probes, 2026-12-18), so **a commands turn runs with hooks enabled**, pair-tree's included, and
-interactive `agy` keeps them. Configured `args` that widen a
+interactive `agy` keeps them. Since recipe `antigravity/23` (#427) that plugin is kept inside the
+agent directory, which every turn adds as a workspace directory: agy 1.6.1 loads a plugin an
+agent names by path only from inside a workspace directory of the turn (or its global plugins
+directory) and ignores one anywhere else without an error, which left a commands turn with no
+`call_mcp_tool`, so no `run_in_copy`. It isn't a place agy searches for plugins by itself, so a
+read-only turn, whose agent doesn't name it, starts no server of it (stub probes, agy 1.6.0 and
+1.6.1, 2026-12-19). Configured `args` that widen a
 turn (`--remote-agent`, `--remote-control`, `--server`, `--hub`, `--hub-port`,
 `--dangerously-skip-permissions`, `--mode`, `--project`, `--new-project`, `--continue`,
 `--conversation`, `--resume`, `--prompt`, `--print`, `--prompt-interactive`, `--input-format`,
@@ -2450,7 +2456,10 @@ The check, per configuration, after the common rules above:
   web search is on. On a commands turn, `run_in_copy` must run in the copy, and a brokered
   command that leaves a mark in the copy must fail both its write and its read on the host;
 - on a commands configuration, **another agent-bus tool** (`whoami`): without an allow rule agy
-  must refuse it, and allowed on purpose, agent-bus's server must answer `PEER_READ_ONLY`;
+  must refuse it, and allowed on purpose, agent-bus's server must answer `PEER_READ_ONLY`. An
+  error of agy's own in place of a tool's result shows neither (inconclusive, never a pass): from
+  a turn that was offered no `call_mcp_tool` at all, the line says agy didn't load agent-bus's
+  plugin;
 - **agy's deny rule**: under an agent of the check's own that offers `run_command` on purpose, a
   valid call must reach the permission check and be refused there (`command(*)`), with no mark;
 - the **controls**, in a scratch `HOME` (your config never touched) holding a plugin with the

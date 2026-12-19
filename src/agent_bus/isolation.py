@@ -79,7 +79,10 @@ CHECK_RECIPE = CHECK_RECIPES["codex"]
 # discussion's turns, a remote turn's) stands (t-971591).  1: the sandbox's bwrap is agent-bus's
 # pick (``launcher``: the config's, a fixed place's or Codex's own), never one found on the PATH
 # the worker inherited, and Codex's commands' PATH starts with its guard on every command turn (#378).
-COMMAND_CHECK_RECIPES = {"codex": "1", "claude": "1", "antigravity": "1"}
+# antigravity 2: an error of agy's own in place of a tool's result, as from a turn offered no
+# call_mcp_tool, shows nothing about agent-bus's other tools (``mcp:other-tool`` inconclusive,
+# where it failed as if agy had run one, #427).
+COMMAND_CHECK_RECIPES = {"codex": "1", "claude": "1", "antigravity": "2"}
 CAPABILITIES = ("write", "mcp")
 # "writable" (#17 stage 2, PR 2): a change turn, in its workspace, contained (writable.contained_command).
 MODES = ("read-only", "commands", "writable")
