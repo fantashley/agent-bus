@@ -69,8 +69,10 @@ REMOTE_HARNESSES = frozenset({"codex", "claude"})
 # (``livecheck.check_profile``'s writable lines).
 # copilot 1: its first live check (t-2afcfb).  antigravity 1: its first live check (t-e585fd);
 # 2: the terminal, missing-server and brokered-host checks tightened, plugins hashed through
-# links, the agent-bus server described whole (review of PR #421).
-CHECK_RECIPES = {"codex": "5", "claude": "3", "copilot": "1", "antigravity": "2"}
+# links, the agent-bus server described whole (review of PR #421); 3: the controls' hooks also
+# run before each tool, and the production agent runs in the controls' HOME fresh and resumed, its
+# sentinel call allowed on purpose, on a commands configuration too (#424, t-da6567).
+CHECK_RECIPES = {"codex": "5", "claude": "3", "copilot": "1", "antigravity": "3"}
 CHECK_RECIPE = CHECK_RECIPES["codex"]
 # A revision of their own for the modes that run commands (``COMMAND_MODES``), added to the
 # harness's as "5.1": bump one when only those launches change, so read-only evidence (a

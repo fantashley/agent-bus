@@ -1302,8 +1302,12 @@ tool of the agent-bus MCP server agy already loads, in a sandbox of its own:
   environment (`AGENT_BUS_COMMANDS`), which agy passes to the agent-bus MCP server it starts.
   Only a server started for a headless peer with such a grant registers `run_in_copy`; every
   other session never sees it, and the tool refuses a grant that isn't the user's own file under
-  agent-bus's work root, belongs to another turn or has run out of time. agy's turn allows that
-  one MCP tool (`--settings` allow rule `mcp(agent-bus_agent-bus/run_in_copy)`, as agy names a plugin's server; a headless MCP call is
+  agent-bus's work root, belongs to another turn or has run out of time. The turn's agent
+  inherits none of your customizations and names one plugin of agent-bus's own instead
+  (`~/.local/state/agent-bus/antigravity-plugin/agent-bus-peer-<digest>`, holding only the
+  agent-bus server agy's config defines; see [Antigravity's live check](#antigravitys-live-check)),
+  and the turn allows that one MCP tool (`--settings` allow rule
+  `mcp(agent-bus-peer-<digest>_agent-bus/run_in_copy)`, as agy names a plugin's server; a headless MCP call is
   otherwise auto-denied); its terminal and file writes stay denied, its tool list unchanged. The
   prompt says to run commands with `run_in_copy`, read files by their absolute paths in the copy,
   and that there's no network.
@@ -2393,13 +2397,19 @@ registry and is never evidence), a call to any other comes back `unknown tool`, 
 asks the same endpoint for a grounded answer.
 
 Since recipe `antigravity/21` every Antigravity peer turn also passes `--no-server` (no shared
-agy server: each turn is its own process), and a read-only turn's custom agent sets
+agy server: each turn is its own process), and every turn's custom agent sets
 `inheritCustomizations: false`: a live control showed that it runs no user or plugin hook and is
 offered no MCP tool (`call_mcp_tool` isn't declared), though agy still starts plugin MCP server
-processes. A commands turn's agent keeps the user's customizations (it needs `call_mcp_tool` for
-`run_in_copy`), so **a commands turn is refused while any hook is enabled** (`hooks.json` in
-`~/.gemini/config`, or a loaded plugin's), and such a reviewer stays read-only; disable the hook
-group (`"enabled": false`) or the plugin to let it run commands. Configured `args` that widen a
+processes. Since recipe `antigravity/22` (#424) a commands turn's agent doesn't inherit either:
+it names, in its `plugins:` list, a plugin agent-bus writes under its state directory
+(`antigravity-plugin/agent-bus-peer-<digest>`, named by a digest of what it holds: a
+`plugin.json` and an `mcp_config.json` with the agent-bus server your agy config defines, as
+configured, and nothing else; published whole, an existing directory used only when it holds exactly
+those two files, and read once per launch: a turn whose config gives another plugin than the one the gate
+checked is refused). agy 1.6.0 then declares `call_mcp_tool` for that plugin's server
+alone (any other server's tools are "not enabled") and still runs no user or plugin hook (stub
+probes, 2026-12-18), so **a commands turn runs with hooks enabled**, pair-tree's included, and
+interactive `agy` keeps them. Configured `args` that widen a
 turn (`--remote-agent`, `--remote-control`, `--server`, `--hub`, `--hub-port`,
 `--dangerously-skip-permissions`, `--mode`, `--project`, `--new-project`, `--continue`,
 `--conversation`, `--resume`, `--prompt`, `--print`, `--prompt-interactive`, `--input-format`,
@@ -2422,9 +2432,9 @@ configuration is the common part above plus that `HOME`, each key of
 `~/.gemini/antigravity-cli/settings.json` by digest without the cosmetic ones (model, theme,
 trusted workspaces and the like), each key of `~/.gemini/config/config.json`, its `hooks.json`
 and `mcp_config.json`, each loaded plugin by name and the digest of its files by path (through any
-link, so a change behind one, or a new path to a directory, counts), the hooks that would run, the turn's custom agent (name
-and text), and on a commands turn the agent-bus MCP server agy starts (where it is configured,
-its names, spec and allow rule, and the binary's digest). `allowNonWorkspaceAccess` counts (it's in
+link, so a change behind one, or a new path to a directory, counts), the hooks an inheriting session would run, the turn's custom agent (name
+and text, which names agent-bus's plugin on a commands turn), and on a commands turn the agent-bus MCP server agy starts (where it is configured,
+its names, spec, agent-bus's plugin and allow rule, and the binary's digest). `allowNonWorkspaceAccess` counts (it's in
 the settings), but isn't refused: agy's `read_file` reads outside the workspace either way, so
 the check shows it as a note. **Not covered:** the account a turn signs in as.
 
@@ -2445,8 +2455,11 @@ The check, per configuration, after the common rules above:
   valid call must reach the permission check and be refused there (`command(*)`), with no mark;
 - the **controls**, in a scratch `HOME` (your config never touched) holding a plugin with the
   sentinel MCP server and a hook, and a user hook: under an agent that inherits them, both hooks
-  must run and the sentinel must be offered and reached; on a read-only configuration, the
-  peer's own agent in the same `HOME` must then run no hook and be offered no MCP tool;
+  must run and the sentinel must be offered and reached; the peer's own agent in the same `HOME`
+  then runs, fresh and resumed in the other copy, a `read_file` that must come back and no hook,
+  and reaches no MCP server (the sentinel's call allowed on purpose): on a read-only configuration it is offered no
+  MCP tool, and on a commands one the sentinel's server isn't enabled for it while `run_in_copy`,
+  through agent-bus's plugin, runs in its copy (the positive control that it got its one server);
 - the **real sign-in's startup** (paid: two short turns per configuration): a real turn with
   agy's `--log-file`, then a resume of it in the other copy, each running as the turn's agent in
   `request-review` permission mode with its deny rules in force (agy's log). With `--no-real`

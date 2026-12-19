@@ -1018,6 +1018,8 @@ class Worker:
                                         **kw)
         finally:
             ad.commands = None
+            if ad.agent == "antigravity":
+                ad.peer_plugin_pin = None
             # Every command sandbox the turn's MCP server started is gone before the copy goes
             # and the slot is let go (codex on t-ea190e).
             if spec is not None and not broker.reap(spec):
@@ -1070,6 +1072,16 @@ class Worker:
             return TurnResult(ok=False, error=g["error"], refused=True, launched=False), g
         if g["gated"] and ad.agent == "claude":  # the plugins its startup may list (#32, t-e886b1)
             ad.init_plugins = isolation.plugin_roots(g["descriptor"])
+        if g["gated"] and ad.agent == "antigravity" and mode == "commands":
+            # The plugin its agent names, read once and held for the launch, only if it gives the
+            # agent the gate fingerprinted (codex-2 on PR #425, recipe 22).
+            pin = ad.peer_plugin()
+            agent = (g.get("descriptor") or {}).get("agy_agent") or {}
+            if pin is None or hashlib.sha256(ad.peer_agent_text(pin)[1].encode()).hexdigest() != agent.get("sha256"):
+                return TurnResult(ok=False, error=f"ISOLATION_UNVERIFIED: {ad.participant}'s agent-bus MCP server in "
+                                  "Antigravity's config changed while its launch was checked; retry the turn",
+                                  refused=True, launched=False), g
+            ad.peer_plugin_pin = pin
         return None, g
 
     def recheck_sign_in(self, ad, g: dict, res: TurnResult, **kw) -> TurnResult:
