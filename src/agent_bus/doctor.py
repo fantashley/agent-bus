@@ -75,7 +75,18 @@ CODEX_MDM_DOMAIN = "com.openai.codex.plist"
 # claim: the worker reads auth.json again after every launch the gate let through on a ChatGPT
 # plan (``codex_sign_in_recheck``, #337, t-83439a) and fails a turn whose sign-in no longer rules
 # the bundle out before its output is used.  By then the bundle's MCP servers may already have
-# started: the recheck limits the exposure to that one turn, it doesn't prevent it.  Only for the codex builds whose sign-in and cloud loading were read in
+# started: the recheck limits the exposure to that one turn, it doesn't prevent it.
+# 0.179.0 (openai/codex@def35dcf1e9d26e96d542cbe87d9db15d088cb6b) can keep a second ChatGPT login
+# in the same store ("saved accounts": the chatgpt_account_switching feature, off by default;
+# login/src/auth/storage.rs and its new saved_sessions module, which the upgrade check watches by
+# directory).  The file's root is still the sign-in a turn uses, whether the feature is on or off
+# (``AuthDocument``: the active login flattened at the root, the inactive one under
+# ``other_sessions``; storage.rs ``load_active``), so the read above is of the right login, and
+# a refresh rewrites it there (login/src/auth/storage_commit.rs ``rotate_grant``).  An inactive
+# login's bundle is fetched only to log that account out (cloud-config/src/bundle_loader.rs
+# ``saved_account_config_bundle_loader``, from the app-server's account logout alone), under the
+# same plan test (chatgpt.rs ``managed_config_eligible``), uncached, and never as a turn's
+# config.  Only for the codex builds whose sign-in and cloud loading were read in
 # their source (codex-3 on #331): a new version is never assumed to behave the same, so it needs
 # its own reading of that source and an entry here.  docs/probes/codex_upgrade_check.py diffs
 # CODEX_CLOUD_SOURCES between a release and a verified build to start that reading, and the
@@ -85,6 +96,7 @@ CODEX_CLOUD_VERIFIED = {
     # `codex --version` line: the source read for it.
     "codex-cli 0.175.0": "openai/codex@e238de1bcd1053af0d24da373a37391f5dd4df63 (tag rust-v0.175.0)",
     "codex-cli 0.177.3": "openai/codex@58a34cdec07973026e933ce8ee6d436df11d22b9 (tag rust-v0.177.3)",
+    "codex-cli 0.179.0": "openai/codex@def35dcf1e9d26e96d542cbe87d9db15d088cb6b (tag rust-v0.179.0)",
 }
 # The codex source the reasoning above rests on (paths under codex-rs/), each with what it decides
 # and the names in it the reasoning cites.  docs/probes/codex_upgrade_check.py compares these (and
@@ -102,7 +114,10 @@ CODEX_CLOUD_SOURCES = (
     ("cloud-config/src/cache.rs", "the cached bundle", ()),
     ("login/src/auth/manager.rs", "login policy (environment tokens ahead of auth.json), refresh at startup, plan",
      ("CODEX_ACCESS_TOKEN", "CODEX_API_KEY", "fn proactive_refresh_reason", "fn account_plan_type")),
-    ("login/src/auth/storage.rs", "auth.json and cli_auth_credentials_store", ("auth_mode",)),
+    ("login/src/auth/storage.rs", "auth.json and cli_auth_credentials_store",
+     ("auth_mode", "mod saved_sessions", "fn load_active")),
+    ("login/src/auth/storage_commit.rs", "which login of auth.json a turn loads, and a refresh rewrites",
+     ("fn rotate_grant", "fn saved_accounts_enabled")),
     ("login/src/token_data.rs", "the ID token's plan claim", ("https://api.openai.com/auth", "chatgpt_plan_type")),
     ("protocol/src/account.rs", "the plan types and their names",
      ("pub enum PlanType", "fn is_business_like", "fn is_education_like")),
