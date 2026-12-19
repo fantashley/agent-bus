@@ -291,6 +291,22 @@ def background_adapter(env, script, emit_fails=False):
     return ad
 
 
+def ended(pid: int, seconds: float = 5.0) -> bool:
+    """Whether ``pid`` is gone within ``seconds``.  The killed background command is orphaned once
+    its shell exits, so init (launchd on macOS) reaps it a moment later, and until then
+    ``kill(pid, 0)`` still finds its zombie; a command that really survived (``sleep 60``) is still
+    there when this gives up."""
+    end = time.monotonic() + seconds
+    while True:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        if time.monotonic() >= end:
+            return False
+        time.sleep(0.05)
+
+
 def test_a_background_command_holding_stdout_doesnt_hold_the_turn(env):
     pid = env["tmp"] / "bg.pid"
     script = (f"sleep 60 & echo $! > {pid}; "
@@ -300,8 +316,7 @@ def test_a_background_command_holding_stdout_doesnt_hold_the_turn(env):
     start = time.monotonic()
     res = ad.run("p", str(env["tmp"]), 50, lambda k, t: None)
     assert time.monotonic() - start < 20 and not res.timed_out
-    with pytest.raises(ProcessLookupError):
-        os.kill(int(pid.read_text()), 0)
+    assert ended(int(pid.read_text()))
 
 
 def test_a_failed_read_ends_the_process_group(env):
@@ -316,8 +331,7 @@ def test_a_failed_read_ends_the_process_group(env):
     ad.parse_line = boom
     with pytest.raises(RuntimeError):
         ad.run("p", str(env["tmp"]), 50, boom)
-    with pytest.raises(ProcessLookupError):
-        os.kill(int(pid.read_text()), 0)
+    assert ended(int(pid.read_text()))
 
 
 def run_review(env, monkeypatch, reviewers=("codex", "claude"), **kw):
