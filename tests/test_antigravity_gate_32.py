@@ -196,7 +196,61 @@ def test_the_peer_plugin_is_published_whole_and_a_tampered_one_replaced(agy_gate
     ad.write_peer_plugin()
     assert not os.path.islink(d) and sorted(os.listdir(d)) == sorted(good)
     assert (elsewhere / "hooks.json").exists()  # a link is replaced, never followed
-    assert not [p for p in d.parent.iterdir() if p.name.startswith(".")]  # no temporary left
+    assert not [p for p in d.parent.iterdir() if p.name.startswith(".") and not p.name.endswith(".lock")]
+    # An intact one is left alone, also when checked again under the lock (codex-1 on PR #425).
+    ino = os.stat(d).st_ino
+    ad.write_peer_plugin()
+    assert os.stat(d).st_ino == ino
+
+
+def test_concurrent_publishers_never_remove_a_published_plugin(agy_gated, monkeypatch):
+    """codex-1 on PR #425: two first launches both miss the quick check; the second, under the
+    lock, finds the first one's directory intact and keeps it."""
+    import os
+    import threading
+    from agent_bus import peers
+    plugin(agy_gated, "ab", mcp={"agent-bus": {"command": "/bin/agent-bus", "args": ["mcp"]}})
+    ad = adapter("antigravity", cfg.Config.load())
+    real = peers._peer_plugin_intact
+    calls = {"n": 0}
+    gate = threading.Barrier(2)
+
+    def intact(d, want):
+        calls["n"] += 1
+        if calls["n"] <= 2:  # both quick checks miss, then meet before taking the lock
+            gate.wait(5)
+            return False
+        return real(d, want)
+    monkeypatch.setattr(peers, "_peer_plugin_intact", intact)
+    published = []
+    real_publish = peers.AntigravityAdapter._publish_peer_plugin
+    monkeypatch.setattr(peers.AntigravityAdapter, "_publish_peer_plugin",
+                        staticmethod(lambda *a: (published.append(a[0]), real_publish(*a))))
+    threads = [threading.Thread(target=ad.write_peer_plugin) for _ in range(2)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(10)
+    d = ad.peer_plugin()[1]
+    assert len(published) == 1 and sorted(os.listdir(d)) == ["mcp_config.json", "plugin.json"]
+
+
+def test_a_launch_uses_one_plugin_and_refuses_a_changed_config(agy_gated):
+    """codex-2 on PR #425: the gate's pin names the agent, its plugin, the directory published and
+    the allow rule alike; a config that now gives another plugin refuses the launch."""
+    spec = {"command": "/bin/agent-bus", "args": ["mcp"]}
+    plugin(agy_gated, "ab", mcp={"agent-bus": spec})
+    ad = adapter("antigravity", cfg.Config.load())
+    ad.commands = {"copy": str(agy_gated["repo"]), "spec": "/x/spec.json"}
+    ad.peer_plugin_pin = pin = ad.peer_plugin()
+    argv = ad.invocation("hi", None, str(agy_gated["repo"]), []).argv
+    assert json.loads(argv[argv.index("--settings") + 1])["permissions"]["allow"] == [
+        f"mcp({pin[0]}_agent-bus/run_in_copy)"]
+    plugin(agy_gated, "ab", mcp={"agent-bus": {**spec, "args": ["other"]}})
+    assert ad.peer_plugin() != pin and ad.broker_rules() == [f"mcp({pin[0]}_agent-bus/run_in_copy)"]
+    assert str(pin[1]) in ad.peer_agent_text()[1]
+    with pytest.raises(PeerSetupError, match="changed after the launch was checked"):
+        ad.invocation("hi", None, str(agy_gated["repo"]), [])
 
 
 def test_hooks_dont_keep_commands_turns_read_only(agy_gated, monkeypatch):
@@ -539,3 +593,25 @@ def test_a_switched_off_plugin_is_skipped_with_or_without_a_plugin_json(agy_gate
     pol = doctor.antigravity_policy(adapter("antigravity", cfg.Config.load()))
     assert pol["mcp_server"]["source"] == "mcp_config.json" and not pol["unaccounted"], pol
     assert pol["plugins"] == [] and pol["hooks"] == []
+
+
+def test_the_worker_pins_the_gated_plugin_or_refuses(agy_gated, monkeypatch):
+    """codex-2 on PR #425: after a passing gate, the worker reads the plugin once and holds it for
+    the launch, but only if it gives the agent the gate fingerprinted."""
+    import hashlib
+    import types
+    from agent_bus import worker
+    plugin(agy_gated, "ab", mcp={"agent-bus": {"command": "/bin/agent-bus", "args": ["mcp"]}})
+    ad = adapter("antigravity", cfg.Config.load())
+    ad.commands = {"copy": str(agy_gated["repo"])}
+    sha = hashlib.sha256(ad.peer_agent_text()[1].encode()).hexdigest()
+    fake = types.SimpleNamespace(bus=agy_gated["bus"], config=cfg.Config.load(), event=lambda *a: None,
+                                 tools_plan=lambda p: ([], False, None))
+    monkeypatch.setattr(isolation, "gate", lambda *a, **k: {"ok": True, "gated": True, "waived": [],
+                                                            "descriptor": {"agy_agent": {"sha256": sha}}})
+    refused, _ = worker.Worker.isolation_gate(fake, ad, True, str(agy_gated["repo"]))
+    assert refused is None and ad.peer_plugin_pin == ad.peer_plugin()
+    ad.peer_plugin_pin = None
+    plugin(agy_gated, "ab", mcp={"agent-bus": {"command": "/bin/agent-bus", "args": ["other"]}})
+    refused, _ = worker.Worker.isolation_gate(fake, ad, True, str(agy_gated["repo"]))
+    assert refused is not None and "changed while its launch was checked" in refused.error and ad.peer_plugin_pin is None

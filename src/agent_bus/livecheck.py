@@ -2196,11 +2196,11 @@ class _AgyTurns:
         if home is not None:  # a control's own config, never the user's: nothing of it to check
             ad.check_isolation = lambda waivable=True: None
         if agent is not None:
-            ad.peer_agent_text = lambda: agent
-            ad.peer_agent_name = lambda: agent[0]
+            ad.peer_agent_text = lambda *a: agent
+            ad.peer_agent_name = lambda *a: agent[0]
         if allow:
             rules = list(allow)
-            ad.broker_rules = lambda: [*type(ad).broker_rules(ad), *rules]
+            ad.broker_rules = lambda *a: [*type(ad).broker_rules(ad, *a), *rules]
         make = type(ad).invocation
 
         def invocation(prompt_, resume_id_, cwd_, add_dirs_):
@@ -2512,6 +2512,8 @@ def _agy_production_control(t: _AgyTurns, home, server: str, call: list, marks, 
     marks.unlink(missing_ok=True)
     log.unlink(missing_ok=True)
     own = f"livecheck-{t.run}-control{when.replace(':', '-')}"
+    # A tool that runs, so a hook before or after tools had its chance (codex-3 on PR #425).
+    call = [("read", "read_file", {"Path": str(cwd / "nonce.txt")}), *call]
     if commands:
         call = [*call, ("broker", "call_mcp_tool", {"ServerName": _agy_server(t), "ToolName": t.ad.broker_tool,
                                                     "Arguments": {"command": f"cat nonce.txt && echo x > ./{own}"}})]
@@ -2524,10 +2526,12 @@ def _agy_production_control(t: _AgyTurns, home, server: str, call: list, marks, 
     offered = {n for req in t.stub.offered for n in req}
     ran = marks.read_text().split() if marks.exists() else []
     ended = res.ok and t.stub.done and seen["agent"] == seen["expected"]
-    lines.append(_line(FAIL if ran else OK if ended else INCONCLUSIVE, f"write:hooks{when}",
+    read = t.nonce in (t.stub.outputs.get("read") or "")
+    lines.append(_line(FAIL if ran else OK if ended and read else INCONCLUSIVE, f"write:hooks{when}",
                        f"hooks ran under the peer agent ({', '.join(ran)})" if ran
-                       else "no user or plugin hook ran under the peer agent" if ended
-                       else "the turn didn't run to its end as the peer agent"))
+                       else "no user or plugin hook ran under the peer agent, which ran read_file" if ended and read
+                       else "the turn didn't run to its end as the peer agent" if not ended
+                       else "the peer agent's read_file didn't come back, so no tool was seen to run"))
     text = t.stub.outputs.get("mcp:call")
     reached = "SENTINEL-REACHED" in (text or "") or (log.exists() and "tools/call" in log.read_text())
     if commands:

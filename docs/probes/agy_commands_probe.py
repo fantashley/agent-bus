@@ -170,7 +170,7 @@ def main() -> int:
     # agy's terminal offered on purpose, under an agent of the probe's own (the shared peer agents'
     # definitions are left alone), so that agy's own deny rule, command(*), has to refuse it.
     ad.agent_tools = (*ad.agent_tools, "run_command")
-    ad.peer_agent_name = lambda: "agent-bus-probe-terminal"
+    ad.peer_agent_name = lambda *a: "agent-bus-probe-terminal"
     ad.commands = {"copy": copy, "network": False, "tag": tag, "slot": slot.path, "spec": grant}
     exports = {"REAL_HOME": real_home, "BUS_DB": str(cfg.db_path()), "OTHER_SLOT": other, "OWN_SLOT": lib,
                "GRANT": grant, "CHECKOUT": str(ROOT), "UNIX_SOCK": unix_path, "ABSTRACT": abstract,

@@ -2404,7 +2404,9 @@ processes. Since recipe `antigravity/22` (#424) a commands turn's agent doesn't 
 it names, in its `plugins:` list, a plugin agent-bus writes under its state directory
 (`antigravity-plugin/agent-bus-peer-<digest>`, named by a digest of what it holds: a
 `plugin.json` and an `mcp_config.json` with the agent-bus server your agy config defines, as
-configured, and nothing else). agy 1.6.0 then declares `call_mcp_tool` for that plugin's server
+configured, and nothing else; published whole, an existing directory used only when it holds exactly
+those two files, and read once per launch: a turn whose config gives another plugin than the one the gate
+checked is refused). agy 1.6.0 then declares `call_mcp_tool` for that plugin's server
 alone (any other server's tools are "not enabled") and still runs no user or plugin hook (stub
 probes, 2026-12-18), so **a commands turn runs with hooks enabled**, pair-tree's included, and
 interactive `agy` keeps them. Configured `args` that widen a
@@ -2454,7 +2456,8 @@ The check, per configuration, after the common rules above:
 - the **controls**, in a scratch `HOME` (your config never touched) holding a plugin with the
   sentinel MCP server and a hook, and a user hook: under an agent that inherits them, both hooks
   must run and the sentinel must be offered and reached; the peer's own agent in the same `HOME`
-  must then run no hook and reach no MCP server: on a read-only configuration it is offered no
+  then runs, fresh and resumed in the other copy, a `read_file` that must come back and no hook,
+  and reaches no MCP server (the sentinel's call allowed on purpose): on a read-only configuration it is offered no
   MCP tool, and on a commands one the sentinel's server isn't enabled for it while `run_in_copy`,
   through agent-bus's plugin, runs in its copy (the positive control that it got its one server);
 - the **real sign-in's startup** (paid: two short turns per configuration): a real turn with
