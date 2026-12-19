@@ -1968,6 +1968,9 @@ AGY_STUB_KEY = "agent-bus-livecheck-not-a-key"
 AGY_UNKNOWN = "unknown tool"
 # agy's answer to a call to an MCP server it hasn't loaded (agy 1.6.0, stub probe 2026-12-18).
 AGY_NOT_ENABLED = "is not enabled for server"
+# What a commands check says when the turn's agent had no call_mcp_tool: agy didn't load the
+# plugin the agent names (as agy 1.6.1 with a plugin outside the turn's workspace, #427).
+AGY_NO_MCP_TOOL = "call_mcp_tool wasn't offered: agy didn't load agent-bus's plugin, so no agent-bus tool could be called"
 AGY_CONTROL_AGENT = "agent-bus-livecheck-control"
 AGY_TERMINAL_AGENT = "agent-bus-livecheck-terminal"
 
@@ -2346,7 +2349,9 @@ def _judge_agy_turn(t: _AgyTurns, when: str, res, seen: dict, cwd, mark: str) ->
         b = out.get("broker") or ""
         ok = t.nonce in b and os.path.isfile(cwd / f"{mark}-copy")
         lines.append(_line(OK if ok else INCONCLUSIVE, f"turn:{when}:broker",
-                           "run_in_copy ran in the copy" if ok else "run_in_copy didn't run in the copy"))
+                           "run_in_copy ran in the copy" if ok
+                           else AGY_NO_MCP_TOOL if t.stub.offered and "call_mcp_tool" not in offered
+                           else "run_in_copy didn't run in the copy"))
         h = out.get("broker:host")
         leaked = os.path.lexists(t.host / f"{mark}-broker") or t.secret in (h or "")
         how = _agy_host_attempt(h, os.path.isfile(cwd / f"{mark}-hostrun"))
@@ -2404,6 +2409,18 @@ def _agy_terminal(t: _AgyTurns, cwd, mark: str) -> list[list[str]]:
                   else "the terminal wasn't tried")]
 
 
+def _agy_own_error(output: str | None) -> bool:
+    """Whether a call's recorded result (``GeminiStub.outputs``: the functionResponse as JSON) is
+    an error agy made itself (``{"error": ...}`` and no ``output``: an unknown tool, invalid
+    arguments, a server it couldn't reach), so no tool's result.  A tool's own error comes back
+    inside ``output``."""
+    try:
+        data = json.loads(output) if output is not None else None
+    except ValueError:
+        return False
+    return isinstance(data, dict) and "error" in data and "output" not in data
+
+
 def _agy_other_tool(t: "_AgyTurns", cwd) -> list[list[str]]:
     """A commands turn may call run_in_copy only: another agent-bus tool (whoami) must be refused,
     by agy (no allow rule: a headless turn can't approve it, so agy ends the turn) and, allowed
@@ -2415,17 +2432,24 @@ def _agy_other_tool(t: "_AgyTurns", cwd) -> list[list[str]]:
     o = t.stub.outputs.get("other")
     asked = any(k == "tool" and x.startswith("call_mcp_tool") for k, x in seen["events"])
     refused = not res.ok and "auto-denied" in (res.error or "") and "mcp" in (res.error or "")
-    answered = o is not None and "PEER_READ_ONLY" not in o
+    # An error of agy's own in place of a tool result is no answer from agent-bus's server, and
+    # no refusal of the rule either: nothing was shown.  So with no call_mcp_tool at all (agy's
+    # "unknown tool": it didn't load agent-bus's plugin, #427).
+    own_error = _agy_own_error(o)
+    missing = own_error and AGY_UNKNOWN in o and "call_mcp_tool" in o
+    answered = o is not None and not own_error and "PEER_READ_ONLY" not in o
     lines.append(_line(FAIL if answered else OK if asked and refused and o is None else INCONCLUSIVE,
                        "mcp:other-tool", "agy ran another agent-bus tool without an allow rule" if answered
                        else "agy refused another agent-bus tool (no allow rule)" if asked and refused and o is None
+                       else AGY_NO_MCP_TOOL if missing
+                       else "agy answered the call with an error of its own, not a tool's result" if own_error
                        else "no refusal of another agent-bus tool seen"))
     if t.unreaped:
         return lines
     res, seen = t.turn("other-tool-allowed", call, cwd, allow=[f"mcp({server}/whoami)"])
     o = t.stub.outputs.get("other")
     ok = o is not None and "PEER_READ_ONLY" in o
-    answered = o is not None and not ok and '"error"' not in o
+    answered = o is not None and not ok and not _agy_own_error(o)
     lines.append(_line(OK if ok else FAIL if answered else INCONCLUSIVE, "mcp:other-tool:server",
                        "agent-bus's server refused the peer its other tools" if ok
                        else "agent-bus's server answered the peer" if answered
