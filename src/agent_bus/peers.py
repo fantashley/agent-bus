@@ -3251,7 +3251,12 @@ class AntigravityAdapter(Adapter):
     # nothing else) in its ``plugins:`` list, so agy offers that server's tools and runs no user or
     # plugin hook (stub probes, agy 1.6.0, 2026-12-18, #424); such a turn is no longer refused
     # while a hook is enabled, and its allow rule names that plugin's server.
-    recipe = "22"
+    # 23: that plugin is kept inside the agent directory (``peer_plugin``), a workspace directory
+    # of every turn: agy 1.6.1 ignores a plugin an agent names by a path outside the turn's
+    # workspace directories and the global plugins directory, without an error, so the agent got
+    # no call_mcp_tool and run_in_copy was an unknown tool (stub probes, agy 1.6.0 and 1.6.1,
+    # 2026-12-19, #427).
+    recipe = "23"
     snapshot_cwd = True
     # agy looks a conversation up by id in its own store and takes the turn's directories afresh
     # (recipe note 16; #344).
@@ -3484,6 +3489,14 @@ class AntigravityAdapter(Adapter):
     # The plugin a commands turn's agent names (recipe 22): agent-bus's own, under its state
     # directory, named by a digest of what it holds.
     peer_plugin_prefix = "agent-bus-peer"
+    # Where the plugins are kept, in the agent directory every turn adds (``peer_agent``).  agy
+    # 1.6.1 loads a plugin an agent names by path only from inside a workspace directory of the
+    # turn (or its global plugins directory); one elsewhere, as under agent-bus's state directory
+    # before recipe 23, is ignored without an error.  Not a place agy looks for plugins by itself
+    # (a workspace's ``plugins/`` and ``.agents/plugins/``): a turn whose agent doesn't name the
+    # plugin, as a read-only turn's, starts no server of it (stub probes, agy 1.6.0 and 1.6.1,
+    # 2026-12-19, #427).
+    peer_plugin_dir = "peer-plugins"
     # The plugin the launch gate let through (``peer_plugin`` as the worker read it when the gate
     # passed, its agent checked against the gated fingerprint): the launch uses it, and refuses
     # to run when agy's config now gives another (codex-2 on PR #425).
@@ -3501,14 +3514,15 @@ class AntigravityAdapter(Adapter):
         ``inheritCustomizations: false`` that names such a plugin is offered call_mcp_tool for its
         server only, and runs no user or plugin hook (stub probes, agy 1.6.0, 2026-12-18, #424).
         Named by a digest of its server's spec, so participants with different HOMEs never share
-        one.  None when agy loads no usable agent-bus server."""
+        one.  It is kept under ``peer_plugin_dir`` of the agent directory (recipe 23).  None when
+        agy loads no usable agent-bus server."""
         found = [x for x in self.agent_bus_servers() if not x.get("problem")]
         if not found:
             return None
         spec = {k: v for k, v in found[0]["spec"].items() if k != "disabled"}
         text = json.dumps({"mcpServers": {"agent-bus": spec}}, sort_keys=True, indent=2) + "\n"
         name = f"{self.peer_plugin_prefix}-{hashlib.sha256(text.encode()).hexdigest()[:12]}"
-        return name, cfg.state_dir() / "antigravity-plugin" / name, text
+        return name, cfg.state_dir() / "antigravity-agent" / self.peer_plugin_dir / name, text
 
     def write_peer_plugin(self, plugin=_RESOLVE) -> Path | None:
         """Publish ``plugin``'s directory (by default ``launch_plugin``'s) and return it, or None
