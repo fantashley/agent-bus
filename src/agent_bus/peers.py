@@ -1013,7 +1013,7 @@ def probe_version(launch: str, cwd: str | None = None) -> str | None:
             # it (as _killpg does) wouldn't escalate for a descendant ignoring SIGTERM.
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):  # gone, or only zombies (#431)
                 pass
             if not isinstance(e, (subprocess.TimeoutExpired, OSError)):
                 raise
@@ -1074,6 +1074,11 @@ def _killpg(proc: subprocess.Popen) -> None:
         os.killpg(proc.pid, signal.SIGTERM)
     except ProcessLookupError:
         return  # the group is already gone
+    except PermissionError:
+        # macOS answers EPERM when no member it found could take the signal, as when the
+        # group's only members left are zombies (#431).  Poll and escalate as usual: they're
+        # reaped soon, and the SIGKILL below still reaches a member that could not be signalled.
+        pass
     end = time.monotonic() + KILL_GRACE_S
     try:
         proc.wait(KILL_GRACE_S)
@@ -1085,6 +1090,8 @@ def _killpg(proc: subprocess.Popen) -> None:
             os.killpg(proc.pid, 0)
         except ProcessLookupError:
             return
+        except PermissionError:
+            pass  # only zombies left, on macOS (#431): poll until they're reaped
         except OSError:
             break
         time.sleep(0.05)
