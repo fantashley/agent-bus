@@ -4164,7 +4164,10 @@ class Worker:
         out = None
         for tool, argv in attempts:
             try:
-                out = subprocess.run(argv, cwd=repo, capture_output=True, text=True, timeout=120)
+                # UTF-8 with replacement (#440): git reads a file with no NUL bytes as text, whatever its
+                # encoding, so a Latin-1 file's bytes would otherwise fail the decode.
+                out = subprocess.run(argv, cwd=repo, capture_output=True, text=True, encoding="utf-8",
+                                     errors="replace", timeout=120)
             except (OSError, subprocess.TimeoutExpired) as e:
                 last_err = f"{tool}: {e}"
                 out = None
@@ -4202,7 +4205,8 @@ class Worker:
         def git(*argv: str) -> subprocess.CompletedProcess | None:
             try:
                 return subprocess.run(["git", "--no-replace-objects", *argv], cwd=repo, env=env,
-                                      capture_output=True, text=True, timeout=120)
+                                      capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                      timeout=120)
             except (OSError, subprocess.TimeoutExpired):
                 return None
 
