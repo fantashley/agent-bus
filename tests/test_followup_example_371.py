@@ -60,7 +60,12 @@ def test_a_head_that_edits_the_rules_has_the_full_tail_and_its_example_there(env
     monkeypatch.setattr(worker, "checklist_ok", lambda: False)
     _, second, third = _three_passes(env, monkeypatch)
     assert "For example, closing codex-1" in second and "an \"earlier\" list, as your last\nverdict did" in third
-    for p in (second, third):
+    # Since #432 the third, whose session had the example, has the rules by case only.
+    head, tail = third[:third.index("```diff")], third[third.index("```diff"):]
+    assert "its\n  rules are in the verdict format at the end." in head and "For example" not in third
+    assert not [ln for ln in tail.splitlines() if ln.lstrip().startswith('{"verdict"')]
+    assert tail.index("Which field goes where:") < tail.index("(Verdict format v")
+    for p in (second,):
         head, tail = p[:p.index("```diff")], p[p.index("```diff"):]
         assert '{"verdict"' not in head and "Before your verdict:" not in tail
         assert "its\n  rules and an example are in the verdict format at the end." in head

@@ -52,8 +52,8 @@ def test_a_still_blocking_entry_names_the_change_it_waits_on():
     assert "depends_on" not in again["findings"][0]
 
 
-def test_the_follow_up_rules_name_depends_on_and_the_format_is_v14():
-    assert prompts.VERDICT_FORMAT_VERSION == 14  # v14: #422, a worked example of a regraded finding
+def test_the_follow_up_rules_name_depends_on_and_the_format_is_v15():
+    assert prompts.VERDICT_FORMAT_VERSION == 15  # v15: #432, the follow-up rules by case
     prior = {"codex-1": {"id": "codex-1"}}
     full = flat(verdict_format(prior))
     rule = ('"depends_on": "PR #12" when its fix is in another change that must land first (a merge-order '
@@ -63,7 +63,7 @@ def test_the_follow_up_rules_name_depends_on_and_the_format_is_v14():
     for text in (full, flat(verdict_format(prior, brief=True, settled=True)),
                  flat(followup_checklist({"data": {"verdict": "request_changes"}}, prior, None, False))):
         assert text.count(rule) == 1
-    assert "Verdict format v14" in full
+    assert "Verdict format v15" in full
     # The settle texts are installed-only: a head's prompts.py can't add a field the worker can't parse.
     from agent_bus import headprompts
     assert not {"VERDICT_FOLLOWUP", "VERDICT_FOLLOWUP_BRIEF", "FOLLOWUP_SETTLE",

@@ -258,8 +258,8 @@ review_only?, change_thread?)`
   finding ids carry the address (`codex@nuc-1`). What differs: it is read-only whatever
   `peer_commands` says (it can't run tests, so put your commands and results in `testing`); it
   has no repository or history, only the head's files minus tool configuration (`.github/`,
-  `.claude/`, `AGENTS.md`, `.mcp.json` and the like), so `evidence` must carry anything else it
-  needs; and the request takes no `read_repos` or `upstream_sources`, nor a repo whose config
+  `.claude/`, `AGENTS.md`, `.mcp.json` and the like; the `.github/workflows/` files a pass's diff
+  touches are shown whole in its prompt), so `evidence` must carry anything else it needs; and the request takes no `read_repos` or `upstream_sources`, nor a repo whose config
   turns web search off (`REMOTE_REPO_UNSUPPORTED`). Its host is asked before anything is created, so the request can
   fail with `HOST_UNREACHABLE`, `REMOTE_VERSION_MISMATCH` (its agent-bus is from before remote
   reviews), `AGENT_UNAVAILABLE`, `ISOLATION_UNVERIFIED` or `USAGE_EXHAUSTED`. A pass whose diff

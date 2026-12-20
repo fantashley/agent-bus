@@ -87,16 +87,16 @@ def test_the_verdict_format_is_stated_once_at_the_end(env, no_spawn, monkeypatch
     # The statuses are explained once, at the end (since #348 in the checklist); the lead's example
     # (#325) names them and points there.
     assert p.index('"withdrawn" (removed') > p.index("```diff") and p.count('"withdrawn" (removed') == 1
-    assert p.count('by its "earlier" entry') == 1
+    assert p.count('by the cases under "Which field goes where" below') == 1  # since #432
 
 
 def test_a_changed_open_finding_and_an_omitted_earlier_are_spelled_out():
     text = flat(verdict_format({"codex-1": {"id": "codex-1"}}, brief=True))
     assert "if its wording or location changed on this head, give the new ones on the entry" in text
-    assert ('A "still_blocking" one may add "comment", "file" with "line" (always both: a "line" without its "file" is '
-            'ignored)') in text
-    assert ('A prior finding goes in "findings" by its "id" only when its severity changed, in place of its "earlier" '
-            'entry, or when') in text
+    assert ('Still blocking: "earlier" only, with "status": "still_blocking". It may add "comment", "file" with '
+            '"line" (always both: a "line" without its "file" is ignored)') in text
+    assert ('Severity changed (downgraded to low, say): "findings" only, with its "id", its new "severity", "file", '
+            '"line" and "comment"; no "earlier" entry.') in text
     assert '"earlier": [], "findings": [{"id": "codex-1", ' in text  # the worked case (#422)
     assert prompts.VERDICT_NONE_OPEN not in verdict_format({"codex-1": {"id": "codex-1"}})
     # Nothing open: "earlier" is left out, said on a follow-up, not on a first pass.

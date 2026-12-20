@@ -213,11 +213,17 @@ def test_every_path_with_open_findings_ends_with_which_field_goes_where():
     where = earlier_where(list(prior))
     first_settle = followup_checklist({"data": {"verdict": "request_changes"}}, prior, None, False)
     settled = followup_checklist({"data": {"earlier": [{"id": "codex-1"}]}}, prior, None, False)
+    # Since #432 a session that settled findings before gets the cases without the examples.
+    cases = earlier_where(list(prior), worked=False)
     for text in (verdict_format(prior), verdict_format(prior, brief=True),
-                 verdict_format(prior, brief=True, settled=True, example=True), first_settle, settled):
+                 verdict_format(prior, brief=True, settled=True), first_settle, settled):
         flat_text = flat(text)
-        assert flat_text.count(flat(where)) == 1, text
-        assert flat_text.index("For example") < flat_text.index("Which field goes where:")
+        if text in (first_settle, verdict_format(prior), verdict_format(prior, brief=True)):
+            assert flat_text.count(flat(where)) == 1, text
+            assert flat_text.index("For example") < flat_text.index("Which field goes where:")
+        else:
+            assert flat_text.count(flat(cases)) == 1, text
+            assert "For example" not in text and "Say codex-1" not in text and '{"verdict"' not in text
         # The rules it states aren't repeated around it.
         for rule in ("Approve only when", "the verdict is then", '"depends_on" naming', "A new finding has no"):
             assert rule not in text, (rule, text)
@@ -225,13 +231,12 @@ def test_every_path_with_open_findings_ends_with_which_field_goes_where():
     # The checklist's new-findings line leaves where they go to it (codex-1 of t-7893e8).
     assert "- New findings: one blocks" in first_settle and prompts.FOLLOWUP_NEW_WHERE not in settled
     # Under the checklist's Verdict line, indented.
-    assert "\n  Which field goes where:\n  - Every \"earlier\" entry:" in first_settle
+    assert "\n  Which field goes where:\n  - Fixed or withdrawn:" in first_settle
     # Nothing open: none of it.
     for text in (verdict_format({}, followup=True), followup_checklist({"data": {"verdict": "approve"}}, {}, "h" * 40,
                                                                        False)):
         assert "Which field goes where" not in text
     assert '- New findings (in "findings", with no "id"): one blocks' in text  # the checklist, nothing open
-    assert ('Every "earlier" entry: "id", "status" and "note". A "still_blocking" one may add "comment", '
+    assert ('Still blocking: "earlier" only, with "status": "still_blocking". It may add "comment", '
             '"file" with "line"') in flat(where)
-    assert ('A prior blocking finding goes only in "earlier", a new problem only in "findings" (with no "id").'
-            in flat(where))
+    assert '- A new problem: "findings" only, with no "id".' in flat(where)
