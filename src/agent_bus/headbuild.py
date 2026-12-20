@@ -69,8 +69,11 @@ PROTOCOL = 2
 # "bwrap_lookup": a command turn's bwrap is agent-bus's pick (the config's ``bwrap_path``, a fixed
 # place's or Codex's own), never one on the worker's PATH (#378); an older worker's command turns
 # launch, and are fingerprinted, by the PATH of whatever started them.
+# "agy_search": the MCP server has the search_head tool, the only one a peer turn with a search
+# grant is offered (headsearch.py, t-29d3ba); an Antigravity read-only review turn whose installed
+# server doesn't name it stays on its plugin-free profile (AntigravityAdapter.search_unavailable).
 FEATURES = ("read_repos", "peer_commands", "evidence_amends", "root_base", "review_path", "upstream_sources",
-            "read_slots", "agy_commands", "claude_commands", "writable", "bwrap_lookup")
+            "read_slots", "agy_commands", "claude_commands", "writable", "bwrap_lookup", "agy_search")
 ENV = "AGENT_BUS_HANDOFF"
 # What the head's schema adds to the installed build's (#217), for its worker's database guard
 # to refuse whatever another build may have created under those names since check_live.

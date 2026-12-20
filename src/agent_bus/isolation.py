@@ -71,8 +71,9 @@ REMOTE_HARNESSES = frozenset({"codex", "claude"})
 # 2: the terminal, missing-server and brokered-host checks tightened, plugins hashed through
 # links, the agent-bus server described whole (review of PR #421); 3: the controls' hooks also
 # run before each tool, and the production agent runs in the controls' HOME fresh and resumed, its
-# sentinel call allowed on purpose, on a commands configuration too (#424, t-da6567).
-CHECK_RECIPES = {"codex": "5", "claude": "3", "copilot": "1", "antigravity": "3"}
+# sentinel call allowed on purpose, on a commands configuration too (#424, t-da6567); 4: the
+# "search" mode, a read-only review turn with agent-bus's search_head, and its checks (t-29d3ba).
+CHECK_RECIPES = {"codex": "5", "claude": "3", "copilot": "1", "antigravity": "4"}
 CHECK_RECIPE = CHECK_RECIPES["codex"]
 # A revision of their own for the modes that run commands (``COMMAND_MODES``), added to the
 # harness's as "5.1": bump one when only those launches change, so read-only evidence (a
@@ -85,7 +86,12 @@ CHECK_RECIPE = CHECK_RECIPES["codex"]
 COMMAND_CHECK_RECIPES = {"codex": "1", "claude": "1", "antigravity": "2"}
 CAPABILITIES = ("write", "mcp")
 # "writable" (#17 stage 2, PR 2): a change turn, in its workspace, contained (writable.contained_command).
-MODES = ("read-only", "commands", "writable")
+# "search" (t-29d3ba): an Antigravity read-only review turn whose agent names agent-bus's plugin
+# for the search_head tool alone (headsearch.py); a launch configuration of its own, so every
+# other read-only turn keeps the plugin-free one and its evidence.
+MODES = ("read-only", "commands", "writable", "search")
+# The harnesses with a "search" mode.
+SEARCH_HARNESSES = frozenset({"antigravity"})
 # The modes whose commands run in a writable copy or workspace.
 COMMAND_MODES = ("commands", "writable")
 PASS, FAIL, INCONCLUSIVE = "pass", "fail", "inconclusive"
@@ -157,6 +163,8 @@ def describe(bus, ad, mode: str, launch_dir: str, cwd: str, path: str | None = N
     if mode not in MODES:
         raise ValueError(f"unknown launch mode {mode!r}")
     problems: list[str] = []
+    if mode == "search" and ad.agent not in SEARCH_HARNESSES:
+        problems.append("only Antigravity's review turns search through agent-bus")
     ident = peers.cli_identity(ad.command, launch_dir)
     if ident is None:
         return None, [f"its executable `{ad.command}` can't be found"]
@@ -237,16 +245,18 @@ def describe(bus, ad, mode: str, launch_dir: str, cwd: str, path: str | None = N
         # custom agent the turn runs as, and where it runs commands, the agent-bus MCP server that
         # runs them (agy starts the installed one, not this build's: t-e585fd).
         commands = mode in COMMAND_MODES
-        held = ad.commands
-        if commands and not held:
+        search = mode == "search"
+        held = ad.commands, ad.search
+        if commands and not ad.commands:
             ad.commands = {"copy": cwd}  # the agent a commands turn runs as
         elif not commands:
             ad.commands = None
+        ad.search = (ad.search or {"spec": ""}) if search else None  # the agent a search turn runs as
         try:
             name, text = ad.peer_agent_text()
+            pol = doctor.antigravity_policy(ad, cwd, commands=commands)
         finally:
-            ad.commands = held
-        pol = doctor.antigravity_policy(ad, cwd, commands=commands)
+            ad.commands, ad.search = held
         problems += [f"its Antigravity config can't all be accounted for: {why}" for why in pol["unaccounted"]]
         desc["agy_home"] = pol["home"]
         desc["agy_settings"] = pol["settings"]
@@ -255,9 +265,12 @@ def describe(bus, ad, mode: str, launch_dir: str, cwd: str, path: str | None = N
         desc["agy_hooks"] = pol["hooks"]
         desc["agy_agent"] = {"name": name, "sha256": hashlib.sha256(text.encode()).hexdigest()}
         server = pol["mcp_server"]
-        if commands:
+        if commands or search:
+            # The server the turn's agent is offered, by its plugin, its allow rule, and the
+            # installed executable's path and digest (agy starts that one, not this build's).
             if server is None:
-                problems.append("the agent-bus MCP server agy would run its commands through isn't configured")
+                problems.append("the agent-bus MCP server agy would " + ("search" if search else "run its commands")
+                                + " through isn't configured")
                 desc["agy_mcp_server"] = None
             else:
                 ident = peers.cli_identity(server["command"], "/")
@@ -265,9 +278,14 @@ def describe(bus, ad, mode: str, launch_dir: str, cwd: str, path: str | None = N
                 if sha is None:
                     problems.append(f"the agent-bus MCP server {server['command']} can't be read to fingerprint it")
                 desc["agy_mcp_server"] = {**server, "real": os.path.realpath(server["command"]), "sha256": sha}
+        if commands:
             from . import broker
             kept = broker.sandbox_path("", list(dirs or ()), broker.masked_paths(ad.config))[0].split(os.pathsep)
             desc["commands_path"] = {"review_path": [d for d in dict.fromkeys(dirs or ()) if d in kept]}
+        elif search:
+            why = ad.search_unavailable()
+            if why and server is not None:
+                problems.append(why)
         else:  # it starts, and refuses a peer every tool: shown, not counted
             desc[ABOUT] = {**desc.get(ABOUT, {}), "agy_mcp_server": server}
     return desc, problems
@@ -449,7 +467,7 @@ _NAMES = {"executable": "the executable", "version": "the CLI version", "recipe"
           "copilot_sign_in": "Copilot's sign-in (its accounts)", "agy_home": "agy's HOME",
           "agy_settings": "agy's user settings", "agy_config": "agy's config.json and hooks.json",
           "agy_plugins": "agy's plugins", "agy_hooks": "agy's hooks", "agy_agent": "the custom agent's definition",
-          "agy_mcp_server": "the agent-bus MCP server agy runs commands through"}
+          "agy_mcp_server": "the agent-bus MCP server agy starts for the turn"}
 
 
 def _short(value: object, n: int = 80) -> str:
@@ -611,7 +629,9 @@ def gate(bus, config, ad, mode: str, launch_dir: str, cwd: str, path: str | None
         return out
     statuses = {c: (found[f"{c}_status"] if found else None) for c in CAPABILITIES}
     # A waiver never admits a writable launch (codex-5 on #375): it needs passing evidence of both.
-    waived = [c for c in CAPABILITIES if statuses[c] != PASS and c in waivers(config, name) and mode != "writable"]
+    # Nor a search launch (t-29d3ba): without it the turn runs on its plugin-free profile.
+    waived = [c for c in CAPABILITIES if statuses[c] != PASS and c in waivers(config, name)
+              and mode not in ("writable", "search")]
     short = [c for c in CAPABILITIES if statuses[c] != PASS and c not in waived]
     out["waived"] = waived
     if not short:

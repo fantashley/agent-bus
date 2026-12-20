@@ -18,7 +18,7 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 
 from . import config as cfg
-from . import autoresume, broker, isolation, quota, service
+from . import autoresume, broker, headsearch, isolation, quota, service
 from .mcp_shim import LOG_ENV, SESSION_ENV, register, resolve  # noqa: F401  (resolve: re-exported)
 from .db import Bus, BusError
 from .peers import cli_version
@@ -62,6 +62,12 @@ ACTING_TOOLS = frozenset({"send", "reply", "request_review", "start_discussion",
 
 def build(agent: str, role: str | None = None, bus: Bus | None = None, participant: str | None = None,
           config: cfg.Config | None = None) -> MCPServer:
+    if os.environ.get("AGENT_BUS_PEER") and os.environ.get(headsearch.SPEC_ENV) \
+            and not os.environ.get(broker.SPEC_ENV):
+        # A read-only review turn of a reviewer whose CLI offers no search (Antigravity,
+        # t-29d3ba): this server has one tool, search_head, and nothing else: no other tool to
+        # refuse, no resource, no prompt; and it opens neither the config nor the database.
+        return search_server()
     config = config or cfg.Config.load()
     harness = agent
     agent = resolve(harness, participant, config)
@@ -513,6 +519,33 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
         given a fresh session that wouldn't remember the thread.
         """
         return flag_stale(call(svc.debrief, thread=thread, question=question, peers=peers))
+
+    return mcp
+
+
+SEARCH_INSTRUCTIONS = """\
+agent-bus's search of the head commit under review, for a headless reviewer: one tool, search_head. \
+It reads the commit's tracked files from git and nothing else."""
+
+
+def search_server() -> MCPServer:
+    """The server of a peer turn that holds a search grant (``headsearch.SPEC_ENV``): only
+    ``search_head``.  The grant is read and checked on every call, never kept."""
+    mcp = MCPServer(name="agent-bus", instructions=SEARCH_INSTRUCTIONS)
+
+    @mcp.tool()
+    async def search_head(mode: str, query: str, path: str | None = None,
+                          max_hits: int = headsearch.DEFAULT_HITS) -> dict[str, Any]:
+        """Search the tracked files of the head commit under review (committed content only: not
+        the working tree, and nothing outside the repository). mode "grep": the lines holding
+        `query`, a literal, case-sensitive text (no regular expressions), as path, line and text.
+        mode "files": the tracked paths holding `query`, a literal text. path: limit either to one
+        file or directory, by its path from the repository's root (no globs). max_hits: up to 200
+        (default 100). The result's status is "complete" (with no hits: there are none) or
+        "truncated" (there are more: narrow it); an `error` means nothing is known. Binary files,
+        symlinks and submodules aren't searched. Each call takes up to 5 seconds; 20 calls a turn."""
+        # In a thread: the server keeps answering the client (pings) while git runs.
+        return await asyncio.to_thread(headsearch.call, mode, query, path, max_hits)
 
     return mcp
 

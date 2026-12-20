@@ -17,6 +17,8 @@ SRC = ROOT / "src" / "agent_bus"
 # Never returned to an agent the skill is for: the worker's own, and those of run_in_copy, a tool
 # only a headless reviewer's MCP server registers (#17), which doesn't read the skill.
 INTERNAL = {"LEASE_LOST", "NO_SUCH_JOB", "COMMANDS_UNAVAILABLE", "COMMANDS_FAILED",
+            # search_head's, likewise the only tool of a headless reviewer's server (t-29d3ba).
+            "SEARCH_UNAVAILABLE", "SEARCH_REFUSED",
             # The writable-participant substrate's (#17 stage 2): no agent tool reaches it yet.  Move
             # each to the skill's table when a tool can return it (agent-started changes).
             "COMMIT_FAILED", "REF_CONFLICT", "SNAPSHOT_INCOMPLETE", "UNSUPPORTED_VCS", "WORKSPACE_GONE",

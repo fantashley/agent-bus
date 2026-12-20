@@ -1189,7 +1189,8 @@ def antigravity_policy(ad: peers.AntigravityAdapter, cwd: str | None = None, com
                              "plugin": plugin[0] if plugin else None,
                              "command": sv["command"], "spec": _json_digest(sv["spec"]),
                              "args": sv["spec"].get("args"), "env": _json_digest(sv["spec"].get("env")),
-                             "rules": ad.broker_rules()}
+                             # A search turn's rule (search_head), else a commands turn's.
+                             "rules": ad.search_rules() if ad.search and not ad.commands else ad.broker_rules()}
     if _present(AGY_ADMIN):
         unaccounted.append(f"an MDM admin settings file ({AGY_ADMIN}) may set agent or MCP controls, not accounted for")
     for k in ad.route_vars():
@@ -1558,7 +1559,8 @@ def format_report(rep: dict) -> str:
             when = time.strftime("%Y-%m-%d %H:%M", time.localtime(g["checked_at"])) if g["checked_at"] else None
             state = ("launches" + (f" (on a waiver of its {' and '.join(g['waived'])} evidence: unsafe)"
                                    if g["waived"] else f": passed its live check {when}")
-                     if g["ok"] else "OFF (its turns stay read-only): " + g["off"] if g.get("off")
+                     if g["ok"] else ("OFF (its read-only review turns run without search_head): " if g.get("plain")
+                                      else "OFF (its turns stay read-only): ") + g["off"] if g.get("off")
                      else "REFUSED: " + g["error"].removeprefix("ISOLATION_UNVERIFIED: "))
             if g.get("changed"):  # each change on its own line, then the command (#32, t-e886b1)
                 cut = state.find("; changed since")
@@ -1592,6 +1594,10 @@ def gate_report(bus, conf: Config, participant: str, repo: str) -> list[dict]:
         modes.append(("commands", ad.commands_path(dirs), dirs))
         if participant in conf.peer_writes(repo):  # a change turn (#17 stage 2)
             modes.append(("writable", ad.commands_path(dirs), dirs))
+    # A read-only review turn that searches its head through agent-bus (t-29d3ba).
+    no_search = ad.search_unavailable() if allowed and getattr(ad, "search_unavailable", None) is not None else "-"
+    if no_search is None:
+        modes.append(("search", None, None))
     out = []
     for mode, path, dirs in modes:
         g = isolation.gate(bus, conf, ad, mode, repo, repo, path, dirs)
@@ -1600,6 +1606,12 @@ def gate_report(bus, conf: Config, participant: str, repo: str) -> list[dict]:
     for _, why in off:  # asked for, and can't run here (#378): its turns stay read-only
         out.append({"mode": "commands", "ok": False, "error": None, "off": why, "waived": [], "checked_at": None,
                     "changed": []})
+    for g in out:
+        if g["mode"] == "search" and not g["ok"]:  # never refused: such a turn runs without search_head
+            g.update(off=(g["error"] or "").removeprefix("ISOLATION_UNVERIFIED: "), error=None, plain="read-only")
+    if no_search not in (None, "-"):
+        out.append({"mode": "search", "ok": False, "error": None, "off": no_search, "waived": [], "checked_at": None,
+                    "changed": [], "plain": "read-only"})
     return out
 
 
@@ -1638,6 +1650,9 @@ def live(bus, conf: Config, participant: str, repos: list[str] | None = None, re
     for where, why in livecheck.commands_off(conf, participant, repos):
         # Nothing to check, and nothing a turn could do about it: say so, with the remedy (#378).
         say(printable(f"  NOTE         no commands turns in {where} (its turns stay read-only): {why}"))
+    for where, why in livecheck.search_off(conf, participant, repos):
+        say(printable(f"  NOTE         no search turns in {where} (its read-only review turns run without "
+                      f"search_head): {why}"))
     for i, prof in enumerate(profiles):
         say("")
         say(f"{participant} · {prof['label']}")
