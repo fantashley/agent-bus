@@ -237,6 +237,6 @@ def test_every_path_with_open_findings_ends_with_which_field_goes_where():
                                                                        False)):
         assert "Which field goes where" not in text
     assert '- New findings (in "findings", with no "id"): one blocks' in text  # the checklist, nothing open
-    assert ('Still blocking: "earlier" only, with "status": "still_blocking". It may add "comment", '
-            '"file" with "line"') in flat(where)
+    assert ('Still blocking: "earlier" only, with "id", "note" and "status": "still_blocking". It may add '
+            '"comment", "file" with "line"') in flat(where)
     assert '- A new problem: "findings" only, with no "id".' in flat(where)

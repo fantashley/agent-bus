@@ -215,3 +215,32 @@ def test_a_reviewer_on_this_machine_gets_no_such_section(env, workflow, no_spawn
     assert "+      - run: step thirty-nine" in prompt
     assert "Workflow files the" not in prompt and "shown whole after it" not in prompt
     assert rt.left_out(".github/workflows/ci.yml")  # still left out of every remote copy
+
+
+def test_the_total_counts_paths_and_fences_too(env, far, change, no_spawn, monkeypatch):
+    """codex-2 of t-efcde7: many empty files, or one whose backticks make its fence long, can't
+    take the section past the total."""
+    monkeypatch.setattr(worker, "REMOTE_WORKFLOWS_BYTES", 1024)
+    repo, sh = change["repo"], change["sh"]
+    wf = repo / ".github" / "workflows"
+    wf.mkdir()
+    (wf / "a.yml").write_text("`" * 400 + "\n")  # 400 bytes of text, about 1.2 KiB rendered
+    for i in range(60):
+        (wf / f"e{i:02}.yml").write_text("")
+    sh("git", "add", "-A")
+    sh("git", "commit", "-qm", "workflows")
+    far["set"](FAKE_APPROVE="codex")
+    tid = review(env, change, head=sh("git", "rev-parse", "HEAD"))
+    run_job(env["bus"], tid)
+    prompt = calls(far["log"], "codex")[-1]["prompt"]
+    section = prompt[prompt.index("Workflow files the diff touches"):]
+    shown = section[:section.index("Not shown")]
+    assert '"' + ".github/workflows/a.yml" + '"' + " (over the 1 KiB shown for all of them)" in section
+    assert len(shown.encode()) < 1024 + 400 and 0 < shown.count('.yml":') < 60
+    assert "more." in section
+
+
+def test_the_still_blocking_case_names_its_id_and_note():
+    """codex-1 of t-efcde7: with no example on a later pass, the case itself names every field."""
+    assert '- Still blocking: "earlier" only, with "id", "note" and "status": "still_blocking".' in flat(
+        worker.earlier_where(["codex-1"], worked=False))

@@ -424,11 +424,11 @@ verdict did: {template}"""
 EARLIER_WHERE = """
 Which field goes where:
 - Fixed or withdrawn: "earlier" only, with "id", "status" and "note".
-- Still blocking: "earlier" only, with "status": "still_blocking". It may add "comment",
-  "file" with "line" (always both: a "line" without its "file" is ignored), "also" (null drops
-  it) and "depends_on": "PR #12" when its fix is in another change that must land first (a
-  merge-order dependency, not a defect to fix in this head). One "still_blocking" entry alone
-  makes the verdict "request_changes", even with "findings" empty.
+- Still blocking: "earlier" only, with "id", "note" and "status": "still_blocking". It may add
+  "comment", "file" with "line" (always both: a "line" without its "file" is ignored), "also"
+  (null drops it) and "depends_on": "PR #12" when its fix is in another change that must land
+  first (a merge-order dependency, not a defect to fix in this head). One "still_blocking" entry
+  alone makes the verdict "request_changes", even with "findings" empty.
 - Severity changed (downgraded to low, say): "findings" only, with its "id", its new "severity",
   "file", "line" and "comment"; no "earlier" entry.
 - Withdrawn as pre-existing but kept as a note: both, its "withdrawn" entry in "earlier" and, in

@@ -4424,7 +4424,8 @@ class Worker:
     def remote_workflows(self, refs: dict, snap: snapshot.Snapshot | None, diff, what: str) -> str:
         """For a reviewer on another machine (#432, settled with codex in t-bcdfe3): the whole
         text at the head of each .github/workflows/ file ``diff`` touches, which its copy leaves
-        out (remotetree.left_out), as REMOTE_WORKFLOWS, capped; "" for any other reviewer or
+        out (remotetree.left_out), as REMOTE_WORKFLOWS, capped (each file's text, and all of them
+        as rendered, paths and fences included); "" for any other reviewer or
         when the diff touches none.  From the diff before any cap; regular UTF-8 files of this
         machine's copy of the head only, read without following a symlink.  ``what``: "diff" or
         "interdiff"."""
@@ -4442,14 +4443,18 @@ class Worker:
         for rel in paths:
             shown = json.dumps(_escaped(rel), ensure_ascii=False)
             text, why = read_text(os.path.join(snap.path, rel), REMOTE_WORKFLOW_BYTES)
-            if text is not None and total + len(text.encode()) > REMOTE_WORKFLOWS_BYTES:
-                text, why = None, f"over the {REMOTE_WORKFLOWS_BYTES // 1024} KiB shown for all of them"
+            block = ""
+            if text is not None:
+                fence = "`" * max(3, 1 + max((len(m) for m in re.findall(r"`+", text)), default=0))
+                block = prompts.REMOTE_WORKFLOW_FILE.format(path=shown, fence=fence, text=text.rstrip("\n"))
+                # The total counts each file as rendered, its path and fences too (codex-2 of t-efcde7).
+                if total + len(block.encode()) > REMOTE_WORKFLOWS_BYTES:
+                    text, why = None, f"over the {REMOTE_WORKFLOWS_BYTES // 1024} KiB shown for all of them"
             if text is None:
                 omitted.append(f"{shown} ({why})")
                 continue
-            total += len(text.encode())
-            fence = "`" * max(3, 1 + max((len(m) for m in re.findall(r"`+", text)), default=0))
-            files += prompts.REMOTE_WORKFLOW_FILE.format(path=shown, fence=fence, text=text.rstrip("\n"))
+            total += len(block.encode())
+            files += block
         listed = omitted[:REMOTE_WORKFLOWS_LISTED]
         if len(omitted) > len(listed):
             listed.append(f"and {len(omitted) - len(listed)} more")
