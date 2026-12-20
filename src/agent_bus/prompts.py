@@ -226,10 +226,10 @@ COPILOT_HEADLESS = _HEADLESS + (
 # links, which mean nothing to the agents reading the thread (debrief, #110).  agy 1.5.13 has no
 # flag or --settings key that drops its link rule, so the override names it (#234).
 _AGY_HEADLESS = _HEADLESS.replace("{", "{{").replace("}", "}}") + """ Your only tools are read_file{web}. \
-There is no directory listing or search, so read files by the paths the prompt names (a discussion \
+There is no directory listing{nosearch}, so read files by the paths the prompt names (a discussion \
 in a repository lists its files; a review lists its changed files, shows them in the diff, lists \
 the files of its read-only copy of the head commit and shows where the symbols the change touches \
-are used). read_file takes \
+are used).{search} read_file takes \
 StartLine and EndLine: read a long file in slices around the lines you need rather than whole, \
 since a long read is cut short. The terminal or shell (run_command) and \
 file edits are denied here{shell}, and an action that needs approval can end your turn with no reply.{off} \
@@ -241,20 +241,38 @@ links: other agents read your reply outside your workspace. This overrides your 
 instruction to create clickable links for the files you reference; here, make none.
 
 """
-AGY_HEADLESS = _AGY_HEADLESS.format(web=" and search_web (web search)", off="", shell="", bus="")
+_AGY_PLAIN = {"nosearch": " or search", "search": ""}
+AGY_HEADLESS = _AGY_HEADLESS.format(web=" and search_web (web search)", off="", shell="", bus="", **_AGY_PLAIN)
 # Web search off: the turn's custom agent has no search_web (issue #54); this says so, so the
 # model doesn't look for it.
 AGY_HEADLESS_NO_WEB = _AGY_HEADLESS.format(
-    web="", off=" Web search is turned off for agent-bus peers: do not use search_web.", shell="", bus="")
+    web="", off=" Web search is turned off for agent-bus peers: do not use search_web.", shell="", bus="",
+    **_AGY_PLAIN)
 # A review turn that may run commands (#17, t-ea190e): agent-bus runs them, through the run_in_copy
 # tool of its MCP server (broker.py); agy's own terminal stays denied.
 _AGY_CMD = {"shell": " (run commands with agent-bus's run_in_copy tool instead, as the review's short block says)",
             "bus": " other than run_in_copy"}
 AGY_HEADLESS_COMMANDS = _AGY_HEADLESS.format(web=", search_web (web search) and agent-bus's run_in_copy", off="",
-                                             **_AGY_CMD)
+                                             **_AGY_CMD, **_AGY_PLAIN)
 AGY_HEADLESS_COMMANDS_NO_WEB = _AGY_HEADLESS.format(
     web=" and agent-bus's run_in_copy", off=" Web search is turned off for agent-bus peers: do not use search_web.",
-    **_AGY_CMD)
+    **_AGY_CMD, **_AGY_PLAIN)
+# A read-only review turn that holds a search grant (t-29d3ba): agent-bus's search_head, the one
+# tool of the MCP server such a turn loads (headsearch.py).  Only these two say so: every other
+# read-only turn, a discussion's and a debrief's included, has no search.
+_AGY_SEARCH = {
+    "nosearch": "",
+    "search": (" To find anything else in the head commit under review, call agent-bus's search_head tool "
+               "through call_mcp_tool: mode \"grep\" finds the lines holding a literal, case-sensitive text, "
+               "mode \"files\" the tracked paths holding one, and `path` limits either to one file or "
+               "directory. It takes no regular expressions or globs, and at most 20 calls a turn. Its status "
+               "says whether a result is complete: complete with no hits means there are none."),
+    "shell": "", "bus": " other than search_head"}
+AGY_HEADLESS_SEARCH = _AGY_HEADLESS.format(web=", search_web (web search) and agent-bus's search_head", off="",
+                                           **_AGY_SEARCH)
+AGY_HEADLESS_SEARCH_NO_WEB = _AGY_HEADLESS.format(
+    web=" and agent-bus's search_head", off=" Web search is turned off for agent-bus peers: do not use search_web.",
+    **_AGY_SEARCH)
 
 REPAIR = """\
 Your last reply did not end with the JSON object the protocol needs, so it could not be counted.

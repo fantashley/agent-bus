@@ -34,8 +34,8 @@ from typing import Iterator
 from . import __version__
 from . import config as cfg
 from . import evidence as ev
-from . import (autoresume, broker, doctor, headbuild, headprompts, isolation, jsonshape, procinfo, provenance, quota,
-               snapshot, unvotable, upstream, usages, writable)
+from . import (autoresume, broker, doctor, headbuild, headprompts, headsearch, isolation, jsonshape, procinfo,
+               provenance, quota, snapshot, unvotable, upstream, usages, writable)
 from . import changes
 from . import remote
 from . import remotetree
@@ -301,6 +301,10 @@ class Worker:
         # Each reviewer's review_path plan (#319, tools_plan), once a job.
         self._tools_plans: dict[str, tuple[list[str], bool, str | None]] = {}
         self._broker_why: dict[str, str | None] = {}  # why a brokered reviewer can't run commands (#17), once a job
+        # What a reviewer's read-only turns may search (t-29d3ba): (participant, head) -> (git
+        # store, head), or None with an event saying why not, once a job.
+        self._search_plan: dict[tuple[str, str], tuple[str, str] | None] = {}
+        self._search_refused: set[str] = set()  # the search launches the gate refused, told once a job
         # A change job's workspace while its turn runs (#17 stage 2, changes.run): the turn's working
         # directory, written in a contained run (``run_writable``); and the scopes of its runs that
         # didn't empty (nothing is captured then).
@@ -332,6 +336,12 @@ class Worker:
             self.sweep_snapshots(self.thread_id)  # after finish_job: this one, if it is done
 
     def sweep_snapshots(self, only: str | None) -> None:
+        try:
+            # First the search grants a dead worker never revoked, and their searches (codex-4
+            # on PR #437): a thread's directory may be kept, its stale grants never.
+            headsearch.sweep()
+        except Exception as e:  # housekeeping: never what fails a job
+            print(f"search grant sweep failed: {e!r}")
         try:
             snapshot.sweep(self.bus, only)
         except Exception as e:  # housekeeping: never what fails a job
@@ -965,8 +975,90 @@ class Worker:
         return bool(ad.runs_commands and self.config.peer_commands(t["repo"]) and self.in_snapshot(reviewer, snap, repo)
                     and self.broker_why(reviewer) is None)
 
+    def search_plan(self, ad) -> tuple[str, str] | None:
+        """(the git store, the head commit) a read-only turn of ``ad``'s may search through
+        agent-bus's search_head (headsearch.py, t-29d3ba), or None: only a review's turns, of a
+        harness whose CLI offers no search and loads a server with the tool
+        (``Adapter.search_unavailable``), on this machine, where the head is in a git store that
+        isn't a partial clone (``headsearch.unavailable``).  Never a debrief, a discussion or a
+        change thread.  An event says why a review's turns have none, once a job per head."""
+        t = self.thread()
+        check = getattr(ad, "search_unavailable", None)
+        head = (t["refs"] or {}).get("head_commit_id")
+        if check is None or t["kind"] != "review" or self.debriefing or not head or cfg.is_remote(ad.participant):
+            return None
+        key = (ad.participant, head)
+        if key not in self._search_plan:
+            try:
+                why = check()
+                store = None
+                if why is None:
+                    store, why = headsearch.unavailable(t["repo"], head)
+            except (OSError, ValueError) as e:
+                store, why = None, f"its setup could not be checked ({_escaped(str(e))})"
+            self._search_plan[key] = (store, head) if store else None
+            if why:
+                self.event("search", f"{ad.participant} has no search_head in this job: {why}", ad.participant)
+        return self._search_plan[key]
+
+    def run_searching(self, ad, plan: tuple[str, str], prompt: str, cwd: str, timeout: float, emit,
+                      **kw) -> TurnResult | None:
+        """One run of a read-only review turn on its search profile (t-29d3ba): gated as a
+        "search" launch, with a grant for ``plan`` (``search_plan``) that lasts until the turn's
+        own time limit and is revoked as soon as the CLI has ended, whatever happened.  None when
+        the turn should run on the plugin-free read-only profile instead: that launch has no
+        passing live check (said once a job), its grant couldn't be written, or the launch can't
+        be bound to the MCP executable the gate checked (before the launch or at it)."""
+        name = ad.participant
+        ad.search = {"spec": "", "work": headsearch.work_top()}
+        grant = None
+        try:
+            refused, g = self.isolation_gate(ad, "search", cwd)
+            if refused:
+                if name not in self._search_refused:
+                    self._search_refused.add(name)
+                    self.event("search", f"{name} has no search_head on this turn: "
+                               + (refused.error or "").removeprefix("ISOLATION_UNVERIFIED: "), name)
+                return None
+            # One plugin for the launch, and the executable it names by its resolved path: what is
+            # there now must be what the gate hashed (codex-1 on PR #437).  The grant names it, so
+            # no other executable put there later, or started in its place, can use the grant.
+            if ad.peer_plugin_pin is None:
+                ad.peer_plugin_pin = ad.peer_plugin()
+            server = ad.search_server()
+            checked = (g.get("descriptor") or {}).get("agy_mcp_server") if g.get("gated") else None
+            if server is None or (checked is not None
+                                  and server != (checked.get("real"), checked.get("sha256"))):
+                self.event("search", f"{name} has no search_head on this turn: the agent-bus MCP server's "
+                           "executable isn't the one its launch was checked with, or can't be bound to it", name)
+                return None
+            ad.search["server"] = server
+            try:
+                grant = headsearch.write_grant(self.thread_id, str(kw.get("peer_tag") or "1"), plan[0], plan[1],
+                                               time.time() + timeout, server=server)
+            except OSError as e:
+                self.event("search", f"{name} has no search_head on this turn: its grant could not be written "
+                           f"({_escaped(str(e))})", name)
+                return None
+            ad.search["spec"] = grant
+            res = ad.run(prompt, cwd, timeout, emit, **kw)
+            if res.search_unbound:
+                # The launch itself found the binding gone (the config or the executable changed
+                # since the check): no turn ran on it, and this one runs without search.
+                self.event("search", f"{name} has no search_head on this turn: "
+                           + (res.error or "").removeprefix("PEER_SETUP: "), name)
+                return None
+            return self.recheck_sign_in(ad, g, res, **kw)
+        finally:
+            ad.search = None
+            ad.peer_plugin_pin = None
+            # No search outlives the turn: the grant is ended before anything else uses its result.
+            if grant is not None and not headsearch.revoke(grant):
+                self.event("error", f"the search grant of {name}'s turn could not be removed; the next sweep "
+                           "tries again", name)
+
     def run_cli(self, ad, commands: bool, snap: snapshot.Snapshot | None, prompt: str, cwd: str, timeout: float,
-                emit, **kw) -> TurnResult:
+                emit, search: bool = False, **kw) -> TurnResult:
         """One run of the peer's CLI.  One that may run commands (#17) gets a new writable copy of
         the head as its working directory, removed once the CLI and everything it started are
         gone (``Adapter.run`` ends the process group); the read-only snapshot stays as it is, out
@@ -979,6 +1071,11 @@ class Worker:
         if self.change_ws is not None:
             return self.run_writable(ad, prompt, timeout, emit, **kw)
         if not commands:
+            plan = self.search_plan(ad) if search else None
+            if plan is not None:
+                res = self.run_searching(ad, plan, prompt, cwd, timeout, emit, **kw)
+                if res is not None:
+                    return res
             refused, g = self.isolation_gate(ad, False, cwd)
             return refused or self.recheck_sign_in(ad, g, ad.run(prompt, cwd, timeout, emit, **kw), **kw)
         try:
@@ -1060,7 +1157,8 @@ class Worker:
         """The isolation gate (#32, t-b8903b) for a run of ``ad`` in ``cwd``: (a refusal, or None
         to launch; the gate's answer, ``isolation.gate``).  The CLI is found from the checkout
         (``launch_dir``), never the reviewed tree.  ``commands``: whether the run may run commands
-        in a copy, or a mode by name ("writable", a change turn's)."""
+        in a copy, or a mode by name ("writable", a change turn's; "search", a read-only review
+        turn's with search_head)."""
         mode = commands if isinstance(commands, str) else ("commands" if commands else "read-only")
         plan = self.tools_plan(ad.participant) if mode != "read-only" else ([], False, None)
         g = isolation.gate(self.bus, self.config, ad, mode, ad.launch_dir or cwd, cwd, plan[2], plan[0])
@@ -1072,9 +1170,10 @@ class Worker:
             return TurnResult(ok=False, error=g["error"], refused=True, launched=False), g
         if g["gated"] and ad.agent == "claude":  # the plugins its startup may list (#32, t-e886b1)
             ad.init_plugins = isolation.plugin_roots(g["descriptor"])
-        if g["gated"] and ad.agent == "antigravity" and mode == "commands":
+        if g["gated"] and ad.agent == "antigravity" and mode in ("commands", "search"):
             # The plugin its agent names, read once and held for the launch, only if it gives the
-            # agent the gate fingerprinted (codex-2 on PR #425, recipe 22).
+            # agent the gate fingerprinted (codex-2 on PR #425, recipe 22; a search turn's too,
+            # recipe 24).
             pin = ad.peer_plugin()
             agent = (g.get("descriptor") or {}).get("agy_agent") or {}
             if pin is None or hashlib.sha256(ad.peer_agent_text(pin)[1].encode()).hexdigest() != agent.get("sha256"):
@@ -1323,7 +1422,9 @@ class Worker:
         # and notes aren't kept there), a debrief's, or a repair's or wrap-up's short turn.
         checkins = (CheckIns(CHECKIN_SHARES, checkin_message)
                     if notes and purpose in ("pass", "retry") else None)
-        res = self.run_cli(ad, commands, snap, prompt, cwd, max(30.0, min(limit, left)), emit,
+        # A read-only review turn may search its head (t-29d3ba), but not one told to use no tools.
+        search = not commands and not read_only
+        res = self.run_cli(ad, commands, snap, prompt, cwd, max(30.0, min(limit, left)), emit, search=search,
                            resume_id=resume_id, add_dirs=add_dirs, cancelled=self.cancelled, peer_tag=tag,
                            checkins=checkins)
         self.settle_usage(ad, model, res, resumed=bool(resume_id), row=row)
@@ -1348,7 +1449,7 @@ class Worker:
             if left > 0:
                 self.event("turn_limit", f"{round(max(30.0, min(limit, left)))} s", agent)
                 res = self.run_cli(ad, commands, snap, fresh_prompt or prompt, cwd,
-                                   max(30.0, min(limit, left)), emit,
+                                   max(30.0, min(limit, left)), emit, search=search,
                                    add_dirs=add_dirs, cancelled=self.cancelled, peer_tag=tag, checkins=checkins)
                 self.settle_usage(ad, model, res, resumed=False, row=row)
                 fresh = True

@@ -40,6 +40,9 @@ Behaviour is driven by env vars so tests can script outcomes:
   FAKE_BROKER_CMD  on a turn whose environment names a command grant (AGENT_BUS_COMMANDS), run
                   this command through the real broker, as agy's agent-bus MCP server would (#17):
                   waited for, its result written to FAKE_BROKER_OUT; else left running
+  FAKE_SEARCH      on a turn whose environment names a search grant (AGENT_BUS_SEARCH), search
+                  the granted head for this text as agy's agent-bus MCP server would on a
+                  search_head call (grep mode), its result appended to FAKE_SEARCH_OUT as a line
 Round-1 prompts get a proposal; later prompts agree with the lowest proposal id
 mentioned (or object, for `stubborn`).
 """
@@ -164,6 +167,17 @@ if os.environ.get("FAKE_BROKER_CMD") and os.environ.get("AGENT_BUS_COMMANDS"):
         child.wait()
     else:
         time.sleep(float(os.environ.get("FAKE_BROKER_START_S", "1.5")))  # its command has started
+
+if os.environ.get("FAKE_SEARCH") and os.environ.get("FAKE_SEARCH_OUT"):
+    # What agy's agent-bus MCP server does on a search_head call (t-29d3ba), in a process of its
+    # own; with no grant in the environment the real tool refuses, and that is written too.
+    import subprocess
+    src = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
+    code = ("import json, os; from agent_bus import headsearch\n"
+            "r = headsearch.call('grep', os.environ['FAKE_SEARCH'])\n"
+            "r['spec'] = os.environ.get(headsearch.SPEC_ENV)\n"
+            "open(os.environ['FAKE_SEARCH_OUT'], 'a').write(json.dumps(r) + '\\n')\n")
+    subprocess.run([sys.executable, "-c", code], env={**os.environ, "PYTHONPATH": src}, stdin=subprocess.DEVNULL)
 
 if os.environ.get("FAKE_REPLAY") and agent in os.environ.get("FAKE_REPLAY_AGENTS", "").split(","):
     sys.stdout.write(open(os.environ["FAKE_REPLAY"]).read())

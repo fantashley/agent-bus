@@ -67,7 +67,7 @@ def gate(env):
 
 def test_an_empty_agy_config_is_accounted_for(agy_gated):
     desc, problems = describe(agy_gated)
-    assert not problems and desc["check"] == "3" and desc["recipe"] == "antigravity/23"
+    assert not problems and desc["check"] == "4" and desc["recipe"] == "antigravity/24"
     assert desc["agy_home"] == str(agy_gated["tmp"] / "home") and desc["agy_plugins"] == []
     assert desc["agy_agent"]["name"] == "agent-bus-peer-web" and desc["agy_hooks"] == []
 

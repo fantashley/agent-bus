@@ -25,10 +25,11 @@ from pathlib import Path
 from typing import Callable
 
 from . import config as cfg
-from . import broker, launcher, snapshot
+from . import broker, headsearch, launcher, snapshot
 from .config import Config
 from .db import BusError, new_uuid
 from .prompts import (AGY_HEADLESS, AGY_HEADLESS_COMMANDS, AGY_HEADLESS_COMMANDS_NO_WEB, AGY_HEADLESS_NO_WEB,
+                      AGY_HEADLESS_SEARCH, AGY_HEADLESS_SEARCH_NO_WEB,
                       COPILOT_HEADLESS, HEADLESS)
 
 # argv entries above this size go through stdin or a file instead.
@@ -45,6 +46,11 @@ class PeerSetupError(Exception):
     """The peer can't be started safely (e.g. its integrations can't be isolated)."""
 
 
+class SearchUnbound(PeerSetupError):
+    """A search launch (headsearch.py) can't be bound to what its gate checked: the worker runs
+    the turn on the plugin-free read-only profile instead (``TurnResult.search_unbound``)."""
+
+
 @dataclass
 class TurnResult:
     ok: bool
@@ -59,6 +65,9 @@ class TurnResult:
     # The CLI exited normally but its output lacked what agent-bus needs (a reply, a
     # session id): its format probably changed (issue #32, PEER_FORMAT_CHANGED).
     format_changed: bool = False
+    # The turn didn't start because its search launch couldn't be bound to what the gate checked
+    # (``SearchUnbound``): the worker runs it on the plugin-free read-only profile instead.
+    search_unbound: bool = False
     # Set only on a failed turn that the CLI said was out of usage (issue #26, agreed on
     # agent-bus thread t-3e260b): {"resets_at": epoch | None, "source": "structured" |
     # "heuristic"}.
@@ -307,6 +316,11 @@ class Adapter:
     # AGENT_BUS_PEER; "path": the commands' PATH, the repo's review_path directories first, from
     # ``commands_path``, #319}.  None: today's read-only turn.
     commands: dict | None = None
+    # Set by the worker on a read-only review turn that may search its pinned head through
+    # agent-bus's search_head (headsearch.py, t-29d3ba; Antigravity only): {"spec": the grant's
+    # path, "work": the worker's work root, "server": (path, SHA-256) of the MCP executable the
+    # launch was checked with}.  Never together with ``commands``.
+    search: dict | None = None
     # Set by the worker on a turn that runs somewhere other than the checkout it would otherwise
     # run in (a review's snapshot, #249): the command, a relative or empty PATH entry and a
     # configured relative directory still resolve from here, never from the reviewed tree.
@@ -489,7 +503,8 @@ class Adapter:
         try:
             inv = self.invocation(prompt, resume_id, cwd, add_dirs or [])
         except PeerSetupError as e:
-            return TurnResult(ok=False, error=str(e), refused=True, launched=False)
+            return TurnResult(ok=False, error=str(e), refused=True, launched=False,
+                              search_unbound=isinstance(e, SearchUnbound))
         st = StreamState(external_id=inv.external_id, resumed=bool(resume_id))
         try:
             self.before_run(st, resume_id)
@@ -505,6 +520,10 @@ class Adapter:
         env["AGENT_BUS_PEER"] = peer_tag
         env.pop(broker.SPEC_ENV, None)  # only a turn the worker grants commands names one
         env.pop(broker.WORK_ENV, None)
+        env.pop(headsearch.SPEC_ENV, None)  # nor a search grant (headsearch.py)
+        if self.search and not self.commands:  # for the agent-bus MCP server the CLI starts
+            env[headsearch.SPEC_ENV] = self.search["spec"]
+            env[headsearch.WORK_ENV] = self.search.get("work") or headsearch.work_top()
         if self.commands:
             env["GIT_TERMINAL_PROMPT"] = "0"
             if self.commands.get("spec"):  # for the agent-bus MCP server the CLI starts (broker.py)
@@ -536,7 +555,8 @@ class Adapter:
                 inv = self.invocation(plan.checkins.message(share, left, True), st.external_id, cwd,
                                       add_dirs or [])
             except PeerSetupError as e:
-                return TurnResult(ok=False, error=str(e), refused=True, external_id=st.external_id)
+                return TurnResult(ok=False, error=str(e), refused=True, external_id=st.external_id,
+                                  search_unbound=isinstance(e, SearchUnbound))
         return self._result(st, rc, timed_out, stderr_tail, emit)
 
     def _segment(self, inv: Invocation, cwd: str, env: dict[str, str], st: StreamState, emit: Emit, end: float,
@@ -3256,7 +3276,12 @@ class AntigravityAdapter(Adapter):
     # workspace directories and the global plugins directory, without an error, so the agent got
     # no call_mcp_tool and run_in_copy was an unknown tool (stub probes, agy 1.6.0 and 1.6.1,
     # 2026-12-19, #427).
-    recipe = "23"
+    # 24: a read-only review turn that holds a search grant runs as an agent of its own that names
+    # the same plugin, with an allow rule for agent-bus's search_head alone (headsearch.py,
+    # t-29d3ba): the server such a turn starts has that one tool.  Every other read-only turn (a
+    # discussion's, a debrief's, a review's where search isn't available) keeps the plugin-free
+    # agent.
+    recipe = "24"
     snapshot_cwd = True
     # agy looks a conversation up by id in its own store and takes the turn's directories afresh
     # (recipe note 16; #344).
@@ -3313,6 +3338,8 @@ class AntigravityAdapter(Adapter):
     # mcp(agent-bus_agent-bus/run_in_copy) let it run).  ``broker_rules`` names the server of
     # agent-bus's own plugin, the one a commands turn's agent names (``peer_plugin``, recipe 22).
     broker_tool = "run_in_copy"
+    # The one tool of a search turn's server (headsearch.py), named in its allow rule the same way.
+    search_tool = headsearch.TOOL
     web_tool_names = ("search_web",)
     # Session-only permission rules (Deny wins over any Allow or Ask, in agy's own settings
     # too).  Without them a command is auto-denied as needing approval and the turn ends with
@@ -3419,6 +3446,32 @@ class AntigravityAdapter(Adapter):
                     "its PATH, not the one a turn is granted (update the installed agent-bus)")
         return None
 
+    def search_unavailable(self) -> str | None:
+        """Why this participant's read-only review turns can't search their head through
+        agent-bus (t-29d3ba), or None: the agent-bus MCP server agy loads is missing, or a build
+        without the search_head tool (``headsearch.FEATURE``).  Such a turn stays on the
+        plugin-free read-only profile.  (Whether a review's repository can be searched is the
+        worker's to say: ``headsearch.unavailable``.)"""
+        server = self.agent_bus_server()
+        if server is None:
+            return "Antigravity's MCP config has no agent-bus server to search through"
+        if headsearch.FEATURE not in _server_features(server):
+            return ("the agent-bus MCP server Antigravity loads is a build without search_head "
+                    "(update the installed agent-bus)")
+        # A launch must run exactly the file its gate hashed (codex-1 on PR #437).
+        why = headsearch.unbound(os.path.realpath(server))
+        if why:
+            return ("the agent-bus MCP server Antigravity loads could be replaced between its check and its "
+                    f"start ({why}): search needs it installed where this user's processes can't change it, "
+                    "such as a read-only /nix/store")
+        return None
+
+    @property
+    def plugged(self) -> bool:
+        """Whether the turn's agent names agent-bus's own plugin: a commands turn's (run_in_copy)
+        and a search turn's (search_head)."""
+        return bool(self.commands or self.search)
+
     def agent_bus_server(self) -> str | None:
         """The command of the agent-bus MCP server agy loads (its config under the turn's HOME,
         a plugin's ``mcp_config.json`` included, as ``check_isolation`` reads it), or None."""
@@ -3487,6 +3540,20 @@ class AntigravityAdapter(Adapter):
         name = plugin[0] if plugin else self.peer_plugin_prefix
         return [f"mcp({name}_agent-bus/{self.broker_tool})"]
 
+    def search_rules(self, plugin=_RESOLVE) -> list[str]:
+        """The allow rule of a search turn: agent-bus's search_head on that same server, and no
+        other tool of it."""
+        plugin = self.launch_plugin() if plugin is _RESOLVE else plugin
+        name = plugin[0] if plugin else self.peer_plugin_prefix
+        return [f"mcp({name}_agent-bus/{self.search_tool})"]
+
+    def allow_rules(self, plugin=_RESOLVE) -> list[str]:
+        """The turn's allow rules: a commands turn's ``broker_rules``, a search turn's
+        ``search_rules``, none for any other."""
+        if self.commands:
+            return self.broker_rules(plugin)
+        return self.search_rules(plugin) if self.search else []
+
     # The plugin a commands turn's agent names (recipe 22): agent-bus's own, under its state
     # directory, named by a digest of what it holds.
     peer_plugin_prefix = "agent-bus-peer"
@@ -3521,9 +3588,34 @@ class AntigravityAdapter(Adapter):
         if not found:
             return None
         spec = {k: v for k, v in found[0]["spec"].items() if k != "disabled"}
+        if self.search and not self.commands and isinstance(spec.get("command"), str):
+            # A search turn launches the executable the gate hashed, by its resolved path (codex-1
+            # on PR #437): a link retargeted after the check then changes nothing about what agy
+            # starts, and gives another plugin (so another agent) the next time it is read.
+            spec["command"] = os.path.realpath(spec["command"])
         text = json.dumps({"mcpServers": {"agent-bus": spec}}, sort_keys=True, indent=2) + "\n"
         name = f"{self.peer_plugin_prefix}-{hashlib.sha256(text.encode()).hexdigest()[:12]}"
         return name, cfg.state_dir() / "antigravity-agent" / self.peer_plugin_dir / name, text
+
+    def search_server(self, plugin=_RESOLVE) -> tuple[str, str] | None:
+        """(path, SHA-256) of the MCP executable a search launch's plugin names (``plugin``: by
+        default ``launch_plugin``), read now: the resolved path agy will start, and what is there.
+        None when there is no plugin, its command isn't a resolved absolute path, the file can't
+        be read, or this user's processes could replace it or its interpreter
+        (``headsearch.unbound``): then nothing binds what agy starts to what was checked."""
+        plugin = self.launch_plugin() if plugin is _RESOLVE else plugin
+        if plugin is None:
+            return None
+        try:
+            command = json.loads(plugin[2])["mcpServers"]["agent-bus"]["command"]
+        except (ValueError, KeyError, TypeError):
+            return None
+        if not isinstance(command, str) or not os.path.isabs(command):
+            return None
+        if headsearch.unbound(command):
+            return None
+        ident = headsearch.exe_identity(command)
+        return ident if ident and ident[0] == command else None
 
     def write_peer_plugin(self, plugin=_RESOLVE) -> Path | None:
         """Publish ``plugin``'s directory (by default ``launch_plugin``'s) and return it, or None
@@ -3586,10 +3678,13 @@ class AntigravityAdapter(Adapter):
         21), since only its agent names agent-bus's plugin (recipe 22), and by that plugin's
         name, so two configurations never share one file."""
         base = f"agent-bus-peer-{'web' if self.web_search else 'noweb'}"
-        if not self.commands:
+        if not self.plugged:
             return base
         plugin = self.launch_plugin() if plugin is _RESOLVE else plugin
-        return f"{base}-commands" + (f"-{plugin[0].rsplit('-', 1)[1]}" if plugin else "")
+        # A search turn's agent (recipe 24) is named apart from a commands turn's: the same
+        # text, but each launch's fingerprint and startup check name its own.
+        return f"{base}-{'commands' if self.commands else 'search'}" + (
+            f"-{plugin[0].rsplit('-', 1)[1]}" if plugin else "")
 
     def peer_agent_text(self, plugin=_RESOLVE) -> tuple[str, str]:
         """(name, the file's text) of the custom agent a turn runs as (``peer_agent``): only
@@ -3599,10 +3694,11 @@ class AntigravityAdapter(Adapter):
         configured MCP server's process still starts (so check_isolation stays).  A commands
         turn's agent also names agent-bus's own plugin (``peer_plugin``, recipe 22), by its
         absolute path: agy then offers call_mcp_tool for that plugin's server alone, for
-        run_in_copy, and still runs no hook (#424).  ``plugin``: by default ``launch_plugin``; a
+        run_in_copy, and still runs no hook (#424); so does a search turn's (recipe 24), for
+        search_head.  ``plugin``: by default ``launch_plugin``; a
         launch resolves it once, for the name, the text, the directory and the allow rule alike."""
         tools = list(self.agent_tools) + (list(self.web_tool_names) if self.web_search else [])
-        if not self.commands:
+        if not self.plugged:
             plugin = None
         elif plugin is _RESOLVE:
             plugin = self.launch_plugin()
@@ -3616,15 +3712,15 @@ class AntigravityAdapter(Adapter):
 
     def deny_settings(self, plugin=_RESOLVE) -> str:
         perms: dict[str, list[str]] = {"deny": list(self.deny_rules)}
-        if self.commands:  # agent-bus's run_in_copy: a headless MCP call is otherwise auto-denied
-            perms["allow"] = self.broker_rules(plugin)
+        if self.plugged:  # agent-bus's run_in_copy or search_head: a headless MCP call is otherwise auto-denied
+            perms["allow"] = self.allow_rules(plugin)
         return json.dumps({**((self.stub_route or {}).get("settings") or {}), "permissions": perms})
 
     def isolation_request(self):
         # No MCP switch: agy has none per session, so check_isolation refuses the turn instead.
         return {"write": ["--sandbox", "--no-server", f"--settings {self.deny_settings()}",
                           f"--agent {self.peer_agent_name()}"],
-                "mcp": self.broker_rules() if self.commands else []}
+                "mcp": self.allow_rules()}
 
     def peer_agent(self, plugin=_RESOLVE) -> tuple[str, str]:
         """(name, directory) of the custom agent a headless turn runs as: with only
@@ -3633,10 +3729,10 @@ class AntigravityAdapter(Adapter):
         It holds nothing but agent-bus's own definitions.  A same-named agent in the reviewed
         repo's .agents doesn't win over it (live probe, agy 1.5.13), and an unknown --agent
         name fails the turn ("unknown agent") rather than falling back to the default."""
-        if self.commands and plugin is _RESOLVE:
+        if self.plugged and plugin is _RESOLVE:
             plugin = self.launch_plugin()
         name, text = self.peer_agent_text(plugin)
-        if self.commands:
+        if self.plugged:
             self.write_peer_plugin(plugin)
         base = cfg.state_dir() / "antigravity-agent"
         agents = base / ".agents" / "agents"
@@ -3704,10 +3800,26 @@ class AntigravityAdapter(Adapter):
                                  "route or sign-in than its own; refusing to run the turn")
         # One plugin for the whole launch (codex-2 on PR #425): the gate's pin, refused when agy's
         # config now gives another.
-        plugin = self.launch_plugin() if self.commands else None
-        if self.commands and self.peer_plugin_pin is not None and self.peer_plugin() != self.peer_plugin_pin:
-            raise PeerSetupError("PEER_SETUP: the agent-bus MCP server in Antigravity's config changed after the "
-                                 "launch was checked; refusing to run the turn")
+        plugin = self.launch_plugin() if self.plugged else None
+        if self.search and plugin is None:
+            # A search turn is its plugin: without one it would run as the plugin-free agent with
+            # a grant in its environment, a launch the gate never saw.
+            raise SearchUnbound("PEER_SETUP: Antigravity's config has no agent-bus MCP server for the turn's "
+                                "search; refusing to run the turn")
+        searching = bool(self.search and not self.commands)
+        if self.plugged and self.peer_plugin_pin is not None and self.peer_plugin() != self.peer_plugin_pin:
+            raise (SearchUnbound if searching else PeerSetupError)(
+                "PEER_SETUP: the agent-bus MCP server in Antigravity's config changed after the "
+                "launch was checked; refusing to run the turn")
+        if searching:
+            # The executable the turn's grant was written for (codex-1 on PR #437): the plugin's
+            # resolved path, which nothing this user runs can replace (``headsearch.unbound``),
+            # holding the bytes the gate hashed.  Any other launch is never a search launch.
+            server = self.search_server(plugin)
+            checked = self.search.get("server")
+            if server is None or (checked and server != tuple(checked)):
+                raise SearchUnbound("PEER_SETUP: the agent-bus MCP server's executable changed after the launch "
+                                    "was checked, or can't be bound to it; refusing to run the turn")
         name, agent_dir = self.peer_agent(plugin)
         # --disable-slash-commands: in print mode, no slash command or skill expands from the
         # prompt (peer text included), and no /plan meta-prompt asks for plan and walkthrough
@@ -3729,6 +3841,8 @@ class AntigravityAdapter(Adapter):
         # Every turn, resumed or not, says which tools work unattended (recipe 2).
         if self.commands:
             guide = AGY_HEADLESS_COMMANDS if self.web_search else AGY_HEADLESS_COMMANDS_NO_WEB
+        elif self.search:  # only this profile says there is a search (t-29d3ba)
+            guide = AGY_HEADLESS_SEARCH if self.web_search else AGY_HEADLESS_SEARCH_NO_WEB
         else:
             guide = AGY_HEADLESS if self.web_search else AGY_HEADLESS_NO_WEB
         prompt = guide + prompt

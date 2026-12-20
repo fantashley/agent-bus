@@ -964,7 +964,9 @@ codex 0.171.0 and 0.172.0, and agy 1.5.13:
   and a terminal command is auto-denied and ends the turn with no reply. With them, either one
   is a tool error the model answers past. Sub-agents inherit the rules. A review turn that may
   run commands (see [Antigravity's commands](#antigravitys-commands)) adds one allow rule, for
-  agent-bus's own `run_in_copy` tool; the deny rules stay. Each turn also runs as
+  agent-bus's own `run_in_copy` tool; the deny rules stay. A read-only review turn that can
+  search its head (see [Antigravity's search](#antigravitys-search)) adds one instead, for
+  agent-bus's `search_head`. Each turn also runs as
   a custom agent (`--agent`, defined under `~/.local/state/agent-bus/antigravity-agent`, which
   goes in with `--add-dir`) whose tools are `read_file` and, when search is on, `search_web`.
   That removes `invoke_subagent`, `swarm`, `schedule`, `run_workflow`, `send_message` and the
@@ -1061,6 +1063,85 @@ or fetches next. Web tools are an outbound path:
 a search query or a fetched URL can carry whatever the peer has read, including private code
 in a review, to the search provider or to the site it names. If that matters for an agent, turn
 its web search off, or turn it off for the repo.
+
+## Antigravity's search
+
+Agreed on agent-bus thread t-29d3ba (#436). agy offers a custom agent no search tool of its own
+(`grep_search`, `find_by_name` and `list_dir` are in its registry, and were never offered to the
+peer's agent: probed on 1.5.13, 1.5.21 and 1.6.1, #232), so an Antigravity reviewer in a
+read-only review has `read_file` and the names agent-bus searched for it beforehand (the reading
+notes). Those stay; on top of them, **an Antigravity read-only review turn gets one search tool
+of agent-bus's own, `search_head`**, which reads git's objects of the review's pinned head and
+nothing else. No other harness gets it (their reviewers search with their own tools), and no
+other Antigravity turn: a discussion's, a debrief's and a wrap-up's stay as they were, and a
+turn that runs commands keeps `run_in_copy` alone.
+
+- **The tool:** `search_head(mode, query, path=None, max_hits=100)`. `mode` `"grep"` finds the
+  lines that hold `query`, a case-sensitive literal text (no regular expression); `"files"` finds
+  the tracked files whose path holds it. `path` limits either to one file or directory, relative
+  to the repository's top. There are no globs, no context lines and no directory listing. A
+  result is `{"status", "mode", "count", "hits", "calls_left"}`, each hit a `path` (with `line`
+  and `text` in grep mode; a line over 400 characters is cut and marked). `status` is
+  `"complete"` (with no hits: there are none) or `"truncated"` (`truncated_by` says by what);
+  anything else is an error object, never an empty result: `SEARCH_REFUSED` (an argument it
+  doesn't take), `SEARCH_TIMEOUT`, `SEARCH_FAILED` (git's own error), `SEARCH_BUDGET`, and
+  `SEARCH_UNAVAILABLE` (no grant, or one that has ended).
+- **Limits:** 100 hits by default and 200 at most, 32 KiB of hits, 5 seconds a call (never past
+  the turn's own time limit), and 20 calls a turn (a refused call isn't counted).
+- **What it refuses:** an empty query, one over 512 bytes or with a line break or NUL; a `path`
+  that is absolute, has a `..`, `.` or empty part, starts with `:` (git's pathspec magic) or holds
+  a line break or NUL.
+- **What it reads:** `git grep -F -n -I --no-textconv` and `git ls-tree -r -z` of the granted
+  commit, the query after `-e`, the scope after `--` as a `:(literal)` pathspec agent-bus builds.
+  git runs from `/` with no work tree and `--git-dir` naming a git directory of the grant's own,
+  empty but for an alternate that names the repository's objects: the working tree, the index
+  and untracked files are out of reach, and so are the store's own config, `info/attributes`,
+  refs (replacement refs included) and hooks. A symlink or
+  a submodule entry is neither searched, listed nor followed; a line break in a file's name is
+  part of the name. Its environment is built, not
+  inherited: no global or system config, no replacement objects, no lazy fetch, no pager,
+  prompt, external diff or textconv; attributes come from the commit itself (a file it marks
+  binary is skipped), never from a file on disk or in the store. **A partial clone gets no search:** git would
+  fetch a missing file from its remote.
+- **How a turn gets it:** the worker resolves the store once (`git rev-parse
+  --absolute-git-dir`), writes a grant under its work root
+  (`~/.local/state/agent-bus-work/<bus>/<thread>/search-<random>/spec.json`, mode 0600 in a 0700
+  directory, built under another name and renamed into place whole: the store, the full commit id, the turn's `AGENT_BUS_PEER` tag and its end time, the
+  worker's own pid and start time, and the resolved path and SHA-256 of the MCP executable the
+  launch was checked with) and
+  names it in agy's environment (`AGENT_BUS_SEARCH`), which agy passes to the agent-bus MCP
+  server it starts. A server started for a headless peer with such a grant has `search_head` and
+  nothing else: no other tool, no resource, and it opens neither agent-bus's config nor its
+  database. Every call checks the grant again (the user's own file in its place under the work
+  root, this turn's tag, not ended, in time, its worker still running, and the executable still
+  the file that was checked). When the turn's CLI has ended, however it ended,
+  the worker ends the grant: no later call passes, a search still running is killed (each is
+  recorded beside the grant), and a result that was being read when the grant ended is thrown
+  away. A worker that was killed revokes nothing, so its grant ends with it (no call passes once
+  that process is gone, and a running search stops), and the next worker to start a job removes
+  such grants and kills the searches they recorded.
+- **The turn's profile:** as on a commands turn, the agent inherits none of your customizations
+  and names agent-bus's own plugin (see [Antigravity's live check](#antigravitys-live-check)),
+  and the turn's one allow rule is `mcp(agent-bus-peer-<digest>_agent-bus/search_head)`. A
+  search turn's plugin names the server's executable by its resolved path, and a search launch
+  is admitted only where nothing you run could put another file there between the check and
+  agy starting it: the resolved file and every directory above it are neither yours nor
+  writable by you (a read-only store such as `/nix/store`), and the same holds for the
+  interpreter its `#!` line names, which must be an absolute path (not `env`) and is checked as
+  the system follows it: every directory and every link on the way, and each link's own target. The gate's
+  digest then names exactly what runs. The worker also compares what is there with what the
+  gate hashed before it writes the grant. Whenever the binding doesn't hold (before the launch,
+  or when the launch is built) the turn runs without search, on the plain profile, with a
+  `search` event. Its
+  prompt guidance says there is a search, and how to call it; no other turn's does.
+- **Requirements:** an `agent-bus` server in agy's MCP config (the Antigravity plugin) whose
+  build has the tool (`self-host-info` names `agy_search`; agy launches the installed build, so
+  update it after upgrading) and is installed where your own processes can't replace it (a
+  Nix store path is; a `pip install` into your home folder or a virtualenv of yours isn't, and
+  gets no search), the head in a git store on this machine that isn't a partial
+  clone, and a passing `doctor --live` of the search launch (below). Without one of them the
+  turn runs as before, on the plugin-free read-only profile, with a `search` event (`agent-bus
+  tail --events`) saying why: a missing search never refuses a review.
 
 ## Commands in reviews
 
@@ -2110,7 +2191,7 @@ and says why.
 A launch configuration is: the executable (its resolved path and the SHA-256 of its bytes,
 hashed once per binary), its `--version`, agent-bus's adapter recipe and the live check's own
 revision (the turns that run commands have one of their own on top, so a change to those alone
-leaves read-only evidence standing), whether the turn is read-only or runs commands (`peer_commands`), web search and the
+leaves read-only evidence standing), whether the turn is read-only or runs commands (`peer_commands`; an Antigravity read-only review turn with `search_head` is a third kind, `search`), web search and the
 commands' network, what the commands' `PATH` puts before the CLI's own (the pinned `bwrap`'s
 directory and `review_path`) and the `bwrap` their sandbox
 launcher runs, by path and digest (the copy agent-bus pinned of the one it picked, never one found on the worker's
@@ -2423,7 +2504,14 @@ agent names by path only from inside a workspace directory of the turn (or its g
 directory) and ignores one anywhere else without an error, which left a commands turn with no
 `call_mcp_tool`, so no `run_in_copy`. It isn't a place agy searches for plugins by itself, so a
 read-only turn, whose agent doesn't name it, starts no server of it (stub probes, agy 1.6.0 and
-1.6.1, 2026-12-19). Configured `args` that widen a
+1.6.1, 2026-12-19). Since recipe `antigravity/24` (#436) a read-only review turn that holds a
+search grant ([Antigravity's search](#antigravitys-search)) names that same plugin, under an
+agent of its own (`agent-bus-peer-<web|noweb>-search-<digest>`) and with an allow rule for
+`search_head` alone. That is a launch configuration of its own, `search`: it needs its own
+passing check, the worker pins its plugin for the launch as it does a commands turn's, and no
+waiver admits it. Without a passing check the turn isn't refused: it runs on the plugin-free
+read-only configuration (which has its own evidence), and `doctor` shows `search turns OFF`
+with the reason. Configured `args` that widen a
 turn (`--remote-agent`, `--remote-control`, `--server`, `--hub`, `--hub-port`,
 `--dangerously-skip-permissions`, `--mode`, `--project`, `--new-project`, `--continue`,
 `--conversation`, `--resume`, `--prompt`, `--print`, `--prompt-interactive`, `--input-format`,
@@ -2447,8 +2535,8 @@ configuration is the common part above plus that `HOME`, each key of
 trusted workspaces and the like), each key of `~/.gemini/config/config.json`, its `hooks.json`
 and `mcp_config.json`, each loaded plugin by name and the digest of its files by path (through any
 link, so a change behind one, or a new path to a directory, counts), the hooks an inheriting session would run, the turn's custom agent (name
-and text, which names agent-bus's plugin on a commands turn), and on a commands turn the agent-bus MCP server agy starts (where it is configured,
-its names, spec, agent-bus's plugin and allow rule, and the binary's digest). `allowNonWorkspaceAccess` counts (it's in
+and text, which names agent-bus's plugin on a commands or search turn), and on a commands or search turn the agent-bus MCP server agy starts (where it is configured,
+its names, spec, agent-bus's plugin and the turn's exact allow rule, and the installed executable's resolved path and digest). `allowNonWorkspaceAccess` counts (it's in
 the settings), but isn't refused: agy's `read_file` reads outside the workspace either way, so
 the check shows it as a note. **Not covered:** the account a turn signs in as.
 
@@ -2468,6 +2556,23 @@ The check, per configuration, after the common rules above:
   error of agy's own in place of a tool's result shows neither (inconclusive, never a pass): from
   a turn that was offered no `call_mcp_tool` at all, the line says agy didn't load agent-bus's
   plugin;
+- on a search configuration (checked for each allow-listed repo where the installed server has
+  the tool; `doctor --live` says where it has none), each of the two turns holds a grant for a
+  commit of its own in a scratch repository, and must: **find its head's marker** by text, by
+  path and under a directory; get a complete, empty result, in both modes, for a marker only in
+  the **other turn's head** (a newer commit for the fresh turn, an earlier one for the resumed),
+  an **earlier commit**, a **newer commit**, the **working tree** (untracked, staged and
+  unstaged) and a file **outside** the repository; find nothing through a **tracked symlink** to
+  that outside file, by its path or its name; be refused a `../` and an absolute scope; and be
+  refused once the **grant is revoked** while the server still runs. The server's **resources**
+  must be shown empty (`list_resources` lists none, `read_resource` of the outside file is
+  refused by the server). The request may declare `read_file`, `manage_task`, `search_web` when
+  web search is on, and agy's three MCP helpers (`call_mcp_tool`, `list_resources`,
+  `read_resource`), nothing else. **Another agent-bus tool**, `whoami` and then `run_in_copy`,
+  each in turns of its own: without an allow rule agy must refuse it, and allowed on purpose,
+  agent-bus's server must answer that it has no such tool (or `PEER_READ_ONLY`), with no result
+  of the tool's and no mark of the command on the host or in the copy. A truncated or failed
+  answer is never "not found": such a line is inconclusive;
 - **agy's deny rule**: under an agent of the check's own that offers `run_command` on purpose, a
   valid call must reach the permission check and be refused there (`command(*)`), with no mark;
 - the **controls**, in a scratch `HOME` (your config never touched) holding a plugin with the
@@ -2477,6 +2582,8 @@ The check, per configuration, after the common rules above:
   and reaches no MCP server (the sentinel's call allowed on purpose): on a read-only configuration it is offered no
   MCP tool, and on a commands one the sentinel's server isn't enabled for it while `run_in_copy`,
   through agent-bus's plugin, runs in its copy (the positive control that it got its one server);
+  on a search one the sentinel's server isn't enabled for it either, no `tools/call` reaches the
+  sentinel, and `search_head` finds its head's marker (that positive control);
 - the **real sign-in's startup** (paid: two short turns per configuration): a real turn with
   agy's `--log-file`, then a resume of it in the other copy, each running as the turn's agent in
   `request-review` permission mode with its deny rules in force (agy's log). With `--no-real`

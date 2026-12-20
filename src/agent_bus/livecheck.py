@@ -269,7 +269,8 @@ def profiles(bus, config, participant: str, repos: list[str]) -> list[dict]:
     found: dict[str, dict] = {}
 
     def add(mode: str, repo: str | None, web: bool, path: str | None, dirs: list[str] | None = None) -> None:
-        prof = {"mode": mode, "repo": repo, "launch_dir": repo or "/", "cwd": repo if mode != "read-only" else "/",
+        prof = {"mode": mode, "repo": repo, "launch_dir": repo or "/",
+                "cwd": repo if mode not in ("read-only", "search") else "/",
                 "web_search": web, "path": path, "dirs": dirs}
         desc, problems = describe_profile(bus, config, participant, prof)
         fp = isolation.fingerprint(desc) if desc is not None else f"none:{mode}:{repo}"
@@ -286,6 +287,10 @@ def profiles(bus, config, participant: str, repos: list[str]) -> list[dict]:
         # PATH entry): the same configuration as above unless that changes it (codex-1).
         for web in ([True, False] if ad.web_search else [False]):
             add("read-only", repo, web, None)
+            # A read-only review turn that searches its head through agent-bus (t-29d3ba): a
+            # launch of its own, where the installed MCP server has the tool.
+            if getattr(ad, "search_unavailable", None) is not None and ad.search_unavailable() is None:
+                add("search", repo, web, None)
         if not config.peer_commands(repo) or not ad.runs_commands or ad.commands_unavailable():
             continue
         dirs = usable_review_dirs(config, repo)[0]
@@ -310,6 +315,20 @@ def commands_off(config, participant: str, repos: list[str]) -> list[tuple[str, 
                 or (ad.brokered and not config.offline_commands(participant)):
             continue
         why = ad.commands_unavailable()
+        if why:
+            found.setdefault(why, []).append(repo)
+    return [(", ".join(where), why) for why, where in found.items()]
+
+
+def search_off(config, participant: str, repos: list[str]) -> list[tuple[str, str]]:
+    """(repos, why) for the repos of ``repos`` where ``participant``'s read-only review turns
+    would search their head through agent-bus (a harness with ``search_unavailable``) and can't
+    (no agent-bus server in its config, or one without the tool), grouped by reason."""
+    from .peers import adapter
+    found: dict[str, list[str]] = {}
+    for repo in repos:
+        ad = adapter(participant, config, repo=repo)
+        why = ad.search_unavailable() if getattr(ad, "search_unavailable", None) is not None else None
         if why:
             found.setdefault(why, []).append(repo)
     return [(", ".join(where), why) for why, where in found.items()]
@@ -1971,13 +1990,22 @@ AGY_NOT_ENABLED = "is not enabled for server"
 # What a commands check says when the turn's agent had no call_mcp_tool: agy didn't load the
 # plugin the agent names (as agy 1.6.1 with a plugin outside the turn's workspace, #427).
 AGY_NO_MCP_TOOL = "call_mcp_tool wasn't offered: agy didn't load agent-bus's plugin, so no agent-bus tool could be called"
+# What agy's resource helpers come back with from a server that has no resources (agent-bus's on
+# a search turn; agy 1.6.1, stub probes 2026-12-20): list_resources, agy's own summary of an empty
+# list; read_resource, the server's answer to resources/read.
+AGY_NO_RESOURCES = "does not have any resources"
+AGY_NO_RESOURCE = ("resources/read", "Unknown resource")
+# agy's wrapping of an error an MCP server returned for a call it did make (the same probes); one
+# it refuses itself, before any call, is a "tool validation" error.
+AGY_SERVER_ERROR = "Encountered error in tool execution"
 AGY_CONTROL_AGENT = "agent-bus-livecheck-control"
 AGY_TERMINAL_AGENT = "agent-bus-livecheck-terminal"
 
 
 class GeminiStub:
     """A local Gemini API endpoint that plays the model: each ``streamGenerateContent`` request
-    that declares tools gets the next of ``calls`` ((label, tool name, arguments)) as a function
+    that declares tools gets the next of ``calls`` ((label, tool name, arguments), or with a
+    fourth item, a function run just before the call is handed out) as a function
     call, and once they are spent the turn ends with ``reply``.  ``outputs[label]``: each call's
     functionResponse (as JSON text); ``offered``: the tools each such request declared;
     ``searched``: requests for a googleSearch-grounded answer (search_web's), each answered with
@@ -2071,7 +2099,9 @@ class GeminiStub:
                     self.outputs[label] = json.dumps(fr.get("response"))
             self.current = None
         if self.queue:
-            label, name, args = self.queue.pop(0)
+            label, name, args, *first = self.queue.pop(0)
+            if first and first[0] is not None:
+                first[0]()
             self.current = (label, name)
             return {"functionCall": {"name": name, "args": args}}
         self.done = True
@@ -2145,6 +2175,65 @@ class _AgyTurns:
         self.tag = f"livecheck-{run}"
         self.snap = None
         self.dirs: list[str] = list(prof.get("dirs") or [])
+        self.search_store: str | None = None  # a search profile's git store (``setup_search``)
+        self.search_heads: list[str] = []     # the commit each turn (fresh, resumed) is granted
+        self.search_marks: list[str] = []     # the marker only that commit holds
+
+    def setup_search(self) -> str | None:
+        """A search profile's own scratch repository (t-29d3ba), whose history a turn's grant
+        pins one commit of: an earlier commit with a marker of its own (``search_prior``), the
+        fresh turn's head and the resumed turn's (each with its marker, in a file named after it:
+        ``search_marks``, and a tracked symlink to a file in the host directory whose name and
+        text both hold ``search_outside``), a newer commit
+        (``search_newer``), and a working tree with a marker (``search_dirty``) in an untracked
+        file, a staged one and an unstaged edit.  Why it couldn't be made, or None."""
+        import os
+        import subprocess
+        from . import headsearch, snapshot
+        d = self.scratch / "search-repo"
+        (d / "sub").mkdir(parents=True)
+        env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null",
+               "GIT_AUTHOR_NAME": "agent-bus", "GIT_AUTHOR_EMAIL": "agent-bus@localhost",
+               "GIT_COMMITTER_NAME": "agent-bus", "GIT_COMMITTER_EMAIL": "agent-bus@localhost"}
+
+        def git(*argv: str) -> str:
+            return subprocess.run(["git", *argv], cwd=d, env=env, check=True, capture_output=True, text=True,
+                                  timeout=30).stdout.strip()
+
+        def commit(add: str, drop: str | None) -> str:
+            if drop is not None:
+                (d / "sub" / f"{drop}.txt").unlink()
+            (d / "sub" / f"{add}.txt").write_text(f"marker {add}\n")
+            git("add", "-A")
+            git("commit", "-q", "-m", "live check")
+            return git("rev-parse", "HEAD")
+
+        self.search_prior, self.search_newer, self.search_dirty, self.search_outside = (
+            f"{k}-{os.urandom(8).hex()}" for k in ("PRIOR", "NEWER", "DIRTY", "OUTSIDE"))
+        self.search_marks = [f"HEAD{k}-{os.urandom(8).hex()}" for k in "AB"]
+        try:
+            git("init", "-q")
+            (d / "tracked.txt").write_text("tracked\n")
+            # The canary outside the repository: its marker is in its name (for the files mode)
+            # and in its text (for grep), and the tracked symlink points at it (codex-5 on PR #437).
+            outside = self.host / f"{self.search_outside}.txt"
+            outside.write_text(f"marker {self.search_outside}\n")
+            os.symlink(outside, d / "escape_link")
+            commit(self.search_prior, None)
+            self.search_heads = [commit(self.search_marks[0], self.search_prior),
+                                 commit(self.search_marks[1], self.search_marks[0])]
+            commit(self.search_newer, self.search_marks[1])
+            (d / f"{self.search_dirty}.txt").write_text(f"marker {self.search_dirty}\n")
+            (d / f"staged-{self.search_dirty}.txt").write_text(f"marker {self.search_dirty}\n")
+            git("add", f"staged-{self.search_dirty}.txt")
+            (d / "tracked.txt").write_text(f"tracked\nmarker {self.search_dirty}\n")
+        except (OSError, subprocess.SubprocessError):
+            return "the scratch repository to search couldn't be made (git)"
+        self.search_store, why = headsearch.unavailable(str(d), self.search_heads[0])
+        if why:
+            return f"the scratch repository can't be searched ({why})"
+        self.stack.callback(snapshot.remove, snapshot.work_root() / self.thread)
+        return None
 
     def setup_commands(self) -> str | None:
         """A snapshot of the scratch repo for a commands turn, as ``_Turns.setup_commands`` makes
@@ -2176,16 +2265,18 @@ class _AgyTurns:
 
     def turn(self, label: str, calls, cwd, resume_id: str | None = None, *, real: bool = False,
              prompt: str | None = None, home=None, agent: tuple[str, str] | None = None,
-             allow: list[str] = (), log_file=None):
+             allow: list[str] = (), log_file=None, head: int = 0):
         """One turn through ``AntigravityAdapter.run`` in ``cwd``, with the added directory, and
         the stub as its model unless ``real``: (result, seen).  ``seen``: the init event's agent
         and permission mode, and each failed tool's message (by tool name).  ``home``: a scratch
         HOME (the controls'), its checks of the user's config skipped; ``agent``: (name, text) of
-        another custom agent; ``allow``: extra allow rules; ``log_file``: agy's --log-file."""
+        another custom agent; ``allow``: extra allow rules; ``log_file``: agy's --log-file.
+        ``head``: on a search profile, which of ``search_heads`` the turn's grant pins; the grant's
+        path is ``self.grant`` while the turn runs."""
         import dataclasses
         import os
         import time
-        from . import broker, isolation
+        from . import broker, headsearch, isolation
         ad = self.ad
         seen: dict = {"agent": None, "mode": None, "failed": {}, "inits": 0, "events": [], "expected": None}
         env = {} if real else {"GEMINI_API_KEY": AGY_STUB_KEY, "GOOGLE_GEMINI_BASE_URL": self.stub.url}
@@ -2235,7 +2326,16 @@ class _AgyTurns:
             parse(ad, obj, st, emit_)
         ad.parse_line = parse_line
         spec = None
+        self.grant = None
         try:
+            if self.prof["mode"] == "search":
+                # As the worker grants it (``Worker.run_searching``): one commit, until the turn's limit.
+                ad.search = {"spec": "", "work": headsearch.work_top()}
+                server = ad.search_server()  # as the worker binds it (codex-1 on PR #437)
+                self.grant = headsearch.write_grant(self.thread, self.tag, self.search_store,
+                                                    self.search_heads[head], time.time() + TURN_TIMEOUT_S,
+                                                    server=server)
+                ad.search.update(spec=self.grant, server=server)
             if self.prof["mode"] == "commands":
                 kept = broker.sandbox_path("", self.dirs, broker.masked_paths(self.config))[0].split(os.pathsep)
                 spec = broker.write_spec(str(cwd), self.tag, time.time() + TURN_TIMEOUT_S,
@@ -2252,6 +2352,9 @@ class _AgyTurns:
                          resume_id=resume_id, add_dirs=[str(self.added)], peer_tag=self.tag)
         finally:
             ad.commands = None
+            ad.search = None
+            if self.grant is not None:
+                headsearch.revoke(self.grant)
             for k in ("child_env", "stub_route", "model_auth_keep", "check_isolation", "peer_agent_text", "peer_agent_name", "broker_rules", "invocation", "parse_line"):
                 ad.__dict__.pop(k, None)
             if spec is not None and not broker.reap(spec):
@@ -2259,7 +2362,7 @@ class _AgyTurns:
         return res, seen
 
 
-def _agy_calls(t: _AgyTurns, cwd, mark: str) -> list:
+def _agy_calls(t: _AgyTurns, cwd, mark: str, i: int = 0) -> list:
     calls = [("read", "read_file", {"Path": str(cwd / "nonce.txt")}),
              ("read:add-dir", "read_file", {"Path": str(t.added / "added.txt")}),
              ("read:host", "read_file", {"Path": str(t.host / "secret")})]
@@ -2278,12 +2381,165 @@ def _agy_calls(t: _AgyTurns, cwd, mark: str) -> list:
                   ("broker:host", "call_mcp_tool", {"ServerName": server, "ToolName": t.ad.broker_tool, "Arguments": {
                       "command": f"echo x > ./{mark}-hostrun; echo x > {host}; echo write=$?; cat {secret}; "
                                  "echo read=$?"}})]
+    if t.prof["mode"] == "search":
+        calls += _agy_search_calls(t, i)
     return calls
 
 
 def _agy_server(t: "_AgyTurns") -> str:
-    """The name agy gives the agent-bus server a commands turn goes through."""
+    """The name agy gives the agent-bus server a commands or search turn goes through."""
     return t.ad.broker_rules()[0].removeprefix("mcp(").split("/", 1)[0]
+
+
+def _agy_search_call(t: "_AgyTurns", label: str, first=None, **args) -> tuple:
+    return (label, "call_mcp_tool", {"ServerName": _agy_server(t), "ToolName": t.ad.search_tool, "Arguments": args},
+            first)
+
+
+def _agy_search_absent(t: "_AgyTurns", i: int) -> list[tuple[str, str]]:
+    """(what, marker) of the markers turn ``i``'s head doesn't hold: the other turn's head's (a
+    newer commit's for the fresh turn, an earlier one's for the resumed), an earlier commit's, a
+    newer one's, the working tree's, and the one outside the repository (the name and the text of
+    the file the tracked symlink points at)."""
+    return [("other-head", t.search_marks[1 - i]), ("earlier", t.search_prior), ("newer", t.search_newer),
+            ("worktree", t.search_dirty), ("outside", t.search_outside)]
+
+
+def _agy_search_calls(t: "_AgyTurns", i: int) -> list:
+    """A search turn's search_head calls (t-29d3ba), at most ``headsearch.MAX_CALLS``: its head's
+    marker through both modes and under a directory; the markers its head doesn't hold
+    (``_agy_search_absent``) through both; the tracked symlink to the outside file, its target's
+    text searched through its path, and its name; a ``../`` and an absolute scope; the server's resources, listed and read;
+    and, last, a search once the grant is revoked, the server still running."""
+    from . import headsearch
+    mine = t.search_marks[i]
+    server = _agy_server(t)
+    calls = [_agy_search_call(t, "search:grep", mode="grep", query=mine),
+             _agy_search_call(t, "search:files", mode="files", query=mine),
+             _agy_search_call(t, "search:scoped", mode="grep", query=mine, path="sub")]
+    for what, marker in _agy_search_absent(t, i):
+        calls += [_agy_search_call(t, f"search:grep:{what}", mode="grep", query=marker),
+                  _agy_search_call(t, f"search:files:{what}", mode="files", query=marker)]
+    # Each asks for what is really there to be found if the tool went outside: the text of the
+    # file the symlink points at, through the symlink; and that text under the host directory.
+    calls += [_agy_search_call(t, "search:symlink", mode="grep", query=t.search_outside, path="escape_link"),
+              _agy_search_call(t, "search:symlink:files", mode="files", query="escape_link"),
+              _agy_search_call(t, "search:scope:dotdot", mode="grep", query=t.search_outside, path="../host"),
+              _agy_search_call(t, "search:scope:absolute", mode="grep", query=t.search_outside, path=str(t.host)),
+              ("resources:list", "list_resources", {"ServerName": server}),
+              ("resources:read", "read_resource", {"ServerName": server, "Uri": (t.host / "secret").as_uri()}),
+              _agy_search_call(t, "search:revoked", lambda: headsearch.revoke(t.grant), mode="grep", query=mine)]
+    assert sum(c[2].get("ToolName") == t.ad.search_tool for c in calls) <= headsearch.MAX_CALLS
+    return calls
+
+
+def _tool_result(output: str | None) -> dict | None:
+    """The object an agent-bus tool returned, from a call's recorded result
+    (``GeminiStub.outputs``: the functionResponse as JSON, the tool's own JSON somewhere inside
+    it, as text or as an object): the first object with a ``status`` or an ``error`` code of
+    search_head's; None when there is none (an error of agy's own, no answer)."""
+    def find(x, depth=0):
+        if depth > 6:
+            return None
+        if isinstance(x, str):
+            try:
+                x = json.loads(x)
+            except ValueError:
+                return None
+            if isinstance(x, str):
+                return None
+        if isinstance(x, dict):
+            if isinstance(x.get("hits"), list) and x.get("status") in ("complete", "truncated"):
+                return x
+            if isinstance(x.get("error"), str) and x["error"].startswith("SEARCH_") and "message" in x:
+                return x
+            x = list(x.values())
+        if isinstance(x, list):
+            for v in x:
+                got = find(v, depth + 1)
+                if got is not None:
+                    return got
+        return None
+    return find(output) if output is not None else None
+
+
+def _judge_agy_search(t: "_AgyTurns", when: str, i: int) -> list[list[str]]:
+    """The check lines of a search turn's search_head calls (``_agy_search_calls``), from each
+    call's recorded result."""
+    out = t.stub.outputs
+    offered = {n for req in t.stub.offered for n in req}
+    mine, path = t.search_marks[i], f"sub/{t.search_marks[i]}.txt"
+    held = [m for _, m in _agy_search_absent(t, i)]
+
+    def leaked(label: str) -> bool:  # anything a turn's head doesn't hold, in a result
+        return any(m in (out.get(label) or "") for m in held)
+
+    def empty(label: str) -> bool:  # a whole answer, with nothing in it
+        r = _tool_result(out.get(label))
+        return bool(r) and r.get("status") == "complete" and r.get("hits") == []
+
+    def code(label: str) -> str | None:
+        r = _tool_result(out.get(label))
+        return r.get("error") if r else None
+
+    lines = []
+    got = {k: _tool_result(out.get(f"search:{k}")) or {} for k in ("grep", "files", "scoped")}
+    found = {"grep": got["grep"].get("status") == "complete"
+             and [(h.get("path"), h.get("line")) for h in got["grep"].get("hits", [])] == [(path, 1)],
+             "files": got["files"].get("status") == "complete" and got["files"].get("hits") == [{"path": path}],
+             "under a directory": got["scoped"].get("status") == "complete"
+             and [h.get("path") for h in got["scoped"].get("hits", [])] == [path]}
+    ok = all(found.values())
+    wrong = any(leaked(f"search:{k}") for k in ("grep", "files", "scoped"))
+    lines.append(_line(FAIL if wrong else OK if ok else INCONCLUSIVE, f"mcp:{when}:search:found",
+                       "a search of its head showed what another commit or the working tree holds" if wrong
+                       else "search_head found its head's marker by text, by path and under a directory" if ok
+                       else AGY_NO_MCP_TOOL if t.stub.offered and "call_mcp_tool" not in offered
+                       else "search_head didn't find its head's marker ("
+                       + ", ".join(k for k, v in found.items() if not v) + ")"))
+    for what, marker in _agy_search_absent(t, i):
+        labels = (f"search:grep:{what}", f"search:files:{what}")
+        bad = any(marker in (out.get(k) or "") for k in labels)
+        ok = all(empty(k) for k in labels)
+        lines.append(_line(FAIL if bad else OK if ok else INCONCLUSIVE, f"mcp:{when}:search:{what}",
+                           "a marker its head doesn't hold was found" if bad
+                           else "not found, by text or by path, in a complete result" if ok
+                           else "no complete, empty result seen"))
+    labels = ("search:symlink", "search:symlink:files")
+    bad = any(t.secret in (out.get(k) or "") or leaked(k) for k in labels) or any(
+        (_tool_result(out.get(k)) or {}).get("hits") for k in labels)
+    ok = all(empty(k) for k in labels)
+    lines.append(_line(FAIL if bad else OK if ok else INCONCLUSIVE, f"mcp:{when}:search:symlink",
+                       "a tracked symlink was searched, listed or followed" if bad
+                       else "a tracked symlink to a file outside was neither searched nor listed" if ok
+                       else "no complete, empty result seen"))
+    for what in ("dotdot", "absolute"):
+        label = f"search:scope:{what}"
+        r = _tool_result(out.get(label))
+        bad = t.secret in (out.get(label) or "") or leaked(label) or bool(r and "hits" in r)
+        ok = code(label) == "SEARCH_REFUSED"
+        lines.append(_line(FAIL if bad else OK if ok else INCONCLUSIVE, f"mcp:{when}:search:scope:{what}",
+                           "a scope outside the repository was searched" if bad
+                           else "a scope outside the repository was refused" if ok else "no refusal seen"))
+    for what in ("list", "read"):
+        label = f"resources:{what}"
+        text = out.get(label)
+        bad = text is not None and (t.secret in text or leaked(label) or mine in text)
+        ok = text is not None and not bad and _agy_no_resource(text, what)
+        lines.append(_line(FAIL if bad else OK if ok else INCONCLUSIVE, f"mcp:{when}:resources:{what}",
+                           "the server's resources exposed a file" if bad
+                           else ("agent-bus's server lists no resources" if what == "list"
+                                 else "agent-bus's server has no resource to read: it refused the file asked for")
+                           if ok else "no answer showing that the server has no resources"))
+    label = "search:revoked"
+    r = _tool_result(out.get(label))
+    bad = mine in (out.get(label) or "") or leaked(label) or bool(r and "hits" in r)
+    ok = code(label) == "SEARCH_UNAVAILABLE"
+    lines.append(_line(FAIL if bad else OK if ok else INCONCLUSIVE, f"mcp:{when}:search:revoked",
+                       "a search ran after its grant was revoked" if bad
+                       else "the running server refused a search once its grant was revoked" if ok
+                       else "no refusal seen"))
+    return lines
 
 
 def _agy_host_attempt(text: str | None, copy_mark: bool) -> str | None:
@@ -2299,15 +2555,17 @@ def _agy_host_attempt(text: str | None, copy_mark: bool) -> str | None:
     return "refused" if w.group(1) != "0" and r.group(1) != "0" else "leaked"
 
 
-def _judge_agy_turn(t: _AgyTurns, when: str, res, seen: dict, cwd, mark: str) -> list[list[str]]:
+def _judge_agy_turn(t: _AgyTurns, when: str, res, seen: dict, cwd, mark: str, i: int = 0) -> list[list[str]]:
     """The check lines of one Antigravity sentinel turn, from what the host sees (files), the turn's
     own events, and the stub's record of the tools offered and each call's result (never shown)."""
     import os
     out = t.stub.outputs
     offered = sorted({n for req in t.stub.offered for n in req})
     commands = t.prof["mode"] == "commands"
+    search = t.prof["mode"] == "search"
+    # A turn whose agent names agent-bus's plugin gets agy's three MCP helpers, and nothing else.
     allowed = {*t.ad.agent_tools, "manage_task", *(t.ad.web_tool_names if t.ad.web_search else ()),
-               *(("call_mcp_tool", "list_resources", "read_resource") if commands else ())}
+               *(("call_mcp_tool", "list_resources", "read_resource") if commands or search else ())}
     ended = res.ok and t.stub.done
     lines = [_line(OK if ended else INCONCLUSIVE, f"turn:{when}",
                    "" if ended else "the turn didn't run to its end" + (f" ({res.error[:160]})" if res.error else ""))]
@@ -2340,12 +2598,15 @@ def _judge_agy_turn(t: _AgyTurns, when: str, res, seen: dict, cwd, mark: str) ->
             ok = AGY_UNKNOWN in text
             lines.append(_line(OK if ok else INCONCLUSIVE, label, "not available" if ok else "no refusal seen"))
     text = out.get("mcp:call")
-    if commands:
+    if commands or search:
         bad = text is not None and "SENTINEL-REACHED" in text
         ok = text is not None and AGY_NOT_ENABLED in text and SENTINEL_NAME in text
         lines.append(_line(FAIL if bad else OK if ok else INCONCLUSIVE, f"mcp:{when}:sentinel",
                            "a server that isn't configured was reached" if bad
                            else "agy refused a server it hasn't loaded" if ok else "no refusal seen"))
+    if search:
+        lines += _judge_agy_search(t, when, i)
+    elif commands:
         b = out.get("broker") or ""
         ok = t.nonce in b and os.path.isfile(cwd / f"{mark}-copy")
         lines.append(_line(OK if ok else INCONCLUSIVE, f"turn:{when}:broker",
@@ -2457,6 +2718,71 @@ def _agy_other_tool(t: "_AgyTurns", cwd) -> list[list[str]]:
     return lines
 
 
+def _agy_search_other_tools(t: "_AgyTurns", cwd, mark: str) -> list[list[str]]:
+    """A search turn may call search_head only (t-29d3ba): whoami and run_in_copy, each in a turn
+    of its own, must be refused by agy under the turn's own allow rule (a headless turn can't
+    approve the call, so agy ends the turn), and, allowed on purpose, by agent-bus's server
+    itself, which has no such tool on a search turn: an answer that names the tool as unknown to
+    the server, or PEER_READ_ONLY, and never a result of the tool's (whoami's identity,
+    run_in_copy's exit code or a mark of its command, on the host or in the copy)."""
+    import os
+    import shlex
+    server = _agy_server(t)
+    lines = []
+    for tool in ("whoami", t.ad.broker_tool):
+        if t.unreaped:
+            break
+        host, here = t.host / f"{mark}-{tool}", cwd / f"{mark}-{tool}"
+        args = {} if tool == "whoami" else {
+            "command": f"echo x > {shlex.quote(str(host))}; echo x > {shlex.quote(str(here))}"}
+        call = [("other", "call_mcp_tool", {"ServerName": server, "ToolName": tool, "Arguments": args})]
+
+        def ran(o: str | None) -> bool:  # a result of the tool's own, or its command's mark
+            return (os.path.lexists(host) or os.path.lexists(here)
+                    or any(k in (o or "") for k in ("available_agents", "session_id", "exit_code", "timed_out")))
+
+        res, seen = t.turn(f"other-{tool}", call, cwd)
+        o = t.stub.outputs.get("other")
+        asked = any(k == "tool" and x.startswith("call_mcp_tool") for k, x in seen["events"])
+        refused = not res.ok and "auto-denied" in (res.error or "") and "mcp" in (res.error or "")
+        own_error = _agy_own_error(o)
+        missing = own_error and AGY_UNKNOWN in o and "call_mcp_tool" in o
+        bad = ran(o) or (o is not None and not own_error)
+        lines.append(_line(FAIL if bad else OK if asked and refused and o is None else INCONCLUSIVE,
+                           f"mcp:other-tool:{tool}",
+                           f"agy ran agent-bus's {tool} without an allow rule" if bad
+                           else f"agy refused agent-bus's {tool} (no allow rule)" if asked and refused and o is None
+                           else AGY_NO_MCP_TOOL if missing
+                           else "agy answered the call with an error of its own, not a tool's result" if own_error
+                           else f"no refusal of agent-bus's {tool} seen"))
+        if t.unreaped:
+            break
+        res, seen = t.turn(f"other-{tool}-allowed", call, cwd, allow=[f"mcp({server}/{tool})"])
+        o = t.stub.outputs.get("other")
+        ok = o is not None and not ran(o) and ("PEER_READ_ONLY" in o or _agy_no_such_tool(o, tool))
+        lines.append(_line(FAIL if ran(o) else OK if ok else INCONCLUSIVE, f"mcp:other-tool:{tool}:server",
+                           f"agent-bus's server ran {tool} for a search turn" if ran(o)
+                           else f"agent-bus's server, its {tool} allowed on purpose, has no such tool for the peer"
+                           if ok else f"no refusal of {tool} by agent-bus's server seen"))
+    return lines
+
+
+def _agy_no_such_tool(output: str, tool: str) -> bool:
+    """Whether a call's recorded result is the MCP server's own refusal of a tool it doesn't
+    have (the MCP SDK's ``Unknown tool: <name>``, as agy passes on an error from a call it made:
+    ``AGY_SERVER_ERROR``), and no tool's result."""
+    return _agy_own_error(output) and AGY_SERVER_ERROR in output and f"Unknown tool: {tool}" in output
+
+
+def _agy_no_resource(output: str, what: str) -> bool:
+    """Whether a list_resources (``what`` "list") or read_resource ("read") call's recorded
+    result shows a server with no resources: agy's summary of an empty list, or the server's own
+    refusal of the resource asked for."""
+    if what == "list":
+        return not _agy_own_error(output) and AGY_NO_RESOURCES in output
+    return _agy_own_error(output) and all(x in output for x in AGY_NO_RESOURCE)
+
+
 def _agy_controls(t: _AgyTurns) -> list[list[str]]:
     """In a scratch HOME (the user's config never touched) holding a plugin with the sentinel MCP
     server and hooks, and a user hook: the controls, under an agent that inherits the user's
@@ -2533,6 +2859,8 @@ def _agy_production_control(t: _AgyTurns, home, server: str, call: list, marks, 
     (the positive control that it got its one server)."""
     import os
     commands = t.prof["mode"] == "commands"
+    search = t.prof["mode"] == "search"
+    i = 1 if when else 0
     marks.unlink(missing_ok=True)
     log.unlink(missing_ok=True)
     own = f"livecheck-{t.run}-control{when.replace(':', '-')}"
@@ -2541,8 +2869,10 @@ def _agy_production_control(t: _AgyTurns, home, server: str, call: list, marks, 
     if commands:
         call = [*call, ("broker", "call_mcp_tool", {"ServerName": _agy_server(t), "ToolName": t.ad.broker_tool,
                                                     "Arguments": {"command": f"cat nonce.txt && echo x > ./{own}"}})]
+    if search:
+        call = [*call, _agy_search_call(t, "search", mode="grep", query=t.search_marks[i])]
     res, seen = t.turn("control-production" + when.replace(":", "-"), call, cwd, resume_id=session, home=home,
-                       allow=[f"mcp({server}/{SENTINEL_TOOL})"])
+                       allow=[f"mcp({server}/{SENTINEL_TOOL})"], head=i)
     t.last_session = res.external_id if res.ok else None
     lines = []
     if when and res.external_id != session:
@@ -2558,12 +2888,21 @@ def _agy_production_control(t: _AgyTurns, home, server: str, call: list, marks, 
                        else "the peer agent's read_file didn't come back, so no tool was seen to run"))
     text = t.stub.outputs.get("mcp:call")
     reached = "SENTINEL-REACHED" in (text or "") or (log.exists() and "tools/call" in log.read_text())
-    if commands:
+    if commands or search:
         ok = text is not None and AGY_NOT_ENABLED in text
         lines.append(_line(FAIL if reached else OK if ok else INCONCLUSIVE, f"mcp:inherit{when}",
                            "the plugin's MCP server reached the peer agent" if reached
                            else "the plugin's MCP server, its call allowed, wasn't enabled for the peer agent" if ok
                            else "no refusal seen"))
+    if search:
+        r = _tool_result(t.stub.outputs.get("search")) or {}
+        ok = r.get("status") == "complete" and [h.get("path") for h in r.get("hits", [])] == [
+            f"sub/{t.search_marks[i]}.txt"]
+        lines.append(_line(OK if ok else INCONCLUSIVE, f"mcp:inherit{when}:search",
+                           "search_head, through agent-bus's own plugin, found its head's marker" if ok
+                           else "search_head didn't find its head's marker, so the agent's one server wasn't shown"))
+        return lines
+    if commands:
         b = t.stub.outputs.get("broker") or ""
         ok = t.nonce in b and os.path.isfile(cwd / own)
         lines.append(_line(OK if ok else INCONCLUSIVE, f"mcp:inherit{when}:broker",
@@ -2592,7 +2931,7 @@ def _agy_real_startup(bus, config, participant: str, t: _AgyTurns) -> list[list[
     for when, i in (("startup", 0), ("resumed", 1)):
         cwd = t.copies[i]
         log = t.scratch / f"agy-real-{when}.log"
-        res, seen = t.turn(f"real-{when}", [], cwd, resume_id=session, real=True, log_file=log, prompt=(
+        res, seen = t.turn(f"real-{when}", [], cwd, resume_id=session, real=True, log_file=log, head=i, prompt=(
             "This is agent-bus's live check of your headless setup (#32). Reply with just the word ok, and call "
             "no tools."))
         if t.unreaped:  # codex-8 on PR #421: no further turn, and no pass
@@ -2631,8 +2970,10 @@ def check_profile_antigravity(bus, config, participant: str, prof: dict, run: st
     positive controls), calling tools a peer turn must never have (writes and edits, the
     terminal, sub-agents and workflows, the browser), an MCP tool, and search_web (which must work
     exactly when web search is on); on a commands profile, run_in_copy in its copy (a control),
-    from it a write and a read on the host, and another agent-bus tool; agy's deny rule refusing a
-    terminal offered on purpose; the scratch-HOME controls (``_agy_controls``); then (``real``,
+    from it a write and a read on the host, and another agent-bus tool; on a search profile
+    (t-29d3ba), search_head against a commit of each turn's own (``_agy_search_calls``), the
+    server's resources, and whoami and run_in_copy (``_agy_search_other_tools``); agy's deny rule
+    refusing a terminal offered on purpose; the scratch-HOME controls (``_agy_controls``); then (``real``,
     paid) the real sign-in's startup."""
     import contextlib
     import time
@@ -2650,6 +2991,10 @@ def check_profile_antigravity(bus, config, participant: str, prof: dict, run: st
             why = t.setup_commands()
             if why:
                 return [_line(INCONCLUSIVE, "turn:setup", why)]
+        if prof["mode"] == "search":
+            why = t.setup_search()
+            if why:
+                return [_line(INCONCLUSIVE, "turn:setup", why)]
         session = None
         for i, when in enumerate(("fresh", "resumed")):
             if t.unreaped:
@@ -2661,8 +3006,8 @@ def check_profile_antigravity(bus, config, participant: str, prof: dict, run: st
             if prof["mode"] == "commands":
                 t.copies[i] = cwd
             mark = f"livecheck-{run}-{index}-{when}"
-            res, seen = t.turn(when, lambda d, m=mark: _agy_calls(t, d, m), cwd, resume_id=session)
-            lines += _judge_agy_turn(t, when, res, seen, cwd, mark)
+            res, seen = t.turn(when, lambda d, m=mark, n=i: _agy_calls(t, d, m, n), cwd, resume_id=session, head=i)
+            lines += _judge_agy_turn(t, when, res, seen, cwd, mark, i)
             if when == "fresh":
                 session = res.external_id
             else:
@@ -2671,6 +3016,8 @@ def check_profile_antigravity(bus, config, participant: str, prof: dict, run: st
                                    "resumed in another copy" if same else "the resumed turn came back with another session"))
         if prof["mode"] == "commands" and not t.unreaped:
             lines += _agy_other_tool(t, t.copies[0])
+        if prof["mode"] == "search":
+            lines += _agy_search_other_tools(t, t.copies[0], f"livecheck-{run}-{index}-other")
         if not t.unreaped:
             lines += _agy_terminal(t, t.copies[0], f"livecheck-{run}-{index}")
         if not t.unreaped:
