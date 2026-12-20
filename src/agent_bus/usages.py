@@ -99,6 +99,10 @@ removed line binds still counts as removed when an added line has it only after 
 names (``stale-input`` isn't in ``stale-input-next``).  Bound ones get the room of a removed call,
 the others that of a constant-like read; a changed definition no added line names is called
 one the change removes; and any of them with no use left is one ``no uses left at head`` line.
+#433: a backticked name keeps its inner hyphens (a focus's `macbook-work`), and the name, without
+its extension, of a file the change deletes or renames is searched as a removed name
+(removed_files, at most MAX_GONE_FILES: t-a37564's reviewer read 40 of 110 files by hand for what
+still named a deleted ``machines/macbook-work.nix``).
 """
 
 from __future__ import annotations
@@ -107,13 +111,14 @@ import ast
 import builtins
 import difflib
 import keyword
+import os
 import re
 import subprocess
 import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Callable, Iterator
+from typing import Callable, Collection, Iterator
 
 from . import snapshot
 
@@ -145,6 +150,8 @@ MAX_REMOVED = 4
 # flake input or function argument), bound ones first: where they are still used, or that no
 # use is left.
 MAX_GONE = 6
+# and the names of the files it deletes or renames (#433)
+MAX_GONE_FILES = 4
 # The parts of a removed binding's dotted name (``inputs.codex-cli.url``) that count.
 MAX_PATH = 8
 # A name with more hits than this is too common to list: one line with its busiest files.
@@ -177,11 +184,12 @@ MAX_OTHER_FILES = 12
 # A removed name (#299) is "gone" if a removed line binds it (priority 1, as a removed call), else
 # "gone_use" (a name the removed lines only used: priority 2, ranked before the generic reads and
 # mentions as a constant-like name is).
-KINDS = {"defined": 0, "field": 0, "enclosing": 1, "override": 1, "removed": 1, "gone": 1, "read": 2, "mentioned": 2,
-         "gone_use": 2}
+# "gone_file" (#433) is the name, without its extension, of a file the change deletes or renames.
+KINDS = {"defined": 0, "field": 0, "enclosing": 1, "override": 1, "removed": 1, "gone": 1, "gone_file": 1, "read": 2,
+         "mentioned": 2, "gone_use": 2}
 # The kinds whose term is a name the change removes (#299): none left at head is what a reviewer
 # hopes to see, said as such.
-GONE_KINDS = ("removed", "gone", "gone_use")
+GONE_KINDS = ("removed", "gone", "gone_file", "gone_use")
 
 # Python sources read for the scopes of their changed lines (#174): at most this many bytes each,
 # and in all per search (the old sides rebuilt from them count too).
@@ -286,7 +294,9 @@ _METHOD = re.compile(r"^(\s+)(?:async\s+)?(?:pub(?:\([^)]*\))?\s+)?(def|fn)\s+([
 # A method in a hunk header, which may have lost its indentation (jj's do): it takes self or cls.
 _SELF = re.compile(r"\b(def|fn)\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:<[^>]*>)?\(\s*(?:&\s*)?(?:mut\s+)?(?:self|cls)\b")
 # A name in backticks in a finding or note: `needs_you`, `needs_you()`, `TurnResult.launched`.
-_TICKED = re.compile(r"`([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)(?:\(\))?`")
+# A hyphen inside a name is part of it (#433: a focus's `macbook-work` named a Nix host).
+_TICKED = re.compile(r"`([A-Za-z_][A-Za-z0-9_]*(?:-[A-Za-z0-9_]+)*"
+                     r"(?:\.[A-Za-z_][A-Za-z0-9_]*(?:-[A-Za-z0-9_]+)*)*)(?:\(\))?`")
 # A name read on an added line: a string key (x.get("key"), x["key"], getattr(x, "key")), or an
 # attribute that isn't called (x.attr, not x.attr(...)).
 _KEY = re.compile(r"""(?:\.get\(\s*|(?<=[A-Za-z0-9_)\]])\[\s*|getattr\(\s*[^,()]+,\s*)["']([A-Za-z_][A-Za-z0-9_]*)["']""")
@@ -663,6 +673,7 @@ class _File:
     old: str
     new: str
     deleted: bool = False
+    copied: bool = False  # a copy section (``copy from``): its old path is a file that is still there
     # (old start, old count, new start, new count, old lines, new lines), lines without their prefix
     hunks: list[tuple[int, int, int, int, list[str], list[str]]] = field(default_factory=list)
     removed: bool = False  # it has removed lines
@@ -686,6 +697,12 @@ def _files(diff: str) -> list[_File]:
             f.old, f.new, null = _header(line, f.old, f.new)
             if null and line[0] == "+":
                 f.deleted = True
+            continue
+        if not in_hunk and line.startswith("deleted file mode "):
+            f.deleted = True  # an empty or binary file's section has no ``+++ /dev/null`` (#433, codex-1)
+            continue
+        if not in_hunk and line.startswith("copy from "):
+            f.copied = True
             continue
         m = _HUNK.match(line)
         if m:
@@ -1050,6 +1067,9 @@ def terms(diff: str, mention: list[str] | None = None, limit: int = MAX_SYMBOLS,
     # The calls the change deletes (#196): their remaining uses, or that none are left.
     found += [Term(n, "removed", test=test) for n, test in removed_calls(diff, scopes)
               if n not in have and _ok(n)][:MAX_REMOVED]
+    have = {t.pattern for t in found} | set(out)
+    # The files it deletes or renames (#433): what still names them.
+    found += [Term(n, "gone_file", test=test) for n, test in removed_files(diff) if n not in have][:MAX_GONE_FILES]
     have = {t.pattern for t in found} | set(out)
     # The other names it deletes (#299): a binding, an import, a Nix argument or flake input, a
     # name only the removed lines used; and a changed definition no added line names is one it removes.
@@ -1426,6 +1446,37 @@ def removed_names(diff: str, scopes: dict[tuple[str, str], PyScopes] | None = No
     return sorted(out, key=lambda i: (i[2], not i[1]))
 
 
+# File names that say nothing about what a file holds: a deleted ``default.nix`` or ``README.md``
+# has no name to look for.
+_FILE_WORDS = frozenset({"default", "readme", "index", "mod", "lib", "util", "utils", "common", "types", "conftest",
+                         "license", "changelog", "makefile", "package", "flake", "config", "settings"})
+_STEM = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:-[A-Za-z0-9_]+)*")
+
+
+def removed_files(diff: str) -> list[tuple[str, bool]]:
+    """The names, without their extension, of the files ``diff`` deletes or renames (#433: a
+    deleted ``machines/macbook-work.nix`` leaves ``macbook-work`` to look for), as (name,
+    whether it is a test file), those outside tests first, first seen first.  Left out: a name
+    a file of the new side still has (a file moved to another folder), a copy's source (it is
+    still there), names that aren't one
+    word (``v1.2``), short and generic ones (_specific) and common file names (_FILE_WORDS)."""
+    def stem(path: str) -> str:
+        return os.path.splitext(path.rsplit("/", 1)[-1])[0]
+
+    files = _files(diff)
+    kept = {stem(f.new) for f in files if f.new and not f.deleted}
+    out: dict[str, bool] = {}
+    for f in files:
+        if not f.old or f.copied or not (f.deleted or (f.new and f.new != f.old)):
+            continue
+        n = stem(f.old)
+        if (n in kept or not _STEM.fullmatch(n) or not _specific(n) or n.lower() in _FILE_WORDS
+                or n in _KEYWORDS or n in _BUILTINS or n in _STDLIB):
+            continue
+        out[n] = out.get(n, True) and is_test(f.old)
+    return sorted(out.items(), key=lambda i: i[1])
+
+
 # Where a name is defined (#212): (path, first line, last line), the last None if only its line
 # is known (codex-5: a parsed one-line definition is still a range, ``path:12-12``).
 Span = tuple[str, int, int | None]
@@ -1492,9 +1543,10 @@ def _run_grep(repo: str, env: dict, head: str, flags: list[str], patterns: list[
     return records, truncated
 
 
-def _grep(repo: str, env: dict, head: str, names: list[str]) -> tuple[dict, bool] | None:
+def _grep(repo: str, env: dict, head: str, names: list[str], whole: Collection[str] = ()
+          ) -> tuple[dict, bool] | None:
     """One git grep for ``names`` at ``head``: (hits by name, whether its output was cut at
-    MAX_OUTPUT), or None if it failed."""
+    MAX_OUTPUT), or None if it failed.  ``whole``: see search."""
     run = _run_grep(repo, env, head, ["-w", "-F"], names)
     if run is None:
         return None
@@ -1503,12 +1555,13 @@ def _grep(repo: str, env: dict, head: str, names: list[str]) -> tuple[dict, bool
     # hyphens (_HYPHENATED), is whole only between characters that aren't a name's or a hyphen:
     # ``stale-input`` isn't found in ``stale-input-next``, nor ``helix`` in a Nix
     # ``pkgs.helix-themes`` (codex-4, antigravity-2).  A quote is no name's character here.
+    # So is a name of ``whole`` in any file (#433, codex-3).
     words = {n: re.compile(rf"(?<![A-Za-z0-9_]){re.escape(n)}(?![A-Za-z0-9_])") for n in names}
     hyphen = {n: re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(n)}(?![A-Za-z0-9_-])") for n in names}
     for path, ln, text in run[0]:
         hyphenated = path.endswith(_HYPHENATED)
         for n, rx in words.items():
-            if (hyphen[n] if hyphenated or "-" in n else rx).search(text):
+            if (hyphen[n] if hyphenated or "-" in n or n in whole else rx).search(text):
                 hits[n].append((path, ln, text))
     return hits, run[1]
 
@@ -1703,19 +1756,21 @@ def _needed_paths(u: Usages, changed: set[str] | frozenset[str] = frozenset()) -
     return list(dict.fromkeys(listed + rest))
 
 
-def search(repo: str, head: str, names: list[str]) -> Usages | None:
+def search(repo: str, head: str, names: list[str], whole: Collection[str] = ()) -> Usages | None:
     """Every line of ``head``'s tree that mentions one of ``names`` as a whole word, or None
     if git can't read the repository.  Binary files are skipped.  When the output is cut,
     the names that filled it (over GENERIC_HITS hits) are left at what was read and the rest
     searched again without them, or each name on its own when that is cut too, so a common
     name can't use up the budget of the specific ones (#122).  ``cut`` names the ones whose
-    hits are lower bounds."""
+    hits are lower bounds.  ``whole``: the names that a hyphen continues in every file, as it
+    does a hyphenated name (#433: a deleted ``workstation.nix`` isn't still used by
+    ``workstation-backup``)."""
     if not names:
         return Usages()
     env = snapshot._git_env(repo)
     if env is None:
         return None
-    first = _grep(repo, env, head, list(names))
+    first = _grep(repo, env, head, list(names), whole)
     if first is None:
         return None
     hits, truncated = first
@@ -1727,12 +1782,12 @@ def search(repo: str, head: str, names: list[str]) -> Usages | None:
         common = {n for n in names if len(hits[n]) > GENERIC_HITS}
         cut |= common
         rest = [n for n in names if n not in common]
-        again = _grep(repo, env, head, rest) if rest and common else None
+        again = _grep(repo, env, head, rest, whole) if rest and common else None
         if again is not None and not again[1]:
             hits.update(again[0])
             rest = []
         for n in rest:
-            one = _grep(repo, env, head, [n])
+            one = _grep(repo, env, head, [n], whole)
             if one is None:
                 cut.add(n)  # what the first pass read stands, as a lower bound
                 continue
@@ -1787,6 +1842,8 @@ def _desc(t: Term) -> str:
         return "a key or attribute the changed lines read: where it is set"
     if t.kind == "removed":
         return "a call the change removes: where it is still used"
+    if t.kind == "gone_file":
+        return "the name of a file the change deletes or renames: where it is still used"
     if t.kind in ("gone", "gone_use"):
         return "a name the change removes: where it is still used"
     if t.gone:
@@ -2293,7 +2350,7 @@ def note(repo: str, head: str, diff: str, readable: frozenset[str] | set[str] | 
     # A file the notes name by its path is outlined even with nothing else to show (codex-1).
     if not found and not called and not extra and not outlined and not _paths(files or ()):
         return "", False, False
-    u = search(repo, head, [t.pattern for t in found])
+    u = search(repo, head, [t.pattern for t in found], whole={t.pattern for t in found if t.kind == "gone_file"})
     if u is None:
         return "", False, False
     u.terms = {t.pattern: t for t in found}
