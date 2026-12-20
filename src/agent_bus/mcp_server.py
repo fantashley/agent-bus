@@ -372,7 +372,8 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
 
         A reviewer on another machine is named "agent@host" (a host `whoami` lists), alone or in
         `reviewers`, only when you mean it. agent-bus sends it the diff and a copy of the pinned
-        head, minus tool configuration (.github/, .claude/, AGENTS.md, .mcp.json and the like),
+        head, minus tool configuration (.github/, .claude/, AGENTS.md, .mcp.json and the like;
+        the .github/workflows/ files a pass's diff touches are shown whole in its prompt),
         symlinks and submodules, which it reads on its own machine: it has no repository or
         history, and it is read-only whatever the repo's peer_commands says, so give your
         commands and results in `testing` and anything else it needs in `evidence`. Such a

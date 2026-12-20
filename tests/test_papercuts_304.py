@@ -115,7 +115,8 @@ def test_a_follow_up_leads_with_the_findings_and_the_interdiff(env, no_spawn, mo
     assert 'or wrong: say why in "note"' in second and "as your last verdict did" not in second
     # The third's had: in short.
     assert 'or wrong: say why in "note"' not in third and "as your last verdict did" in third
-    assert verdict_skeleton(["codex-1"]) in third
+    # Since #432 the example only on the pass whose session hadn't settled findings before.
+    assert verdict_skeleton(["codex-1"]) in second and verdict_skeleton(["codex-1"]) not in third
     assert len(third) < len(second) < len(first)
 
 

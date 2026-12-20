@@ -149,6 +149,8 @@ def test_the_third_pass_keeps_the_short_verdict_rules_at_the_end(env, no_spawn, 
         # The settling rules in the checklist after the diff (#348): in short once it settled before.
         assert p.count("Which field goes where:") == 1 and p.index("Which field goes where:") > p.index("```diff")
     assert "as your last verdict did" in third and "as your last verdict did" not in second
+    # Since #432 the third's session had the examples: the cases only.
+    assert "For example" in second and "For example" not in third and "Say codex-1" not in third
 
 
 def test_the_head_supplied_templates_keep_their_fields():

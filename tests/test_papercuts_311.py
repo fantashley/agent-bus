@@ -72,7 +72,7 @@ def test_a_read_only_pushback_keeps_its_copy_in_the_reading_note(env, no_spawn, 
 
 def test_the_follow_up_format_shows_a_regraded_finding():
     prior = {"codex-1": {"id": "codex-1", "file": "a.py", "line": 1, "severity": "high", "comment": "x"}}
-    for text in (verdict_format(prior), verdict_format(prior, brief=True, settled=True)):
+    for text in (verdict_format(prior), verdict_format(prior, brief=True)):
         example = re.search(r'"findings": \[(\{"id": "codex-1".*?\})\]', text)
         assert example, text
         f = json.loads(example.group(1))
@@ -82,9 +82,10 @@ def test_the_follow_up_format_shows_a_regraded_finding():
             {"verdict": "approve", "summary": "s", "findings": [f]}), prior)
         assert worker.settlement_problem(v, prior) is None
         assert [g["id"] for g in v["findings"]] == ["codex-1"]
-    # A first pass has no such example.
+    # A first pass has no such example, nor (#432) a session that settled findings before.
     assert "now a non-blocking note" not in verdict_format({})
-    assert "{regraded}" in prompts.EARLIER_WHERE  # after both VERDICT_FOLLOWUP and VERDICT_FOLLOWUP_BRIEF (#393)
+    assert "now a non-blocking note" not in verdict_format(prior, brief=True, settled=True)
+    assert "{regraded}" in prompts.EARLIER_WHERE_WORKED and "{worked}" in prompts.EARLIER_WHERE
 
 
 @pytest.mark.parametrize("ids", [["codex-1"], ["codex-1", "codex-2"], ["codex-1", "codex-2", "codex-3"]])
@@ -100,11 +101,10 @@ def test_the_regraded_example_shows_both_lists_and_the_worker_accepts_them(ids):
     rest = ", ".join(ids[1:])
     flat_where = " ".join(where.split())
     assert ("Say codex-1 is downgraded to low" + (f" and {rest} {'is' if len(ids) == 2 else 'are'} fixed" if rest else "")
-            + ': codex-1 is only in "findings", with its "id" and its new "severity", and has no "earlier" entry'
-            + (f'; {rest} only in "earlier":' if rest else ":")) in flat_where
+            + ":") in flat_where
     v = worker.settle_earlier(worker.normalize_verdict({"verdict": "approve", "summary": "s", **lists}), prior)
     assert worker.settlement_problem(v, prior) is None and worker.verdict_problem(v) is None
     assert [f["id"] for f in v["findings"]] == ["codex-1"]
     # Under the rule #404's checklist states, and not a second whole verdict (#361).
-    assert flat_where.index("only when its severity changed") < flat_where.index("Say codex-1")
+    assert flat_where.index('Severity changed (downgraded to low, say): "findings" only') < flat_where.index("Say codex-1")
     assert '"verdict"' not in where and "For example" not in where

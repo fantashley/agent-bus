@@ -57,7 +57,11 @@ def test_a_resumed_follow_up_shows_the_example_with_the_checklist(env, no_spawn,
     for p in (second, third):
         lead = p[p.index("Your open blocking findings"):p.index("```diff")]
         assert '{"verdict"' not in lead  # #371: with the rules at the end, not in the lead
-        assert p.index("Before your verdict:") < p.index(verdict_skeleton(["codex-1"]))
+        # Since #432 only on the first pass that settles findings: the third's session had it.
+        if p is second:
+            assert p.index("Before your verdict:") < p.index(verdict_skeleton(["codex-1"]))
+        else:
+            assert verdict_skeleton(["codex-1"]) not in p
         # The limits with the copy's path, PATH and network, above the findings (#339).
         top = p[:p.index("Your open blocking findings")]
         assert "only targeted checks there, never the whole test suite" in top

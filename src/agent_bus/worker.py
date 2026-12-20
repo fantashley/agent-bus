@@ -19,6 +19,7 @@ import re
 import secrets
 import shlex
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -3053,6 +3054,7 @@ class Worker:
             reading = self.reading_note(refs, snap, diff=inter, since=refs["prev_head_commit_id"],
                                         mention=mention, brief=True, path_note=False, outlines=outlines,
                                         moved=moved, pointer=True)
+            workflows = self.remote_workflows(refs, snap, inter, "interdiff")  # #432
             if checklist_ok():
                 # One checklist after the diff in place of the converge rules, the severity rules
                 # and the verdict format (#348); the long-review warning, REVIEW_ONLY and the
@@ -3066,16 +3068,18 @@ class Worker:
                 converge = "\n" + (prompts.CONFIRM if prior else framing)
                 severity = "\n" + severity_brief()
                 # With the complete example the lead had before #371 (codex-1 of t-2fc8a0).
-                verdict = verdict_format(prior, review_only, brief=True, settled=settled_before(mine), example=True)
+                verdict = verdict_format(prior, review_only, brief=True, settled=settled_before(mine))
             if (overview + reading).endswith("\n"):  # a blank line already (no reading note): one only
                 converge = converge[1:]
             prompt = prompts.REVIEW_FOLLOWUP.format(
                 head=refs["head_commit_id"], prev=refs["prev_head_commit_id"], replies=replies, lead=lead,
-                where=self.followup_top(reviewer, snap, refs["repo"], bool(prior), moved), rebase=rebase_note,
+                where=self.followup_top(reviewer, snap, refs["repo"], bool(prior), moved,
+                                        example=not settled_before(mine), workflows=bool(workflows)),
+                rebase=rebase_note,
                 reading=reading, overview=overview, converge=converge, severity=severity,
                 budget="\n" + budget if (budget := budget_note(t)) else "", time_limit="",
                 diff_heading=inter_heading, diff=bare_hunks(inter),
-                verdict_format=self.json_shapes(inter, snap, reviewer, "interdiff", marked=False) + verdict)
+                verdict_format=workflows + self.json_shapes(inter, snap, reviewer, "interdiff", marked=False) + verdict)
         else:
             prompt = fresh
         asked = requested_note(t, refs)
@@ -3325,6 +3329,7 @@ class Worker:
             # On lines of its own, whatever the note starts with (SEARCH_LINES starts with a space).
             reading = "\n" + prompts.section_slot("READING NOTES") + "\n" + reading.lstrip()
         before, nl, own = heading.rpartition("\n")  # a rebase note first: the marker is the diff's own
+        workflows = self.remote_workflows(refs, snap, diff, "diff")  # #432
         fields = dict(
             agent=refs["reviewer"], requester=t["initiator"], thread=t["id"],
             # No path of this machine's goes to a reviewer on another one (#18 stage 2).
@@ -3346,7 +3351,8 @@ class Worker:
                      if any(m["kind"] == "review_verdict" and m["sender"] != refs["reviewer"]
                             for m in [*replies, *(earlier or [])]) else "")
                   if refs.get("reviewers") else "") + self.first_top(
-                      refs, snap, prior, self.focus_place(t, refs, notes, focus, lone, bool(self.commit_log(refs)))),
+                      refs, snap, prior, self.focus_place(t, refs, notes, focus, lone, bool(self.commit_log(refs))),
+                      workflows=bool(workflows)),
             focus="" if lone else self.review_notes(t, refs, notes, focus),
             overview=overview, reading=reading,
             time_limit="",  # in first_top
@@ -3356,7 +3362,7 @@ class Worker:
             # The evidence after the diff (#393: codex in t-141648), at its section markers
             # (#390); in the verdict format's value, so a head's own REVIEW template takes it.
             # The large JSON files' structure first (#393, t-e0a251), then the evidence.
-            verdict_format=self.json_shapes(diff, snap, refs["reviewer"], "change")
+            verdict_format=workflows + self.json_shapes(diff, snap, refs["reviewer"], "change")
             + (ev.full(t, marks=True).strip("\n") + "\n\n" if ev.of(t) else "")
             + prompts.section_slot("VERDICT FORMAT") + "\n" + verdict_format(
                 prior or {}, bool(refs.get("review_only")), followup=bool(earlier)))
@@ -3448,7 +3454,7 @@ class Worker:
         return prompts.PEER_COMMANDS_NET if ad.web_search else prompts.PEER_COMMANDS_NO_NET
 
     def first_top(self, refs: dict, snap: snapshot.Snapshot | None, prior: dict[str, dict] | None = None,
-                  focus: str = "") -> str:
+                  focus: str = "", workflows: bool = False) -> str:
         """A first pass's short block under the commit lines (#265, #343): what to review, this
         pass's copy (on a turn that may run commands, its working directory, which checks, PATH
         and network or the broker's how-line, #17), with a full copy the lookups outside it that
@@ -3467,7 +3473,8 @@ class Worker:
         commands = prompts.FIRST_COMMANDS_READ_SHELL if shell else prompts.FIRST_COMMANDS_READ_TOOLS
         if cfg.is_remote(reviewer):
             copy = prompts.FIRST_COPY_REMOTE.format(
-                head=refs["head_commit_id"], left_out=self.remote_left_out(snap), commands=commands,
+                head=refs["head_commit_id"], left_out=self.remote_left_out(snap) + (
+                    prompts.REMOTE_WORKFLOWS_POINTER.format(what="diff") if workflows else ""), commands=commands,
                 output=prompts.FIRST_OUTPUT.format(file=f"{remotetree.NAME}/<path>") if shell else "")
         elif inside and self.commands_on(reviewer, snap, refs["repo"]):
             copy = prompts.FIRST_COPY_COMMANDS.format(path=snap.path,
@@ -3926,14 +3933,15 @@ class Worker:
         return prompts.FOLLOWUP_COPY_CWD if ADAPTERS[self.config.harness_of(reviewer)].cwd_move_note else ""
 
     def followup_top(self, reviewer: str, snap: snapshot.Snapshot, repo: str, open_findings: bool,
-                     moved: bool) -> str:
+                     moved: bool, example: bool = True, workflows: bool = False) -> str:
         """A resumed follow-up's short block under the new head (#339): this pass's copy (on a
         turn that may run commands, its working directory, limits, PATH and network), the time
         limit and the verdict's shape.  The rest of its first pass's rules is a pointer after the
         diff (HISTORY_POINTER)."""
         if cfg.is_remote(reviewer):
             copy = prompts.FOLLOWUP_COPY_REMOTE.format(head=snap.head, replaced=(
-                prompts.FOLLOWUP_COPY_REMOTE_NEW if moved else ""))
+                prompts.FOLLOWUP_COPY_REMOTE_NEW if moved else ""), workflows=prompts.REMOTE_WORKFLOWS_POINTER.format(
+                    what="interdiff") if workflows else "")
         elif snap.path and self.commands_on(reviewer, snap, repo):
             copy = prompts.FOLLOWUP_COPY_COMMANDS.format(path=snap.path,
                                                          tools=self.commands_tools(reviewer, brief=True),
@@ -3948,7 +3956,8 @@ class Worker:
         return prompts.FOLLOWUP_TOP.format(
             copy=copy, limit=self.time_limit(clock=True),
             verdict=prompts.FOLLOWUP_VERDICT_NONE_OPEN if not open_findings
-            else prompts.FOLLOWUP_VERDICT if checklist_ok() else prompts.FOLLOWUP_VERDICT_FORMAT)
+            else (prompts.FOLLOWUP_VERDICT if checklist_ok() else prompts.FOLLOWUP_VERDICT_FORMAT).format(
+                example=prompts.FOLLOWUP_VERDICT_EXAMPLE if example else ""))
 
     def cwd_moved(self, reviewer: str, snap: snapshot.Snapshot | None, repo: str) -> str:
         """prompts.SNAPSHOT_CWD_MOVED for a resumed turn of ``reviewer`` that may run commands,
@@ -4412,6 +4421,47 @@ class Worker:
             self._json_shapes[key] = out
         return self._json_shapes[key]
 
+    def remote_workflows(self, refs: dict, snap: snapshot.Snapshot | None, diff, what: str) -> str:
+        """For a reviewer on another machine (#432, settled with codex in t-bcdfe3): the whole
+        text at the head of each .github/workflows/ file ``diff`` touches, which its copy leaves
+        out (remotetree.left_out), as REMOTE_WORKFLOWS, capped (each file's text, and all of them
+        as rendered, paths and fences included); "" for any other reviewer or
+        when the diff touches none.  From the diff before any cap; regular UTF-8 files of this
+        machine's copy of the head only, read without following a symlink.  ``what``: "diff" or
+        "interdiff"."""
+        if not cfg.is_remote(refs["reviewer"]) or snap is None or not snap.path or snap.mode != "full":
+            return ""
+        raw = getattr(diff, "raw", None) or str(diff)
+        have = set(snap.files)
+        paths: list[str] = []
+        for _section, lines, names in _sections(raw):
+            if names and names[1] in have and names[1] not in paths and remote_workflow(names[1]):
+                paths.append(names[1])
+        if not paths:
+            return ""
+        files, omitted, total = "", [], 0
+        for rel in paths:
+            shown = json.dumps(_escaped(rel), ensure_ascii=False)
+            text, why = read_text(os.path.join(snap.path, rel), REMOTE_WORKFLOW_BYTES)
+            block = ""
+            if text is not None:
+                fence = "`" * max(3, 1 + max((len(m) for m in re.findall(r"`+", text)), default=0))
+                block = prompts.REMOTE_WORKFLOW_FILE.format(path=shown, fence=fence, text=text.rstrip("\n"))
+                # The total counts each file as rendered, its path and fences too (codex-2 of t-efcde7).
+                if total + len(block.encode()) > REMOTE_WORKFLOWS_BYTES:
+                    text, why = None, f"over the {REMOTE_WORKFLOWS_BYTES // 1024} KiB shown for all of them"
+            if text is None:
+                omitted.append(f"{shown} ({why})")
+                continue
+            total += len(block.encode())
+            files += block
+        listed = omitted[:REMOTE_WORKFLOWS_LISTED]
+        if len(omitted) > len(listed):
+            listed.append(f"and {len(omitted) - len(listed)} more")
+        return prompts.REMOTE_WORKFLOWS.format(
+            what=what, head=refs["head_commit_id"][:12], files=files,
+            omitted=prompts.REMOTE_WORKFLOWS_OMITTED.format(what=what, files="; ".join(listed)) if listed else "")
+
     def _cap_diff(self, diff: str) -> str:
         limit = self.config.max_diff_bytes
         if len(diff.encode()) > limit:
@@ -4593,6 +4643,11 @@ _DATA_DIR = re.compile(r"(?:^|/)(?:fixtures?|testdata|test_data|__snapshots__|te
 _CODE_EXT = frozenset({"py", "pyi", "js", "mjs", "cjs", "ts", "tsx", "jsx", "rs", "go", "c", "h", "cc", "cpp", "hpp",
                        "java", "kt", "rb", "sh", "bash", "zsh", "nix", "swift", "cs", "php", "lua", "pl", "sql"})
 DATA_LINES = 150
+# The .github/workflows/ files shown whole to a reviewer on another machine (#432, t-bcdfe3): the
+# most bytes of one file and of all of them, and how many left-out ones are named.
+REMOTE_WORKFLOW_BYTES = 16 * 1024
+REMOTE_WORKFLOWS_BYTES = 32 * 1024
+REMOTE_WORKFLOWS_LISTED = 8
 DATA_BYTES = 24_000
 DATA_HEAD = 12
 DATA_LINE = 200
@@ -4658,6 +4713,45 @@ LONG_LINE_CONTEXT = 40
 LONG_LINE_SAVES = 120
 HEAD_READABLE_LINE = 16_000
 _HUNK_START = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+
+def remote_workflow(path: str) -> bool:
+    """Whether ``path`` is a file under .github/workflows/ (as a filesystem that folds names would
+    resolve it) that a remote copy leaves out only for being under .github/ (#432): not also tool
+    configuration of its own below that."""
+    parts = path.split("/")
+    return (len(parts) > 2 and [remotetree._fold(p) for p in parts[:2]] == [".github", "workflows"]
+            and remotetree.left_out(path) and not remotetree.left_out("/".join(parts[2:])))
+
+
+def read_text(path: str, limit: int) -> tuple[str | None, str]:
+    """The text of the regular file at ``path``, read without following a symlink: (its text, "")
+    or (None, why not), when it isn't a regular file, is over ``limit`` bytes, or isn't UTF-8
+    text without NUL bytes."""
+    try:
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return None, "not a regular file"
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return None, "not readable"
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None, "not a regular file"
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            data = f.read(limit + 1)
+    except OSError:
+        return None, "not readable"
+    finally:
+        os.close(fd)
+    if len(data) > limit:
+        return None, f"over {limit // 1024} KiB"
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None, "not UTF-8 text"
+    if "\0" in text:
+        return None, "not text"
+    return text, ""
 
 
 def _sections(diff: str) -> list[tuple[str, list[str], tuple[str, str] | None]]:
@@ -5629,9 +5723,10 @@ def followup_checklist(mine: dict, prior: dict[str, dict], prev: str | None, oth
     """A resumed follow-up's checklist after the diff (#348): settling its open findings (in full
     on the first pass that settles them, else in short), or after an approval what moved the head;
     with open findings, the verdict example that settles them (#371: no longer in the lead)."""
+    settled = settled_before(mine)
     if prior:
         ids = ", ".join(prior)
-        settle = (prompts.FOLLOWUP_SETTLE_BRIEF if settled_before(mine) else prompts.FOLLOWUP_SETTLE).format(ids=ids)
+        settle = (prompts.FOLLOWUP_SETTLE_BRIEF if settled else prompts.FOLLOWUP_SETTLE).format(ids=ids)
     elif mine["data"].get("verdict") == "approve":
         settle = prompts.FOLLOWUP_APPROVED.format(
             prev=prev or mine["data"].get("head_commit_id") or "the last head",
@@ -5642,25 +5737,28 @@ def followup_checklist(mine: dict, prior: dict[str, dict], prev: str | None, oth
         settle=settle, still=prompts.FOLLOWUP_SEVERITY_STILL if prior else "",
         new="" if prior else prompts.FOLLOWUP_NEW_WHERE,
         fields=prompts.FOLLOWUP_FIELDS if prior else prompts.FOLLOWUP_FIELDS_NONE_OPEN,
-        example=followup_example(list(prior)) + textwrap.indent(earlier_where(list(prior)), "  ") if prior else "")
+        # The examples on the session's first pass that settles findings; later, the cases only (#432).
+        example=("" if settled else followup_example(list(prior)))
+        + textwrap.indent(earlier_where(list(prior), worked=not settled), "  ") if prior else "")
 
 
-def earlier_where(ids: list[str]) -> str:
+def earlier_where(ids: list[str], worked: bool = True) -> str:
     """prompts.EARLIER_WHERE, after the follow-up verdict example (#393): which field goes where,
-    with a regraded finding of the first open id as its example (#311): since #422 the
-    "earlier" and "findings" of a verdict that downgrades it to low and settles the rest as
-    fixed, each a valid JSON list."""
+    by case (#432), with ``worked`` a regraded finding of the first open id as its example (#311):
+    since #422 the "earlier" and "findings" of a verdict that downgrades it to low and settles
+    the rest as fixed, each a valid JSON list."""
+    if not worked:
+        return prompts.EARLIER_WHERE.format(worked="")
     first, rest = ids[0], ids[1:]
     names = ", ".join(rest)
     earlier = [{"id": i, "status": "fixed", "note": "How it was fixed."} for i in rest]
     findings = [{"id": first, "file": "src/app.py", "line": 12, "severity": "low",
                  "comment": "Was blocking; now a non-blocking note."}]
-    return prompts.EARLIER_WHERE.format(
+    return prompts.EARLIER_WHERE.format(worked=prompts.EARLIER_WHERE_WORKED.format(
         first=first,
         rest_case=prompts.EARLIER_WHERE_REST_CASE.format(rest=names, verb="is" if len(rest) == 1 else "are")
         if rest else "",
-        rest_where=prompts.EARLIER_WHERE_REST_WHERE.format(rest=names) if rest else "",
-        regraded=f'"earlier": {json.dumps(earlier)}, "findings": {json.dumps(findings)}')
+        regraded=f'"earlier": {json.dumps(earlier)}, "findings": {json.dumps(findings)}'))
 
 
 def settled_before(mine: dict | None) -> bool:
@@ -5804,7 +5902,7 @@ def prompt_index(t: dict, template: str, fields: dict) -> str:
 
 
 def verdict_format(prior: dict[str, dict], review_only: bool = False, brief: bool = False,
-                   followup: bool = False, settled: bool = False, example: bool = False) -> str:
+                   followup: bool = False, settled: bool = False) -> str:
     """How the verdict ends (#93), with a complete follow-up example when it has earlier
     blocking findings to settle (#126): "earlier" entries and a finding reused by "id".  A
     review-only review adds how to write findings its author can read on GitHub (#151).
@@ -5812,8 +5910,7 @@ def verdict_format(prior: dict[str, dict], review_only: bool = False, brief: boo
     ``followup``: a pass after a verdict of this reviewer's, which says "earlier" is left out
     when nothing of its own is open (#294); a resumed one always is.  ``settled``: a resumed
     session that settled earlier findings before (settled_before) gets the follow-up rules in
-    short (#304), with ``example`` the complete example (followup_example) after them, since that
-    short form has none (#371: a resumed pass whose tail isn't the checklist)."""
+    short (#304), by case and with no example, which its session already had (#432)."""
     tail = verdict_tail(review_only)
     base = prompts.VERDICT_BRIEF if brief else prompts.VERDICT_FORMAT
     if not prior:
@@ -5828,8 +5925,8 @@ def verdict_format(prior: dict[str, dict], review_only: bool = False, brief: boo
     # The list to fill in, prefilled with every open id (#265): reviewers rebuilt it by hand.
     template = json.dumps([{"id": i, "status": "fixed | withdrawn | still_blocking", "note": "..."} for i in ids])
     if brief and settled:
-        return base + prompts.VERDICT_FOLLOWUP_BRIEF.format(ids=", ".join(ids), template=template) + (
-            "\n" + followup_example(ids).lstrip() if example else "") + earlier_where(ids) + tail
+        return (base + prompts.VERDICT_FOLLOWUP_BRIEF.format(ids=", ".join(ids), template=template)
+                + earlier_where(ids, worked=False) + tail)
     # Just the entry of one whose text and location change (codex in #272, #276, #282: when "note"
     # alone is enough); its "file" with its "line", always (#367).
     kept = json.dumps({"id": first, "status": "still_blocking", "note": "Half fixed: why it still blocks.",

@@ -141,7 +141,7 @@ def test_the_verdict_format_says_still_blocking_means_request_changes():
     text = verdict_format({"codex-1": {"id": "codex-1"}}, brief=True)
     # #393: with "findings" empty, too (a reviewer reread to see that).
     # Since #393 in the checklist after the example (EARLIER_WHERE).
-    assert ('One "still_blocking" entry alone\n  makes the verdict "request_changes", even with "findings" empty.') in text
+    assert ('One "still_blocking" entry\n  alone makes the verdict "request_changes", even with "findings" empty.') in text
     assert "still_blocking" not in verdict_format({})
 
 

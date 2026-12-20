@@ -65,7 +65,7 @@ def test_a_confirmation_pass_says_the_earlier_copy_is_gone_and_how_to_read_the_o
     assert "or the\nhead you last reviewed): use the read-only git lookup from your first pass." in p  # #339, #356
     # How to update a carried-over finding: on its "earlier" entry since v4 (#151); one example (#196 again).
     # Since #348 in the checklist after the diff, and since #371 the one example (#325) with it.
-    assert 'A prior blocking finding goes only in "earlier"' in p  # since #393 in EARLIER_WHERE
+    assert '- Fixed or withdrawn: "earlier" only' in p  # since #393 in EARLIER_WHERE, by case since #432
     assert "The updated text." not in p and p.count('{"verdict": ') == 1
     assert p.index("Before your verdict:") < p.index(verdict_skeleton(["codex-1"]))
     # The resumed session had the severity rules and the verdict format in full on its first pass:
@@ -78,7 +78,7 @@ def test_the_carried_over_example_uses_the_reviewers_own_id():
     text = verdict_format({"antigravity-2": {"id": "antigravity-2"}})
     assert '{"id": "antigravity-2", "status": "still_blocking", "note": "Half fixed' in text
     assert '"earlier": [{"id": "antigravity-2", "status": "fixed"' in text  # the complete example (#265)
-    assert '"line": 34' not in text and "{update}" not in text and "Verdict format v14" in text
+    assert '"line": 34' not in text and "{update}" not in text and "Verdict format v15" in text
     assert text.startswith(prompts.VERDICT_FORMAT)
     assert verdict_format({"antigravity-2": {"id": "antigravity-2"}}, brief=True).startswith(prompts.VERDICT_BRIEF)
     assert '"id": "antigravity-2"' not in verdict_format({})
