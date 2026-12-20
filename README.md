@@ -2053,7 +2053,15 @@ yet: run from `/` and not cached. For each agent it shows:
   a ChatGPT plan of free, go, plus, pro, prolite or promax, with the sign-in kept in `auth.json`
   (`cli_auth_credentials_store` unset or `"file"` in every layer the turn could load, a project
   layer included), and only while the turn's environment has no `CODEX_ACCESS_TOKEN` (Codex can sign
-  in with that ahead of `auth.json`; a turn that runs commands never gets it). Codex refreshes a
+  in with that ahead of `auth.json`; a turn that runs commands never gets it) and none of the
+  variables that select a workload identity, set to anything (`OPENAI_FEDERATION_RULE_ID`,
+  `OPENAI_IDENTITY_TOKEN_FILE`, `OPENAI_IDENTITY_TOKEN_SOURCE`, `OPENAI_SPIFFE_AUDIENCE`,
+  `OPENAI_SPIFFE_ID`: Codex signs in with that identity ahead of `auth.json` too, and it can be a
+  workspace's). The ID token's plan counts only while the sign-in's selected workspace
+  (`tokens.account_id`) is the account that token describes: after a workspace switch `auth.json`
+  keeps the old ID token, and Codex takes the plan from the access token, which doctor never
+  reads, so a switched sign-in isn't ruled out until a refresh or a new login brings an ID token
+  for the selected workspace. Codex refreshes a
   due token at startup, before it fetches the bundle, and a refresh can bring a different plan
   than `auth.json` showed at launch. So after every turn whose launch relied on a ChatGPT plan,
   the worker reads the same `auth.json` again ([#337](https://github.com/fantashley/agent-bus/issues/337)):
@@ -2065,7 +2073,7 @@ yet: run from `/` and not cached. For each agent it shows:
   one turn, it doesn't prevent it: MCP servers from a managed config may already have started by
   the time the recheck sees the change.
   It does so only for Codex builds whose source was read for this
-  (`doctor.CODEX_CLOUD_VERIFIED`: 0.175.0 so far), so a Codex upgrade needs that reading, and an
+  (`doctor.CODEX_CLOUD_VERIFIED`: 0.175.0, 0.177.3 and 0.179.0 so far), so a Codex upgrade needs that reading, and an
   entry, before its turns can run ([Upgrading Codex](#upgrading-codex) diffs that source for you). Any other plan or build, a missing or unreadable
   `auth.json`, or a keyring store leaves it unaccounted for. Anything unaccounted for makes the
   inventory **incomplete**, and the launch gate refuses Codex's turns while it is.
@@ -3017,7 +3025,9 @@ entry goes in through a PR, after these steps:
    It finds the release's commit on github.com/openai/codex (tag `rust-v<version>`; an annotated
    tag at the commit it points at) and compares, by git blob id in the two commits' trees, the
    files in `doctor.CODEX_CLOUD_SOURCES` (cloud-config loading and its ChatGPT eligibility, the
-   sign-in manager, auth.json storage, the ID token's plan claim and the plan each name maps to,
+   saved-account loader's one caller in the app-server, the sign-in manager, workspace switching,
+   workload identity and the variables that select it, auth.json storage, the ID token's plan
+   and account claims and the plan each name maps to,
    the plan types, `codex exec`'s loader and auth setup, requirements.toml's fields, where
    requirements layers are read from and the config layers) and every other
    non-test source file under `cloud-config/src/` and `login/src/auth/` with the newest verified

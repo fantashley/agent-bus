@@ -70,21 +70,54 @@ CODEX_MDM_DOMAIN = "com.openai.codex.plist"
 # does: it is scrubbed): Codex can sign in with that (a personal access token or an agent
 # identity, each with a plan of its own) ahead of the stored sign-in, as its login policy allows
 # (login/src/auth/manager.rs, t-e2a73d codex-1); CODEX_API_KEY, which can come first, is an API
-# key, which loads none.  Codex refreshes a due token at startup, before it fetches the bundle
+# key, which loads none.  Nor while it has a variable that selects workload identity
+# (CODEX_WORKLOAD_IDENTITY_ENV: login/src/auth/workload_identity.rs ``has_marker``, read with
+# ``var_os``, so set counts even when empty): ``shared_from_auth_config`` then installs that
+# identity as the sign-in before auth.json's (manager.rs ``with_initial_external_auth``), and it
+# can be a ChatGPT workspace principal with a plan of its own (antigravity-2 on PR #429; the
+# same at 0.175.0 and 0.177.3).  And the plan isn't always the ID token's: after a workspace
+# switch auth.json keeps the old ID token beside the new workspace's access token and
+# ``tokens.account_id``, and Codex then takes the plan from the access token
+# (login/src/auth/manager/workspace_switching.rs ``selected_workspace_tokens``, whenever
+# ``account_id`` differs from the ID token's ``chatgpt_account_id``; ``account_plan_type`` reads
+# through it).  So a sign-in whose two differ isn't ruled out, whatever its ID token says
+# (antigravity-1 on PR #429; the same at 0.175.0 and 0.177.3): the access token is never read
+# here.  Codex refreshes a due token at startup, before it fetches the bundle
 # (login/src/auth/manager.rs ``proactive_refresh_reason``), and a refresh can bring a new plan
 # claim: the worker reads auth.json again after every launch the gate let through on a ChatGPT
 # plan (``codex_sign_in_recheck``, #337, t-83439a) and fails a turn whose sign-in no longer rules
 # the bundle out before its output is used.  By then the bundle's MCP servers may already have
-# started: the recheck limits the exposure to that one turn, it doesn't prevent it.  Only for the codex builds whose sign-in and cloud loading were read in
+# started: the recheck limits the exposure to that one turn, it doesn't prevent it.
+# 0.179.0 (openai/codex@def35dcf1e9d26e96d542cbe87d9db15d088cb6b) can keep a second ChatGPT login
+# in the same store ("saved accounts": the chatgpt_account_switching feature, off by default;
+# login/src/auth/storage.rs and its new saved_sessions module, which the upgrade check watches by
+# directory).  The file's root is still the sign-in a turn uses, whether the feature is on or off
+# (``AuthDocument``: the active login flattened at the root, the inactive one under
+# ``other_sessions``; storage.rs ``load_active``), so the read above is of the right login, and
+# a refresh rewrites it there if that login is still the active one when the refresh commits
+# (login/src/auth/storage_commit.rs ``rotate_grant``: one that has become inactive meanwhile is
+# rewritten under ``other_sessions`` and the refresh fails).  An inactive
+# login's bundle is fetched only to log that account out (cloud-config/src/bundle_loader.rs
+# ``saved_account_config_bundle_loader``, from the app-server's account logout alone:
+# app-server/src/config_manager.rs ``load_account_logout_config``), under the
+# same plan test (chatgpt.rs ``managed_config_eligible``), uncached, and never as a turn's
+# config.  Only for the codex builds whose sign-in and cloud loading were read in
 # their source (codex-3 on #331): a new version is never assumed to behave the same, so it needs
 # its own reading of that source and an entry here.  docs/probes/codex_upgrade_check.py diffs
 # CODEX_CLOUD_SOURCES between a release and a verified build to start that reading, and the
 # README's "Upgrading Codex" lists the checks an entry needs; neither adds one by itself.
 CODEX_PLANS_WITHOUT_CLOUD_CONFIG = frozenset({"free", "go", "plus", "pro", "prolite", "promax"})
+# The variables that make Codex sign in with a workload identity ahead of auth.json
+# (workload_identity.rs ``ProcessEnvironment::has_marker``; their names in
+# protocol/src/shell_environment.rs).  SPIFFE_ENDPOINT_SOCKET and
+# OPENAI_WORKLOAD_IDENTITY_CONTEXT are read too, but select nothing by themselves.
+CODEX_WORKLOAD_IDENTITY_ENV = ("OPENAI_FEDERATION_RULE_ID", "OPENAI_IDENTITY_TOKEN_FILE",
+                               "OPENAI_IDENTITY_TOKEN_SOURCE", "OPENAI_SPIFFE_AUDIENCE", "OPENAI_SPIFFE_ID")
 CODEX_CLOUD_VERIFIED = {
     # `codex --version` line: the source read for it.
     "codex-cli 0.175.0": "openai/codex@e238de1bcd1053af0d24da373a37391f5dd4df63 (tag rust-v0.175.0)",
     "codex-cli 0.177.3": "openai/codex@58a34cdec07973026e933ce8ee6d436df11d22b9 (tag rust-v0.177.3)",
+    "codex-cli 0.179.0": "openai/codex@def35dcf1e9d26e96d542cbe87d9db15d088cb6b (tag rust-v0.179.0)",
 }
 # The codex source the reasoning above rests on (paths under codex-rs/), each with what it decides
 # and the names in it the reasoning cites.  docs/probes/codex_upgrade_check.py compares these (and
@@ -94,16 +127,29 @@ CODEX_CLOUD_VERIFIED = {
 # any verified build finds it.  Change this list with the reasoning it supports.
 CODEX_CLOUD_SOURCES = (
     ("cloud-config/src/chatgpt.rs", "which ChatGPT sign-ins fetch the bundle",
-     ("fn plan_requires_managed_config", "uses_codex_backend")),
+     ("fn plan_requires_managed_config", "uses_codex_backend", "fn managed_config_eligible")),
     ("cloud-config/src/bundle_loader.rs", "config_server (requirements.toml) or ChatGPT as the source",
-     ("pub async fn managed_config_bundle_loader_for_storage", "config_server")),
+     ("pub async fn managed_config_bundle_loader_for_storage", "config_server",
+      "pub fn saved_account_config_bundle_loader")),
+    ("app-server/src/config_manager.rs", "the one caller of the saved-account loader: an account logout",
+     ("saved_account_config_bundle_loader", "fn load_account_logout_config")),
     ("cloud-config/src/config_server.rs", "the config_server source", ()),
     ("cloud-config/src/service.rs", "the bundle at startup: cached or fetched", ("fn load_startup_bundle",)),
     ("cloud-config/src/cache.rs", "the cached bundle", ()),
     ("login/src/auth/manager.rs", "login policy (environment tokens ahead of auth.json), refresh at startup, plan",
      ("CODEX_ACCESS_TOKEN", "CODEX_API_KEY", "fn proactive_refresh_reason", "fn account_plan_type")),
-    ("login/src/auth/storage.rs", "auth.json and cli_auth_credentials_store", ("auth_mode",)),
-    ("login/src/token_data.rs", "the ID token's plan claim", ("https://api.openai.com/auth", "chatgpt_plan_type")),
+    ("login/src/auth/storage.rs", "auth.json and cli_auth_credentials_store",
+     ("auth_mode", "mod saved_sessions", "fn load_active")),
+    ("login/src/auth/storage_commit.rs", "which login of auth.json a turn loads, and a refresh rewrites",
+     ("fn rotate_grant", "fn saved_accounts_enabled")),
+    ("login/src/auth/manager/workspace_switching.rs", "the plan after a workspace switch: the access token's",
+     ("fn selected_workspace_tokens", "chatgpt_plan_type", "chatgpt_account_id")),
+    ("login/src/auth/workload_identity.rs", "a workload identity as the sign-in, and what selects it",
+     ("fn has_marker", "fn from_process_config", "fn is_workload_identity_selected")),
+    ("protocol/src/shell_environment.rs", "the names of the variables that select a workload identity",
+     CODEX_WORKLOAD_IDENTITY_ENV),
+    ("login/src/token_data.rs", "the ID token's plan and account claims",
+     ("https://api.openai.com/auth", "chatgpt_plan_type", "chatgpt_account_id")),
     ("protocol/src/account.rs", "the plan types and their names",
      ("pub enum PlanType", "fn is_business_like", "fn is_education_like")),
     ("protocol/src/auth.rs", "the ID token's plan claim, by name, to a plan type",
@@ -175,14 +221,18 @@ def turn_env(ad: peers.Adapter, commands: bool) -> dict[str, str]:
 
 
 def codex_cloud_config(home: str | None, stores: list | tuple = (), version: str | None = None,
-                       access_token_env: bool = False) -> dict:
+                       access_token_env: bool = False, workload_identity_env: list | tuple = ()) -> dict:
     """Whether a Codex turn with ``home`` as CODEX_HOME can load a workspace-managed cloud config
     (see CODEX_PLANS_WITHOUT_CLOUD_CONFIG): {"excluded": bool, "basis": {"auth": ..., "plan": ...}
     when excluded, "why": a reason when not}.  ``stores``: every ``cli_auth_credentials_store``
     any layer the turn could load sets (a project layer loads only if trusted, so each counts):
     all must be "file", the default, which keeps the sign-in in auth.json.  ``version``: the CLI's
     `--version` line, which must be in CODEX_CLOUD_VERIFIED.  ``access_token_env``: the turn's
-    environment has a non-empty CODEX_ACCESS_TOKEN, which Codex signs in with instead."""
+    environment has a non-empty CODEX_ACCESS_TOKEN, which Codex signs in with instead.
+    ``workload_identity_env``: the variables of CODEX_WORKLOAD_IDENTITY_ENV the turn's environment
+    has, set to anything: Codex then signs in with a workload identity instead.  A ChatGPT login
+    counts only while its selected workspace (``tokens.account_id``) is the account its ID token
+    describes: otherwise Codex takes the plan from the access token (a workspace switch)."""
     import base64
     import json
     if version not in CODEX_CLOUD_VERIFIED:
@@ -191,6 +241,9 @@ def codex_cloud_config(home: str | None, stores: list | tuple = (), version: str
     if access_token_env:
         return {"excluded": False, "why": "the turn's environment has CODEX_ACCESS_TOKEN, which Codex can sign in "
                                           "with ahead of auth.json"}
+    if workload_identity_env:
+        return {"excluded": False, "why": f"the turn's environment has {_name(sorted(workload_identity_env)[0])}, "
+                                          "which makes Codex sign in with a workload identity ahead of auth.json"}
     other = [x for x in stores if x != "file"]
     if other:
         return {"excluded": False, "why": f"cli_auth_credentials_store is {_name(other[0])!r} in a layer the turn "
@@ -211,12 +264,22 @@ def codex_cloud_config(home: str | None, stores: list | tuple = (), version: str
     if mode != "chatgpt":
         return {"excluded": False, "why": f"its sign-in mode ({_name(mode)!r}) isn't an API key or a ChatGPT login"}
     plan = None
+    switched = True  # until the ID token is read and describes the selected workspace
     try:
         payload = data["tokens"]["id_token"].split(".")[1]
         claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
-        plan = claims.get("https://api.openai.com/auth", {}).get("chatgpt_plan_type")
+        auth = claims.get("https://api.openai.com/auth", {})
+        plan = auth.get("chatgpt_plan_type")
+        # Codex compares the two as optional strings (``selected_workspace_tokens``): both absent
+        # is the same account; anything else than a string or nothing isn't a sign-in it loads.
+        selected, described = data["tokens"].get("account_id"), auth.get("chatgpt_account_id")
+        switched = not (selected == described and isinstance(selected, (str, type(None))))
     except (KeyError, IndexError, TypeError, AttributeError, ValueError):
         pass
+    if switched:
+        return {"excluded": False, "why": "its selected workspace isn't the account its ID token describes (a "
+                                          "workspace switch), so Codex takes its plan from the access token, "
+                                          "which isn't read here"}
     if isinstance(plan, str) and plan in CODEX_PLANS_WITHOUT_CLOUD_CONFIG:
         return {"excluded": True, "basis": {"auth": "chatgpt", "plan": plan}}
     shown = plan if isinstance(plan, str) and re.fullmatch(r"[a-z0-9_]{1,40}", plan) else "unknown"
@@ -1278,8 +1341,10 @@ def codex_mcp_inventory(ad: peers.CodexAdapter, repo: str, user_config: bool = T
     stores = [data["cli_auth_credentials_store"] for _label, data in layers if "cli_auth_credentials_store" in data]
     stores += [_codex_value(o) if "=" in o else None for o in overrides
                if _config_key(o) == "cli_auth_credentials_store"]
-    token = turn_env(ad, commands=commands).get("CODEX_ACCESS_TOKEN")
-    cloud = codex_cloud_config(home, stores, version, access_token_env=bool(token and token.strip()))
+    env = turn_env(ad, commands=commands)
+    token = env.get("CODEX_ACCESS_TOKEN")
+    cloud = codex_cloud_config(home, stores, version, access_token_env=bool(token and token.strip()),
+                               workload_identity_env=[k for k in CODEX_WORKLOAD_IDENTITY_ENV if k in env])
     if not cloud["excluded"]:
         unaccounted.insert(0, f"{CODEX_CLOUD_CONFIG}: {cloud['why']}")
     else:

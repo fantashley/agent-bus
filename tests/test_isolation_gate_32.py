@@ -95,6 +95,91 @@ def test_an_access_token_in_the_environment_keeps_cloud_config_unaccounted_for(e
     assert inv["cloud"]["excluded"] is False and "CODEX_ACCESS_TOKEN" in inv["unaccounted"][0]
 
 
+def _auth_json(env, plan="plus", account="acct-personal", described="acct-personal", **tokens):
+    """A ChatGPT sign-in: ``account`` is tokens.account_id, ``described`` the ID token's account."""
+    auth = {"chatgpt_plan_type": plan, **({} if described is None else {"chatgpt_account_id": described})}
+    token = "h." + base64.urlsafe_b64encode(
+        json.dumps({"https://api.openai.com/auth": auth}).encode()).decode().rstrip("=") + ".s"
+    tokens = {"id_token": token, **({} if account is None else {"account_id": account}), **tokens}
+    (codex_home(env) / "auth.json").write_text(json.dumps({"auth_mode": "chatgpt", "tokens": tokens}))
+    return str(codex_home(env))
+
+
+@pytest.mark.parametrize("account, described, excluded", [
+    ("acct-personal", "acct-personal", True), (None, None, True),
+    ("acct-business", "acct-personal", False),  # switched: the plan is the access token's
+    ("acct-business", None, False), (None, "acct-personal", False), ("", "acct-personal", False),
+    (7, 7, False), (["a"], ["a"], False), ({}, {}, False), (False, False, False)])
+def test_a_switched_workspace_keeps_cloud_config_unaccounted_for(env, account, described, excluded):
+    """After a workspace switch auth.json keeps the old ID token (plan: plus) beside the new
+    workspace's access token and account id, and Codex takes the plan from the access token
+    (``selected_workspace_tokens``).  So the ID token's plan counts only while the selected
+    workspace is the account it describes (t-ccadc1 antigravity-1)."""
+    business = "h." + base64.urlsafe_b64encode(json.dumps({"https://api.openai.com/auth": {
+        "chatgpt_plan_type": "business", "chatgpt_account_id": "acct-business"}}).encode()).decode().rstrip("=") + ".s"
+    home = _auth_json(env, account=account, described=described, access_token=business)
+    got = doctor.codex_cloud_config(home, ["file"], VERIFIED_CODEX)
+    assert got["excluded"] is excluded
+    if not excluded:
+        assert "workspace" in got["why"] and "business" not in got["why"]
+    # The same on every verified build: the switch is read the same way in each.
+    for version in doctor.CODEX_CLOUD_VERIFIED:
+        assert doctor.codex_cloud_config(home, ["file"], version)["excluded"] is excluded
+    # And the recheck after a turn sees a switch made during it.
+    again = doctor.codex_sign_in_recheck(home, {"auth": "chatgpt", "plan": "plus"}, VERIFIED_CODEX)
+    assert (again is None) is excluded
+
+
+def test_a_switched_workspace_is_refused_by_the_inventory_and_the_gate(env, gated):
+    ad = adapter("codex", cfg.Config.load())
+    _auth_json(env)
+    assert doctor.codex_mcp_inventory(ad, str(env["repo"]), version=VERIFIED_CODEX)["complete"]
+    _auth_json(env, account="acct-business")
+    inv = doctor.codex_mcp_inventory(ad, str(env["repo"]), version=VERIFIED_CODEX)
+    assert not inv["complete"] and "workspace" in inv["unaccounted"][0]
+    for commands in (False, True):
+        inv = doctor.codex_mcp_inventory(ad, str(env["repo"]), user_config=not commands, version=VERIFIED_CODEX)
+        assert inv["cloud"]["excluded"] is False and not inv["complete"]
+
+
+@pytest.mark.parametrize("name", doctor.CODEX_WORKLOAD_IDENTITY_ENV)
+@pytest.mark.parametrize("value", ["rule-1", ""])
+def test_a_workload_identity_in_the_environment_keeps_cloud_config_unaccounted_for(env, monkeypatch, name, value):
+    """Any of these makes Codex sign in with a workload identity ahead of auth.json, set to
+    anything, the empty string included (``has_marker`` reads them with ``var_os``), and that
+    identity can be a workspace's (t-ccadc1 antigravity-2)."""
+    sign_in(env)
+    home = str(codex_home(env))
+    assert doctor.codex_cloud_config(home, ["file"], VERIFIED_CODEX)["excluded"] is True
+    got = doctor.codex_cloud_config(home, ["file"], VERIFIED_CODEX, workload_identity_env=[name])
+    assert got["excluded"] is False and name in got["why"]
+    ad = adapter("codex", cfg.Config.load())
+    assert doctor.codex_mcp_inventory(ad, str(env["repo"]), version=VERIFIED_CODEX)["complete"]
+    monkeypatch.setenv(name, value)
+    for commands in (False, True):
+        # Unlike CODEX_ACCESS_TOKEN, a command turn's environment isn't known to be without it,
+        # so whatever environment the turn gets is the one that is read.
+        if name not in doctor.turn_env(ad, commands=commands):
+            continue
+        inv = doctor.codex_mcp_inventory(ad, str(env["repo"]), user_config=not commands, version=VERIFIED_CODEX)
+        assert not inv["complete"] and name in inv["unaccounted"][0]
+    assert name in doctor.turn_env(ad, commands=False)
+    # The participant's own configured environment counts too.
+    monkeypatch.delenv(name)
+    conf = cfg.Config.load()
+    monkeypatch.setattr(conf, "peer_env", lambda agent: {name: value})
+    inv = doctor.codex_mcp_inventory(adapter("codex", conf), str(env["repo"]), version=VERIFIED_CODEX)
+    assert not inv["complete"] and name in inv["unaccounted"][0]
+
+
+def test_the_variables_beside_a_workload_identity_select_nothing(env, monkeypatch):
+    sign_in(env)
+    monkeypatch.setenv("SPIFFE_ENDPOINT_SOCKET", "unix:///run/spire.sock")
+    monkeypatch.setenv("OPENAI_WORKLOAD_IDENTITY_CONTEXT", "ctx")
+    ad = adapter("codex", cfg.Config.load())
+    assert doctor.codex_mcp_inventory(ad, str(env["repo"]), version=VERIFIED_CODEX)["cloud"]["excluded"] is True
+
+
 def test_cloud_config_is_ruled_out_only_on_a_verified_codex(env):
     sign_in(env)
     for version in (None, "codex-cli 0.176.0", "fake-codex 0.0.0"):
