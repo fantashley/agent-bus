@@ -225,13 +225,17 @@ COPILOT_HEADLESS = _HEADLESS + (
 # agy's harness also offers the agent-bus MCP tools (which refuse a peer) and asks for file://
 # links, which mean nothing to the agents reading the thread (debrief, #110).  agy 1.5.13 has no
 # flag or --settings key that drops its link rule, so the override names it (#234).
+# "Each step sends ... again" (#442): a first pass of 31 tool calls in 19 model calls (t-f415f8) read
+# 1.39M input tokens from a prompt of 19k, its context growing to 118k and sent whole each time.
 _AGY_HEADLESS = _HEADLESS.replace("{", "{{").replace("}", "}}") + """ Your only tools are read_file{web}. \
 There is no directory listing{nosearch}, so read files by the paths the prompt names (a discussion \
 in a repository lists its files; a review lists its changed files, shows them in the diff, lists \
 the files of its read-only copy of the head commit and shows where the symbols the change touches \
 are used).{search} read_file takes \
 StartLine and EndLine: read a long file in slices around the lines you need rather than whole, \
-since a long read is cut short. The terminal or shell (run_command) and \
+since a long read is cut short. Each step sends this whole conversation to the model again, so take \
+few steps: make every call you already know you need together in one step (several files, or several \
+slices), and take one wide slice rather than narrow ones in turn. The terminal or shell (run_command) and \
 file edits are denied here{shell}, and an action that needs approval can end your turn with no reply.{off} \
 Plan mode's planning workflow does not apply: write no plan, walkthrough or other artifact, and \
 ask for no approval; give your answer in your reply. If a tool you want is unavailable, \
@@ -251,12 +255,17 @@ AGY_HEADLESS_NO_WEB = _AGY_HEADLESS.format(
 # A review turn that may run commands (#17, t-ea190e): agent-bus runs them, through the run_in_copy
 # tool of its MCP server (broker.py); agy's own terminal stays denied.
 _AGY_CMD = {"shell": " (run commands with agent-bus's run_in_copy tool instead, as the review's short block says)",
-            "bus": " other than run_in_copy"}
+            "bus": " other than run_in_copy",
+            # It does have a search, through the copy's shell (#442): the plain guide's "no
+            # directory listing or search" was wrong here.
+            "nosearch": " or search tool",
+            "search": (" To find or list anything else in the copy, run rg, grep or find with run_in_copy, "
+                       "several searches joined in one command.")}
 AGY_HEADLESS_COMMANDS = _AGY_HEADLESS.format(web=", search_web (web search) and agent-bus's run_in_copy", off="",
-                                             **_AGY_CMD, **_AGY_PLAIN)
+                                             **_AGY_CMD)
 AGY_HEADLESS_COMMANDS_NO_WEB = _AGY_HEADLESS.format(
     web=" and agent-bus's run_in_copy", off=" Web search is turned off for agent-bus peers: do not use search_web.",
-    **_AGY_CMD, **_AGY_PLAIN)
+    **_AGY_CMD)
 # A read-only review turn that holds a search grant (t-29d3ba): agent-bus's search_head, the one
 # tool of the MCP server such a turn loads (headsearch.py).  Only these two say so: every other
 # read-only turn, a discussion's and a debrief's included, has no search.
@@ -907,7 +916,7 @@ from the text shown.)"""
 
 # Where the symbols a change touches appear at its head, for a peer that can't search (#117).
 USAGES = """
-agent-bus searched head {head} for you (you have no search tool): where the names this change
+agent-bus already searched head {head} for you: where the names this change
 defines or edits appear (with its changed class fields, the other definitions of its changed
 methods, the names and calls it removes, and names in backticks in the thread's findings and notes since your last pass){capped},
 then where the functions the added lines call are defined, and an outline of each changed Python

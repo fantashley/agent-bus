@@ -68,6 +68,10 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
         # t-29d3ba): this server has one tool, search_head, and nothing else: no other tool to
         # refuse, no resource, no prompt; and it opens neither the config nor the database.
         return search_server()
+    if os.environ.get("AGENT_BUS_PEER") and os.environ.get(broker.SPEC_ENV):
+        # A review turn agent-bus runs commands for (#17): one tool too, run_in_copy.  With the
+        # usual ones beside it, a peer was shown 13 tools it may not call (#442).
+        return commands_server(config or cfg.Config.load())
     config = config or cfg.Config.load()
     harness = agent
     agent = resolve(harness, participant, config)
@@ -121,26 +125,6 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
         stale = None if peer_job else cfg.stale_build(auto_restart=session_id is not None and session_id == shim_session,
                                                     shim_log=shim_log)
         return {**res, "stale_build": stale} if stale else res
-
-    if peer_job and os.environ.get(broker.SPEC_ENV):
-        # A review turn agent-bus lets run commands, whose CLI can't confine them (Antigravity,
-        # #17, t-ea190e): its only tool, registered for no other session.
-        @mcp.tool()
-        async def run_in_copy(command: str, timeout_s: int | None = None) -> dict[str, Any]:
-            """Run one shell command (`sh -c`) in your writable copy of the head under review, in
-            agent-bus's sandbox: no network, no Unix sockets, no credentials, nothing writable but
-            the copy (and a throwaway /tmp and $HOME). timeout_s: up to 120 seconds (default 60).
-            Each call is a fresh shell; only files written in the copy last between calls."""
-            try:
-                spec = broker.load_spec()
-                # In a thread: the server keeps answering the client (pings) while it runs.
-                result = await asyncio.to_thread(broker.run, spec, command, timeout_s, config)
-            except broker.SpecError as e:
-                return {"error": "COMMANDS_UNAVAILABLE", "message": str(e)}
-            except OSError as e:
-                return {"error": "COMMANDS_FAILED", "message": f"the command could not be started: {e}"}
-            return {"exit_code": result.exit_code, "timed_out": result.timed_out,
-                    "output_bytes_left_out": result.omitted, "output": broker.format_result(result)}
 
     @mcp.tool()
     def whoami() -> dict[str, Any]:
@@ -547,6 +531,38 @@ def search_server() -> MCPServer:
         symlinks and submodules aren't searched. Each call takes up to 5 seconds; 20 calls a turn."""
         # In a thread: the server keeps answering the client (pings) while git runs.
         return await asyncio.to_thread(headsearch.call, mode, query, path, max_hits)
+
+    return mcp
+
+
+COMMANDS_INSTRUCTIONS = """\
+agent-bus's commands for a headless reviewer: one tool, run_in_copy, which runs a shell command in \
+your writable copy of the head commit under review."""
+
+
+def commands_server(config: cfg.Config) -> MCPServer:
+    """The server of a peer turn agent-bus lets run commands (``broker.SPEC_ENV``), whose CLI can't
+    confine them itself (Antigravity and Claude Code, #17, t-ea190e): only ``run_in_copy``,
+    registered for no other session.  It never opens the database.  The grant is read and
+    checked on every call."""
+    mcp = MCPServer(name="agent-bus", instructions=COMMANDS_INSTRUCTIONS)
+
+    @mcp.tool()
+    async def run_in_copy(command: str, timeout_s: int | None = None) -> dict[str, Any]:
+        """Run one shell command (`sh -c`) in your writable copy of the head under review, in
+        agent-bus's sandbox: no network, no Unix sockets, no credentials, nothing writable but
+        the copy (and a throwaway /tmp and $HOME). timeout_s: up to 120 seconds (default 60).
+        Each call is a fresh shell; only files written in the copy last between calls."""
+        try:
+            spec = broker.load_spec()
+            # In a thread: the server keeps answering the client (pings) while it runs.
+            result = await asyncio.to_thread(broker.run, spec, command, timeout_s, config)
+        except broker.SpecError as e:
+            return {"error": "COMMANDS_UNAVAILABLE", "message": str(e)}
+        except OSError as e:
+            return {"error": "COMMANDS_FAILED", "message": f"the command could not be started: {e}"}
+        return {"exit_code": result.exit_code, "timed_out": result.timed_out,
+                "output_bytes_left_out": result.omitted, "output": broker.format_result(result)}
 
     return mcp
 

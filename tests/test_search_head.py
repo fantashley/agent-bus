@@ -523,7 +523,7 @@ def test_only_a_peer_turn_with_a_search_grant_gets_search_head(env, pinned, monk
     monkeypatch.setenv(broker.SPEC_ENV, "/x/spec.json")
     monkeypatch.setenv(headsearch.SPEC_ENV, spec)
     tools = tools_of(mcp_server.build("antigravity", bus=env["bus"]))
-    assert "run_in_copy" in tools and "search_head" not in tools
+    assert tools == ["run_in_copy"]
 
 
 def result_of(server, args):

@@ -310,7 +310,7 @@ def test_agy_review_shows_usages_and_codex_gets_numbered_reads(env, no_spawn, mo
     codex, agy = calls(env)[:2]
     # antigravity: the search agent-bus ran for it, with paths and lines to read around.
     a = agy["prompt"]
-    assert agy["agent"] == "antigravity" and f"agent-bus searched head {head} for you" in a
+    assert agy["agent"] == "antigravity" and f"agent-bus already searched head {head} for you" in a
     assert "  pkg/use.py:3: print(frobnicate(2))" in a and "  old.py:1: from pkg.core import legacy_frob" in a
     assert "tests/test_core.py:" in a and "MAX_WIDGETS (" in a
     assert "StartLine and EndLine" in a  # both in the guidance and the usages note
@@ -319,7 +319,7 @@ def test_agy_review_shows_usages_and_codex_gets_numbered_reads(env, no_spawn, mo
     # codex has a shell and its own search: numbered, copyable reads and a hint to read a
     # little at a time (in its short block since #353), but no usages section.
     p = codex["prompt"]
-    assert codex["agent"] == "codex" and "agent-bus searched head" not in p
+    assert codex["agent"] == "codex" and "agent-bus already searched head" not in p
     assert f"git -C {repo} --no-replace-objects show <commit>:<path> | nl -ba" in p
     assert prompts.FIRST_OUTPUT.format(file="<path>") in p
 
@@ -341,7 +341,7 @@ def test_agy_followup_searches_the_interdiff(env, no_spawn, monkeypatch):
     run_job(bus, tid)
     agy2 = calls(env)[-1]
     assert "--conversation" in agy2["argv"] and "Interdiff" in agy2["prompt"]
-    assert f"agent-bus searched head {h2}" in agy2["prompt"] and "shiny_helper (1 hit in 1 file)" in agy2["prompt"]
+    assert f"agent-bus already searched head {h2}" in agy2["prompt"] and "shiny_helper (1 hit in 1 file)" in agy2["prompt"]
     assert ("legacy_frob (named in the thread's findings or notes; 1 hit in 1 file):\n"
             "  old.py:1: from pkg.core import legacy_frob") in agy2["prompt"]
     assert "old (" not in agy2["prompt"]  # `old.py` is a file name, not a symbol
@@ -377,7 +377,7 @@ def test_agy_pushback_searches_the_names_its_replies_give(env, no_spawn):
     claude.request_review("antigravity", str(repo), base, h1, prev_head_commit_id=h1)
     run_job(bus, tid)
     p = calls(env)[-1]["prompt"]
-    assert "has not changed the code" in p and f"agent-bus searched head {h1}" in p
+    assert "has not changed the code" in p and f"agent-bus already searched head {h1}" in p
     assert ("legacy_frob (named in the thread's findings or notes; 1 hit in 1 file):\n"
             "  old.py:1: from pkg.core import legacy_frob") in p
     assert "frobnicate (" not in p  # no diff names: the code is unchanged

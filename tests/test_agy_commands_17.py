@@ -134,7 +134,13 @@ def test_a_command_turn_allows_only_run_in_copy_and_says_so(env):
     assert argv[-1].startswith(prompts.AGY_HEADLESS_COMMANDS) and "--sandbox" in argv
     assert "agent-bus's run_in_copy" in prompts.AGY_HEADLESS_COMMANDS
     assert "other than run_in_copy" in prompts.AGY_HEADLESS_COMMANDS_NO_WEB
-    # The read-only guidance is unchanged.
+    # It can search, through the copy's shell, and no longer says it can't (#442).
+    for guide in (prompts.AGY_HEADLESS_COMMANDS, prompts.AGY_HEADLESS_COMMANDS_NO_WEB):
+        assert "run rg, grep or find with run_in_copy" in guide and "listing or search," not in guide
+    assert "listing or search," in prompts.AGY_HEADLESS and "you have no search tool" not in prompts.USAGES
+    # Every step resends the conversation, so every guide asks for few (#442).
+    for guide in (prompts.AGY_HEADLESS, prompts.AGY_HEADLESS_COMMANDS, prompts.AGY_HEADLESS_SEARCH):
+        assert "together in one step" in guide
     assert "{" not in prompts.AGY_HEADLESS and "run_in_copy" not in prompts.AGY_HEADLESS
 
 

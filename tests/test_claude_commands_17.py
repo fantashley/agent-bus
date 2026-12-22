@@ -214,8 +214,18 @@ def test_the_server_a_claude_turn_starts_has_run_in_copy(env, monkeypatch):
     copy, spec = grant()
     for k, v in spec_env(spec).items():
         monkeypatch.setenv(k, v)
+    # Its one tool (#442: a peer was shown 13 it may not call), and the database stays shut.
+    with monkeypatch.context() as m:
+        m.setattr(mcp_server, "Bus", lambda *a, **k: pytest.fail("the database was opened"))
+        server = mcp_server.build("claude")
+    assert [t.name for t in asyncio.run(server.list_tools())] == ["run_in_copy"]
+    for other in ("whoami", "send", "reply", "finish_review"):
+        with pytest.raises(Exception, match="Unknown tool"):
+            asyncio.run(server.call_tool(other, {}))
+    # Without AGENT_BUS_PEER the grant alone gives nothing.
+    monkeypatch.delenv("AGENT_BUS_PEER")
     names = {t.name for t in asyncio.run(mcp_server.build("claude", bus=env["bus"]).list_tools())}
-    assert "run_in_copy" in names
+    assert "run_in_copy" not in names and "whoami" in names
 
 
 # ------------------------------------------------------------------ worker
