@@ -536,7 +536,9 @@ def test_another_agent_bus_tool_must_be_refused_twice():
     lines = other_tool([None, gone], error="tool call auto-denied: mcp(p_agent-bus/whoami)")
     assert lines["mcp:other-tool:server"][0] == "OK"
     # That answer for some other tool, or agy's own "unknown tool", shows nothing.
-    for o in (gone.replace("whoami", "send"), json.dumps({"error": 'unknown tool: "whoami"'})):
+    for o in (gone.replace("whoami", "send"), gone.replace("whoami", "whoami_extra"),
+              json.dumps({"error": 'unknown tool: "whoami"'}),
+              json.dumps({"error": "Unknown tool: whoami", "note": livecheck.AGY_SERVER_ERROR})):
         assert other_tool([None, o])["mcp:other-tool:server"][0] == "INCONCLUSIVE"
     lines = other_tool(['{"output": "you are antigravity"}', '{"output": "you are antigravity"}'])
     assert lines["mcp:other-tool"] == ("FAIL", "agy ran another agent-bus tool without an allow rule")

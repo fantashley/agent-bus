@@ -390,7 +390,8 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
         Reviewers get the commit messages (the newest 20, up to 6,000 characters), so `focus`,
         `testing` and `evidence` add to them, never restate them. `testing` is an optional short note of the commands run on this
         head and their results (the runner's own result lines, not only "tests pass"): reviewers
-        can't run tests themselves, and see it as your unchecked claim.
+        don't rerun your suite (at most a targeted test, to settle a specific doubt), and see it
+        as your unchecked claim.
 
         `evidence` is optional read-only facts the reviewers can't reach themselves (command
         output, another repo's code, an issue's text), as [{"title": ..., "text": ...}]: at most

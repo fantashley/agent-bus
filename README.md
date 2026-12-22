@@ -1193,7 +1193,8 @@ pinned head (issue #17). It is off unless a `repos` entry covering the repo sets
   path as the working directory, the permitted checks, stated once: only targeted checks needed
   to confirm or rule out a specific finding (a single test file or test, a small repro script,
   `rg`/`grep`, a quick build of one target), never the project's whole test suite or `nix flake
-  check`, which the author and CI already run; then the commands' `PATH` (with a test example),
+  check`, which the author and CI already run, and only when reading leaves a specific doubt, not
+  to see tests pass again; then the commands' `PATH` (with a test example),
   their network (or, brokered, how to call `run_in_copy`), the time limit and progress notes, and
   a compact example verdict. A read-only first pass gets the same block with its read-only copy
   (marked partial when it is) or a pointer to the reading notes. The block's first lines are

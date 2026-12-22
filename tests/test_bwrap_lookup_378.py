@@ -292,7 +292,7 @@ def test_read_only_evidence_keeps_its_check_revision(env, gated, monkeypatch, tm
     assert isolation.check_revision("codex", "read-only") == isolation.CHECK_RECIPES["codex"] == "5"
     assert isolation.check_revision("claude", "read-only") == isolation.CHECK_RECIPES["claude"] == "3"
     assert isolation.check_revision("codex", "commands") == isolation.check_revision("codex", "writable") == "5.1"
-    assert isolation.check_revision("claude", "commands") == "3.1"
+    assert isolation.check_revision("claude", "commands") == "3.2"  # #442
     sign_in(env)
     ad = adapter("codex", cfg.Config.load())
     desc, problems = isolation.describe(env["bus"], ad, "read-only", "/", "/")

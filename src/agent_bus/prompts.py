@@ -230,7 +230,7 @@ COPILOT_HEADLESS = _HEADLESS + (
 _AGY_HEADLESS = _HEADLESS.replace("{", "{{").replace("}", "}}") + """ Your only tools are read_file{web}. \
 There is no directory listing{nosearch}, so read files by the paths the prompt names (a discussion \
 in a repository lists its files; a review lists its changed files, shows them in the diff, lists \
-the files of its read-only copy of the head commit and shows where the symbols the change touches \
+the files of its copy of the head commit and shows where the symbols the change touches \
 are used).{search} read_file takes \
 StartLine and EndLine: read a long file in slices around the lines you need rather than whole, \
 since a long read is cut short. Each step sends this whole conversation to the model again, so take \
@@ -563,7 +563,7 @@ read the repository only in this copy."""
 # The Rules line of a review turn (#297): what it may do.  Installed only, in REVIEW's {access}.
 # ACCESS_COMMANDS on a turn that may run commands in a disposable copy (#17); which commands (the
 # owner's rule, 2026-12-03: targeted checks only, never the whole suite, which the author and CI
-# already run) is in FIRST_COPY_COMMANDS, once (#343).
+# already run; and, 2026-12-22, only when needed) is in FIRST_COPY_COMMANDS, once (#343).
 # Where the diff is, the short block's Review line says, once (#390).
 # ACCESS_READ_ONLY points at the short block too (#419: codex in t-1b7f37 and t-1d4f68), whose Copy
 # and Commands lines say where to read and that there are no builds, tests or edits: it said both
@@ -749,8 +749,8 @@ FOLLOWUP_COPY_COMMANDS = """
 - Working directory: this pass's writable copy of the new head (the same relative paths; your
   earlier pass's are gone):
   {path}
-- Commands: only targeted checks there, never the whole test suite or `nix flake check`; nothing
-  written there is kept.{tools}{network}"""
+- Commands: only targeted checks there, never the whole test suite or `nix flake check`, and only
+  when reading leaves a specific doubt; nothing written there is kept.{tools}{network}"""
 FOLLOWUP_COPY_READ = """
 - Copy: its read-only copy (exactly head {head}, the same relative paths) is at
   {path}{unlisted}
@@ -836,8 +836,8 @@ COMMANDS_BLOCK_BRIEF = """
 Commands: your working directory has moved to a writable copy of head {head} (the same relative
 paths), made for this pass; your earlier pass's paths are gone:
 {path}
-- Only targeted checks there, never the whole test suite or `nix flake check`; nothing written
-  there is kept.{tools}{network}
+- Only targeted checks there, never the whole test suite or `nix flake check`, and only when
+  reading leaves a specific doubt; nothing written there is kept.{tools}{network}
 """
 
 # COMMANDS_BLOCK_BRIEF's {tools}, as FIRST_COPY_COMMANDS's (#307).
@@ -1249,7 +1249,8 @@ FIRST_COPY_COMMANDS = """
   {path}
 - Commands: only targeted checks there that confirm or rule out a specific finding (one test file
   or test, a small repro script, rg/grep, a quick build of one target), never the whole test suite
-  or `nix flake check`: the author and CI already run them.{brokered}{adhoc}{output}{tools}{network}"""
+  or `nix flake check`: the author and CI already run them. Run a check only when reading leaves a
+  specific doubt that it would settle; don't rerun tests just to see them pass.{brokered}{adhoc}{output}{tools}{network}"""
 # FIRST_COPY_COMMANDS's {adhoc} (#374: codex in t-6e9285 wanted an example of an ad hoc Python
 # check, which needed PYTHONPATH; in t-2837e6 its cleanup of a temp test file was refused; and in
 # t-5d6e6a and t-42ecc3 a test's subprocess found no usable temporary directory).  The commands'

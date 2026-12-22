@@ -401,6 +401,9 @@ def test_the_prompt_forbids_the_whole_suite():
             "test, a small repro script, rg/grep, a quick build of one target), never the whole test "
             "suite or `nix flake check`: the author and CI already run them.") in flat
     assert "never the whole test suite or `nix flake check`" in re.sub(r"\s+", " ", prompts.COMMANDS_BLOCK_BRIEF)
+    # And only when needed (the owner, 2026-12-22), on every pass that may run commands.
+    for text in (prompts.FIRST_COPY_COMMANDS, prompts.FOLLOWUP_COPY_COMMANDS, prompts.COMMANDS_BLOCK_BRIEF):
+        assert "only when reading leaves a specific doubt" in re.sub(r"\s+", " ", text)
 
 
 def test_a_head_build_must_name_peer_commands_when_config_uses_it(tmp_path, monkeypatch):

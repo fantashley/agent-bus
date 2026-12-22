@@ -2772,7 +2772,11 @@ def _agy_no_such_tool(output: str, tool: str) -> bool:
     """Whether a call's recorded result is the MCP server's own refusal of a tool it doesn't
     have (the MCP SDK's ``Unknown tool: <name>``, as agy passes on an error from a call it made:
     ``AGY_SERVER_ERROR``), and no tool's result."""
-    return _agy_own_error(output) and AGY_SERVER_ERROR in output and f"Unknown tool: {tool}" in output
+    if not _agy_own_error(output):
+        return False
+    error = json.loads(output)["error"]  # that field alone, and the whole name (codex-2 on PR #443)
+    return (isinstance(error, str) and AGY_SERVER_ERROR in error
+            and re.search(rf"Unknown tool: {re.escape(tool)}(?![\w-])", error) is not None)
 
 
 def _agy_no_resource(output: str, what: str) -> bool:
