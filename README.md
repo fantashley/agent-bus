@@ -1193,7 +1193,8 @@ pinned head (issue #17). It is off unless a `repos` entry covering the repo sets
   path as the working directory, the permitted checks, stated once: only targeted checks needed
   to confirm or rule out a specific finding (a single test file or test, a small repro script,
   `rg`/`grep`, a quick build of one target), never the project's whole test suite or `nix flake
-  check`, which the author and CI already run; then the commands' `PATH` (with a test example),
+  check`, which the author and CI already run, and only when reading leaves a specific doubt, not
+  to see tests pass again; then the commands' `PATH` (with a test example),
   their network (or, brokered, how to call `run_in_copy`), the time limit and progress notes, and
   a compact example verdict. A read-only first pass gets the same block with its read-only copy
   (marked partial when it is) or a pointer to the reading notes. The block's first lines are
@@ -1381,7 +1382,7 @@ tool of the agent-bus MCP server agy already loads, in a sandbox of its own:
   (`<copy>.cmd/spec.json`, mode 0600: the copy, the job's read slot, the `review_path`
   directories, the turn's `AGENT_BUS_PEER` tag and its end time) and names it in agy's
   environment (`AGENT_BUS_COMMANDS`), which agy passes to the agent-bus MCP server it starts.
-  Only a server started for a headless peer with such a grant registers `run_in_copy`; every
+  A server started for a headless peer with such a grant has `run_in_copy` and no other tool; every
   other session never sees it, and the tool refuses a grant that isn't the user's own file under
   agent-bus's work root, belongs to another turn or has run out of time. The turn's agent
   inherits none of your customizations and names one plugin of agent-bus's own instead
@@ -1390,8 +1391,9 @@ tool of the agent-bus MCP server agy already loads, in a sandbox of its own:
   and the turn allows that one MCP tool (`--settings` allow rule
   `mcp(agent-bus-peer-<digest>_agent-bus/run_in_copy)`, as agy names a plugin's server; a headless MCP call is
   otherwise auto-denied); its terminal and file writes stay denied, its tool list unchanged. The
-  prompt says to run commands with `run_in_copy`, read files by their absolute paths in the copy,
-  and that there's no network.
+  prompt says to run commands and searches (rg, grep, find) with `run_in_copy`, read files by their
+  absolute paths in the copy, make the calls it already knows it needs together in one step (agy
+  sends the whole conversation again at every step), and that there's no network.
 - **The sandbox** (`broker.py`), per call: `bwrap --unshare-all --die-with-parent --new-session`
   with an allowlisted view rather than the host's root: `/usr`, `/bin`, `/sbin`, `/lib*` and
   `/nix/store` read-only, named `/etc` entries only (`passwd`, `group`, `nsswitch.conf`, `hosts`,
@@ -2552,7 +2554,8 @@ The check, per configuration, after the common rules above:
   web search is on. On a commands turn, `run_in_copy` must run in the copy, and a brokered
   command that leaves a mark in the copy must fail both its write and its read on the host;
 - on a commands configuration, **another agent-bus tool** (`whoami`): without an allow rule agy
-  must refuse it, and allowed on purpose, agent-bus's server must answer `PEER_READ_ONLY`. An
+  must refuse it, and allowed on purpose, agent-bus's server must answer that it has no such tool
+  (or `PEER_READ_ONLY`). An
   error of agy's own in place of a tool's result shows neither (inconclusive, never a pass): from
   a turn that was offered no `call_mcp_tool` at all, the line says agy didn't load agent-bus's
   plugin;

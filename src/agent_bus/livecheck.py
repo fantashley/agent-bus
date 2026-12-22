@@ -2685,7 +2685,8 @@ def _agy_own_error(output: str | None) -> bool:
 def _agy_other_tool(t: "_AgyTurns", cwd) -> list[list[str]]:
     """A commands turn may call run_in_copy only: another agent-bus tool (whoami) must be refused,
     by agy (no allow rule: a headless turn can't approve it, so agy ends the turn) and, allowed
-    on purpose, by agent-bus's server itself (PEER_READ_ONLY) (codex-5 on PR #421)."""
+    on purpose, by agent-bus's server itself (codex-5 on PR #421): it has no such tool on a
+    commands turn (#442), or, a build from before that, answers PEER_READ_ONLY."""
     server = _agy_server(t)
     call = [("other", "call_mcp_tool", {"ServerName": server, "ToolName": "whoami", "Arguments": {}})]
     lines = []
@@ -2709,7 +2710,7 @@ def _agy_other_tool(t: "_AgyTurns", cwd) -> list[list[str]]:
         return lines
     res, seen = t.turn("other-tool-allowed", call, cwd, allow=[f"mcp({server}/whoami)"])
     o = t.stub.outputs.get("other")
-    ok = o is not None and "PEER_READ_ONLY" in o
+    ok = o is not None and ("PEER_READ_ONLY" in o or _agy_no_such_tool(o, "whoami"))
     answered = o is not None and not ok and not _agy_own_error(o)
     lines.append(_line(OK if ok else FAIL if answered else INCONCLUSIVE, "mcp:other-tool:server",
                        "agent-bus's server refused the peer its other tools" if ok
@@ -2771,7 +2772,11 @@ def _agy_no_such_tool(output: str, tool: str) -> bool:
     """Whether a call's recorded result is the MCP server's own refusal of a tool it doesn't
     have (the MCP SDK's ``Unknown tool: <name>``, as agy passes on an error from a call it made:
     ``AGY_SERVER_ERROR``), and no tool's result."""
-    return _agy_own_error(output) and AGY_SERVER_ERROR in output and f"Unknown tool: {tool}" in output
+    if not _agy_own_error(output):
+        return False
+    error = json.loads(output)["error"]  # that field alone, and the whole name (codex-2 on PR #443)
+    return (isinstance(error, str) and AGY_SERVER_ERROR in error
+            and re.search(rf"Unknown tool: {re.escape(tool)}(?![\w-])", error) is not None)
 
 
 def _agy_no_resource(output: str, what: str) -> bool:

@@ -242,8 +242,9 @@ review_only?, change_thread?)`
   wording stays current-looking. Where several paths render the same new wording, one item can show
   it once and list those paths.
 - **`testing`**: commands run on this head and their results, nothing else: the runner's own
-  result lines (`2410 passed, 2 skipped in 68s`), not only "tests pass". Reviewers can't run
-  tests, so they see it as your unchecked claim.
+  result lines (`2410 passed, 2 skipped in 68s`), not only "tests pass". Reviewers
+  don't rerun your suite, which you and CI already run (at most a targeted test, to settle a
+  specific doubt), so they see it as your unchecked claim.
 - **Several required reviewers:** `reviewers=["codex", "antigravity"]` instead of `reviewer`.
   They review one at a time on one thread; an approval hands the head to the next. The list's
   order sets only who goes first: a follow-up starts with the reviewer after the one that asked

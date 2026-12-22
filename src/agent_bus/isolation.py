@@ -82,8 +82,10 @@ CHECK_RECIPE = CHECK_RECIPES["codex"]
 # the worker inherited, and Codex's commands' PATH starts with its guard on every command turn (#378).
 # antigravity 2: an error of agy's own in place of a tool's result, as from a turn offered no
 # call_mcp_tool, shows nothing about agent-bus's other tools (``mcp:other-tool`` inconclusive,
-# where it failed as if agy had run one, #427).
-COMMAND_CHECK_RECIPES = {"codex": "1", "claude": "1", "antigravity": "2"}
+# where it failed as if agy had run one, #427).  3: agent-bus's server on such a turn has
+# run_in_copy alone, so its refusal of another tool is "Unknown tool" (#442).  claude 2: the same
+# server, which its command turns start from the worker's own build (codex-1 on PR #443).
+COMMAND_CHECK_RECIPES = {"codex": "1", "claude": "2", "antigravity": "3"}
 CAPABILITIES = ("write", "mcp")
 # "writable" (#17 stage 2, PR 2): a change turn, in its workspace, contained (writable.contained_command).
 # "search" (t-29d3ba): an Antigravity read-only review turn whose agent names agent-bus's plugin

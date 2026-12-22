@@ -225,13 +225,17 @@ COPILOT_HEADLESS = _HEADLESS + (
 # agy's harness also offers the agent-bus MCP tools (which refuse a peer) and asks for file://
 # links, which mean nothing to the agents reading the thread (debrief, #110).  agy 1.5.13 has no
 # flag or --settings key that drops its link rule, so the override names it (#234).
+# "Each step sends ... again" (#442): a first pass of 31 tool calls in 19 model calls (t-f415f8) read
+# 1.39M input tokens from a prompt of 19k, its context growing to 118k and sent whole each time.
 _AGY_HEADLESS = _HEADLESS.replace("{", "{{").replace("}", "}}") + """ Your only tools are read_file{web}. \
 There is no directory listing{nosearch}, so read files by the paths the prompt names (a discussion \
 in a repository lists its files; a review lists its changed files, shows them in the diff, lists \
-the files of its read-only copy of the head commit and shows where the symbols the change touches \
+the files of its copy of the head commit and shows where the symbols the change touches \
 are used).{search} read_file takes \
 StartLine and EndLine: read a long file in slices around the lines you need rather than whole, \
-since a long read is cut short. The terminal or shell (run_command) and \
+since a long read is cut short. Each step sends this whole conversation to the model again, so take \
+few steps: make every call you already know you need together in one step (several files, or several \
+slices), and take one wide slice rather than narrow ones in turn. The terminal or shell (run_command) and \
 file edits are denied here{shell}, and an action that needs approval can end your turn with no reply.{off} \
 Plan mode's planning workflow does not apply: write no plan, walkthrough or other artifact, and \
 ask for no approval; give your answer in your reply. If a tool you want is unavailable, \
@@ -251,12 +255,17 @@ AGY_HEADLESS_NO_WEB = _AGY_HEADLESS.format(
 # A review turn that may run commands (#17, t-ea190e): agent-bus runs them, through the run_in_copy
 # tool of its MCP server (broker.py); agy's own terminal stays denied.
 _AGY_CMD = {"shell": " (run commands with agent-bus's run_in_copy tool instead, as the review's short block says)",
-            "bus": " other than run_in_copy"}
+            "bus": " other than run_in_copy",
+            # It does have a search, through the copy's shell (#442): the plain guide's "no
+            # directory listing or search" was wrong here.
+            "nosearch": " or search tool",
+            "search": (" To find or list anything else in the copy, run rg, grep or find with run_in_copy, "
+                       "several searches joined in one command.")}
 AGY_HEADLESS_COMMANDS = _AGY_HEADLESS.format(web=", search_web (web search) and agent-bus's run_in_copy", off="",
-                                             **_AGY_CMD, **_AGY_PLAIN)
+                                             **_AGY_CMD)
 AGY_HEADLESS_COMMANDS_NO_WEB = _AGY_HEADLESS.format(
     web=" and agent-bus's run_in_copy", off=" Web search is turned off for agent-bus peers: do not use search_web.",
-    **_AGY_CMD, **_AGY_PLAIN)
+    **_AGY_CMD)
 # A read-only review turn that holds a search grant (t-29d3ba): agent-bus's search_head, the one
 # tool of the MCP server such a turn loads (headsearch.py).  Only these two say so: every other
 # read-only turn, a discussion's and a debrief's included, has no search.
@@ -554,7 +563,7 @@ read the repository only in this copy."""
 # The Rules line of a review turn (#297): what it may do.  Installed only, in REVIEW's {access}.
 # ACCESS_COMMANDS on a turn that may run commands in a disposable copy (#17); which commands (the
 # owner's rule, 2026-12-03: targeted checks only, never the whole suite, which the author and CI
-# already run) is in FIRST_COPY_COMMANDS, once (#343).
+# already run; and, 2026-12-22, only when needed) is in FIRST_COPY_COMMANDS, once (#343).
 # Where the diff is, the short block's Review line says, once (#390).
 # ACCESS_READ_ONLY points at the short block too (#419: codex in t-1b7f37 and t-1d4f68), whose Copy
 # and Commands lines say where to read and that there are no builds, tests or edits: it said both
@@ -740,8 +749,8 @@ FOLLOWUP_COPY_COMMANDS = """
 - Working directory: this pass's writable copy of the new head (the same relative paths; your
   earlier pass's are gone):
   {path}
-- Commands: only targeted checks there, never the whole test suite or `nix flake check`; nothing
-  written there is kept.{tools}{network}"""
+- Commands: only targeted checks there, never the whole test suite or `nix flake check`, and only
+  when reading leaves a specific doubt; nothing written there is kept.{tools}{network}"""
 FOLLOWUP_COPY_READ = """
 - Copy: its read-only copy (exactly head {head}, the same relative paths) is at
   {path}{unlisted}
@@ -827,8 +836,8 @@ COMMANDS_BLOCK_BRIEF = """
 Commands: your working directory has moved to a writable copy of head {head} (the same relative
 paths), made for this pass; your earlier pass's paths are gone:
 {path}
-- Only targeted checks there, never the whole test suite or `nix flake check`; nothing written
-  there is kept.{tools}{network}
+- Only targeted checks there, never the whole test suite or `nix flake check`, and only when
+  reading leaves a specific doubt; nothing written there is kept.{tools}{network}
 """
 
 # COMMANDS_BLOCK_BRIEF's {tools}, as FIRST_COPY_COMMANDS's (#307).
@@ -907,7 +916,7 @@ from the text shown.)"""
 
 # Where the symbols a change touches appear at its head, for a peer that can't search (#117).
 USAGES = """
-agent-bus searched head {head} for you (you have no search tool): where the names this change
+agent-bus already searched head {head} for you: where the names this change
 defines or edits appear (with its changed class fields, the other definitions of its changed
 methods, the names and calls it removes, and names in backticks in the thread's findings and notes since your last pass){capped},
 then where the functions the added lines call are defined, and an outline of each changed Python
@@ -1240,7 +1249,8 @@ FIRST_COPY_COMMANDS = """
   {path}
 - Commands: only targeted checks there that confirm or rule out a specific finding (one test file
   or test, a small repro script, rg/grep, a quick build of one target), never the whole test suite
-  or `nix flake check`: the author and CI already run them.{brokered}{adhoc}{output}{tools}{network}"""
+  or `nix flake check`: the author and CI already run them. Run a check only when reading leaves a
+  specific doubt that it would settle; don't rerun tests just to see them pass.{brokered}{adhoc}{output}{tools}{network}"""
 # FIRST_COPY_COMMANDS's {adhoc} (#374: codex in t-6e9285 wanted an example of an ad hoc Python
 # check, which needed PYTHONPATH; in t-2837e6 its cleanup of a temp test file was refused; and in
 # t-5d6e6a and t-42ecc3 a test's subprocess found no usable temporary directory).  The commands'
