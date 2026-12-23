@@ -2156,7 +2156,7 @@ yet: run from `/` and not cached. For each agent it shows:
   one turn, it doesn't prevent it: MCP servers from a managed config may already have started by
   the time the recheck sees the change.
   It does so only for Codex builds whose source was read for this
-  (`doctor.CODEX_CLOUD_VERIFIED`: 0.175.0, 0.177.3 and 0.179.0 so far), so a Codex upgrade needs that reading, and an
+  (`doctor.CODEX_CLOUD_VERIFIED`: 0.175.0, 0.177.3, 0.179.0 and 0.180.0 so far), so a Codex upgrade needs that reading, and an
   entry, before its turns can run ([Upgrading Codex](#upgrading-codex) diffs that source for you). Any other plan or build, a missing or unreadable
   `auth.json`, or a keyring store leaves it unaccounted for. Anything unaccounted for makes the
   inventory **incomplete**, and the launch gate refuses Codex's turns while it is.

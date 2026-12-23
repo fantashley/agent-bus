@@ -2369,16 +2369,23 @@ def _toml_table(d: dict[str, str | int]) -> str:
 def _repo_dirs(start: str) -> list[Path]:
     """``start`` and its parents up to the repository root (only ``start`` outside a repo).
     The parents are walked from the normalized path (no ``..``) and, when a symlink leads
-    elsewhere, from the resolved one too."""
+    elsewhere, from the resolved one too.  A ``.git`` directory without a HEAD is no root to
+    Codex 0.180.0, which looks further up for one (git-utils/src/trust.rs ``find_checkout``);
+    earlier builds stop at it.  So the walk goes on past it, and if there is no other root it
+    ends there."""
     out: list[Path] = []
     for base in dict.fromkeys((Path(os.path.abspath(start)), Path(start).resolve())):
         dirs = []
+        headless = 0  # how many directories lead to the first .git without a HEAD
         for d in (base, *base.parents):
             dirs.append(d)
-            if (d / ".git").exists() or (d / ".jj").exists():
+            git = d / ".git"
+            if git.is_dir() and not (git / "HEAD").exists():
+                headless = headless or len(dirs)
+            elif git.exists() or (d / ".jj").exists():
                 break
         else:
-            dirs = [base]
+            dirs = dirs[:headless or 1]
         out += [d for d in dirs if d not in out]
     return out
 

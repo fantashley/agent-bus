@@ -189,6 +189,27 @@ def test_repo_dirs_walk_normalized_and_resolved_paths(tmp_path):
     assert repo in _repo_dirs(str(link))  # through the symlink's target
 
 
+def test_repo_dirs_go_past_a_git_directory_without_a_head(tmp_path):
+    """Codex 0.180.0 doesn't take such a directory for the project root and looks further up, so
+    a project config there can load; earlier builds stop at it (#447)."""
+    from agent_bus.peers import _repo_dirs
+    outer = tmp_path / "outer"
+    sub = outer / "inner" / "sub"
+    sub.mkdir(parents=True)
+    (outer / "inner" / ".git").mkdir()
+    assert _repo_dirs(str(sub)) == [sub, outer / "inner"]  # no other root: up to it, as before
+    (outer / ".git").mkdir()
+    (outer / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+    assert _repo_dirs(str(sub)) == [sub, outer / "inner", outer]
+    (outer / "inner" / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+    assert _repo_dirs(str(sub)) == [sub, outer / "inner"]
+    # A worktree's or submodule's .git file is a root, whatever it points at.
+    (outer / "inner" / ".git" / "HEAD").unlink()
+    (outer / "inner" / ".git").rmdir()
+    (outer / "inner" / ".git").write_text("gitdir: elsewhere\n")
+    assert _repo_dirs(str(sub)) == [sub, outer / "inner"]
+
+
 def test_agy_switched_off_or_empty_customizations_are_fine(env):
     write(env["repo"] / ".agents" / "hooks.json", {"probe": {"enabled": False, **AGY_HOOK["probe"]}})
     write(env["repo"] / ".agents" / "mcp_config.json", "")  # agy leaves it empty

@@ -101,8 +101,15 @@ CODEX_MDM_DOMAIN = "com.openai.codex.plist"
 # ``saved_account_config_bundle_loader``, from the app-server's account logout alone:
 # app-server/src/config_manager.rs ``load_account_logout_config``), under the
 # same plan test (chatgpt.rs ``managed_config_eligible``), uncached, and never as a turn's
-# config.  Only for the codex builds whose sign-in and cloud loading were read in
-# their source (codex-3 on #331): a new version is never assumed to behave the same, so it needs
+# config.  0.180.0 (openai/codex@cc8ab2ea5654c15673ca3095fee461c88429a0c3) leaves all of that as it
+# was: cloud-config/src/, manager.rs, workspace switching, workload identity and the plan types are
+# identical, and the loader has the same callers.  In storage.rs and storage_commit.rs only the
+# keyring and "auto" stores and an interactive sign-in change (``load_document_for_sign_in``), never
+# the "file" store required here.  Its new ``FeaturePolicy`` drops requests to turn a feature on,
+# never a ``false`` (config/src/feature_policy.rs ``blocked_request``), so CODEX_FEATURES_OFF holds.
+# Project layers can come from further up than before (peers._repo_dirs).
+# Only for the codex builds whose sign-in and cloud loading were read in their source (codex-3
+# on #331): a new version is never assumed to behave the same, so it needs
 # its own reading of that source and an entry here.  docs/probes/codex_upgrade_check.py diffs
 # CODEX_CLOUD_SOURCES between a release and a verified build to start that reading, and the
 # README's "Upgrading Codex" lists the checks an entry needs; neither adds one by itself.
@@ -118,6 +125,7 @@ CODEX_CLOUD_VERIFIED = {
     "codex-cli 0.175.0": "openai/codex@e238de1bcd1053af0d24da373a37391f5dd4df63 (tag rust-v0.175.0)",
     "codex-cli 0.177.3": "openai/codex@58a34cdec07973026e933ce8ee6d436df11d22b9 (tag rust-v0.177.3)",
     "codex-cli 0.179.0": "openai/codex@def35dcf1e9d26e96d542cbe87d9db15d088cb6b (tag rust-v0.179.0)",
+    "codex-cli 0.180.0": "openai/codex@cc8ab2ea5654c15673ca3095fee461c88429a0c3 (tag rust-v0.180.0)",
 }
 # The codex source the reasoning above rests on (paths under codex-rs/), each with what it decides
 # and the names in it the reasoning cites.  docs/probes/codex_upgrade_check.py compares these (and
@@ -164,6 +172,11 @@ CODEX_CLOUD_SOURCES = (
      ("cloud_config_bundle", "requirements.toml")),
     ("config/src/loader/managed_requirements.rs", "where requirements layers are read from",
      ("fn load_requirements_from_sources", "system_requirements_toml_file_with_overrides")),
+    # New in 0.180.0 (#447).
+    ("config/src/feature_policy.rs", "which feature settings are dropped: never one turned off",
+     ("fn blocked_request", "Some(false)")),
+    ("git-utils/src/trust.rs", "the project root, so which project config layers can load (peers._repo_dirs)",
+     ("fn find_checkout", "fn discover_git_checkout")),
 )
 CODEX_CLOUD_CONFIG = ("workspace-managed cloud config (loaded for some ChatGPT sign-ins, possibly fetched at launch) "
                       "isn't ruled out")
