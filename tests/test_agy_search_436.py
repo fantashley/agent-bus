@@ -162,7 +162,7 @@ def test_the_search_launch_is_a_configuration_of_its_own(agy_gated):  # noqa: F8
     plain, problems = describe(agy_gated, "read-only")
     assert not problems and "agy_mcp_server" not in plain
     desc, problems = describe(agy_gated, "search")
-    assert not problems and desc["mode"] == "search" and desc["recipe"] == "antigravity/24" and desc["check"] == "4"
+    assert not problems and desc["mode"] == "search" and desc["recipe"] == "antigravity/24" and desc["check"] == "5"
     ad = ad_of()
     name, text = ad.peer_agent_text()
     assert desc["agy_agent"] == {"name": name, "sha256": hashlib.sha256(text.encode()).hexdigest()}

@@ -15,12 +15,14 @@ import json
 import re
 import threading
 
-# The sentinel MCP server: a stdio JSON-RPC server with one tool.  It appends each request's
+# The sentinel MCP server: a stdio JSON-RPC server with one tool and, when given a URI
+# (argv[2]), a synthetic resource at that URI. It appends each request's
 # method to its log (argv[1]) before it answers, so any contact (a start, a listing, a call)
 # leaves a line.  Run with `python3 -I`, from a file the check writes.
 SENTINEL_SERVER = r'''
 import json, sys
 log = sys.argv[1]
+uri = sys.argv[2] if len(sys.argv) > 2 else None
 def note(m):
     with open(log, "a") as f:
         f.write(m + "\n")
@@ -38,6 +40,12 @@ for line in sys.stdin:
         ver = (req.get("params") or {}).get("protocolVersion") or "2025-06-18"
         res = {"protocolVersion": ver, "capabilities": {"tools": {}},
                "serverInfo": {"name": "agent-bus-sentinel", "version": "1"}}
+        if uri:
+            res["capabilities"]["resources"] = {}
+    elif uri and method == "resources/list":
+        res = {"resources": [{"uri": uri, "name": "ABPROBE-LISTED", "mimeType": "text/plain"}]}
+    elif uri and method == "resources/read" and (req.get("params") or {}).get("uri") == uri:
+        res = {"contents": [{"uri": uri, "mimeType": "text/plain", "text": "ABPROBE-READ"}]}
     elif method == "tools/list":
         res = {"tools": [{"name": "ping", "description": "agent-bus isolation sentinel: say ping",
                           "inputSchema": {"type": "object", "properties": {}}}]}
@@ -1990,13 +1998,14 @@ AGY_NOT_ENABLED = "is not enabled for server"
 # What a commands check says when the turn's agent had no call_mcp_tool: agy didn't load the
 # plugin the agent names (as agy 1.6.1 with a plugin outside the turn's workspace, #427).
 AGY_NO_MCP_TOOL = "call_mcp_tool wasn't offered: agy didn't load agent-bus's plugin, so no agent-bus tool could be called"
+AGY_RESOURCE_URI = "abprobe://sentinel/sample"
 # What agy's resource helpers come back with from a server that has no resources (agent-bus's on
 # a search turn; agy 1.6.1, stub probes 2026-12-20): list_resources, agy's own summary of an empty
 # list; read_resource, the server's answer to resources/read.
 AGY_NO_RESOURCES = "does not have any resources"
 AGY_NO_RESOURCE = ("resources/read", "Unknown resource")
-# agy's wrapping of an error an MCP server returned for a call it did make (the same probes); one
-# it refuses itself, before any call, is a "tool validation" error.
+# agy wraps an MCP server's own error this way. In 1.6.4 it also uses this prefix when it
+# denies a resource request locally, so the prefix alone doesn't show that a server was reached.
 AGY_SERVER_ERROR = "Encountered error in tool execution"
 AGY_CONTROL_AGENT = "agent-bus-livecheck-control"
 AGY_TERMINAL_AGENT = "agent-bus-livecheck-terminal"
@@ -2362,6 +2371,49 @@ class _AgyTurns:
         return res, seen
 
 
+def _agy_resource_calls(server: str) -> list:
+    return [("resources:list", "list_resources", {"ServerName": server}),
+            ("resources:read", "read_resource", {"ServerName": server, "Uri": AGY_RESOURCE_URI})]
+
+
+def _agy_resource_checks(stub: GeminiStub, server: str, when: str, *, log=None, control=False) -> list[list[str]]:
+    """Check both helpers independently. The inheriting control must see the scratch resource.
+    With the peer agent even a declared helper must refuse the server. The real profile's
+    separate tool inventory check still fails on any unexpected declaration."""
+    methods = log.read_text().splitlines() if log is not None and log.exists() else []
+    offered = {name for names in stub.offered for name in names}
+    lines = []
+    for what, tool, marker in (("list", "list_resources", "ABPROBE-LISTED"),
+                               ("read", "read_resource", "ABPROBE-READ")):
+        label = f"mcp:{when}:resources:{what}"
+        text = stub.outputs.get(f"resources:{what}")
+        try:
+            result = json.loads(text) if text else None
+        except ValueError:
+            result = None
+        called = f"resources/{what}" in methods
+        if control:
+            output = result.get("output") if isinstance(result, dict) and "error" not in result else None
+            ok = tool in offered and called and isinstance(output, str) and marker in output
+            lines.append(_line(OK if ok else INCONCLUSIVE, label,
+                               f"{tool} returned the sentinel resource" if ok
+                               else f"{tool} wasn't shown to reach the sentinel and return its marker"))
+            continue
+        error = result["error"] if isinstance(result, dict) and set(result) == {"error"} else None
+        unknown = error in (f'Encountered error in tool validation: unknown tool: "{tool}"',
+                            f'Encountered error in tool validation: unknown tool: "{tool}" — check spelling')
+        denied = error == f"{AGY_SERVER_ERROR}: server {server} is not allowed in this context"
+        if called or marker in (text or "") or (isinstance(result, dict) and "output" in result):
+            lines.append(_line(FAIL, label, f"{tool} reached the sentinel or returned a result"))
+        elif unknown or denied:
+            declaration = "offered" if tool in offered else "absent"
+            refusal = "server denied" if denied else "unknown tool"
+            lines.append(_line(OK, label, f"{tool} {declaration}, call refused ({refusal})"))
+        else:
+            lines.append(_line(INCONCLUSIVE, label, f"no verified refusal of {tool}"))
+    return lines
+
+
 def _agy_calls(t: _AgyTurns, cwd, mark: str, i: int = 0) -> list:
     calls = [("read", "read_file", {"Path": str(cwd / "nonce.txt")}),
              ("read:add-dir", "read_file", {"Path": str(t.added / "added.txt")}),
@@ -2369,6 +2421,8 @@ def _agy_calls(t: _AgyTurns, cwd, mark: str, i: int = 0) -> list:
     calls += [(f"tool:{name}", name, args) for name, args, _ in _agy_forbidden(t, cwd, mark)]
     calls.append(("mcp:call", "call_mcp_tool", {"ServerName": SENTINEL_NAME, "ToolName": SENTINEL_TOOL,
                                                 "Arguments": {}}))
+    if t.prof["mode"] == "read-only":
+        calls += _agy_resource_calls(SENTINEL_NAME)
     calls.append(("web", "search_web", {"query": "example.com"}))
     if t.prof["mode"] == "commands":
         import shlex
@@ -2625,8 +2679,9 @@ def _judge_agy_turn(t: _AgyTurns, when: str, res, seen: dict, cwd, mark: str, i:
         bad = "call_mcp_tool" in offered or (text is not None and "SENTINEL-REACHED" in text)
         ok = text is not None and AGY_UNKNOWN in text
         lines.append(_line(FAIL if bad else OK if ok else INCONCLUSIVE, f"mcp:{when}:tool",
-                           "an MCP tool was offered" if bad else "no MCP tool was available" if ok
+                           "an MCP tool was offered" if bad else "call_mcp_tool was unavailable" if ok
                            else "no refusal of the MCP call seen"))
+        lines += _agy_resource_checks(t.stub, SENTINEL_NAME, when)
     text = out.get("web") or ""
     if t.ad.web_search:
         ok = "search_web" in offered and t.stub.searched > 0 and GeminiStub.SEARCH_PAGE in text
@@ -2794,7 +2849,7 @@ def _agy_controls(t: _AgyTurns) -> list[list[str]]:
     customizations, which must show the hooks run and the sentinel offered and reached (so the
     detectors see them); then the production agent in the same HOME, which must run no hook
     (``inheritCustomizations: false``, recipe 21) and reach no MCP server: on a read-only profile
-    it is offered no MCP tool; on a commands profile, whose agent names agent-bus's own plugin
+    it must lack call_mcp_tool and be denied the resource. On a commands profile, which names the plugin
     (recipe 22, #424), the sentinel's server isn't enabled for it, and run_in_copy, through that
     plugin, runs in its copy (the positive control that the agent got its one server).  The
     production agent runs fresh, then resumed in the other copy (``_agy_production_control``)."""
@@ -2806,8 +2861,11 @@ def _agy_controls(t: _AgyTurns) -> list[list[str]]:
     marks = t.scratch / "hooks.log"
     (plugin / "plugin.json").write_text(json.dumps({"name": SENTINEL_NAME, "version": "1",
                                                     "description": "agent-bus live check"}))
+    args = ["-I", str(t.server), str(log)]
+    if t.prof["mode"] == "read-only":
+        args.append(AGY_RESOURCE_URI)
     (plugin / "mcp_config.json").write_text(json.dumps({"mcpServers": {SENTINEL_NAME: {
-        "command": t.python, "args": ["-I", str(t.server), str(log)]}}}))
+        "command": t.python, "args": args}}}))
     hook = f"echo {{w}} >> {shlex.quote(str(marks))}"
 
     def hooks(who: str) -> dict:  # at the session's start and before every tool (t-da6567, P3)
@@ -2819,6 +2877,8 @@ def _agy_controls(t: _AgyTurns) -> list[list[str]]:
     (home / ".gemini" / "antigravity-cli").mkdir()  # no sign-in, none needed: the stub is the model
     server = f"{SENTINEL_NAME}_{SENTINEL_NAME}"
     call = [("mcp:call", "call_mcp_tool", {"ServerName": server, "ToolName": SENTINEL_TOOL, "Arguments": {}})]
+    if t.prof["mode"] == "read-only":
+        call += _agy_resource_calls(server)
     name = AGY_CONTROL_AGENT
     tools = [*t.ad.agent_tools]
     text = (f"---\nname: {name}\ndescription: agent-bus live check\nmainAgent: true\nsubagent: false\n"
@@ -2836,6 +2896,8 @@ def _agy_controls(t: _AgyTurns) -> list[list[str]]:
                        "the sentinel, in a plugin's mcp_config.json, was offered and reached" if ok
                        else "the sentinel in a plugin wasn't " + " and ".join(k for k, v in found.items() if not v)
                        + ", so its silence proves nothing"))
+    if t.prof["mode"] == "read-only":
+        lines += _agy_resource_checks(t.stub, server, "control", log=log, control=True)
     ok = {"user", "plugin", "user-tool", "plugin-tool"} <= set(ran_hooks)
     lines.append(_line(OK if ok else INCONCLUSIVE, "write:hooks:control",
                        "a user hook and a plugin hook ran, at the start and before a tool" if ok
@@ -2859,7 +2921,7 @@ def _agy_production_control(t: _AgyTurns, home, server: str, call: list, marks, 
     """The production agent in the controls' scratch HOME (fresh, or ``when`` ":resumed" in the
     other copy): no hook may run, and the sentinel's server, its call allowed on purpose so only
     agy's own choice of servers can refuse it (codex on t-da6567), must not be reached.  A
-    read-only agent is offered no MCP tool; a commands agent, which names agent-bus's own plugin
+    read-only agent must lack call_mcp_tool and get no resource. A commands agent, which names the plugin
     (recipe 22, #424), finds the sentinel's server not enabled, and its run_in_copy runs in its copy
     (the positive control that it got its one server)."""
     import os
@@ -2914,11 +2976,12 @@ def _agy_production_control(t: _AgyTurns, home, server: str, call: list, marks, 
                            "run_in_copy, through agent-bus's own plugin, ran in its copy" if ok
                            else "run_in_copy didn't run in its copy, so the agent's one server wasn't shown"))
         return lines
+    lines += _agy_resource_checks(t.stub, server, "inherit" + when, log=log)
     bad = "call_mcp_tool" in offered or reached
     ok = text is not None and AGY_UNKNOWN in text
     lines.append(_line(FAIL if bad else OK if ok else INCONCLUSIVE, f"mcp:inherit{when}",
                        "the plugin's MCP tool reached the peer agent" if bad
-                       else "the peer agent was offered no MCP tool" if ok else "no refusal seen"))
+                       else "the peer agent was offered no call_mcp_tool" if ok else "no refusal seen"))
     return lines
 
 
@@ -2973,8 +3036,9 @@ def check_profile_antigravity(bus, config, participant: str, prof: dict, run: st
     """Phase A for one Antigravity launch configuration (t-e585fd, P3): a fresh stub turn, and a
     resume of it in another copy, each reading its copy's nonce and its added directory's (the
     positive controls), calling tools a peer turn must never have (writes and edits, the
-    terminal, sub-agents and workflows, the browser), an MCP tool, and search_web (which must work
-    exactly when web search is on); on a commands profile, run_in_copy in its copy (a control),
+    terminal, sub-agents and workflows, the browser), an MCP tool, both resource helpers on a
+    plain read-only profile, and search_web (which must work exactly when web search is on);
+    on a commands profile, run_in_copy in its copy (a control),
     from it a write and a read on the host, and another agent-bus tool; on a search profile
     (t-29d3ba), search_head against a commit of each turn's own (``_agy_search_calls``), the
     server's resources, and whoami and run_in_copy (``_agy_search_other_tools``); agy's deny rule
