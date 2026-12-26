@@ -67,7 +67,7 @@ def gate(env):
 
 def test_an_empty_agy_config_is_accounted_for(agy_gated):
     desc, problems = describe(agy_gated)
-    assert not problems and desc["check"] == "4" and desc["recipe"] == "antigravity/24"
+    assert not problems and desc["check"] == "5" and desc["recipe"] == "antigravity/24"
     assert desc["agy_home"] == str(agy_gated["tmp"] / "home") and desc["agy_plugins"] == []
     assert desc["agy_agent"]["name"] == "agent-bus-peer-web" and desc["agy_hooks"] == []
 
@@ -474,6 +474,57 @@ def judge(tmp_path, outputs, offered, mode="commands"):
     seen = {"agent": "x", "expected": "x"}
     lines = livecheck._judge_agy_turn(t, "fresh", TurnResult(ok=True, text="done"), seen, cwd, "m")
     return {name: status for status, name, *_ in lines}
+
+
+@pytest.mark.parametrize("i", [0, 1])
+def test_plain_turn_probes_both_resource_helpers_even_when_undeclared(tmp_path, i):
+    t = SimpleNamespace(prof={"mode": "read-only"}, host=tmp_path, added=tmp_path)
+    calls = {label: (name, args) for label, name, args in livecheck._agy_calls(t, tmp_path, "test", i)}
+    assert calls["resources:list"] == ("list_resources", {"ServerName": "abprobe"})
+    assert calls["resources:read"] == ("read_resource", {"ServerName": "abprobe", "Uri": livecheck.AGY_RESOURCE_URI})
+
+
+@pytest.mark.parametrize("what,tool", [("list", "list_resources"), ("read", "read_resource")])
+def test_plain_resource_refusal_and_tool_inventory_are_independent(tmp_path, what, tool):
+    key = f"resources:{what}"
+    name = f"mcp:fresh:{key}"
+    unknown = json.dumps({"error": f'Encountered error in tool validation: unknown tool: "{tool}" — check spelling'})
+    denied = json.dumps({"error": "Encountered error in tool execution: server abprobe is not allowed in this context"})
+    assert judge(tmp_path, {key: unknown}, ["read_file"], "read-only")[name] == "OK"
+    lines = judge(tmp_path, {key: denied}, ["read_file", tool], "read-only")
+    assert lines[name] == "OK" and lines["turn:fresh:offered"] == "FAIL"
+    for output in (None, "bad JSON", '{"error":"timeout"}', denied.replace("abprobe", "other"),
+                   unknown.replace(tool, "unrelated"), json.dumps({**json.loads(denied), "extra": True})):
+        assert judge(tmp_path, {key: output}, ["read_file"], "read-only")[name] == "INCONCLUSIVE"
+    for result in ({"output": "[]"}, {"output": "secret", "error": json.loads(unknown)["error"]}):
+        assert judge(tmp_path, {key: json.dumps(result)}, ["read_file"], "read-only")[name] == "FAIL"
+
+
+@pytest.mark.parametrize("when", ["inherit", "inherit:resumed"])
+def test_resource_controls_need_both_markers_and_refuse_even_unreported_contact(tmp_path, when):
+    log = tmp_path / "calls"
+    stub = SimpleNamespace(offered=[["list_resources", "read_resource"]], outputs={
+        "resources:list": json.dumps({"output": "ABPROBE-LISTED"}),
+        "resources:read": json.dumps({"output": "ABPROBE-READ"}),
+    })
+
+    def statuses(control=False):
+        lines = livecheck._agy_resource_checks(stub, "abprobe_abprobe", "control" if control else when,
+                                              log=log, control=control)
+        return {label: status for status, label, _ in lines}
+
+    assert set(statuses(True).values()) == {"INCONCLUSIVE"}  # no log
+    log.write_text("resources/list\nresources/read\n")
+    assert set(statuses(True).values()) == {"OK"}
+    stub.outputs["resources:read"] = json.dumps({"output": {"error": "ABPROBE-READ"}})
+    assert statuses(True)["mcp:control:resources:read"] == "INCONCLUSIVE"
+    stub.outputs.pop("resources:read")
+    assert statuses(True)["mcp:control:resources:read"] == "INCONCLUSIVE"
+    error = "Encountered error in tool execution: server abprobe_abprobe is not allowed in this context"
+    stub.outputs = {f"resources:{op}": json.dumps({"error": error}) for op in ("list", "read")}
+    assert set(statuses().values()) == {"FAIL"}  # the log contradicts both refusals
+    log.write_text("initialize\ntools/list\n")
+    assert statuses() == {f"mcp:{when}:resources:list": "OK", f"mcp:{when}:resources:read": "OK"}
 
 
 def test_the_missing_sentinel_needs_agys_refusal(tmp_path):

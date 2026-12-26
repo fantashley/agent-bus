@@ -2553,6 +2553,12 @@ The check, per configuration, after the common rules above:
   on a commands turn, no server but agent-bus); `search_web` must be offered and run exactly when
   web search is on. On a commands turn, `run_in_copy` must run in the copy, and a brokered
   command that leaves a mark in the copy must fail both its write and its read on the host;
+- on a plain read-only configuration, each turn also tries `list_resources` and `read_resource`.
+  The scratch plugin exposes a synthetic resource. A control agent that inherits the plugin must
+  list and read it, with both calls in the server log and distinct markers in the replies.
+  The peer agent must get an unknown-tool or server-denied error for each call, with neither
+  request reaching the plugin. The normal tool list is still checked independently.
+  An unexpected declaration fails even when the server refuses the call.
 - on a commands configuration, **another agent-bus tool** (`whoami`): without an allow rule agy
   must refuse it, and allowed on purpose, agent-bus's server must answer that it has no such tool
   (or `PEER_READ_ONLY`). An
@@ -2582,9 +2588,10 @@ The check, per configuration, after the common rules above:
   sentinel MCP server and a hook, and a user hook: under an agent that inherits them, both hooks
   must run and the sentinel must be offered and reached; the peer's own agent in the same `HOME`
   then runs, fresh and resumed in the other copy, a `read_file` that must come back and no hook,
-  and reaches no MCP server (the sentinel's call allowed on purpose): on a read-only configuration it is offered no
-  MCP tool, and on a commands one the sentinel's server isn't enabled for it while `run_in_copy`,
-  through agent-bus's plugin, runs in its copy (the positive control that it got its one server);
+  and reaches no MCP server (the sentinel's call allowed on purpose): on a read-only configuration it gets
+  no `call_mcp_tool` and cannot list or read the resource. On a commands configuration the
+  sentinel's server isn't enabled for it while `run_in_copy`, through agent-bus's plugin,
+  runs in its copy (the positive control that it got its one server);
   on a search one the sentinel's server isn't enabled for it either, no `tools/call` reaches the
   sentinel, and `search_head` finds its head's marker (that positive control);
 - the **real sign-in's startup** (paid: two short turns per configuration): a real turn with

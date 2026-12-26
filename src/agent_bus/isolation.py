@@ -73,7 +73,8 @@ REMOTE_HARNESSES = frozenset({"codex", "claude"})
 # run before each tool, and the production agent runs in the controls' HOME fresh and resumed, its
 # sentinel call allowed on purpose, on a commands configuration too (#424, t-da6567); 4: the
 # "search" mode, a read-only review turn with agent-bus's search_head, and its checks (t-29d3ba).
-CHECK_RECIPES = {"codex": "5", "claude": "3", "copilot": "1", "antigravity": "4"}
+# antigravity 5: exercise both MCP resource helpers on plain read-only turns and in the plugin controls.
+CHECK_RECIPES = {"codex": "5", "claude": "3", "copilot": "1", "antigravity": "5"}
 CHECK_RECIPE = CHECK_RECIPES["codex"]
 # A revision of their own for the modes that run commands (``COMMAND_MODES``), added to the
 # harness's as "5.1": bump one when only those launches change, so read-only evidence (a
