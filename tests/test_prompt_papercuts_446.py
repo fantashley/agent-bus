@@ -117,8 +117,11 @@ def test_no_length_loses_the_end_of_the_prompt(env):
     """codex-1 of t-737051: with long paths, each part more took so much from part 1 that eight
     tries didn't settle the number of parts, and the last one was dropped."""
     d = env["tmp"]
-    for k in range(5):
+    # As deep as the platform allows, up to 5 levels: macOS caps a path at 1024 bytes.
+    room = os.pathconf(d, "PC_PATH_MAX") - len(str(d).encode()) - 128  # for the part files' names
+    for k in range(min(5, room // 235)):
         d = d / (f"d{k}" + "p" * 230)
+    assert d != env["tmp"]
     d.mkdir(parents=True)
     line = "+x\n"
     for size in (100_502, 101_000, 140_000, 400_000):
@@ -158,6 +161,12 @@ def test_the_broker_finds_only_what_its_sandbox_shows(env, tmp_path):
     (tools / "rg").symlink_to(elsewhere / "alias" / "rg")
     assert not finds("rg") and broker.runs(str(tools / "rg"), None, [])
     assert not broker.runs(str(tools / "rg"), None, [str(elsewhere)])
+    # And through a plain one that isn't, left again with "..".
+    (tools / "make").symlink_to("../elsewhere/../tools/real/rg")
+    assert not finds("make") and broker.runs(str(tools / "make"), None, [])
+    # A directory above a mounted one is there.
+    (tools / "git").symlink_to("../tools/real/rg")
+    assert finds("git")
     (tools / "loop").symlink_to("loop")
     assert not broker.runs(str(tools / "loop"), None, [])
 
@@ -190,15 +199,17 @@ def test_live_the_broker_finds_what_a_command_in_the_sandbox_does(env, tmp_path,
     (elsewhere / "alias").symlink_to(tools / "real")
     (tools / "ab-alias").symlink_to(elsewhere / "alias" / "ab-alias")
     monkeypatch.setenv("PATH", f"{tools}:{os.environ['PATH']}")
+    (tools / "ab-dots").symlink_to("../elsewhere/../tools/real/ab-alias")
+    (tools / "ab-above").symlink_to("../tools/real/ab-alias")
     # Names no host has, for the ones that must be missing: CI's runner has a cargo of its own.
-    names = (*worker.RUNTIMES, "ab-linked", "ab-alias")
+    names = (*worker.RUNTIMES, "ab-linked", "ab-alias", "ab-dots", "ab-above")
     _, path = grant()
     spec = broker.load_spec(spec_env(path))
     r = broker.run(spec, "for t in " + " ".join(names) + '; do command -v "$t" >/dev/null && echo "$t"; done; :', 30)
     finds = broker.finds(os.environ["PATH"], [], sorted({*broker.masked_paths(), *spec.masked}))
     found = [n for n in names if finds(n)]
     assert r.output.split() == found
-    assert "node" in found and "ab-linked" not in found and "ab-alias" not in found
+    assert "node" in found and [n for n in found if n.startswith("ab-")] == ["ab-above"]
 
 
 @pytest.mark.parametrize("agent", ["codex", "claude", "antigravity"])

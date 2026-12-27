@@ -411,12 +411,13 @@ def sandbox_path(path: str, extra: list[str], masked: list[str]) -> tuple[str, l
 
 def runs(file: str, bound: list[str] | None, masked: list[str], links: list[str] = ()) -> bool:
     """Whether a sandboxed command could run ``file`` (absolute): an executable, followed one path
-    component at a time, whose every symlink is there too (codex-3 of t-737051): in one of
-    ``bound``, the directories mounted (None: the whole filesystem is), or one of ``links``,
-    symlinks re-created there; and nothing on the way in a ``masked`` path."""
+    component at a time, whose every step is there too (codex-3 of t-737051): in one of
+    ``bound``, the directories mounted (None: the whole filesystem is), a directory above one, or
+    one of ``links``, symlinks re-created there; and nothing on the way in a ``masked`` path."""
     if not (os.path.isfile(file) and os.access(file, os.X_OK)):
         return False
     shown = lambda p: bound is None or any(_inside(p, b) for b in bound)  # noqa: E731
+    above = lambda p: any(_inside(m, p) for m in [*(bound or []), *links])  # noqa: E731
     here, todo, followed = "/", file.split("/")[::-1], 0
     while todo:
         part = todo.pop()
@@ -429,6 +430,8 @@ def runs(file: str, bound: list[str] | None, masked: list[str], links: list[str]
         if any(_inside(p, m) for m in masked):
             return False
         if not os.path.islink(p):
+            if not (shown(p) or above(p)):
+                return False
             here = p
             continue
         followed += 1
