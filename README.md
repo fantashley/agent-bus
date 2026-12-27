@@ -453,7 +453,12 @@ same things in parallel:
   interdiff, a run of over 150 added lines in a changed data file likewise shows its first 12
   and the rest's line range in the copy, removed lines kept; and a long one-line change, one
   line of 256 bytes or more replaced by one, is cut to the change, its unchanged start and end
-  replaced by a count, with its line in the copy), the commit messages of base..head, and an optional
+  replaced by a count, with its line in the copy; a changed lockfile or generated project file
+  (`*.lock`, `package-lock.json`, `pnpm-lock.yaml`, `go.sum` and the like, `*.pbxproj`,
+  `*.xcscheme`) with over 150 changed lines or 24,000 bytes of diff shows its hunk headers and
+  removed lines only, and a new one is cut as a data file is; those files and every summarized
+  one come after the rest of the diff, and binary files last, in one list with each one's status
+  and path), the commit messages of base..head, and an optional
   `testing` note from `request_review` saying how you tested the head. After the diff (#393), a
   reviewer on this machine gets the structure of each large changed `.json` file (over 150 lines
   or 24,000 bytes; at most four, 1 KiB each, read whole from the head's copy, up to 1 MiB a file):
@@ -1674,8 +1679,9 @@ of the repository, and the commits needn't be pushed anywhere.
 - **Not in a remote review:** `read_repos`, `upstream_sources`, commands, and check-ins partway
   through a pass. A repository whose config turns web search off (`"web_search": false`) takes
   no remote reviewer at all: the other machine launches its CLI with its own settings, and
-  nothing yet makes it hold to that one. The diff is sent as git gives it, so a large new data
-  file isn't summarized as it is for a reviewer on this machine.
+  nothing yet makes it hold to that one. No text of the diff is left out, so a large data
+  file or lockfile isn't summarized as it is for a reviewer on this machine; generated files
+  still come last, and binary files in one list.
 
 On the other machine a review leaves, besides what a discussion leaves, that one `head/` tree
 per review thread and reviewer. It holds 32 of them at most, unfinished uploads included: a new
