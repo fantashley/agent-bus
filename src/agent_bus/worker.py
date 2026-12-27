@@ -2913,6 +2913,7 @@ class Worker:
         # one-line changes cut to the change, and on the interdiff long runs added to a changed
         # data file collapsed (#393, t-170193 P4): each hidden line readable in the copy.  Only
         # now, so the interdiff checks above compared the diffs as git gave them (codex-3).
+        # Generated files, summaries and binary files come last (#450, t-4c3130 P3).
         if not cfg.is_remote(reviewer):
             full_diff = self.summarize_data(full_diff, snap)
             if resume and not pushback:
@@ -2923,6 +2924,10 @@ class Worker:
             # the copy lacks (#18 stage 2, t-d9e1d6 P2).  So the whole of both, or no pass.
             # Never summarized (codex-1): a summary names this machine's copy, counts on files
             # the tree sent there may leave out, and would hide that git's diff was clipped.
+            # Only reordered, its binary files listed once (#450), which hides no text.
+            full_diff = self.arrange_diff(full_diff)
+            if resume and not pushback:
+                inter = self.arrange_diff(inter)
             why = self.remote_review_blocked(reviewer, snap, [full_diff] + ([inter] if resume and not pushback else []))
             if why:
                 self.park_failed_pass(reviewer, why, retryable=False)
@@ -3580,7 +3585,7 @@ class Worker:
         if not brief:  # a first pass's history line, for first_top (#393)
             self.top_history = ""
         cut = not brief and diff is not None and (
-            "\n[... diff truncated" in diff or (isinstance(diff, Diff) and diff.raw is not None and diff.raw != str(diff))
+            "\n[... diff truncated" in diff or (isinstance(diff, Diff) and not diff.whole)
             or "\n[... " in self.commit_log(refs))
         out = self._reading_note(refs, snap, listing, since, brief, path_note, moved, pointer, cut)
         try:
@@ -4374,21 +4379,42 @@ class Worker:
         return Diff(self._cap_diff(diff), diff_overview(diff), raw=diff)
 
     def summarize_data(self, diff, snap: snapshot.Snapshot, interdiff: bool = False):
-        """``diff`` (a Diff) with its large new data files summarized against ``snap`` (see
-        summarize_data_files), its long one-line changes cut to the change (compact_long_lines,
-        #393) and, on an ``interdiff``, its long runs of lines added to a changed data file
-        collapsed (collapse_data_runs, #393), capped again from the uncapped text, so what
-        that saves goes to the files after it; anything else as it is.  ``plain``: the diff
-        with only the data files summarized, capped, for the usage search (which looks at
-        the names on whole changed lines)."""
+        """``diff`` (a Diff) with its large new data files (summarize_data_files) and large changed
+        generated files (summarize_generated, #450) summarized against ``snap``, its long one-line
+        changes cut to the change (compact_long_lines, #393) and, on an ``interdiff``, its long
+        runs of lines added to a changed data file collapsed (collapse_data_runs, #393), then
+        arranged (arrange_diff)."""
         if not isinstance(diff, Diff) or diff.raw is None or not snap.path:
-            return diff
+            return self.arrange_diff(diff)
         summed = summarize_data_files(diff.raw, snap)
-        short = compact_long_lines(collapse_data_runs(summed, snap) if interdiff else summed, snap)
-        if short == diff.raw:
+        short = summarize_generated(summed, snap)
+        if interdiff:
+            short = collapse_data_runs(short, snap)
+        return self.arrange_diff(diff, compact_long_lines(short, snap), summed)
+
+    def arrange_diff(self, diff, shown: str | None = None, plain: str | None = None):
+        """``diff`` (a Diff) as the reviewer reads it: ``shown`` (its text once summarized; the raw
+        diff by default) with generated files and summaries after the rest and binary files in one
+        list at the end (arrange, #450), capped again from the uncapped text, so what that saves
+        goes to the files after it; anything else, or a diff none of it changes, as it is.
+        ``plain``: the text with whole changed lines (only new data files summarized), arranged
+        and capped too, for the usage search; it keeps the binary files' sections, all of them,
+        whose deleted names that search looks for."""
+        if not isinstance(diff, Diff) or diff.raw is None:
             return diff
-        return Diff(self._cap_diff(short), diff.overview, raw=diff.raw,
-                    plain=None if short == summed else self._cap_diff(summed))
+        shown = diff.raw if shown is None else shown
+        rest, rows, _ = arrange(shown)
+        out = rest + rows
+        if out == diff.raw:
+            return diff
+        capped = self._cap_diff(out)
+        text, _, sections = arrange(diff.raw if plain is None else plain)
+        # The binary files' sections after the cap, which would cut them first (codex-2 of t-f92f4b).
+        plain = self._cap_diff(text) if text else ""
+        if sections:
+            plain += ("" if not plain or plain.endswith("\n") else "\n") + sections
+        return Diff(capped, diff.overview, raw=diff.raw, plain=None if plain == capped else plain,
+                    whole=shown == diff.raw and capped == out)
 
     def json_shapes(self, diff, snap: snapshot.Snapshot | None, reviewer: str, what: str, marked: bool = True) -> str:
         """The structure of the large ``.json`` files ``diff`` changes (jsonshape, #393, settled
@@ -4412,7 +4438,9 @@ class Worker:
                 changed.setdefault(paths[1], []).extend(
                     n for l, n in zip(lines, nums) if n is not None and l.startswith("+"))
             try:
-                body = jsonshape.block(snap.path, list(changed.items()), DATA_LINES, DATA_BYTES)
+                # Generated ones (package-lock.json) last: only the first few are shown (#450).
+                files = sorted(changed.items(), key=lambda f: is_generated(f[0]))
+                body = jsonshape.block(snap.path, files, DATA_LINES, DATA_BYTES)
             except Exception as e:  # noqa: BLE001 (never what fails a review)
                 body = ""
                 self.event("json_shapes", f"no JSON structure: {e!r}")
@@ -4666,8 +4694,23 @@ def is_data_file(path: str) -> bool:
     return ext in DATA_EXT or (ext not in _CODE_EXT and bool(_DATA_DIR.search(path)))
 
 
+# Files a tool writes (#450, settled with codex in t-4c3130): lockfiles (any *.lock, and the names
+# below) and Xcode's project files.  They come after the rest of a reviewer's diff, and a large
+# one is summarized (summarize_data_files when new, summarize_generated when changed).
+_GENERATED_NAMES = frozenset({"package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "packages.lock.json",
+                              "go.sum", "go.work.sum", "package.resolved", "cartfile.resolved", "gradle.lockfile",
+                              "buildscript-gradle.lockfile", ".terraform.lock.hcl"})
+_GENERATED_EXT = (".lock", ".pbxproj", ".xcscheme")
+
+
+def is_generated(path: str) -> bool:
+    """Whether ``path`` is a lockfile or a generated project file, by its name."""
+    name = path.rsplit("/", 1)[-1].lower()
+    return name in _GENERATED_NAMES or name.endswith(_GENERATED_EXT)
+
+
 def summarize_data_files(diff: str, snap: snapshot.Snapshot) -> str:
-    """``diff`` with each large new data file the copy ``snap`` holds cut to its headers and
+    """``diff`` with each large new data or generated file the copy ``snap`` holds cut to its headers and
     first DATA_HEAD added lines, and a note with its size and its path in the copy (#161).
     Code files, changed or deleted files and files not in the copy are never cut here."""
     if not snap.path:
@@ -4679,7 +4722,8 @@ def summarize_data_files(diff: str, snap: snapshot.Snapshot) -> str:
         paths = _header_paths(first[len("diff --git "):]) if first.startswith("diff --git ") else None
         lines = section.split("\n")
         start = next((i for i, l in enumerate(lines) if l.startswith("@@")), None)
-        if (not paths or start is None or not is_data_file(paths[1]) or paths[1] not in have
+        if (not paths or start is None or paths[1] not in have
+                or not (is_data_file(paths[1]) or is_generated(paths[1]))
                 or not any(l.startswith("new file mode ") for l in lines[:start])):
             out.append(section)
             continue
@@ -4694,13 +4738,118 @@ def summarize_data_files(diff: str, snap: snapshot.Snapshot) -> str:
         shown = sum(1 for l in kept if l.startswith("+"))
         path = paths[1]
         # By its relative path: the short block at the top gives the copy's (#393).
-        note = (f"[agent-bus: new data file {path} summarized: {len(added)} lines, {len(section.encode()):,} bytes "
+        kind = "generated" if is_generated(path) else "data"
+        note = (f"{SUMMARY_MARK}new {kind} file {path} summarized: {len(added)} lines, {len(section.encode()):,} bytes "
                 f"of diff; only its first lines are shown. Read it in full in the head's copy (its path is at "
                 f"the top): {path}]")
         more = [f"[... {len(added) - shown} more added lines of {path} not shown ...]"] if len(added) > shown else []
         out.append("\n".join(lines[:start] + [note] + kept + more)
                    + ("\n" if section.endswith("\n") else ""))
     return "".join(out)
+
+
+# What a summarized section's note starts with, at the start of a line, where a diff's own text
+# never has it: arrange tells a summary by it.
+SUMMARY_MARK = "[agent-bus summary: "
+
+
+def summarize_generated(diff: str, snap: snapshot.Snapshot) -> str:
+    """``diff`` with each changed generated file (is_generated) that has more than DATA_LINES
+    changed lines, or a section over DATA_BYTES, cut to its headers, hunk headers and removed
+    lines, under a note (#450).  Each run of added or context lines is replaced by its line range
+    in the head's copy ``snap``, in place, so a reviewer can still tell which entry changed
+    (codex-1 of t-f92f4b); the removed ones, which the copy lacks, stay (codex in t-4c3130).  New files are summarize_data_files'; a deleted file, one the copy
+    lacks and one with a left-out line over HEAD_READABLE_LINE are never cut."""
+    if not snap.path:
+        return diff
+    have = set(snap.files)
+    out: list[str] = []
+    for section, lines, paths in _sections(diff):
+        start = next((i for i, l in enumerate(lines) if l.startswith("@@")), None)
+        if (not paths or start is None or not is_generated(paths[1]) or paths[1] not in have
+                or any(l.startswith(("new file mode ", "deleted file mode ")) for l in lines[:start])):
+            out.append(section)
+            continue
+        nums = _head_lines(lines)
+        added = removed = 0
+        kept: list[str] = []
+        readable = True
+        i = start
+        while i < len(lines):
+            op, n = lines[i][:1], nums[i]
+            if n is None:
+                removed += op == "-"
+                # "\ No newline at end of file" goes with the line before it.
+                if op in ("@", "-") or (op == "\\" and lines[i - 1].startswith("-")):
+                    kept.append(lines[i])
+                i += 1
+                continue
+            while i < len(lines) and nums[i] is not None and lines[i][:1] == op:
+                readable = readable and len(lines[i].encode()) <= HEAD_READABLE_LINE
+                added += op == "+"
+                i += 1
+            end = nums[i - 1]
+            kept.append(f"[{'+' if op == '+' else '='}{n if n == end else f'{n}-{end}'}]")
+        size = len(section.encode())
+        path = snapshot.escaped(paths[1])
+        note = (f"{SUMMARY_MARK}generated file {path} summarized: +{added} -{removed} lines, {size:,} bytes of diff. "
+                f"Every removed line is here; [+a-b] stands for added lines a-b and [=a-b] for unchanged ones. Read "
+                f"those lines in the head's copy (its path is at the top): {path}]")
+        short = "\n".join(lines[:start] + [note] + kept) + "\n"
+        if (added + removed <= DATA_LINES and size <= DATA_BYTES) or not readable or len(short.encode()) >= size:
+            out.append(section)
+        else:
+            out.append(short)
+    return "".join(out)
+
+
+def _binary_row(lines: list[str], paths: tuple[str, str]) -> str | None:
+    """A binary file's section as one row: its status, path, a rename's or copy's old path, and
+    its mode when it changed or isn't 100644 (the copy's own files may not show it); None for
+    another section."""
+    if any(l.startswith("@@") for l in lines) or \
+            not any(l.startswith("Binary files ") and l.endswith(" differ") for l in lines):
+        return None
+    status, frm, mode = "M", "", ""
+    for l in lines[1:]:
+        if m := re.fullmatch(r"(new|deleted) file mode (\d+)", l):
+            status, mode = "A" if m[1] == "new" else "D", m[2]
+        elif l.startswith(("rename from ", "copy from ")):
+            status, frm = l[0].upper(), f" (from {snapshot.escaped(paths[0])})"
+        elif m := re.fullmatch(r"index \S+ (\d+)|old mode (\d+)", l):
+            mode = m[1] or m[2]
+        elif m := re.fullmatch(r"new mode (\d+)", l):
+            mode += f" -> {m[1]}"
+    return f"{status} {snapshot.escaped(paths[1])}{frm}" + (f" (mode {mode})" if mode not in ("", "100644") else "")
+
+
+def arrange(diff: str) -> tuple[str, str, str]:
+    """``diff`` in the order a reviewer reads it (#450): (its text files' sections, generated
+    (is_generated) and summarized ones after the rest, each group in git's order; the list of its
+    binary files, a row each, which comes last; those files' own sections)."""
+    rest: list[str] = []
+    last: list[str] = []
+    binary: list[str] = []
+    rows: list[str] = []
+    for section, lines, paths in _sections(diff):
+        if paths and not section.endswith("\n"):
+            section += "\n"
+        row = _binary_row(lines, paths) if paths else None
+        if row is not None:
+            rows.append(row + "\n")
+            binary.append(section)
+        elif paths and (is_generated(paths[1]) or any(l.startswith(SUMMARY_MARK) for l in lines)):
+            last.append(section)
+        else:
+            rest.append(section)
+    listed = ""
+    if rows:
+        n = len(rows)
+        # No row starts with a diff line's "+", "-", " " or "@".
+        listed = (f"[agent-bus: {n} binary file{'s' if n != 1 else ''}, listed here in place of a diff entry each "
+                  "(A added, M modified, D deleted, R renamed, C copied; mode 100644 unless given):]\n" + "".join(rows))
+    text = "".join(rest + last)
+    return text if rows or diff.endswith("\n") else text.removesuffix("\n"), listed, "".join(binary)
 
 
 # Long one-line changes (#393, t-170193 P4): reviewers struggled to compare long rule
@@ -4759,12 +4908,21 @@ def read_text(path: str, limit: int) -> tuple[str | None, str]:
 
 
 def _sections(diff: str) -> list[tuple[str, list[str], tuple[str, str] | None]]:
-    """``diff``'s per-file sections: each one's text, its lines and its (old, new) paths."""
+    """``diff``'s per-file sections: each one's text, its lines and its (old, new) paths, a rename's
+    or copy's by its own lines, since the first line can be read two ways (codex-5 of t-f92f4b)."""
     out = []
     for section in re.split(r"(?m)^(?=diff --git )", diff):
         first = section.split("\n", 1)[0]
         paths = _header_paths(first[len("diff --git "):]) if first.startswith("diff --git ") else None
-        out.append((section, section.split("\n"), paths))
+        lines = section.split("\n")
+        for l in lines[1:] if paths else ():
+            if l.startswith("@@"):
+                break
+            if l.startswith(("rename from ", "copy from ")):
+                paths = git_unquote(l.split(" from ", 1)[1]), paths[1]
+            elif l.startswith(("rename to ", "copy to ")):
+                paths = paths[0], git_unquote(l.split(" to ", 1)[1])
+        out.append((section, lines, paths))
     return out
 
 
@@ -4773,12 +4931,13 @@ def _head_lines(lines: list[str]) -> list[int | None]:
     line in a hunk; None for any other (a header, a removed line, a note agent-bus added)."""
     out: list[int | None] = []
     at: int | None = None
-    for line in lines:
+    for i, line in enumerate(lines):
         m = _HUNK_START.match(line)
         if m:
             at = int(m.group(1))
             out.append(None)
-        elif at is not None and line[:1] in ("+", " "):
+        # "": a blank context line without its space (diff.suppressBlankEmpty), but not the text's end.
+        elif at is not None and (line[:1] in ("+", " ") or (not line and i < len(lines) - 1)):
             out.append(at)
             at += 1
         else:
@@ -4877,7 +5036,7 @@ def collapse_data_runs(diff: str, snap: snapshot.Snapshot) -> str:
                 j += 1
             run = lines[i:j]
             # By its relative path, as compact_long_lines's: the copy's is at the top (#393).
-            note = (f"[agent-bus: {len(run) - DATA_HEAD} more added lines not shown: lines "
+            note = (f"{SUMMARY_MARK}{len(run) - DATA_HEAD} more added lines not shown: lines "
                     f"{nums[j - 1] if len(run) <= DATA_HEAD else nums[i + DATA_HEAD]}-{nums[j - 1]} "
                     f"of {paths[1]} in the head's copy]")
             # Only when the note is shorter than what it replaces (codex-1 of t-682e0c): a
@@ -4928,13 +5087,16 @@ def bare_range_hunks(text: str, paths: set[str]) -> str:
 class Diff(str):
     """A diff as sent (maybe truncated), with the file list of the whole diff (#93)."""
 
-    def __new__(cls, text: str, overview: str, raw: str | None = None, plain: str | None = None):
+    def __new__(cls, text: str, overview: str, raw: str | None = None, plain: str | None = None,
+                whole: bool | None = None):
         obj = super().__new__(cls, text)
         obj.overview = overview
         obj.raw = raw  # the diff before any cap or summary
         # With its long lines and data runs cut too (#393): the text with whole changed lines
         # (only new data files summarized), capped, for the usage search.
         obj.plain = plain
+        # Whether it leaves nothing out: not capped or summarized, only arranged (#450) at most.
+        obj.whole = (raw is None or raw == text) if whole is None else whole
         return obj
 
 
@@ -4992,6 +5154,9 @@ def git_unquote(path: str) -> str:
 
 def _header_paths(rest: str) -> tuple[str, str] | None:
     """The a/ and b/ paths of a ``diff --git`` header's remainder, either one quoted or not."""
+    half = len(rest) // 2  # the same path twice, which may hold " b/" itself
+    if rest[:2] == "a/" and rest[half:half + 3] == " b/" and rest[2:half] == rest[half + 3:]:
+        return rest[2:half], rest[2:half]
     m = re.fullmatch(r'("(?:[^"\\]|\\.)*"|.*?) ("(?:[^"\\]|\\.)*"|b/.*)', rest)
     if not m:
         return None
