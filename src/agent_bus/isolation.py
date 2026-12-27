@@ -662,25 +662,66 @@ def gate(bus, config, ad, mode: str, launch_dir: str, cwd: str, path: str | None
     return out
 
 
+def _not_passing(bus, config, participant: str, checks: list[dict]) -> dict[str, list[dict]]:
+    """{mode: the launch configurations of ``participant`` whose latest live check didn't pass}, of
+    those its turns can have now (``livecheck.profiles``, as `doctor --live` finds them), so a
+    check of an older CLI, recipe or setup never counts.  ``checks``: its checks, newest first.
+    The configurations are worked out only when some check could be one of theirs."""
+    latest: dict[str, dict] = {}
+    for r in checks:
+        latest.setdefault(r["fingerprint"], r)
+    ad = peers.adapter(participant, config)
+    bad = {fp: r for fp, r in latest.items() if (r["write_status"], r["mcp_status"]) != (PASS, PASS)
+           and r["descriptor"].get("recipe") == f"{ad.agent}/{ad.recipe}"
+           and r["descriptor"].get("check") == check_revision(ad.agent, r["mode"])}
+    out: dict[str, list[dict]] = {}
+    if not bad:
+        return out
+    from . import livecheck
+    repos = [os.path.realpath(os.path.expanduser(e["path"])) for e in config._repo_entries()]
+    for prof in livecheck.profiles(bus, config, participant, repos):
+        r = bad.get(prof["fingerprint"])
+        if r is not None:
+            out.setdefault(prof["mode"], []).append(
+                {"config": prof["label"].removeprefix(f"{prof['mode']}, "), "web_search": prof["web_search"],
+                 "repo": prof["repo"], **_outcome(r)})
+    return out
+
+
+def _outcome(r: dict) -> dict:
+    return {"write": r["write_status"], "mcp": r["mcp_status"],
+            "checked": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(r["checked_at"])),
+            "version": r["descriptor"].get("version")}
+
+
 def status(bus, config, participant: str) -> dict | None:
-    """The newest live check of ``participant`` in each mode, for `agents` and `whoami`:
-    {mode: {"write", "mcp", "at", "version"}}; None for a harness that isn't gated."""
+    """The live checks of ``participant`` in each mode, for `agents` and `whoami`: {mode: {"write",
+    "mcp", "at", "checked", "version"}} of the newest one, plus "not_passing" where a current launch
+    configuration's latest check failed or was inconclusive, which a newer pass of another one
+    would hide (``_not_passing``); None for a harness that isn't gated.  Display only: ``gate``
+    decides."""
     if config.harness_of(participant) not in GATED:
         return None
-    out = {}
+    out: dict = {}
+    checks = bus.isolation_checks(participant)
+    bad = _not_passing(bus, config, participant, checks)
     for mode in MODES:
-        rows = bus.isolation_checks(participant, mode)
-        if rows:
-            r = rows[0]
-            out[mode] = {"write": r["write_status"], "mcp": r["mcp_status"], "at": r["checked_at"],
-                         "checked": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(r["checked_at"])),
-                         "version": r["descriptor"].get("version")}
+        r = next((c for c in checks if c["mode"] == mode), None)
+        if r is not None:
+            out[mode] = {**_outcome(r), "at": r["checked_at"]}
+            if mode in bad:
+                out[mode]["not_passing"] = bad[mode]
     return out
 
 
 def status_line(st: dict) -> str:
-    """``status``'s answer in one line: each mode's newest check, or that there is none."""
+    """``status``'s answer in one line: each mode's newest check and the configurations that
+    don't pass, or that there is no check."""
     if not st:
         return "no live check yet (agent-bus doctor --live)"
-    return "; ".join(f"{mode}: write {v['write']}, mcp {v['mcp']} ({_when(v['at'])}, {v['version']})"
+
+    def outcome(v: dict) -> str:
+        return f"write {v['write']}, mcp {v['mcp']} ({v['checked'][:16].replace('T', ' ')}, {v['version']})"
+    return "; ".join(f"{mode}: {outcome(v)}"
+                     + "".join(f", NOT PASSING with {b['config']}: {outcome(b)}" for b in v.get("not_passing", ()))
                      for mode, v in st.items())
