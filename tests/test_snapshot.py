@@ -396,7 +396,7 @@ def test_delta_needs_a_baseline_the_session_was_given(env, no_spawn):
     assert "has not changed the code" in calls(env)[-1]["prompt"]
     # Now full: the same session resumes with the copy alone, and is told so.
     assert "--conversation" in calls(env)[-1]["argv"] and agy_reads(calls(env)[-1]["argv"]) == [sparse]
-    assert "You may read this copy, though your workspace doesn't list it" in calls(env)[-1]["prompt"]
+    assert "You may read this copy, whether or not your workspace lists it" in calls(env)[-1]["prompt"]
     # The session read the checkout on its first pass (#294): it reads none of the earlier ones.
     assert "Earlier turns of this conversation may have read\nother copies" in calls(env)[-1]["prompt"]
     h2 = commit("two\n")
@@ -512,6 +512,47 @@ def test_adapters_pass_read_dirs_as_added_directories(env):
     assert inv.cwd == str(env["repo"]) and agy_reads(inv.argv) == [] and "/sn(a)p" in inv.argv
     assert ad.lists_files is False
     assert all(adapter(a, conf).lists_files for a in ("claude", "codex", "copilot"))
+
+
+def agy_launch(env, launch_dir=None, cwd=None, **perms):
+    """An Antigravity launch, with the user's own agy permission rules set to ``perms``."""
+    f = env["tmp"] / "home" / ".gemini" / "antigravity-cli" / "settings.json"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps({"permissions": perms}))
+    ad = adapter("antigravity", cfg.Config.load())
+    ad.launch_dir = launch_dir
+    inv = ad.invocation("P", None, cwd or "/copy", ["/scratch", "/lib"])
+    allow = json.loads(inv.argv[inv.argv.index("--settings") + 1])["permissions"].get("allow")
+    added = [inv.argv[i + 1] for i, a in enumerate(inv.argv) if a == "--add-dir"][1:]
+    return inv.cwd, added, allow
+
+
+STAYS = ("/copy", ["/scratch", "/lib"], None)
+
+
+@pytest.mark.parametrize("rule", ["read_file(secret.txt)", "read_file(*)", "read_file", "read_file(~/x)", "*"])
+@pytest.mark.parametrize("kind", ["ask", "deny"])
+def test_agy_keeps_its_workspace_under_a_users_relative_read_rule(env, kind, rule):
+    # codex-1 on PR #454: agy applies such a rule inside the workspace, so a copy outside escapes it.
+    assert agy_launch(env, **{kind: ["command(git)", rule]}) == STAYS
+
+
+def test_agy_keeps_the_users_own_allow_rules(env):
+    # codex-2 on PR #454: the turn's list replaces the user's.  MCP rules never come along.
+    grants = ["read_file(/copy)", "read_file(/lib)"]
+    assert agy_launch(env) == ("/scratch", ["/scratch"], grants)
+    got = agy_launch(env, allow=["read_file(/nix/store)", "mcp(x/y)"], ask=["read_file(/etc)", "command(git)"])
+    assert got == ("/scratch", ["/scratch"], grants + ["read_file(/nix/store)"])
+
+
+def test_agy_stays_in_a_checkout_its_path_cant_be_anchored_to(env):
+    # codex-3 on PR #454.
+    assert agy_launch(env, cwd="/a:b") == ("/a:b", ["/scratch", "/lib"], None)
+    assert agy_launch(env, launch_dir="/repo", cwd="/a:b")[0] == "/scratch"  # anchored elsewhere
+
+
+def test_agy_keeps_its_workspace_when_the_users_settings_cant_be_read(env):
+    assert agy_launch(env, ask="read_file(x)") == STAYS
 
 
 def test_copilot_refuses_a_snapshot_with_hooks(env, tmp_path):

@@ -581,9 +581,9 @@ the live checkout is not in your workspace."""
 
 # The same for a peer that reads files only by absolute path and can't search (Antigravity's
 # read_file, #253): the copy's path, not relative paths.  Neither its working directory nor one
-# of its workspace directories, which stay the same from turn to turn (recipe 25, #442).
+# of its workspace directories, usually, which stay the same from turn to turn (recipe 25, #442).
 SNAPSHOT_CWD_PATHS = """
-You may read this copy, though your workspace doesn't list it.
+You may read this copy, whether or not your workspace lists it.
 Read files by their absolute paths in the copy, {path}/<path>."""
 
 # After SNAPSHOT_CWD_PATHS on a resumed pass: the conversation holds reads of an earlier head's

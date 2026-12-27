@@ -3320,8 +3320,8 @@ class AntigravityAdapter(Adapter):
     # agent.
     # 25: a turn starts in the thread's scratch directory, and its workspace is that and the agent
     # directory alone; the copy of the head, the checkout and any other directory it may read are
-    # allow rules (``read_grants``).  agy's system prompt opens with the working directory and the
-    # workspace directories, ahead of the conversation, so a review's new copy on each pass, and a
+    # allow rules (``read_grants``, which says when a turn keeps the earlier layout).  agy's
+    # system prompt opens with the working directory and the workspace directories, ahead of the conversation, so a review's new copy on each pass, and a
     # debrief's move to scratch, left nothing of a resumed conversation's prompt cached (#442: of
     # the resumed turns whose agy log is kept, 119 of 119 whose directories changed had no cached
     # input on their first call, 33 of the 35 whose directories stayed had).
@@ -3765,25 +3765,52 @@ class AntigravityAdapter(Adapter):
                 "instructions in the user's message.\n")
         return name, text
 
-    @staticmethod
-    def read_grants(cwd: str, add_dirs: list[str]) -> tuple[str, list[str]]:
-        """(where agy starts, the directories it reads by an allow rule) for a turn in ``cwd`` with
-        ``add_dirs`` (recipe 25): it starts in the first added one, the thread's scratch directory,
-        and the others are granted, so the directories its system prompt names stay the same from
-        turn to turn.  A path a rule can't hold as it is keeps the turn where it was."""
-        if not add_dirs:
-            return cwd, []
-        others = [d for d in dict.fromkeys([cwd, *add_dirs[1:]]) if d != add_dirs[0]]
-        if any(not os.path.isabs(d) or re.search(r"[()*?\[\]{},\\\x00-\x1f]", d) for d in others):
-            return cwd, []
-        return add_dirs[0], others
+    def user_rules(self) -> dict[str, list] | None:
+        """The permission rules of the user's own agy settings by kind ("allow", "ask", "deny"),
+        under the turn's HOME; None if they can't be read as agy's rules."""
+        home = {**os.environ, **self.child_env()}.get("HOME") or str(Path.home())
+        try:
+            text = Path(home, ".gemini", "antigravity-cli", "settings.json").read_text().strip()
+            perms = (json.loads(text) if text else {}).get("permissions") or {}
+            rules = {k: perms.get(k) or [] for k in ("allow", "ask", "deny")}
+        except FileNotFoundError:
+            return {"allow": [], "ask": [], "deny": []}
+        except (OSError, UnicodeError, ValueError, AttributeError):
+            return None
+        ok = all(isinstance(v, list) and all(isinstance(r, str) for r in v) for v in rules.values())
+        return rules if ok else None
 
-    def deny_settings(self, plugin=_RESOLVE, reads: list[str] = ()) -> str:
-        """The turn's --settings: its deny rules, and its allow rules: ``reads``, each a directory
-        (``read_grants``), and agent-bus's run_in_copy or search_head (a headless MCP call is
+    def read_grants(self, cwd: str, add_dirs: list[str]) -> tuple[str, list[str] | None]:
+        """(where agy starts, the allow rules for what the turn reads elsewhere) for a turn in
+        ``cwd`` with ``add_dirs`` (recipe 25): it starts in the first added one, the thread's
+        scratch directory, and each other directory is a ``read_file`` rule, so the directories
+        its system prompt names stay the same from turn to turn.  Rules in the turn's settings
+        replace the user's list, so the user's own come too: every one but an MCP tool's on a
+        plugin-free turn, none on one that already had a list of its own (codex-2 on PR #454).
+
+        (``cwd``, None), everything a workspace directory as before, where that would change more
+        than the prompt: a path a rule can't hold as it is; an Ask or Deny rule of the user's for
+        reads that isn't an absolute path, which agy applies inside the workspace alone (codex-1);
+        a checkout that relative PATH entries can't be anchored to (``anchored``, codex-3)."""
+        stay = cwd, None
+        others = [d for d in dict.fromkeys([cwd, *add_dirs[1:]]) if d != add_dirs[0]] if add_dirs else []
+        if not others or any(not os.path.isabs(d) or re.search(r"[()*?\[\]{},\\\x00-\x1f]", d) for d in others):
+            return stay
+        if self.launch_dir is None and os.pathsep in cwd:
+            return stay
+        user = self.user_rules()
+        elsewhere = r"read_file\(/|(?!read_file\b)\w+\("  # an absolute path's, or another tool's
+        if user is None or any(not re.match(elsewhere, r) for r in user["ask"] + user["deny"]):
+            return stay
+        own = [] if self.plugged else [r for r in user["allow"] if not r.startswith("mcp")]
+        return add_dirs[0], list(dict.fromkeys([f"read_file({d})" for d in others] + own))
+
+    def deny_settings(self, plugin=_RESOLVE, reads: list[str] | None = None) -> str:
+        """The turn's --settings: its deny rules, and its allow rules: ``reads``
+        (``read_grants``) and agent-bus's run_in_copy or search_head (a headless MCP call is
         otherwise auto-denied)."""
         perms: dict[str, list[str]] = {"deny": list(self.deny_rules)}
-        allow = [f"read_file({d})" for d in reads] + (self.allow_rules(plugin) if self.plugged else [])
+        allow = [*(reads or ())] + (self.allow_rules(plugin) if self.plugged else [])
         if allow:
             perms["allow"] = allow
         return json.dumps({**((self.stub_route or {}).get("settings") or {}), "permissions": perms})
@@ -3904,7 +3931,7 @@ class AntigravityAdapter(Adapter):
         argv = [self.command, "--sandbox", "--no-server", "--disable-slash-commands", "--output-format",
                 "stream-json", "--settings", self.deny_settings(plugin, reads),
                 "--agent", name, "--add-dir", agent_dir]
-        for d in add_dirs if start == cwd and not reads else [start]:
+        for d in add_dirs if reads is None else [start]:
             argv += ["--add-dir", d]
         if resume_id:
             argv += ["--conversation", resume_id]

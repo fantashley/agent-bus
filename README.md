@@ -488,7 +488,11 @@ same things in parallel:
   and every reviewer of a checkout whose path contains the PATH separator (`:`, which a
   relative PATH entry can't be anchored to), run in the checkout and get the snapshot as an
   added directory (`--add-dir`; Codex reads it in its read-only
-  sandbox). Discussions run in the checkout (Antigravity in scratch, reading the checkout). Debriefs resume in the thread's scratch directory
+  sandbox). Discussions run in the checkout (Antigravity in scratch, reading the checkout). Antigravity
+  keeps the earlier layout, the snapshot or checkout as its working directory, when your own agy
+  settings have an `ask` or `deny` rule for `read_file` that isn't an absolute path (agy applies
+  it inside the workspace alone) or a path can't be written as a rule; its resumed review passes
+  then stay uncached. Debriefs resume in the thread's scratch directory
   (see [Debriefs](#debriefs)): agy lists every directory a
   conversation's turns have used under its workspace, and the checkout would join them. A
   resumed Antigravity pass is told to read only the current head's copy. Antigravity, which
