@@ -662,19 +662,20 @@ def gate(bus, config, ad, mode: str, launch_dir: str, cwd: str, path: str | None
     return out
 
 
-def _not_passing(bus, config, participant: str, checks: list[dict]) -> dict[str, list[dict]]:
-    """{mode: the launch configurations of ``participant`` whose latest live check didn't pass}, of
-    those its turns can have now (``livecheck.profiles``, as `doctor --live` finds them), so a
-    check of an older CLI, recipe or setup never counts.  ``checks``: its checks, newest first.
-    The configurations are worked out only when some check could be one of theirs."""
+def _not_passing(bus, config, participant: str) -> dict[str, list[tuple[dict, dict]]]:
+    """{mode: the launch configurations of ``participant`` whose latest live check didn't pass, each
+    with that check}, of those its turns can have now (``livecheck.profiles``, as `doctor --live`
+    finds them), so a check of an older CLI, recipe or setup never counts.  As for the gate, a configuration's latest
+    check governs whichever participant ran it (codex-1 on PR #453).  The configurations are
+    worked out only when some check could be one of theirs."""
     latest: dict[str, dict] = {}
-    for r in checks:
+    for r in bus.isolation_checks():
         latest.setdefault(r["fingerprint"], r)
     ad = peers.adapter(participant, config)
     bad = {fp: r for fp, r in latest.items() if (r["write_status"], r["mcp_status"]) != (PASS, PASS)
            and r["descriptor"].get("recipe") == f"{ad.agent}/{ad.recipe}"
            and r["descriptor"].get("check") == check_revision(ad.agent, r["mode"])}
-    out: dict[str, list[dict]] = {}
+    out: dict[str, list[tuple[dict, dict]]] = {}
     if not bad:
         return out
     from . import livecheck
@@ -682,9 +683,7 @@ def _not_passing(bus, config, participant: str, checks: list[dict]) -> dict[str,
     for prof in livecheck.profiles(bus, config, participant, repos):
         r = bad.get(prof["fingerprint"])
         if r is not None:
-            out.setdefault(prof["mode"], []).append(
-                {"config": prof["label"].removeprefix(f"{prof['mode']}, "), "web_search": prof["web_search"],
-                 "repo": prof["repo"], **_outcome(r)})
+            out.setdefault(prof["mode"], []).append((prof, r))
     return out
 
 
@@ -704,13 +703,16 @@ def status(bus, config, participant: str) -> dict | None:
         return None
     out: dict = {}
     checks = bus.isolation_checks(participant)
-    bad = _not_passing(bus, config, participant, checks)
+    bad = _not_passing(bus, config, participant)
     for mode in MODES:
-        r = next((c for c in checks if c["mode"] == mode), None)
+        # With no check of its own, the failing one another participant ran, which its gate goes by.
+        r = next((c for c in checks if c["mode"] == mode), None) or next((c for _, c in bad.get(mode, ())), None)
         if r is not None:
             out[mode] = {**_outcome(r), "at": r["checked_at"]}
             if mode in bad:
-                out[mode]["not_passing"] = bad[mode]
+                out[mode]["not_passing"] = [
+                    {"config": prof["label"].removeprefix(f"{mode}, "), "web_search": prof["web_search"],
+                     "repo": prof["repo"], **_outcome(c)} for prof, c in bad[mode]]
     return out
 
 

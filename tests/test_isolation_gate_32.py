@@ -508,7 +508,7 @@ def test_agents_and_whoami_show_the_newest_check(env, gated, capsys):
     assert me["isolation_checks"]["codex"]["read-only"]["write"] == "pass" and "claude" not in me["isolation_checks"]
 
 
-def check(env, web, write="pass", mcp="pass", mode="read-only", repo=None, dirs=None, **changed):
+def check(env, web, write="pass", mcp="pass", mode="read-only", repo=None, dirs=None, by="codex", **changed):
     """A stored check of codex with web search on or off, its descriptor's parts ``changed``."""
     pass_isolation(env, mode=mode, repo=repo, dirs=dirs)  # signs codex in
     env["bus"].conn.execute("DELETE FROM isolation_checks WHERE checked_at=(SELECT MAX(checked_at) FROM isolation_checks)")
@@ -516,7 +516,7 @@ def check(env, web, write="pass", mcp="pass", mode="read-only", repo=None, dirs=
     ad.web_search = web
     path = ad.commands_path(dirs or []) if mode == "commands" else None
     desc = {**isolation.describe(env["bus"], ad, mode, repo or "/", repo or "/", path, dirs)[0], **changed}
-    env["bus"].add_isolation_check(isolation.fingerprint(desc), "codex", mode, write, mcp, desc, [])
+    env["bus"].add_isolation_check(isolation.fingerprint(desc), by, mode, write, mcp, desc, [])
 
 
 def shown(env, capsys):
@@ -556,12 +556,28 @@ def test_a_superseded_configurations_failure_isnt_shown(env, gated, capsys, chan
     assert "NOT PASSING" not in line and "not_passing" not in got["read-only"]
 
 
-def test_a_configuration_turned_off_since_isnt_shown(env, gated, capsys):
+def test_another_participants_check_of_the_same_configuration_counts(env, gated, capsys):
+    # codex-1 on PR #453: the gate goes by the fingerprint, whoever ran its latest check.
     check(env, True, write="fail")
     check(env, False)
+    check(env, True, by="codex-mini")
+    assert "NOT PASSING" not in shown(env, capsys)[0]
+    check(env, True, write="fail", by="codex-mini")
+    assert "NOT PASSING with web search on" in shown(env, capsys)[0]
+    env["bus"].conn.execute("DELETE FROM isolation_checks WHERE participant='codex'")  # none of its own
+    assert "NOT PASSING with web search on" in shown(env, capsys)[0]
+
+
+@pytest.mark.parametrize("off", [{"web_search": False}, {"args": ["-c", 'web_search="disabled"']}])
+def test_a_configuration_turned_off_since_isnt_shown(env, gated, capsys, off):
+    # The args too (codex-2 on PR #453); they are part of the fingerprint, so set before the checks.
     conf = json.loads((env["tmp"] / "config" / "agent-bus" / "config.json").read_text())
-    write_config(env, peers={**conf.get("peers", {}),
-                             "codex": {**conf.get("peers", {}).get("codex", {}), "web_search": False}})
+    peers = {**conf.get("peers", {}), "codex": {**conf.get("peers", {}).get("codex", {}), **off}}
+    if "args" in off:
+        write_config(env, peers=peers)
+    check(env, True, write="fail")
+    check(env, False)
+    write_config(env, peers=peers)
     assert "NOT PASSING" not in shown(env, capsys)[0]
 
 

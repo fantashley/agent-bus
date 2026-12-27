@@ -286,8 +286,8 @@ def profiles(bus, config, participant: str, repos: list[str]) -> list[dict]:
         found.setdefault(fp, {**prof, "descriptor": desc, "problems": problems,
                               "fingerprint": fp if desc else None, "label": label})
 
-    on = config.web_search(participant)
-    for web in ([True, False] if on else [False]):
+    # As its adapter has it: its configured args can turn the search off too (codex-2 on PR #453).
+    for web in ([True, False] if adapter(participant, config).web_search else [False]):
         add("read-only", None, web, None)
     for repo in repos:
         ad = adapter(participant, config, repo=repo)
