@@ -472,10 +472,13 @@ same things in parallel:
   the commits were pinned, so every reviewer also gets a **read-only snapshot of the head**:
   the worker writes the head commit's files (exactly as committed, without untracked or ignored
   files such as `node_modules`) under `~/.local/state/agent-bus/snapshots/<bus db>/<thread>/<head>`, and
-  the prompt says files there are exactly that head. Codex and Antigravity run in a full
-  snapshot (it is their working directory, so Codex's relative reads and searches land on the
-  head, and the checkout isn't one of Antigravity's workspace directories; Antigravity, whose
-  `read_file` takes absolute paths, is told to read by the snapshot's path). So does Copilot,
+  the prompt says files there are exactly that head. Codex runs in a full
+  snapshot (it is its working directory, so its relative reads and searches land on the
+  head). Antigravity, whose `read_file` takes absolute paths, is told to read by the snapshot's
+  path, which its turn's settings allow; it starts in the thread's scratch directory, so that the
+  directories its system prompt names stay the same from pass to pass and a resumed conversation
+  stays in the provider's cache ([#442](https://github.com/fantashley/agent-bus/issues/442)). Copilot
+  runs in the snapshot too,
   whose relative reads and searches land on the head too: a resumed Copilot session keeps the
   directory it started in unless `-C` names another, so every Copilot turn passes `-C`
   ([#225](https://github.com/fantashley/agent-bus/issues/225)). They resume a
@@ -485,7 +488,7 @@ same things in parallel:
   and every reviewer of a checkout whose path contains the PATH separator (`:`, which a
   relative PATH entry can't be anchored to), run in the checkout and get the snapshot as an
   added directory (`--add-dir`; Codex reads it in its read-only
-  sandbox). Discussions run in the checkout. Debriefs resume in the thread's scratch directory
+  sandbox). Discussions run in the checkout (Antigravity in scratch, reading the checkout). Debriefs resume in the thread's scratch directory
   (see [Debriefs](#debriefs)): agy lists every directory a
   conversation's turns have used under its workspace, and the checkout would join them. A
   resumed Antigravity pass is told to read only the current head's copy. Antigravity, which
@@ -1029,10 +1032,9 @@ codex 0.171.0 and 0.172.0, and agy 1.5.13:
   and `--sandbox` are what isolate it.
   agy loads a workspace's own `hooks.json`, `mcp_config.json` and `plugins/`
   from its `.agents` (or `.agent`, `_agents`, `_agent`) directories, from the turn's directory
-  up to the repository root and from every added directory, a review's snapshot of the head
-  (its working directory on a full one) and any `--add-dir` in `peers.antigravity.args` included. In print mode they load whatever the folder trust list says, and `--settings` has no
+  up to the repository root and from every added directory, any `--add-dir` in `peers.antigravity.args` included. In print mode they load whatever the folder trust list says, and `--settings` has no
   key that turns them off (live probes of 1.5.13). So a turn fails before it starts when any of
-  them defines a hook without `"enabled": false`, an MCP server without `"disabled": true`, or a
+  them, or the review's snapshot of the head (which it only reads since recipe `antigravity/25`), defines a hook without `"enabled": false`, an MCP server without `"disabled": true`, or a
   non-empty `plugins.json`. A plugin's `mcp.json` (an Agent Plugins plugin's servers) fails it
   with any server at all: agy ignores `disabled` there (`agy plugin validate`, 1.5.21). Rules, skills and `AGENTS.md` are only text, and still load.
 - **Every harness:** each turn's prompt, resumed ones included, starts with a note that

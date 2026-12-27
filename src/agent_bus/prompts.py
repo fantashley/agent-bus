@@ -580,21 +580,20 @@ It is also your working directory, so relative paths, searches and globs read th
 the live checkout is not in your workspace."""
 
 # The same for a peer that reads files only by absolute path and can't search (Antigravity's
-# read_file, #253): the copy's path, not relative paths.  In its workspace, not its working
-# directory, which agy reports as its agent-definition directory (antigravity-1 on #257).
+# read_file, #253): the copy's path, not relative paths.  Neither its working directory nor one
+# of its workspace directories, which stay the same from turn to turn (recipe 25, #442).
 SNAPSHOT_CWD_PATHS = """
-This copy is in your workspace. Read files by their absolute paths in the copy, {path}/<path>."""
+You may read this copy, though your workspace doesn't list it.
+Read files by their absolute paths in the copy, {path}/<path>."""
 
-# After SNAPSHOT_CWD_PATHS on a resumed pass: agy lists every directory the conversation's turns
-# ran in or added (live probes, agy 1.5.27, #294), so an earlier head's copy, or the checkout
-# where an earlier pass ran there (a partial copy), stays in the list.  Only the repository's
-# other copies are ruled out: the scratch directory (prompt part files) and, on the same head,
-# this copy are earlier turns' too (codex-1 on #314).  A first pass's list holds only this turn's
-# directories with agent-bus's own arguments (a configured peers.antigravity.args --add-dir can
-# add the checkout, codex-2), and a debrief no longer adds the checkout (keeps_workspaces).
-SNAPSHOT_CWD_EARLIER = """ Your workspace may also list other copies of the repository
-from earlier turns of this conversation, such as an earlier head's copy or the live checkout:
-read the repository only in this copy."""
+# After SNAPSHOT_CWD_PATHS on a resumed pass: the conversation holds reads of an earlier head's
+# copy, or of the checkout where an earlier pass ran there (a partial copy), and one begun before
+# recipe 25 may list them in its workspace (#294).  Only the repository's other copies are ruled
+# out: the scratch directory (prompt part files) and, on the same head, this copy are earlier
+# turns' too (codex-1 on #314).
+SNAPSHOT_CWD_EARLIER = """ Earlier turns of this conversation may have read
+other copies of the repository, such as an earlier head's copy or the live checkout: read the
+repository only in this copy."""
 
 # The Rules line of a review turn (#297): what it may do.  Installed only, in REVIEW's {access}.
 # ACCESS_COMMANDS on a turn that may run commands in a disposable copy (#17); which commands (the

@@ -12,6 +12,7 @@ from agent_bus.db import HUMAN, BusError
 from agent_bus.service import Service
 from agent_bus.worker import Worker
 from test_git import git_repo
+from conftest import agy_reads
 
 
 def run_job(bus, tid):
@@ -94,7 +95,11 @@ def test_debrief_resumes_the_review_session_with_the_same_hardening(env, no_spaw
     review, debrief = mine[1], mine[2]
     # Exactly the follow-up review turn's argv (resume flag and session included), env and
     # CODEX_HOME: only the prompt differs.
-    assert without_prompt(debrief["argv"]) == without_prompt(review["argv"])
+    def launch(argv):  # agy's allow rule for the head's copy aside: a debrief has none (#442)
+        return [a for a in without_prompt(argv) if not a.startswith('{"permissions"')]
+    assert launch(debrief["argv"]) == launch(review["argv"])
+    if reviewer == "antigravity":
+        assert debrief["cwd"] == review["cwd"] and agy_reads(debrief["argv"]) == []
     assert debrief["codex_home"] == review["codex_home"] and debrief["peer_env"] and review["peer_env"]
     resume_flag = {"claude": "--resume", "codex": "resume", "antigravity": "--conversation"}[reviewer]
     assert resume_flag in debrief["argv"] and before[2] in debrief["argv"]
