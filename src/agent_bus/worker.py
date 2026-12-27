@@ -3045,7 +3045,8 @@ class Worker:
                 maps = line_maps(raw, paths) if raw else None
                 lead = confirm_lead(reviewer, mine["data"].get("head_commit_id") or refs["prev_head_commit_id"],
                                     prior, said, labels, kept, splits, maps, placed,
-                                    {fid for fid in prior if fid not in before}, refs["head_commit_id"])
+                                    {fid for fid in prior if fid not in before}, refs["head_commit_id"],
+                                    brief=settled_before(mine))
                 replies = render_replies(notes([m for m in everything if m["id"] > since]), labels, splits)
             # A short block goes up by the findings, where a reviewer starts reading (#186, #339):
             # the copy's path (on a turn that may run commands, its moved working directory, #311,
@@ -3066,7 +3067,7 @@ class Worker:
                 # format label stay.
                 converge = followup_checklist(mine, prior, refs.get("prev_head_commit_id"),
                                               "request_changes" in others.values())
-                severity, verdict = "", verdict_tail(review_only).lstrip("\n")
+                severity, verdict = "", verdict_tail(review_only, brief=settled_before(mine)).lstrip("\n")
             else:
                 # The resumed session had the severity rules and the verdict format in full (#196);
                 # the time limit is in the block at the top (#339).
@@ -3458,6 +3459,27 @@ class Worker:
             return prompts.PEER_COMMANDS_NET_BRIEF if ad.web_search else prompts.PEER_COMMANDS_NO_NET_BRIEF
         return prompts.PEER_COMMANDS_NET if ad.web_search else prompts.PEER_COMMANDS_NO_NET
 
+    def commands_runtimes(self, reviewer: str) -> str:
+        """Which of RUNTIMES the turn's commands find on their PATH, and which they don't (#444):
+        looked up as their sandbox shows the host, the broker's through its mounts
+        (``broker.finds``), codex's outside the paths it masks.  First passes only: a resumed
+        session was told."""
+        t = self.thread()
+        ad = adapter(reviewer, self.config, repo=t["repo"], read_repos=self.read_repo_paths(t))
+        dirs, _, path = self.tools_plan(reviewer)
+        masked = broker.masked_paths(self.config)
+        if ad.brokered:
+            finds = broker.finds(os.pathsep.join(ad.cli_path()), dirs, masked)
+        else:
+            entries = path.split(os.pathsep) if path else [*dirs, *ad.cli_path()]
+            finds = lambda name: any(broker.runs(os.path.join(d, name), None, masked) for d in entries)  # noqa: E731
+        found = [n for n in RUNTIMES if finds(n)]
+        missing = [n for n in RUNTIMES if n not in found]
+        return prompts.COMMANDS_RUNTIMES.format(
+            found=", ".join(found) or "none of the usual ones",
+            missing=prompts.RUNTIMES_MISSING.format(names=", ".join(missing)) if missing else "",
+            browser=prompts.RUNTIMES_NO_BROWSER if sys.platform == "linux" else "")
+
     def first_top(self, refs: dict, snap: snapshot.Snapshot | None, prior: dict[str, dict] | None = None,
                   focus: str = "", workflows: bool = False) -> str:
         """A first pass's short block under the commit lines (#265, #343): what to review, this
@@ -3489,7 +3511,7 @@ class Worker:
                                                       output=prompts.FIRST_OUTPUT.format(file="<path>") if shell else "",
                                                       tools=self.commands_tools(reviewer),
                                                       network=self.commands_network(reviewer))
-            copy += getattr(self, "top_history", "")
+            copy += self.commands_runtimes(reviewer) + getattr(self, "top_history", "")
         elif snap is not None and snap.path:
             cwd = inside and (ad is None or ad.lists_files)
             copy = prompts.FIRST_COPY_READ.format(
@@ -3961,6 +3983,7 @@ class Worker:
         return prompts.FOLLOWUP_TOP.format(
             copy=copy, limit=self.time_limit(clock=True),
             verdict=prompts.FOLLOWUP_VERDICT_NONE_OPEN if not open_findings
+            else prompts.FOLLOWUP_VERDICT_BRIEF if checklist_ok() and not example
             else (prompts.FOLLOWUP_VERDICT if checklist_ok() else prompts.FOLLOWUP_VERDICT_FORMAT).format(
                 example=prompts.FOLLOWUP_VERDICT_EXAMPLE if example else ""))
 
@@ -5726,7 +5749,8 @@ def head_location(f: dict, maps: dict[str, FileMap] | None, placed: bool = True,
 def confirm_lead(reviewer: str, prev: str, prior: dict[str, dict], notes: list[dict] | None = None,
                  labels: dict[int, str] | None = None, kept: frozenset[str] | set[str] = frozenset(),
                  splits: dict[int, NoteSplit] | None = None, maps: dict[str, FileMap] | None = None,
-                 placed: set[str] | None = None, new_ids: set[str] | None = None, head: str | None = None) -> str:
+                 placed: set[str] | None = None, new_ids: set[str] | None = None, head: str | None = None,
+                 brief: bool = False) -> str:
     """The lead of a resumed follow-up that has blocking findings to settle (#159): one entry
     per open id (#234), with its ``path:line`` and where the same-base interdiff (``maps``)
     moved it (see head_location: ``placed`` and ``new_ids``, all of them when None), and its
@@ -5737,7 +5761,8 @@ def confirm_lead(reviewer: str, prev: str, prior: dict[str, dict], notes: list[d
     notes since that name it (``notes``, split by split_note: the author's, relayed PR
     replies), each once, with the head it was sent for (``labels``, see note_heads); the rest
     of those notes after the entries; and a pointer to each note or other reviewer's verdict
-    that names it but stays whole below."""
+    that names it but stays whole below.  ``brief``: for a session that settled findings before,
+    without how the entries are laid out (#432)."""
     notes = notes or []
     splits = splits if splits is not None else {m["id"]: split_note(m, list(prior)) for m in notes}
     labels = labels or {}
@@ -5791,7 +5816,7 @@ def confirm_lead(reviewer: str, prev: str, prior: dict[str, dict], notes: list[d
     # Each one's latest text, whole within EARLIER_TEXT_CAP in all (#393), the kept ones served
     # first (#330 and its codex-1; the kept ones since #265, codex-7 of #222).
     whole = capped_texts({fid: lead_text(f.get("comment")) for fid, f in prior.items()}, first=kept)
-    text = prompts.LEAD_IDS.format(ids=", ".join(prior))
+    text = (prompts.LEAD_IDS_BRIEF if brief else prompts.LEAD_IDS).format(ids=", ".join(prior))
     if maps is not None:
         text += "\n" + prompts.LEAD_MAPPED
     for fid, f in prior.items():
@@ -5890,12 +5915,13 @@ def checklist_ok() -> bool:
 
 def followup_checklist(mine: dict, prior: dict[str, dict], prev: str | None, others_asked: bool) -> str:
     """A resumed follow-up's checklist after the diff (#348): settling its open findings (in full
-    on the first pass that settles them, else in short), or after an approval what moved the head;
+    on the first pass that settles them, else the whole checklist in short, #432), or after an approval what moved the head;
     with open findings, the verdict example that settles them (#371: no longer in the lead)."""
-    settled = settled_before(mine)
+    if prior and settled_before(mine):
+        return prompts.FOLLOWUP_CHECKLIST_BRIEF.format(
+            ids=", ".join(prior), where=textwrap.indent(earlier_where(list(prior), worked=False), "  "))
     if prior:
-        ids = ", ".join(prior)
-        settle = (prompts.FOLLOWUP_SETTLE_BRIEF if settled else prompts.FOLLOWUP_SETTLE).format(ids=ids)
+        settle = prompts.FOLLOWUP_SETTLE.format(ids=", ".join(prior))
     elif mine["data"].get("verdict") == "approve":
         settle = prompts.FOLLOWUP_APPROVED.format(
             prev=prev or mine["data"].get("head_commit_id") or "the last head",
@@ -5906,18 +5932,18 @@ def followup_checklist(mine: dict, prior: dict[str, dict], prev: str | None, oth
         settle=settle, still=prompts.FOLLOWUP_SEVERITY_STILL if prior else "",
         new="" if prior else prompts.FOLLOWUP_NEW_WHERE,
         fields=prompts.FOLLOWUP_FIELDS if prior else prompts.FOLLOWUP_FIELDS_NONE_OPEN,
-        # The examples on the session's first pass that settles findings; later, the cases only (#432).
-        example=("" if settled else followup_example(list(prior)))
-        + textwrap.indent(earlier_where(list(prior), worked=not settled), "  ") if prior else "")
+        # The examples only here, on the session's first pass that settles findings (#432).
+        example=followup_example(list(prior)) + textwrap.indent(earlier_where(list(prior)), "  ") if prior else "")
 
 
 def earlier_where(ids: list[str], worked: bool = True) -> str:
     """prompts.EARLIER_WHERE, after the follow-up verdict example (#393): which field goes where,
     by case (#432), with ``worked`` a regraded finding of the first open id as its example (#311):
     since #422 the "earlier" and "findings" of a verdict that downgrades it to low and settles
-    the rest as fixed, each a valid JSON list."""
+    the rest as fixed, each a valid JSON list.  Not ``worked``: the cases in short, for a session
+    that had them before."""
     if not worked:
-        return prompts.EARLIER_WHERE.format(worked="")
+        return prompts.EARLIER_WHERE_BRIEF
     first, rest = ids[0], ids[1:]
     names = ", ".join(rest)
     earlier = [{"id": i, "status": "fixed", "note": "How it was fixed."} for i in rest]
@@ -5972,6 +5998,11 @@ def example_command(dirs: list[str]) -> str:
     return "<test runner> <one test file>"
 
 
+# What a command turn's prompt says is on its commands' PATH or isn't (#444): the usual runtimes
+# and build tools, and the tools the prompt itself names.
+RUNTIMES = ("python3", "node", "npm", "go", "cargo", "cc", "make", "pytest", "git", "jj", "rg")
+
+
 def path_prefix(dirs: list[str]) -> str:
     """The shell prefix that puts ``dirs`` first on a command's PATH (#307), each quoted:
     ``PATH=/a/bin:'/b c/bin':"$PATH"``.  Evaluated by the confined shell, so the sandbox's own
@@ -6003,12 +6034,13 @@ def followup_example(ids: list[str]) -> str:
         {"verdict": "request_changes", "summary": "One paragraph.", "earlier": earlier, "findings": []}))
 
 
-def verdict_tail(review_only: bool) -> str:
+def verdict_tail(review_only: bool, brief: bool = False) -> str:
     """What follows every verdict format (and a resumed follow-up's checklist, #348): the
-    review-only note, the format label with its version (#161) and which prompts the pass uses."""
+    review-only note, the format label with its version (#161) and which prompts the pass uses.
+    ``brief``: for a session that settled findings before, the label in short (#432)."""
     label = (prompts.FORMAT_LABEL_HEAD.format(version=prompts.VERDICT_FORMAT_VERSION, head=HEAD_BUILD[:12],
                                               build=build_label()) if HEAD_BUILD else
-             prompts.FORMAT_LABEL.format(version=prompts.VERDICT_FORMAT_VERSION, build=build_label()))
+             (prompts.FORMAT_LABEL_BRIEF if brief else prompts.FORMAT_LABEL).format(version=prompts.VERDICT_FORMAT_VERSION, build=build_label()))
     return (prompts.REVIEW_ONLY if review_only else "") + "\n" + label + headprompts.note()
 
 

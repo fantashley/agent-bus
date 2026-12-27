@@ -409,6 +409,31 @@ def sandbox_path(path: str, extra: list[str], masked: list[str]) -> tuple[str, l
     return os.pathsep.join(keep), bind
 
 
+def runs(file: str, bound: list[str] | None, masked: list[str]) -> bool:
+    """Whether a sandboxed command could run ``file``: an executable whose every link, and the
+    file it ends at, is under one of ``bound`` (None: the whole filesystem is there) and in no
+    ``masked`` path."""
+    if not (os.path.isfile(file) and os.access(file, os.X_OK)):
+        return False
+    for _ in range(40):
+        here = os.path.join(os.path.realpath(os.path.dirname(file)), os.path.basename(file))
+        if (bound is not None and not any(_inside(here, b) for b in bound)) or any(_inside(here, m) for m in masked):
+            return False
+        if not os.path.islink(here):
+            return True
+        file = os.path.join(os.path.dirname(here), os.readlink(here))
+    return False
+
+
+def finds(path: str, extra: list[str], masked: list[str]):
+    """A function saying whether a command in the sandbox finds a name on its PATH
+    (``sandbox_path``, of the same arguments), given what ``bwrap_argv`` mounts there."""
+    kept, bind = sandbox_path(path, extra, masked)
+    bound = [p for kind, p in _fixed_binds(masked) if kind == "dir"] + bind
+    entries = [d for d in kept.split(os.pathsep) if d]
+    return lambda name: any(runs(os.path.join(d, name), bound, masked) for d in entries)
+
+
 def bwrap_argv(spec: Spec, path: str, home: str, masked: list[str], seccomp_fd: int,
                bwrap: str | None = None) -> list[str]:
     """The bwrap command line one command runs under (see the module docstring), before its

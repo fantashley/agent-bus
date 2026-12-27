@@ -1,0 +1,186 @@
+"""Reviewer-prompt papercuts.  #446: Antigravity is told the server and arguments of its one
+agent-bus tool, as the launch and the tool have them.  #442: part 1 of a split prompt lists every
+part.  #444: a command turn's first pass says which common tools its sandbox's PATH finds."""
+import asyncio
+import json
+import os
+import re
+import sys
+
+import pytest
+
+from agent_bus import broker, headsearch, mcp_server, peers, prompts, worker
+from agent_bus import config as cfg
+from agent_bus.peers import adapter
+
+from test_agy_commands_17 import grant, live, offline, spec_env
+from test_agy_search_436 import ad_of, installed_read_only, server  # noqa: F401
+from test_followup_checklist_348 import passes
+from test_peer_commands import opt_in
+from test_review_path_on_path_319 import executable, host_bwrap  # noqa: F401
+
+
+# ---------------------------------------------------------------- #446: the call
+
+def called(prompt: str) -> tuple[str, str, dict]:
+    """(server, tool, arguments) of the call a prompt's guide spells out."""
+    m = re.search(r'use call_mcp_tool with ServerName "([^"]+)", ToolName "([^"]+)" and Arguments (\{.*?\})', prompt)
+    return m[1], m[2], json.loads(m[3])
+
+
+def schema(mcp) -> dict:
+    (tool,) = asyncio.run(mcp.list_tools())
+    return {"name": tool.name, **(getattr(tool, "inputSchema", None) or tool.input_schema)}
+
+
+@pytest.mark.parametrize("web", [True, False])
+@pytest.mark.parametrize("mode", ["commands", "search"])
+def test_an_agy_turn_is_told_its_tools_server_and_arguments(env, mode, web):
+    server(env)
+    ad = ad_of(mode == "search")
+    if mode == "commands":
+        ad.commands = {"copy": str(env["repo"]), "spec": "/x/spec.json"}
+    ad.web_search = web
+    for resume in (None, "conv-1"):
+        argv = ad.invocation("P", resume, str(env["repo"]), []).argv
+        name, tool, args = called(argv[-1])
+        # The very server the launch's one allow rule names, and the tool's own schema.
+        assert json.loads(argv[argv.index("--settings") + 1])["permissions"]["allow"] == [f"mcp({name}/{tool})"]
+        assert name == f"{ad.peer_plugin()[0]}_agent-bus" and argv[-1].endswith("P")
+        real = schema(mcp_server.commands_server(ad.config) if mode == "commands" else mcp_server.search_server())
+        assert tool == real["name"] and set(args) <= set(real["properties"]) and set(real["required"]) <= set(args)
+        named = set(re.findall(r'"(\w+)" is (?:optional|by)|so is "(\w+)"', argv[-1])[0]) - {""}
+        assert named <= set(real["properties"])
+
+
+def test_the_limits_named_are_the_tools_own():
+    text = prompts.AGY_CALL_COMMANDS.format(server="s", default=broker.DEFAULT_TIMEOUT_S, limit=broker.MAX_TIMEOUT_S)
+    assert "60 by default, at most 120" in text
+    text = prompts.AGY_CALL_SEARCH.format(server="s", default=headsearch.DEFAULT_HITS, limit=headsearch.MAX_HITS)
+    assert "100 by default, at most 200" in text
+
+
+def test_a_turn_with_no_agent_bus_tool_is_told_of_no_call(env):
+    server(env)
+    argv = ad_of(False).invocation("P", None, str(env["repo"]), []).argv
+    assert argv[-1] == prompts.AGY_HEADLESS + "P" and "call_mcp_tool" not in argv[-1]
+
+
+# ---------------------------------------------------------------- #442: the parts
+
+def spill(env, prompt, name="scratch"):
+    d = env["tmp"] / name
+    d.mkdir(parents=True)
+    ad = adapter("antigravity", cfg.Config.load())
+    inline = ad.invocation(prompt, None, str(env["repo"]), [str(d)]).argv[-1]
+    return inline, sorted(d.glob("prompt-*.md"), key=lambda p: int(p.name.split("-part")[1].split("-")[0]))
+
+
+def whole(inline, written):
+    n = len(written) + 1
+    first = inline.split(f"[part 1 of {n}]\n", 1)[1].rsplit(f"\n[end of part 1 of {n}", 1)[0]
+    return first + "".join(p.read_text().split("\n", 1)[1].rsplit("\n[end of part", 1)[0] for p in written)
+
+
+def test_part_1_lists_every_part(env):
+    text = "".join(f"line {i:06d} {'x' * 40}\n" for i in range(9_000))
+    inline, written = spill(env, text)
+    intro = inline.split("[part 1 of ")[0]
+    assert len(written) > 3 and all(f"- part {i}: {p}\n" in intro for i, p in enumerate(written, 2))
+    assert "together in one step" in intro and "each part ends with the path" not in intro
+    assert len(inline.encode()) <= peers.MAX_ARG and whole(inline, written) == text
+
+
+def test_the_list_is_cut_short_when_the_paths_would_crowd_out_the_prompt(env, monkeypatch):
+    monkeypatch.setattr(peers, "AGY_PATHS_MAX", 600)
+    text = "".join(f"line {i:06d} {'x' * 40}\n" for i in range(12_000))
+    inline, written = spill(env, text)
+    intro = inline.split("[part 1 of ")[0]
+    listed = [i for i, p in enumerate(written, 2) if f"- part {i}: {p}\n" in intro]
+    assert listed and listed == list(range(2, 2 + len(listed))) and len(listed) < len(written)
+    assert f"- parts {listed[-1] + 1} to {len(written) + 1}: each part ends with the path of the next\n" in intro
+    # Every part is still reached, and nothing is lost.
+    assert all(str(b) in a.read_text().splitlines()[-1] for a, b in zip(written, written[1:]))
+    assert len(inline.encode()) <= peers.MAX_ARG and whole(inline, written) == text
+
+
+def test_many_parts_still_fit(env):
+    # ~20 MB: some 500 parts, whose paths alone would take most of part 1.
+    text = "".join(f"{i:07d} {'y' * 190}\n" for i in range(100_000))
+    inline, written = spill(env, text, "s" * 150)
+    assert len(written) > 400 and len(inline.encode()) <= peers.MAX_ARG and whole(inline, written) == text
+    first = inline.split(f"[part 1 of {len(written) + 1}]\n", 1)[1]
+    assert len(first) > peers.MAX_ARG - peers.AGY_PATHS_MAX - 6_000
+
+
+# ---------------------------------------------------------------- #444: the tools on the PATH
+
+def runtimes_line(prompt: str) -> str:
+    return re.search(r"\n- Tools on the PATH: .*", prompt)[0]
+
+
+def test_the_broker_finds_only_what_its_sandbox_shows(env, tmp_path):
+    tools, elsewhere, secret = tmp_path / "tools", tmp_path / "elsewhere", tmp_path / "secret"
+    executable(tools / "node")
+    executable(elsewhere / "cargo")
+    (tools / "cargo").symlink_to(elsewhere / "cargo")  # on the host's PATH, but its target isn't mounted
+    executable(tools / "real" / "go")
+    (tools / "go").symlink_to("real/go")
+    (tools / "npm").write_text("not executable\n")
+    executable(secret / "make")
+    path = f"{tools}:{secret}:relative"
+    finds = broker.finds(path, [], [str(secret)])
+    assert [n for n in ("node", "cargo", "go", "npm", "make", "jj") if finds(n)] == ["node", "go"]
+    # With both directories on the PATH, both are mounted.
+    assert broker.finds(f"{path}:{elsewhere}", [], [])("cargo") and broker.finds(path, [], [])("make")
+    # Without mounts of its own (codex), the whole host is there but for the masked paths.
+    assert broker.runs(str(tools / "cargo"), None, []) and not broker.runs(str(secret / "make"), None, [str(secret)])
+    (tools / "loop").symlink_to("loop")
+    assert not broker.runs(str(tools / "loop"), None, [])
+
+
+@live
+def test_live_the_broker_finds_what_a_command_in_the_sandbox_does(env, tmp_path, monkeypatch):
+    tools, elsewhere = tmp_path / "tools", tmp_path / "elsewhere"
+    executable(tools / "node")
+    executable(elsewhere / "cargo")
+    (tools / "cargo").symlink_to(elsewhere / "cargo")
+    monkeypatch.setenv("PATH", f"{tools}:{os.environ['PATH']}")
+    _, path = grant()
+    spec = broker.load_spec(spec_env(path))
+    r = broker.run(spec, "for t in " + " ".join(worker.RUNTIMES) + '; do command -v "$t" >/dev/null && echo "$t"; done; :', 30)
+    finds = broker.finds(os.environ["PATH"], [], sorted({*broker.masked_paths(), *spec.masked}))
+    found = [n for n in worker.RUNTIMES if finds(n)]
+    assert r.output.split() == found and "node" in found and "cargo" not in found
+
+
+@pytest.mark.parametrize("agent", ["codex", "claude", "antigravity"])
+def test_a_first_pass_that_runs_commands_names_the_tools_its_path_has(env, no_spawn, monkeypatch, agent, host_bwrap):  # noqa: F811
+    opt_in(env)
+    if agent != "codex":
+        offline(env)
+        monkeypatch.setattr(peers.ADAPTERS[agent], "commands_unavailable", lambda self: None)
+    executable(env["tmp"] / "extra" / "node")
+    monkeypatch.setenv("PATH", f"{env['tmp'] / 'extra'}:{os.environ['PATH']}")
+    monkeypatch.setattr(worker, "RUNTIMES", ("node", "no-such-tool"))
+    if agent == "claude":
+        data = json.loads(cfg.config_path().read_text())
+        data["peers"].setdefault("claude", {})["offline_commands"] = True
+        cfg.config_path().write_text(json.dumps(data))
+    first, second = passes(env, monkeypatch, agent)
+    browser = " A browser can't start here (no Unix sockets)." if sys.platform == "linux" else ""
+    assert runtimes_line(first) == (
+        "\n- Tools on the PATH: node. Not there, so don't look for them: no-such-tool." + browser)
+    assert first.index("- Network:") < first.index("- Tools on the PATH:") < first.index("- Time: about")
+    # Said once: the resumed session was told.  The owner's rule on test suites stays on every pass.
+    assert "Tools on the PATH" not in second
+    for p in (first, second):
+        assert "never the whole test suite" in " ".join(p.split())
+
+
+def test_a_read_only_turn_names_no_tools(env, no_spawn, monkeypatch):
+    assert "Tools on the PATH" not in passes(env, monkeypatch, n=1)[0]
+
+
+def test_the_tools_named_include_those_the_prompt_mentions():
+    assert {"python3", "node", "go", "cargo", "pytest", "git", "jj", "rg"} <= set(worker.RUNTIMES)

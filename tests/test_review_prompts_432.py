@@ -26,13 +26,16 @@ def test_the_rules_are_one_line_per_case():
     where = worker.earlier_where(["codex-1", "codex-2"], worked=False)
     cases = [ln for ln in where.splitlines() if ln.startswith("- ")]
     assert [ln.split(":")[0] for ln in cases] == [
-        "- Fixed or withdrawn", "- Still blocking", "- Severity changed (downgraded to low, say)",
-        "- Withdrawn as pre-existing but kept as a note", "- Prior low findings need no entry, whether fixed or still present.",
-        '- A new problem']
+        "- Fixed, withdrawn or still blocking", "- Severity changed (downgraded to low, say)",
+        "- Withdrawn as pre-existing but kept as a note", "- New"]
     assert "Say codex-1" not in where and '"earlier": [' not in where
     # The worked case, when asked for, follows the cases.
     worked = worker.earlier_where(["codex-1", "codex-2"])
-    assert worked.startswith(where) and "Say codex-1 is downgraded to low and codex-2 is fixed:" in worked
+    assert [ln.split(":")[0] for ln in worked.splitlines() if ln.startswith("- ")] == [
+        "- Fixed or withdrawn", "- Still blocking", "- Severity changed (downgraded to low, say)",
+        "- Withdrawn as pre-existing but kept as a note", "- Prior low findings need no entry, whether fixed or still present.",
+        '- A new problem']
+    assert len(where) < 0.75 * len(worked[:worked.index("\nSay ")]) and "Say codex-1 is downgraded to low and codex-2 is fixed:" in worked
 
 
 def test_a_session_that_settled_findings_before_gets_the_cases_without_the_examples(env, no_spawn, monkeypatch):
@@ -42,12 +45,50 @@ def test_a_session_that_settled_findings_before_gets_the_cases_without_the_examp
     assert "For example," in second_tail and "Say codex-1 is downgraded to low:" in second_tail
     assert "its rules\n  and an example are in the checklist at the end." in second
     # The next one: the cases only, and the top block doesn't promise an example.
-    assert third_tail.count("Which field goes where:") == 1 and "- Fixed or withdrawn:" in third_tail
+    assert third_tail.count("Which field goes where:") == 1 and "- Fixed, withdrawn or still blocking:" in third_tail
     assert "For example" not in third and "Say codex-1" not in third and '{"verdict"' not in third_tail
-    assert "its rules\n  are in the checklist at the end." in third
-    assert ('Settle each open finding (codex-1) as your last verdict did, by the cases under "Which field\n'
-            '  goes where" below.') in third_tail
-    assert len(third) < len(second) - 400
+    assert '("verdict", "summary", "findings", "earlier"), by the\n  checklist there.' in third
+    assert "Settle each open finding (codex-1) as your last verdict did, by the cases below." in third_tail
+    # How the lead's entries are laid out and what the format label means, only the first time.
+    assert prompts.LEAD_IDS.format(ids="codex-1") in second and prompts.LEAD_IDS_BRIEF.format(ids="codex-1") in third
+    assert "the change takes effect only once it is installed" in second_tail
+    assert "effect only once" not in third_tail and "\n\n(Verdict format v16, agent-bus " in third_tail
+    assert len(third) < len(second) - 1200
+
+
+def test_the_later_checklist_keeps_every_rule_a_verdict_turns_on():
+    prior = {"codex-1": {}, "codex-2": {}}
+    text = flat(worker.followup_checklist({"data": {"earlier": [{"id": "codex-1"}]}}, prior, None, False))
+    for rule in ("(codex-1, codex-2)", "introduced or exposed since your last pass, or a newly substantiated high",
+                 "says why it wasn't visible before; anything else is low", "isn't pre_existing",
+                 'or an "earlier" entry is "still_blocking"', '"status": "fixed", "withdrawn" or "still_blocking"',
+                 'entry alone makes the verdict "request_changes"', '"file" with "line" (always both)',
+                 '"depends_on": "PR #12" when its fix is in another change', "nothing after it",
+                 'Severity changed (downgraded to low, say): "findings" only', '"pre_existing": true in "findings"',
+                 'New: "findings" only, with no "id"', "Prior low findings need no entry"):
+        assert rule in text, rule
+
+
+def test_the_worker_takes_a_severity_change_in_findings_only():
+    """The rule both checklists state, as settle_earlier and settlement_problem have it."""
+    prior = {"codex-1": {"id": "codex-1", "file": "a", "line": 1, "severity": "high", "comment": "x"}}
+    low = {"id": "codex-1", "file": "a", "line": 1, "severity": "low", "comment": "a note now"}
+
+    def judged(verdict, earlier, findings):
+        v = worker.settle_earlier(worker.normalize_verdict(
+            {"verdict": verdict, "summary": "s", "earlier": earlier, "findings": findings}), prior)
+        return v, worker.settlement_problem(v, prior) or worker.verdict_problem(v)
+    v, problem = judged("approve", [], [low])
+    assert problem is None and [(f["id"], f["severity"]) for f in v["findings"]] == [("codex-1", "low")]
+    v, problem = judged("request_changes", [], [{**low, "severity": "medium"}])
+    assert problem is None and [(f["id"], f["severity"]) for f in v["findings"]] == [("codex-1", "medium")]
+    # With an "earlier" entry as well, a downgrade called still blocking contradicts itself.
+    assert "listed as low" in judged("request_changes", [{"id": "codex-1", "status": "still_blocking", "note": "n"}],
+                                     [low])[1]
+    # Fixed, or still blocking: "earlier" alone settles it.
+    assert judged("approve", [{"id": "codex-1", "status": "fixed", "note": "n"}], [])[1] is None
+    v, problem = judged("request_changes", [{"id": "codex-1", "status": "still_blocking", "note": "n"}], [])
+    assert problem is None and [(f["id"], f["severity"]) for f in v["findings"]] == [("codex-1", "high")]
 
 
 def test_the_first_settling_pass_points_at_the_cases():
@@ -56,9 +97,9 @@ def test_the_first_settling_pass_points_at_the_cases():
     assert 'or a new severity.' in text
 
 
-def test_the_format_version_is_15():
-    assert prompts.VERDICT_FORMAT_VERSION == 15
-    assert "Verdict format v15" in worker.verdict_format({})
+def test_the_format_version_is_16():
+    assert prompts.VERDICT_FORMAT_VERSION == 16
+    assert "Verdict format v16" in worker.verdict_format({})
 
 
 # ------------------------------------------------------------------ 2. workflow files for remote reviewers
@@ -242,5 +283,5 @@ def test_the_total_counts_paths_and_fences_too(env, far, change, no_spawn, monke
 
 def test_the_still_blocking_case_names_its_id_and_note():
     """codex-1 of t-efcde7: with no example on a later pass, the case itself names every field."""
-    assert '- Still blocking: "earlier" only, with "id", "note" and "status": "still_blocking".' in flat(
+    assert 'still blocking: "earlier" only, with "id", "note" and "status": "fixed", "withdrawn" or "still_blocking".' in flat(
         worker.earlier_where(["codex-1"], worked=False))
