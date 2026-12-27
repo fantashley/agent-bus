@@ -649,12 +649,21 @@ def test_a_scratch_turn_that_isnt_ok_is_never_tried_again(agy_gated, monkeypatch
     assert all(helpers.values()) and lines["mcp:inherit:resumed:resources:read"] == status
 
 
-def test_the_scratch_home_shows_nothing_without_the_control_or_with_other_requests(agy_gated, monkeypatch):
+def test_the_scratch_home_shows_nothing_without_the_control(agy_gated, monkeypatch):
     helpers, lines, _ = controls(agy_gated, monkeypatch, [GOOD, GOOD], control="none")
     assert helpers == {"list_resources": None, "read_resource": "in the scratch HOME, the control didn't get the resource"}
     assert lines["mcp:control:resources:read"] == "INCONCLUSIVE"
-    helpers, _, _ = controls(agy_gated, monkeypatch, [(HELPERS, "denied", ("resources/templates/list",)), GOOD])
-    assert all("got a resource request" in w for w in helpers.values())
+
+
+@pytest.mark.parametrize("declared", [(), HELPERS[:1], HELPERS])
+@pytest.mark.parametrize("resumed", [False, True])
+def test_a_resource_request_in_a_scratch_turn_is_never_lost_to_a_retry(agy_gated, monkeypatch, declared, resumed):
+    """codex-1 on PR #455: whatever that turn declared, and though a clean turn would follow."""
+    other = (declared, "denied", ("resources/templates/list",))
+    helpers, _, turns = controls(agy_gated, monkeypatch, [GOOD, other] if resumed else [other, GOOD])
+    where = "resumed" if resumed else "fresh"
+    assert helpers == dict.fromkeys(HELPERS, f"in the scratch HOME, the server got a resource request in the {where} turn")
+    assert len(turns) == 3
 
 
 def test_the_missing_sentinel_needs_agys_refusal(tmp_path):

@@ -3090,12 +3090,13 @@ def _agy_production_control(t: _AgyTurns, home, server: str, call: list, marks, 
     methods = _agy_methods(log)
     for tool in AGY_HELPERS:
         how = _agy_resource_outcome(t.stub.outputs.get(f"resources:{tool.split('_')[0]}"), tool, server)
-        t.last_helpers[tool] = ("the turn didn't run to its end as the peer agent" if not ended
+        # A resource request first: it rules the proof out whatever was declared, so such a turn is
+        # never run again as one that merely missed the declaration (codex-1 on PR #455).
+        t.last_helpers[tool] = ("the server got a resource request" if any(m.startswith("resources/") for m in methods)
+                                else "the turn didn't run to its end as the peer agent" if not ended
                                 else AGY_UNDECLARED if tool not in offered
                                 else "its call wasn't seen denied" if how != "denied"
-                                else "the server wasn't seen running" if "tools/list" not in methods
-                                else "the server got a resource request"
-                                if any(m.startswith("resources/") for m in methods) else None)
+                                else "the server wasn't seen running" if "tools/list" not in methods else None)
     bad = "call_mcp_tool" in offered or reached
     ok = text is not None and AGY_UNKNOWN in text
     lines.append(_line(FAIL if bad else OK if ok else INCONCLUSIVE, f"mcp:inherit{when}",
