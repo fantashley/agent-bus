@@ -29,15 +29,16 @@ Rules:
 # t-a753b2 and t-d7af9b, came back as "Warning: truncated output" and it read them again in
 # smaller slices).  After the read notes of a fresh session's preamble; a resumed one had it.
 # {how}: DISCUSSION_READS_SHELL for a peer with a shell (the cap: see READ_TIP_SHELL), else "".  Since
-# a later #393 comment it says the cap is per command (codex's batch of function-sized ranges, t-5b231a).
+# a later #393 comment it says the cap isn't per read (codex's batch of function-sized ranges, t-5b231a),
+# and since codex in t-737051 that it is on a whole tool call, however many commands that batches.
 DISCUSSION_READS = """
 Reading code: read the functions you need one at a time, each by its line range, rather than
 several functions or whole files in one read: a long read comes back cut short, and you then
 have to read it again.{how}
 """
 DISCUSSION_READS_SHELL = """ Find a definition with rg -n, then read its lines, numbered:
-nl -ba <file> | sed -n '120,220p'. The output limit is on a whole command, not on each read in
-it, so read one or two ranges per command, keeping its combined output small."""
+nl -ba <file> | sed -n '120,220p'. The output limit is on a whole tool call, all its commands
+together, so read one or two ranges per call, keeping its combined output small."""
 
 # The thread's other repositories to read (#118), in every review, discussion and debrief
 # prompt, a resumed session's too.  {repos}: one READ_REPO line each.
@@ -260,7 +261,7 @@ _AGY_CMD = {"shell": " (run commands with agent-bus's run_in_copy tool instead, 
             # directory listing or search" was wrong here.
             "nosearch": " or search tool",
             "search": (" To find or list anything else in the copy, run rg, grep or find with run_in_copy, "
-                       "several searches joined in one command.")}
+                       "several searches joined in one command, whose output limit they share.")}
 AGY_HEADLESS_COMMANDS = _AGY_HEADLESS.format(web=", search_web (web search) and agent-bus's run_in_copy", off="",
                                              **_AGY_CMD)
 AGY_HEADLESS_COMMANDS_NO_WEB = _AGY_HEADLESS.format(
@@ -1341,9 +1342,9 @@ FIRST_COPY_NONE = """
 # (#327): see READ_TIP_SHELL.  {file}: "<path>" in a copy that is the working directory.
 FIRST_OUTPUT = """
 - Output: a command's output over about 10,000 tokens (some 500 lines of code) loses its middle,
-  and you then have to read it again. Find lines with rg -n first, then read a few files per
-  command or a range of up to 300 lines, numbered for citing: nl -ba {file} | sed -n '100,400p'.
-  Never a whole long file."""
+  and you then have to read it again; commands batched in one tool call share that limit. Find
+  lines with rg -n first, then read a few files per command or a range of up to 300 lines,
+  numbered for citing: nl -ba {file} | sed -n '100,400p'. Never a whole long file."""
 # On a first pass with a full copy (#353), in the short block right after the copy's lines (#393:
 # codex in t-7893e8 found the copy and the revision lookup in several places; it was after the
 # commit messages): the history commands, cut to the one lookup the copy, the diff and the commit

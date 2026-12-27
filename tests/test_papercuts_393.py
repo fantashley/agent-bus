@@ -190,11 +190,12 @@ def test_the_checklist_severity_line_names_a_still_blocking_entry():
     assert "still_blocking" not in prompts.SEVERITY_BRIEF
 
 
-def test_a_discussion_says_the_output_cap_is_per_command():
-    # codex in t-5b231a: its batch of function-sized reads was cut short as one command.
+def test_prompts_say_the_output_cap_is_per_tool_call():
+    # codex in t-5b231a and t-737051: its batch of function-sized reads was cut short as one.
     tip = flat(prompts.DISCUSSION_READS_SHELL)
-    assert ("The output limit is on a whole command, not on each read in it, so read one or two ranges per "
-            "command, keeping its combined output small.") in tip
+    assert ("The output limit is on a whole tool call, all its commands together, so read one or two ranges per "
+            "call, keeping its combined output small.") in tip
+    assert "commands batched in one tool call share that limit" in flat(prompts.FIRST_OUTPUT)
 
 
 def test_requesters_may_show_shared_rendered_wording_once():
