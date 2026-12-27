@@ -113,6 +113,23 @@ def test_many_parts_still_fit(env):
     assert len(first) > peers.MAX_ARG - peers.AGY_PATHS_MAX - 6_000
 
 
+def test_no_length_loses_the_end_of_the_prompt(env):
+    """codex-1 of t-737051: with long paths, each part more took so much from part 1 that eight
+    tries didn't settle the number of parts, and the last one was dropped."""
+    d = env["tmp"]
+    for k in range(5):
+        d = d / (f"d{k}" + "p" * 230)
+    d.mkdir(parents=True)
+    line = "+x\n"
+    for size in (100_502, 101_000, 140_000, 400_000):
+        for text in (line * (size // 3) + "THE END", "z" * size + "THE END"):
+            inline = peers._agy_spill("guide\n\n", text, str(d))
+            tag = re.search(r"prompt-(.*?)-part2", inline)[1]
+            written = sorted(d.glob(f"prompt-{tag}-*"), key=lambda p: int(p.name.split("-part")[1].split("-")[0]))
+            assert len(inline.encode()) <= peers.MAX_ARG and whole(inline, written) == text
+            assert "the whole prompt has been read" in written[-1].read_text().splitlines()[-1]
+
+
 # ---------------------------------------------------------------- #444: the tools on the PATH
 
 def runtimes_line(prompt: str) -> str:
@@ -135,23 +152,53 @@ def test_the_broker_finds_only_what_its_sandbox_shows(env, tmp_path):
     assert broker.finds(f"{path}:{elsewhere}", [], [])("cargo") and broker.finds(path, [], [])("make")
     # Without mounts of its own (codex), the whole host is there but for the masked paths.
     assert broker.runs(str(tools / "cargo"), None, []) and not broker.runs(str(secret / "make"), None, [str(secret)])
+    # A link through a directory that isn't mounted, though it ends in one that is.
+    (elsewhere / "alias").symlink_to(tools / "real")
+    executable(tools / "real" / "rg")
+    (tools / "rg").symlink_to(elsewhere / "alias" / "rg")
+    assert not finds("rg") and broker.runs(str(tools / "rg"), None, [])
+    assert not broker.runs(str(tools / "rg"), None, [str(elsewhere)])
     (tools / "loop").symlink_to("loop")
     assert not broker.runs(str(tools / "loop"), None, [])
+
+
+def test_the_path_looked_up_is_the_one_the_brokers_server_starts_with(env, tmp_path, monkeypatch):
+    # A relative entry is taken from the checkout, as the launch does (codex-2 of t-737051).
+    monkeypatch.setenv("PATH", f"toolbin:{os.environ['PATH']}")
+    repo = str(env["repo"])
+    server(env)
+    ad = ad_of(False)
+    ad.launch_dir = repo
+    assert ad.broker_path(repo) == ad.anchored(dict(os.environ))["PATH"]
+    assert ad.broker_path(repo).startswith(os.path.join(repo, "toolbin") + ":")
+    # The PATH agy's config gives the server wins.
+    f = next((cfg_dir := peers.Path.home() / ".gemini" / "config" / "plugins").glob("*/mcp_config.json"))
+    assert str(f).startswith(str(cfg_dir)) and str(f).startswith(str(env["tmp"]))
+    data = json.loads(f.read_text())
+    data["mcpServers"]["agent-bus"]["env"] = {"PATH": "/server/bin"}
+    f.write_text(json.dumps(data))
+    assert ad.broker_path(repo) == "/server/bin"
 
 
 @live
 def test_live_the_broker_finds_what_a_command_in_the_sandbox_does(env, tmp_path, monkeypatch):
     tools, elsewhere = tmp_path / "tools", tmp_path / "elsewhere"
     executable(tools / "node")
-    executable(elsewhere / "cargo")
-    (tools / "cargo").symlink_to(elsewhere / "cargo")
+    executable(elsewhere / "ab-linked")
+    (tools / "ab-linked").symlink_to(elsewhere / "ab-linked")
+    executable(tools / "real" / "ab-alias")
+    (elsewhere / "alias").symlink_to(tools / "real")
+    (tools / "ab-alias").symlink_to(elsewhere / "alias" / "ab-alias")
     monkeypatch.setenv("PATH", f"{tools}:{os.environ['PATH']}")
+    # Names no host has, for the ones that must be missing: CI's runner has a cargo of its own.
+    names = (*worker.RUNTIMES, "ab-linked", "ab-alias")
     _, path = grant()
     spec = broker.load_spec(spec_env(path))
-    r = broker.run(spec, "for t in " + " ".join(worker.RUNTIMES) + '; do command -v "$t" >/dev/null && echo "$t"; done; :', 30)
+    r = broker.run(spec, "for t in " + " ".join(names) + '; do command -v "$t" >/dev/null && echo "$t"; done; :', 30)
     finds = broker.finds(os.environ["PATH"], [], sorted({*broker.masked_paths(), *spec.masked}))
-    found = [n for n in worker.RUNTIMES if finds(n)]
-    assert r.output.split() == found and "node" in found and "cargo" not in found
+    found = [n for n in names if finds(n)]
+    assert r.output.split() == found
+    assert "node" in found and "ab-linked" not in found and "ab-alias" not in found
 
 
 @pytest.mark.parametrize("agent", ["codex", "claude", "antigravity"])
@@ -170,7 +217,8 @@ def test_a_first_pass_that_runs_commands_names_the_tools_its_path_has(env, no_sp
     first, second = passes(env, monkeypatch, agent)
     browser = " A browser can't start here (no Unix sockets)." if sys.platform == "linux" else ""
     assert runtimes_line(first) == (
-        "\n- Tools on the PATH: node. Not there, so don't look for them: no-such-tool." + browser)
+        "\n- Tools on the PATH: node. Not found there: no-such-tool (`command -v` settles it; don't search the disk "
+        "for one)." + browser)
     assert first.index("- Network:") < first.index("- Tools on the PATH:") < first.index("- Time: about")
     # Said once: the resumed session was told.  The owner's rule on test suites stays on every pass.
     assert "Tools on the PATH" not in second

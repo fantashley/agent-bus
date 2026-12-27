@@ -406,6 +406,13 @@ class Adapter:
         env = {**os.environ, **self.child_env()}
         return [e for e in (env.get("PATH") or os.defpath).split(os.pathsep) if os.path.isabs(e)]
 
+    def broker_path(self, launch_dir: str) -> str:
+        """The PATH a command turn's CLI starts with, as ``anchored`` passes it from ``launch_dir``,
+        and so a brokered turn's agent-bus server, which gives it to the sandbox (``broker.run``).
+        A wrapper around the CLI or the server may still change it."""
+        path = {**os.environ, **self.child_env()}.get("PATH") or os.defpath
+        return os.pathsep.join(path_dirs(path, launch_dir))
+
     def executable(self) -> str:
         """The command a subprocess of this turn launches: a relative path to it resolved from
         ``launch_dir`` (a bare name is looked up on ``anchored``'s PATH)."""
@@ -3179,10 +3186,12 @@ def _agy_spill(guide: str, body: str, directory: str) -> str:
     each under AGY_READ_CAP bytes as read_file counts them (agy_read_size, #227) and
     AGY_READ_LINES lines and named in order, so the reviewer reads each one whole (#152).  The
     sizes count the real notices and paths (codex-6); the number of parts is settled by
-    trying again when a guess was wrong (its digits change the paths' length)."""
+    trying again when a guess was wrong (it changes how many paths part 1 lists, and their length).
+    Part 1's share only shrinks from one try to the next, so the number only grows, and the tries
+    end only when it is right: a wrong one would leave the prompt's end out (codex-1 of t-737051)."""
     tag = new_uuid()
-    n = 2
-    for _ in range(8):
+    n, share = 2, MAX_ARG
+    while True:
         paths = [os.path.join(directory, f"prompt-{tag}-part{i}-of-{n}.md") for i in range(2, n + 1)]
         # Every part is named, so they can be read in one step (#442), up to AGY_PATHS_MAX bytes of
         # paths, so this stays small however many parts there are (codex-8): each part also ends by
@@ -3201,7 +3210,8 @@ def _agy_spill(guide: str, body: str, directory: str) -> str:
                  f"step, before you answer, and follow the parts in order as one prompt.\n{''.join(listed)}"
                  f"\n[part 1 of {n}]\n")
         outro = f"\n[end of part 1 of {n}: continue with part 2, {paths[0]}]"
-        first, rest = _cut(body, MAX_ARG - _utf8_size(intro) - _utf8_size(outro))
+        share = min(share, MAX_ARG - _utf8_size(intro) - _utf8_size(outro))
+        first, rest = _cut(body, share)
         parts: list[tuple[str, str, str]] = []
         i = 2
         while rest:
@@ -3219,7 +3229,7 @@ def _agy_spill(guide: str, body: str, directory: str) -> str:
         if len(parts) + 1 == n:
             break
         n = len(parts) + 1
-    for path, (head, text, end) in zip(paths, parts):
+    for path, (head, text, end) in zip(paths, parts, strict=True):
         with open(path, "w", encoding="utf-8", errors="surrogateescape") as f:
             f.write(head + text + end)
     return intro + first + outro
@@ -3556,6 +3566,13 @@ class AntigravityAdapter(Adapter):
                     names = [f"{p}_agent-bus" for p in plugins]
                 out.append({"source": str(f), "command": spec["command"], "names": names, "spec": spec})
         return out
+
+    def broker_path(self, launch_dir: str) -> str:
+        """As the base's, or the PATH the configured agent-bus server's own ``env`` sets."""
+        plugin = self.launch_plugin()
+        env = json.loads(plugin[2])["mcpServers"]["agent-bus"].get("env") if plugin else None
+        path = env.get("PATH") if isinstance(env, dict) else None
+        return path if isinstance(path, str) and path else super().broker_path(launch_dir)
 
     def plugin_server(self, plugin) -> str:
         """What agy calls the MCP server of agent-bus's own plugin (``plugin``, a ``peer_plugin``;

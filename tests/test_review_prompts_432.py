@@ -62,7 +62,7 @@ def test_the_later_checklist_keeps_every_rule_a_verdict_turns_on():
     for rule in ("(codex-1, codex-2)", "introduced or exposed since your last pass, or a newly substantiated high",
                  "says why it wasn't visible before; anything else is low", "isn't pre_existing",
                  'or an "earlier" entry is "still_blocking"', '"status": "fixed", "withdrawn" or "still_blocking"',
-                 'entry alone makes the verdict "request_changes"', '"file" with "line" (always both)',
+                 'entry alone makes the verdict "request_changes"', '"file" with "line" (always both)', '"also" (null drops it)',
                  '"depends_on": "PR #12" when its fix is in another change', "nothing after it",
                  'Severity changed (downgraded to low, say): "findings" only', '"pre_existing": true in "findings"',
                  'New: "findings" only, with no "id"', "Prior low findings need no entry"):

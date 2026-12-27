@@ -475,7 +475,8 @@ Which field goes where:
 - Fixed, withdrawn or still blocking: "earlier" only, with "id", "note" and "status": "fixed",
   "withdrawn" or "still_blocking". A "still_blocking" entry alone makes the verdict
   "request_changes", even with "findings" empty; it may add "comment", "file" with "line" (always
-  both), "also", and "depends_on": "PR #12" when its fix is in another change that must land first.
+  both), "also" (null drops it), and "depends_on": "PR #12" when its fix is in another change that
+  must land first.
 - Severity changed (downgraded to low, say): "findings" only, the whole finding with its "id".
 - Withdrawn as pre-existing but kept as a note: both, with "pre_existing": true in "findings".
 - New: "findings" only, with no "id". Prior low findings need no entry."""
@@ -770,7 +771,7 @@ BROKER_HOW = {
 # RUNTIMES_MISSING or "".  Installed only.
 COMMANDS_RUNTIMES = """
 - Tools on the PATH: {found}.{missing}{browser}"""
-RUNTIMES_MISSING = " Not there, so don't look for them: {names}."
+RUNTIMES_MISSING = " Not found there: {names} (`command -v` settles it; don't search the disk for one)."
 # On Linux, for both sandboxes (Chromium 159 headless, 2026-12-27, codex-cli 0.180.0 with and without
 # network, and the broker's): "socket() failed", as neither allows the Unix sockets it needs.
 RUNTIMES_NO_BROWSER = " A browser can't start here (no Unix sockets)."

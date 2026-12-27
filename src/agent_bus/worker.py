@@ -3468,10 +3468,11 @@ class Worker:
         ad = adapter(reviewer, self.config, repo=t["repo"], read_repos=self.read_repo_paths(t))
         dirs, _, path = self.tools_plan(reviewer)
         masked = broker.masked_paths(self.config)
+        launch = ad.broker_path(self.workdir(t)[0])  # its relative entries as the launch takes them
         if ad.brokered:
-            finds = broker.finds(os.pathsep.join(ad.cli_path()), dirs, masked)
+            finds = broker.finds(launch, dirs, masked)
         else:
-            entries = path.split(os.pathsep) if path else [*dirs, *ad.cli_path()]
+            entries = path.split(os.pathsep) if path else [*dirs, *launch.split(os.pathsep)]
             finds = lambda name: any(broker.runs(os.path.join(d, name), None, masked) for d in entries)  # noqa: E731
         found = [n for n in RUNTIMES if finds(n)]
         missing = [n for n in RUNTIMES if n not in found]

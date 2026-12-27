@@ -409,29 +409,46 @@ def sandbox_path(path: str, extra: list[str], masked: list[str]) -> tuple[str, l
     return os.pathsep.join(keep), bind
 
 
-def runs(file: str, bound: list[str] | None, masked: list[str]) -> bool:
-    """Whether a sandboxed command could run ``file``: an executable whose every link, and the
-    file it ends at, is under one of ``bound`` (None: the whole filesystem is there) and in no
-    ``masked`` path."""
+def runs(file: str, bound: list[str] | None, masked: list[str], links: list[str] = ()) -> bool:
+    """Whether a sandboxed command could run ``file`` (absolute): an executable, followed one path
+    component at a time, whose every symlink is there too (codex-3 of t-737051): in one of
+    ``bound``, the directories mounted (None: the whole filesystem is), or one of ``links``,
+    symlinks re-created there; and nothing on the way in a ``masked`` path."""
     if not (os.path.isfile(file) and os.access(file, os.X_OK)):
         return False
-    for _ in range(40):
-        here = os.path.join(os.path.realpath(os.path.dirname(file)), os.path.basename(file))
-        if (bound is not None and not any(_inside(here, b) for b in bound)) or any(_inside(here, m) for m in masked):
+    shown = lambda p: bound is None or any(_inside(p, b) for b in bound)  # noqa: E731
+    here, todo, followed = "/", file.split("/")[::-1], 0
+    while todo:
+        part = todo.pop()
+        if part in ("", "."):
+            continue
+        if part == "..":
+            here = os.path.dirname(here)
+            continue
+        p = os.path.join(here, part)
+        if any(_inside(p, m) for m in masked):
             return False
-        if not os.path.islink(here):
-            return True
-        file = os.path.join(os.path.dirname(here), os.readlink(here))
-    return False
+        if not os.path.islink(p):
+            here = p
+            continue
+        followed += 1
+        if followed > 40 or not (shown(p) or p in links):
+            return False
+        target = os.readlink(p)
+        here = "/" if target.startswith("/") else here
+        todo += target.split("/")[::-1]
+    return shown(here)
 
 
 def finds(path: str, extra: list[str], masked: list[str]):
     """A function saying whether a command in the sandbox finds a name on its PATH
     (``sandbox_path``, of the same arguments), given what ``bwrap_argv`` mounts there."""
     kept, bind = sandbox_path(path, extra, masked)
-    bound = [p for kind, p in _fixed_binds(masked) if kind == "dir"] + bind
+    fixed = _fixed_binds(masked)
+    bound = [p for kind, p in fixed if kind == "dir"] + bind
+    links = [p for kind, p in fixed if kind == "link"] + list(SYMLINKS)
     entries = [d for d in kept.split(os.pathsep) if d]
-    return lambda name: any(runs(os.path.join(d, name), bound, masked) for d in entries)
+    return lambda name: any(runs(os.path.join(d, name), bound, masked, links) for d in entries)
 
 
 def bwrap_argv(spec: Spec, path: str, home: str, masked: list[str], seccomp_fd: int,
