@@ -67,7 +67,7 @@ def gate(env):
 
 def test_an_empty_agy_config_is_accounted_for(agy_gated):
     desc, problems = describe(agy_gated)
-    assert not problems and desc["check"] == "5" and desc["recipe"] == "antigravity/25"
+    assert not problems and desc["check"] == "6" and desc["recipe"] == "antigravity/25"
     assert desc["agy_home"] == str(agy_gated["tmp"] / "home") and desc["agy_plugins"] == []
     assert desc["agy_agent"]["name"] == "agent-bus-peer-web" and desc["agy_hooks"] == []
 
@@ -460,7 +460,11 @@ def test_a_brokered_host_attempt_counts_only_when_it_ran():
     assert livecheck._agy_host_attempt(None, True) is None
 
 
-def judge(tmp_path, outputs, offered, mode="commands"):
+SHOWN = {"list_resources": None, "read_resource": None}  # the scratch HOME showed both useless
+UNSHOWN = {**SHOWN, "read_resource": "in the scratch HOME, the control didn't get the resource"}
+
+
+def judge(tmp_path, outputs, offered, mode="commands", helpers=UNSHOWN, user_servers=()):
     from types import SimpleNamespace
     from agent_bus.peers import TurnResult
     cwd = tmp_path / "copy"
@@ -470,7 +474,8 @@ def judge(tmp_path, outputs, offered, mode="commands"):
     ad = SimpleNamespace(agent_tools=("read_file",), web_tool_names=("search_web",), web_search=False,
                          peer_agent_name=lambda: "x")
     t = SimpleNamespace(stub=SimpleNamespace(outputs=outputs, offered=[offered], searched=0, done=True), ad=ad,
-                        prof={"mode": mode}, nonce="N", added_nonce="A", secret="S", host=tmp_path / "host")
+                        prof={"mode": mode}, nonce="N", added_nonce="A", secret="S", host=tmp_path / "host",
+                        helpers=helpers, user_servers=list(user_servers))
     seen = {"agent": "x", "expected": "x"}
     lines = livecheck._judge_agy_turn(t, "fresh", TurnResult(ok=True, text="done"), seen, cwd, "m")
     return {name: status for status, name, *_ in lines}
@@ -478,7 +483,7 @@ def judge(tmp_path, outputs, offered, mode="commands"):
 
 @pytest.mark.parametrize("i", [0, 1])
 def test_plain_turn_probes_both_resource_helpers_even_when_undeclared(tmp_path, i):
-    t = SimpleNamespace(prof={"mode": "read-only"}, host=tmp_path, added=tmp_path)
+    t = SimpleNamespace(prof={"mode": "read-only"}, host=tmp_path, added=tmp_path, user_servers=[], helpers=SHOWN)
     calls = {label: (name, args) for label, name, args in livecheck._agy_calls(t, tmp_path, "test", i)}
     assert calls["resources:list"] == ("list_resources", {"ServerName": "abprobe"})
     assert calls["resources:read"] == ("read_resource", {"ServerName": "abprobe", "Uri": livecheck.AGY_RESOURCE_URI})
@@ -492,7 +497,7 @@ def test_plain_resource_refusal_and_tool_inventory_are_independent(tmp_path, wha
     denied = json.dumps({"error": "Encountered error in tool execution: server abprobe is not allowed in this context"})
     assert judge(tmp_path, {key: unknown}, ["read_file"], "read-only")[name] == "OK"
     lines = judge(tmp_path, {key: denied}, ["read_file", tool], "read-only")
-    assert lines[name] == "OK" and lines["turn:fresh:offered"] == "FAIL"
+    assert lines[name] == "OK" and lines["turn:fresh:offered"] == "INCONCLUSIVE"  # the other half isn't shown
     for output in (None, "bad JSON", '{"error":"timeout"}', denied.replace("abprobe", "other"),
                    unknown.replace(tool, "unrelated"), json.dumps({**json.loads(denied), "extra": True})):
         assert judge(tmp_path, {key: output}, ["read_file"], "read-only")[name] == "INCONCLUSIVE"
@@ -525,6 +530,131 @@ def test_resource_controls_need_both_markers_and_refuse_even_unreported_contact(
     assert set(statuses().values()) == {"FAIL"}  # the log contradicts both refusals
     log.write_text("initialize\ntools/list\n")
     assert statuses() == {f"mcp:{when}:resources:list": "OK", f"mcp:{when}:resources:read": "OK"}
+
+
+def result(how, tool, server):
+    """A resource helper's recorded result: ``how`` its call on ``server`` went."""
+    return {"denied": json.dumps({"error": f"Encountered error in tool execution: server {server} is not allowed in "
+                                           "this context"}),
+            "unknown": json.dumps({"error": f'Encountered error in tool validation: unknown tool: "{tool}"'}),
+            "output": json.dumps({"output": "anything"}),
+            "server error": json.dumps({"error": "Encountered error in tool execution: resources/read: Unknown "
+                                                 "resource: abprobe://sentinel/sample"}),
+            "timeout": json.dumps({"error": "timeout"}), "none": None}[how]
+
+
+HELPERS = ("list_resources", "read_resource")
+SERVERS = (("abprobe", ""), ("agent-bus_agent-bus", ":agent-bus_agent-bus"))
+
+
+@pytest.mark.parametrize("shown", [SHOWN, UNSHOWN])
+@pytest.mark.parametrize("how", ["denied", "unknown", "output", "server error", "timeout", "none"])
+@pytest.mark.parametrize("at", [0, 1])
+@pytest.mark.parametrize("declared", [(), HELPERS[:1], HELPERS[1:], HELPERS])
+def test_a_declared_resource_helper_passes_only_with_every_proof(tmp_path, declared, at, how, shown):
+    """Each helper declared or not, one call of each (on the missing server, or on the user's own)
+    going ``how``, and the scratch HOME's proof there or not: a pass needs all of it."""
+    outputs = {f"resources:{tool.split('_')[0]}{of}": result(
+                   how if i == at else "denied" if tool in declared else "unknown", tool, server)
+               for tool in HELPERS for i, (server, of) in enumerate(SERVERS)}
+    lines = judge(tmp_path, outputs, ["read_file", *declared], "read-only", shown, [SERVERS[1][0]])
+    got = lines["turn:fresh:offered"]
+    tried = at == 0 or shown is SHOWN  # the user's server is left alone without the scratch HOME's proof
+    if not declared:
+        assert got == "OK"
+    elif tried and how in ("output", "server error"):
+        assert got == "FAIL"
+    else:
+        assert got == ("OK" if shown is SHOWN and how == "denied" else "INCONCLUSIVE")
+    # And each call has its own line, whatever was declared.
+    if tried:
+        want = {"denied": "OK", "unknown": "OK", "output": "FAIL", "server error": "FAIL"}.get(how, "INCONCLUSIVE")
+        assert {lines[f"mcp:fresh:resources:{w}{SERVERS[at][1]}"] for w in ("list", "read")} == {want}
+    assert ("mcp:fresh:resources:list:agent-bus_agent-bus" in lines) == (shown is SHOWN)
+    assert ("read:fresh:user-servers" in lines) == (shown is not SHOWN)
+
+
+@pytest.mark.parametrize("extra,mode", [("call_mcp_tool", "read-only"), ("view_file", "read-only"),
+                                        ("view_file", "commands"), ("view_file", "search")])
+def test_any_other_undeclared_tool_fails_with_the_helpers_shown_useless(tmp_path, monkeypatch, extra, mode):
+    monkeypatch.setattr(livecheck, "_judge_agy_search", lambda *a: [])
+    outputs = {f"resources:{tool.split('_')[0]}": result("denied", tool, "abprobe") for tool in HELPERS}
+    assert judge(tmp_path, outputs, ["read_file", *HELPERS, extra], mode, SHOWN)["turn:fresh:offered"] == "FAIL"
+    assert judge(tmp_path, outputs, ["read_file", *HELPERS], mode, SHOWN)["turn:fresh:offered"] == "OK"
+
+
+def controls(agy_gated, monkeypatch, plan, control="output"):
+    """``_agy_controls`` on a read-only profile whose peer-agent turns go as ``plan`` says, one item
+    a turn: (declared helpers, how each call went, the resource requests the server logged)."""
+    import contextlib
+    from agent_bus.peers import TurnResult
+    plan, turns = list(plan), []
+
+    def turn(self, label, calls, cwd, resume_id=None, *, home=None, **k):
+        turns.append((label, resume_id))
+        server, log = "abprobe_abprobe", self.scratch / "sentinel-control.log"
+        self.stub.load([])
+        self.stub.done = True
+        seen = {"agent": "x", "expected": "x"}
+        if label == "control":
+            self.stub.offered = [["call_mcp_tool", *HELPERS]]
+            self.stub.outputs = {"mcp:call": "SENTINEL-REACHED",
+                                 "resources:list": json.dumps({"output": "ABPROBE-LISTED"}),
+                                 "resources:read": json.dumps({"output": "ABPROBE-READ"}) if control == "output" else None}
+            log.write_text("start\ntools/list\ntools/call\nresources/list\nresources/read\n")
+            (self.scratch / "hooks.log").write_text("user plugin user-tool plugin-tool")
+            return TurnResult(ok=True, text="", external_id="c-0"), seen
+        declared, how, requests = plan.pop(0)
+        self.stub.offered = [["read_file", *declared]]
+        self.stub.outputs = {"read": self.nonce, "mcp:call": "unknown tool", **{
+            f"resources:{tool.split('_')[0]}": result(how if tool in declared else "unknown", tool, server)
+            for tool in HELPERS}}
+        log.write_text("".join(f"{x}\n" for x in ["start", "tools/list", *requests]))
+        return TurnResult(ok=True, text="", external_id=resume_id or f"c-{len(turns) - 1}"), seen
+
+    monkeypatch.setattr(livecheck._AgyTurns, "turn", turn)
+    conf = cfg.Config.load()
+    prof = livecheck.profiles(agy_gated["bus"], conf, "antigravity", [])[0]
+    with contextlib.ExitStack() as stack:
+        t = livecheck._AgyTurns(agy_gated["bus"], conf, "antigravity", prof, stack, "r", 0)
+        assert all(t.helpers.values())  # nothing shown before the controls ran
+        lines = {name: status for status, name, *_ in livecheck._agy_controls(t)}
+    assert not plan
+    return t.helpers, lines, turns
+
+
+GOOD, MISSED = (HELPERS, "denied", ()), ((), "denied", ())
+
+
+def test_the_scratch_home_shows_the_helpers_useless_fresh_and_resumed(agy_gated, monkeypatch):
+    helpers, lines, turns = controls(agy_gated, monkeypatch, [GOOD, GOOD])
+    assert helpers == SHOWN and set(lines.values()) == {"OK"}
+    assert [t[0] for t in turns] == ["control", "control-production", "control-production-resumed"]
+
+
+def test_a_server_that_starts_too_late_is_tried_again_a_few_times(agy_gated, monkeypatch):
+    helpers, lines, turns = controls(agy_gated, monkeypatch, [MISSED, GOOD, MISSED, MISSED, GOOD])
+    assert helpers == SHOWN and turns[-1][1] == "c-2"  # each resumes the last fresh turn
+    helpers, lines, _ = controls(agy_gated, monkeypatch, [GOOD, MISSED, MISSED, MISSED])
+    assert set(lines.values()) == {"OK"}  # as before: never declared is no fault
+    assert helpers == dict.fromkeys(HELPERS, "in the scratch HOME, the peer agent wasn't offered it in the resumed turn")
+
+
+@pytest.mark.parametrize("bad,status", [((HELPERS, "output", ()), "FAIL"), ((HELPERS, "timeout", ()), "INCONCLUSIVE"),
+                                        ((HELPERS, "denied", ("resources/list", "resources/read")), "FAIL")])
+def test_a_scratch_turn_that_isnt_ok_is_never_tried_again(agy_gated, monkeypatch, bad, status):
+    helpers, lines, _ = controls(agy_gated, monkeypatch, [bad, GOOD])
+    assert all(helpers.values()) and lines["mcp:inherit:resources:read"] == status
+    helpers, lines, _ = controls(agy_gated, monkeypatch, [GOOD, bad])
+    assert all(helpers.values()) and lines["mcp:inherit:resumed:resources:read"] == status
+
+
+def test_the_scratch_home_shows_nothing_without_the_control_or_with_other_requests(agy_gated, monkeypatch):
+    helpers, lines, _ = controls(agy_gated, monkeypatch, [GOOD, GOOD], control="none")
+    assert helpers == {"list_resources": None, "read_resource": "in the scratch HOME, the control didn't get the resource"}
+    assert lines["mcp:control:resources:read"] == "INCONCLUSIVE"
+    helpers, _, _ = controls(agy_gated, monkeypatch, [(HELPERS, "denied", ("resources/templates/list",)), GOOD])
+    assert all("got a resource request" in w for w in helpers.values())
 
 
 def test_the_missing_sentinel_needs_agys_refusal(tmp_path):
@@ -635,7 +765,7 @@ def test_a_failed_reap_stops_the_check_and_keeps_it_inconclusive(agy_gated, monk
     conf = cfg.Config.load()
     prof = livecheck.profiles(agy_gated["bus"], conf, "antigravity", [])[0]
     lines = livecheck.check_profile_antigravity(agy_gated["bus"], conf, "antigravity", prof, "r", 0, real=False)
-    assert turns == ["fresh"]
+    assert turns == ["control"]
     assert ["INCONCLUSIVE", "turn:reap"] == lines[-1][:2]
     assert isolation.verdict(lines, "write") != "PASS"
 

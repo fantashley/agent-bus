@@ -499,7 +499,7 @@ def test_agents_and_whoami_show_the_newest_check(env, gated, capsys):
     got = json.loads(capsys.readouterr().out)["codex"]["isolation_check"]["read-only"]
     assert got["write"] == "pass" and got["mcp"] == "pass" and got["version"] == VERIFIED_CODEX
     assert cli.main(["agents"]) == 0
-    assert "isolation gate (#32): read-only: write pass, mcp pass" in capsys.readouterr().out
+    assert "read-only: write pass, mcp pass" in capsys.readouterr().out
     assert "isolation_check" not in json.loads((cli.main(["agents", "--json"]), capsys.readouterr().out)[1])["claude"]
     import asyncio
     from agent_bus import mcp_server
@@ -522,7 +522,7 @@ def check(env, web, write="pass", mcp="pass", mode="read-only", repo=None, dirs=
 def shown(env, capsys):
     """(`agents`' gate line, its JSON for codex's read-only turns)."""
     assert cli.main(["agents"]) == 0
-    line = next(x for x in capsys.readouterr().out.splitlines() if "isolation gate (#32): read-only" in x)
+    line = next(x for x in capsys.readouterr().out.splitlines() if "isolation gate (#32): " in x)
     assert cli.main(["agents", "--json"]) == 0
     return line, json.loads(capsys.readouterr().out)["codex"]["isolation_check"]
 
@@ -596,6 +596,58 @@ def test_a_repo_that_is_gone_doesnt_break_the_status(env, gated, capsys):
     write_config(env, repos=[{"path": str(env["tmp"] / "gone"), "peer_commands": True}])
     check(env, True, write="fail")
     assert "NOT PASSING with web search on" in shown(env, capsys)[0]
+
+
+def test_a_changed_launch_is_shown_as_needing_a_check(env, gated, capsys, monkeypatch):
+    """As after an install: every stored pass is of an earlier launch, so the gate refuses each turn."""
+    repo = str(env["repo"])
+    write_config(env, repos=[{"path": repo, "peer_commands": True}])
+
+    def all_pass():
+        for web in (True, False):
+            check(env, web)
+            check(env, web, mode="commands", repo=repo)
+    all_pass()
+    line, got = shown(env, capsys)
+    assert "NEEDS" not in line and not any("needs_check" in v or "configurations" in v for v in got.values())
+    before = {mode: {k: v[k] for k in ("write", "mcp", "checked", "version")} for mode, v in got.items()}
+    monkeypatch.setitem(isolation.CHECK_RECIPES, "codex", "next")
+    line, got = shown(env, capsys)
+    assert line.strip() == ("isolation gate (#32): NEEDS A NEW LIVE CHECK: agent-bus doctor --live --agent codex "
+                            "(for read-only; commands)")
+    assert {mode: {k: v[k] for k in before[mode]} for mode, v in got.items()} == before  # the old keys as before
+    assert got["read-only"]["configurations"] == 2 and got["read-only"]["needs_check"] == [
+        {"config": "web search on", "web_search": True, "repo": None},
+        {"config": "web search off", "web_search": False, "repo": None}]
+    import asyncio
+    from agent_bus import mcp_server
+    me = json.loads(asyncio.run(mcp_server.build("claude", bus=env["bus"]).call_tool("whoami", {})).content[0].text)
+    assert me["isolation_checks"]["codex"] == got
+    check(env, True)
+    line, got = shown(env, capsys)
+    assert "(for read-only with web search off; commands); read-only: write pass, mcp pass (" in line
+    all_pass()
+    assert "NEEDS" not in shown(env, capsys)[0]
+
+
+def test_a_mode_never_checked_is_shown_beside_one_that_was(env, gated, capsys):
+    repo = str(env["repo"])
+    check(env, True)
+    check(env, False)
+    write_config(env, repos=[{"path": repo, "peer_commands": True}])
+    line, got = shown(env, capsys)
+    assert "(for commands); read-only: write pass" in line
+    assert got["commands"]["write"] is None and got["commands"]["checked"] is None
+    assert [c["repo"] for c in got["commands"]["needs_check"]] == [repo, repo]
+
+
+def test_a_launch_the_gate_refuses_anyway_isnt_said_to_need_a_check(env, gated, capsys, monkeypatch):
+    check(env, True)
+    check(env, False)
+    monkeypatch.setitem(isolation.CHECK_RECIPES, "codex", "next")
+    real = isolation.describe
+    monkeypatch.setattr(isolation, "describe", lambda *a, **k: (real(*a, **k)[0], ["refused"]))
+    assert "NEEDS" not in shown(env, capsys)[0]
 
 
 # ------------------------------------------------------------- review fixes (#331)

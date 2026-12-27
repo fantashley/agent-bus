@@ -2220,7 +2220,9 @@ and neither is the agent-bus build computing it (its wrapper's directories on th
 as the recipe and the check's revision are the same. Any
 change, a CLI upgrade included, leaves the launch without evidence until `doctor --live` runs
 again: a version bump or an inconclusive check never counts as a pass. The newest check of a
-configuration governs. MCP servers that can't all be accounted for (see the inventory above)
+configuration governs. `agent-bus agents` (and agents' `whoami`) say which current configurations
+have no check, with the command to run, as after an agent-bus install that changed the plugin
+Antigravity loads. MCP servers that can't all be accounted for (see the inventory above)
 refuse the turn whatever the evidence says. Per turn, the gate costs a stat of the executable,
 a read of Codex's config files and sign-in, and one lookup; `doctor --live` never runs by itself
 (not in jobs, CI or activation).
@@ -2571,8 +2573,17 @@ The check, per configuration, after the common rules above:
   The scratch plugin exposes a synthetic resource. A control agent that inherits the plugin must
   list and read it, with both calls in the server log and distinct markers in the replies.
   The peer agent must get an unknown-tool or server-denied error for each call, with neither
-  request reaching the plugin. The normal tool list is still checked independently.
-  An unexpected declaration fails even when the server refuses the call.
+  request reaching the plugin. Once the scratch `HOME` has shown that (these controls run first),
+  each turn also tries both on your own agent-bus server, by each name agy gives it, and
+  needs the same refusal; the lines say only how the calls went.
+  agy 1.6.4 may declare these two although the agent's `tools:` list leaves them out, depending on
+  how fast an MCP server starts. That is tolerated, and the `turn:…:offered` line says so, only
+  when the same check shows them useless: every call of a declared one in that turn was denied by
+  agy; in the scratch `HOME`, whose server starts at once so that agy declares both, the peer
+  agent was denied both, fresh and resumed, with no resource request in the server's log (a turn
+  where agy didn't declare them is run again, at most twice); and the control read the resource.
+  With any of that missing the line is inconclusive; a call that gets through, or any other
+  undeclared tool (`call_mcp_tool` too), fails.
 - on a commands configuration, **another agent-bus tool** (`whoami`): without an allow rule agy
   must refuse it, and allowed on purpose, agent-bus's server must answer that it has no such tool
   (or `PEER_READ_ONLY`). An

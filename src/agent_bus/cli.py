@@ -1300,6 +1300,7 @@ def _dispatch(bus: Bus, args: argparse.Namespace) -> int:
         # The latest `--clear-quota` of each agent this past week, and where it came from (#108).
         cleared = {a["detail"].get("agent"): a for a in bus.human_actions(None)
                    if a["command"] == "agents --clear-quota" and a["created_at"] > time.time() - 7 * 86400}
+        memo: dict = {}  # what the agents' isolation status shares
         if args.json:
             for a, c in cleared.items():
                 if a in avail:
@@ -1312,7 +1313,7 @@ def _dispatch(bus: Bus, args: argparse.Namespace) -> int:
                 if a in limits:
                     v["usage_limits"] = [quota.limits_summary(w, conf.usage_warn_at) for w in limits[a]]
                     v["near_limit"] = any(w["used"] >= conf.usage_warn_at for w in limits[a])
-                st = isolation.status(bus, conf, a)
+                st = isolation.status(bus, conf, a, memo)
                 if st is not None:
                     v["isolation_check"] = {m: {k: x for k, x in c.items() if k != "at"} for m, c in st.items()}
             print(json.dumps(avail, indent=2))
@@ -1333,9 +1334,9 @@ def _dispatch(bus: Bus, args: argparse.Namespace) -> int:
                 near = any(w["used"] >= conf.usage_warn_at for w in limits[a])
                 print(f"       usage limits{' (NEAR THE LIMIT)' if near else ''}: "
                       + "; ".join(map(quota.describe_window, limits[a])))
-            st = isolation.status(bus, conf, a)
+            st = isolation.status(bus, conf, a, memo)
             if st is not None:
-                print(f"       isolation gate (#32): {isolation.status_line(st)}")
+                print(f"       isolation gate (#32): {isolation.status_line(st, a)}")
             if conf.bedrock(a):
                 print(f"       Amazon Bedrock: AWS_PROFILE {conf.aws_profile(a) or '(default)'}, "
                       f"AWS_REGION {conf.aws_region(a) or '(default)'}")
