@@ -455,8 +455,8 @@ same things in parallel:
   line of 256 bytes or more replaced by one, is cut to the change, its unchanged start and end
   replaced by a count, with its line in the copy; a changed lockfile or generated project file
   (`*.lock`, `package-lock.json`, `pnpm-lock.yaml`, `go.sum` and the like, `*.pbxproj`,
-  `*.xcscheme`) with over 150 changed lines or 24,000 bytes of diff shows its hunk headers and
-  removed lines only, and a new one is cut as a data file is; those files and every summarized
+  `*.xcscheme`) with over 150 changed lines or 24,000 bytes of diff shows its removed lines, with
+  its added and unchanged ones as line ranges, and a new one is cut as a data file is; those files and every summarized
   one come after the rest of the diff, and binary files last, in one list with each one's status
   and path), the commit messages of base..head, and an optional
   `testing` note from `request_review` saying how you tested the head. After the diff (#393), a

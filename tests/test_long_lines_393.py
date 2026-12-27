@@ -82,7 +82,7 @@ def test_a_long_added_run_in_a_changed_data_file_is_collapsed():
     assert out.startswith('diff --git a/dash/d.json b/dash/d.json\n--- a/dash/d.json\n+++ b/dash/d.json\n'
                           '@@ -10,3 +10,202 @@\n {\n-  "old": 1,\n+  "k0": 0,\n')
     assert out.count('\n+  "k') == DATA_HEAD and '+  "k11": 11,\n' in out
-    assert out.endswith("[agent-bus: 188 more added lines not shown: lines 23-210 of dash/d.json in the head's copy]\n }\n")
+    assert out.endswith("[agent-bus summary: 188 more added lines not shown: lines 23-210 of dash/d.json in the head's copy]\n }\n")
 
 
 def test_what_a_collapse_leaves_alone():
@@ -158,7 +158,7 @@ def test_a_follow_up_shows_the_cut_line_and_the_collapsed_run(env, no_spawn, mon
     assert ("[agent-bus: the two lines above are cut to their change; the added line is line 3 of rules.yml in the "
             "head's copy]") in prompt
     assert "+[agent-bus: 108 unchanged characters]" in prompt and NEW not in prompt
-    assert "[agent-bus: 285 more added lines not shown: lines 17-301 of " in prompt
+    assert "[agent-bus summary: 285 more added lines not shown: lines 17-301 of " in prompt
     assert '+  "k14": 14,' in prompt and '+  "k15": 15,' not in prompt
     # The first pass had the whole new data file, a short one.
     assert '+  "k2": 2,' in calls(env)[0]["prompt"]

@@ -4398,16 +4398,22 @@ class Worker:
         list at the end (arrange, #450), capped again from the uncapped text, so what that saves
         goes to the files after it; anything else, or a diff none of it changes, as it is.
         ``plain``: the text with whole changed lines (only new data files summarized), arranged
-        and capped too, for the usage search; it keeps the binary files' sections, whose deleted
-        names that search looks for."""
+        and capped too, for the usage search; it keeps the binary files' sections, all of them,
+        whose deleted names that search looks for."""
         if not isinstance(diff, Diff) or diff.raw is None:
             return diff
         shown = diff.raw if shown is None else shown
-        out, plain = arrange(shown), arrange(diff.raw if plain is None else plain, binaries=False)
+        rest, rows, _ = arrange(shown)
+        out = rest + rows
         if out == diff.raw:
             return diff
         capped = self._cap_diff(out)
-        return Diff(capped, diff.overview, raw=diff.raw, plain=None if plain == out else self._cap_diff(plain),
+        text, _, sections = arrange(diff.raw if plain is None else plain)
+        # The binary files' sections after the cap, which would cut them first (codex-2 of t-f92f4b).
+        plain = self._cap_diff(text) if text else ""
+        if sections:
+            plain += ("" if not plain or plain.endswith("\n") else "\n") + sections
+        return Diff(capped, diff.overview, raw=diff.raw, plain=None if plain == capped else plain,
                     whole=shown == diff.raw and capped == out)
 
     def json_shapes(self, diff, snap: snapshot.Snapshot | None, reviewer: str, what: str, marked: bool = True) -> str:
@@ -4750,9 +4756,9 @@ SUMMARY_MARK = "[agent-bus summary: "
 def summarize_generated(diff: str, snap: snapshot.Snapshot) -> str:
     """``diff`` with each changed generated file (is_generated) that has more than DATA_LINES
     changed lines, or a section over DATA_BYTES, cut to its headers, hunk headers and removed
-    lines, under a note (#450).  Only added and context lines are left out, all of them in the
-    head's copy ``snap`` at the lines the hunk headers give; the removed ones, which it lacks,
-    stay (codex in t-4c3130).  New files are summarize_data_files'; a deleted file, one the copy
+    lines, under a note (#450).  Each run of added or context lines is replaced by its line range
+    in the head's copy ``snap``, in place, so a reviewer can still tell which entry changed
+    (codex-1 of t-f92f4b); the removed ones, which the copy lacks, stay (codex in t-4c3130).  New files are summarize_data_files'; a deleted file, one the copy
     lacks and one with a left-out line over HEAD_READABLE_LINE are never cut."""
     if not snap.path:
         return diff
@@ -4764,23 +4770,31 @@ def summarize_generated(diff: str, snap: snapshot.Snapshot) -> str:
                 or any(l.startswith(("new file mode ", "deleted file mode ")) for l in lines[:start])):
             out.append(section)
             continue
+        nums = _head_lines(lines)
         added = removed = 0
         kept: list[str] = []
-        readable, last = True, ""
-        for line in lines[start:]:
-            added += line.startswith("+")
-            removed += line.startswith("-")
-            # "\ No newline at end of file" goes with the line before it.
-            if line.startswith(("@@", "-")) or (line.startswith("\\") and last == "-"):
-                kept.append(line)
-            else:
-                readable = readable and len(line.encode()) <= HEAD_READABLE_LINE
-            last = line[:1]
+        readable = True
+        i = start
+        while i < len(lines):
+            op, n = lines[i][:1], nums[i]
+            if n is None:
+                removed += op == "-"
+                # "\ No newline at end of file" goes with the line before it.
+                if op in ("@", "-") or (op == "\\" and lines[i - 1].startswith("-")):
+                    kept.append(lines[i])
+                i += 1
+                continue
+            while i < len(lines) and nums[i] is not None and lines[i][:1] == op:
+                readable = readable and len(lines[i].encode()) <= HEAD_READABLE_LINE
+                added += op == "+"
+                i += 1
+            end = nums[i - 1]
+            kept.append(f"[{'+' if op == '+' else '='}{n if n == end else f'{n}-{end}'}]")
         size = len(section.encode())
-        path = shown_path(paths[1])
+        path = snapshot.escaped(paths[1])
         note = (f"{SUMMARY_MARK}generated file {path} summarized: +{added} -{removed} lines, {size:,} bytes of diff. "
-                f"Its hunk headers and removed lines are all here; its added and context lines are not. Read "
-                f"those in the head's copy (its path is at the top): {path}, at the hunk headers' + lines]")
+                f"Every removed line is here; [+a-b] stands for added lines a-b and [=a-b] for unchanged ones. Read "
+                f"those lines in the head's copy (its path is at the top): {path}]")
         short = "\n".join(lines[:start] + [note] + kept) + "\n"
         if (added + removed <= DATA_LINES and size <= DATA_BYTES) or not readable or len(short.encode()) >= size:
             out.append(section)
@@ -4790,56 +4804,52 @@ def summarize_generated(diff: str, snap: snapshot.Snapshot) -> str:
 
 
 def _binary_row(lines: list[str], paths: tuple[str, str]) -> str | None:
-    """A binary file's section as one row, its status, path, a rename's or copy's old path and any
-    mode worth a look (a change, or a new file's that isn't 100644); None for another section."""
+    """A binary file's section as one row: its status, path, a rename's or copy's old path, and
+    its mode when it changed or isn't 100644 (the copy's own files may not show it); None for
+    another section."""
     if any(l.startswith("@@") for l in lines) or \
             not any(l.startswith("Binary files ") and l.endswith(" differ") for l in lines):
         return None
-    old, new = paths
     status, frm, mode = "M", "", ""
     for l in lines[1:]:
-        if l.startswith("new file mode "):
-            status, mode = "A", l[len("new file mode "):]
-        elif l.startswith("deleted file mode "):
-            status = "D"
+        if m := re.fullmatch(r"(new|deleted) file mode (\d+)", l):
+            status, mode = "A" if m[1] == "new" else "D", m[2]
         elif l.startswith(("rename from ", "copy from ")):
-            status, old = l[0].upper(), git_unquote(l.split(" from ", 1)[1])
-            frm = f" (from {shown_path(old)})"
-        elif l.startswith(("rename to ", "copy to ")):
-            new = git_unquote(l.split(" to ", 1)[1])
-        elif l.startswith("old mode "):
-            mode = l[len("old mode "):]
-        elif l.startswith("new mode "):
-            mode += " -> " + l[len("new mode "):]
-    return f"{status} {shown_path(new)}{frm}" + (f" (mode {mode})" if mode not in ("", "100644") else "")
+            status, frm = l[0].upper(), f" (from {snapshot.escaped(paths[0])})"
+        elif m := re.fullmatch(r"index \S+ (\d+)|old mode (\d+)", l):
+            mode = m[1] or m[2]
+        elif m := re.fullmatch(r"new mode (\d+)", l):
+            mode += f" -> {m[1]}"
+    return f"{status} {snapshot.escaped(paths[1])}{frm}" + (f" (mode {mode})" if mode not in ("", "100644") else "")
 
 
-def arrange(diff: str, binaries: bool = True) -> str:
-    """``diff`` with its generated files (is_generated) and summarized sections after the rest,
-    each group in git's order, and its binary files in one list at the very end, a row each
-    (#450); with ``binaries`` False, their sections there instead."""
+def arrange(diff: str) -> tuple[str, str, str]:
+    """``diff`` in the order a reviewer reads it (#450): (its text files' sections, generated
+    (is_generated) and summarized ones after the rest, each group in git's order; the list of its
+    binary files, a row each, which comes last; those files' own sections)."""
     rest: list[str] = []
     last: list[str] = []
     binary: list[str] = []
     rows: list[str] = []
     for section, lines, paths in _sections(diff):
-        if section and not section.endswith("\n"):
-            section += "\n" if paths else ""
+        if paths and not section.endswith("\n"):
+            section += "\n"
         row = _binary_row(lines, paths) if paths else None
         if row is not None:
-            rows.append(row)
+            rows.append(row + "\n")
             binary.append(section)
         elif paths and (is_generated(paths[1]) or any(l.startswith(SUMMARY_MARK) for l in lines)):
             last.append(section)
         else:
             rest.append(section)
-    if rows and binaries:
+    listed = ""
+    if rows:
         n = len(rows)
         # No row starts with a diff line's "+", "-", " " or "@".
-        binary = [f"[agent-bus: {n} binary file{'s' if n != 1 else ''}, listed here in place of a diff entry each "
-                  "(A added, M modified, D deleted, R renamed, C copied):]\n" + "".join(r + "\n" for r in rows)]
-    out = "".join(rest + last + binary)
-    return out if diff.endswith("\n") else out.removesuffix("\n")
+        listed = (f"[agent-bus: {n} binary file{'s' if n != 1 else ''}, listed here in place of a diff entry each "
+                  "(A added, M modified, D deleted, R renamed, C copied; mode 100644 unless given):]\n" + "".join(rows))
+    text = "".join(rest + last)
+    return text if rows or diff.endswith("\n") else text.removesuffix("\n"), listed, "".join(binary)
 
 
 # Long one-line changes (#393, t-170193 P4): reviewers struggled to compare long rule
@@ -4898,12 +4908,21 @@ def read_text(path: str, limit: int) -> tuple[str | None, str]:
 
 
 def _sections(diff: str) -> list[tuple[str, list[str], tuple[str, str] | None]]:
-    """``diff``'s per-file sections: each one's text, its lines and its (old, new) paths."""
+    """``diff``'s per-file sections: each one's text, its lines and its (old, new) paths, a rename's
+    or copy's by its own lines, since the first line can be read two ways (codex-5 of t-f92f4b)."""
     out = []
     for section in re.split(r"(?m)^(?=diff --git )", diff):
         first = section.split("\n", 1)[0]
         paths = _header_paths(first[len("diff --git "):]) if first.startswith("diff --git ") else None
-        out.append((section, section.split("\n"), paths))
+        lines = section.split("\n")
+        for l in lines[1:] if paths else ():
+            if l.startswith("@@"):
+                break
+            if l.startswith(("rename from ", "copy from ")):
+                paths = git_unquote(l.split(" from ", 1)[1]), paths[1]
+            elif l.startswith(("rename to ", "copy to ")):
+                paths = paths[0], git_unquote(l.split(" to ", 1)[1])
+        out.append((section, lines, paths))
     return out
 
 
@@ -4912,12 +4931,13 @@ def _head_lines(lines: list[str]) -> list[int | None]:
     line in a hunk; None for any other (a header, a removed line, a note agent-bus added)."""
     out: list[int | None] = []
     at: int | None = None
-    for line in lines:
+    for i, line in enumerate(lines):
         m = _HUNK_START.match(line)
         if m:
             at = int(m.group(1))
             out.append(None)
-        elif at is not None and line[:1] in ("+", " "):
+        # "": a blank context line without its space (diff.suppressBlankEmpty), but not the text's end.
+        elif at is not None and (line[:1] in ("+", " ") or (not line and i < len(lines) - 1)):
             out.append(at)
             at += 1
         else:
@@ -5016,7 +5036,7 @@ def collapse_data_runs(diff: str, snap: snapshot.Snapshot) -> str:
                 j += 1
             run = lines[i:j]
             # By its relative path, as compact_long_lines's: the copy's is at the top (#393).
-            note = (f"[agent-bus: {len(run) - DATA_HEAD} more added lines not shown: lines "
+            note = (f"{SUMMARY_MARK}{len(run) - DATA_HEAD} more added lines not shown: lines "
                     f"{nums[j - 1] if len(run) <= DATA_HEAD else nums[i + DATA_HEAD]}-{nums[j - 1]} "
                     f"of {paths[1]} in the head's copy]")
             # Only when the note is shorter than what it replaces (codex-1 of t-682e0c): a

@@ -7,6 +7,7 @@ import subprocess
 import pytest
 
 from agent_bus import config as cfg
+from agent_bus import usages
 from agent_bus.service import Service
 from agent_bus.snapshot import Snapshot
 from agent_bus.worker import (DATA_LINES, HEAD_READABLE_LINE, SUMMARY_MARK, Worker, _header_paths, arrange, clipped,
@@ -57,7 +58,8 @@ def test_a_large_changed_lockfile_keeps_its_hunk_headers_and_removed_lines():
     lines = out.split("\n")
     assert lines[:4] == diff.split("\n")[:4]
     assert lines[4].startswith(SUMMARY_MARK + "generated file package-lock.json summarized: +100 -100 lines, ")
-    assert lines[5:-1] == [l for l in diff.split("\n")[4:] if l.startswith(("@@", "-"))]
+    assert lines[5:10] == ["@@ -1,3 +1,3 @@", "[=1]", '-    "version": "1.0.0"', "[+2]", "[=3]"]
+    assert [l for l in lines[5:-1] if l[0] != "["] == [l for l in diff.split("\n")[4:] if l.startswith(("@@", "-"))]
     assert out.endswith("\n") and len(out) < len(diff)
     pbx = bumps(100, "A.xcodeproj/project.pbxproj")
     assert SUMMARY_MARK in summarize_generated(pbx, snap("A.xcodeproj/project.pbxproj"))
@@ -78,10 +80,43 @@ def test_what_is_never_cut():
     assert summarize_generated(big, snap()) == big  # not in the copy
 
 
+def test_a_summary_says_which_entry_changed():
+    """codex-1 of t-f92f4b: two changes with the same head and removed lines differ."""
+    path = "Cargo.lock"
+    def change(at):
+        body = "".join(('-v = "1"\n+v = "2"\n' if i == at else ' v = "2"\n') for i in range(3000))
+        return f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1,3000 +1,3000 @@\n{body}"
+    one, two = (summarize_generated(change(at), snap(path)) for at in (10, 20))
+    assert one.endswith('[=1-10]\n-v = "1"\n[+11]\n[=12-3000]\n') and "[+21]" in two
+
+
+def test_blank_context_without_its_space_keeps_the_numbers_right():
+    diff = bumps(100) + "@@ -2000,3 +2000,3 @@\n a\n\n-old\n+new\n"
+    assert summarize_generated(diff, snap("package-lock.json")).endswith("[=2000]\n[=2001]\n-old\n[+2002]\n")
+
+
+def test_a_renamed_file_is_named_by_its_rename_lines():
+    """codex-5 of t-f92f4b: "a/old b/folder b/new.lock" can be read two ways."""
+    diff = bumps(100, "new.lock").replace(
+        "diff --git a/new.lock b/new.lock\n",
+        "diff --git a/old b/folder b/new.lock\nsimilarity index 50%\nrename from old b/folder\nrename to new.lock\n")
+    out = summarize_generated(diff, snap("new.lock", "folder b/new.lock"))
+    assert "generated file new.lock summarized" in out and "folder b/new.lock]" not in out
+
+
+def test_a_collapsed_data_file_comes_after_the_code(env):
+    """codex-3 of t-f92f4b."""
+    data = ("diff --git a/data/c.json b/data/c.json\n--- a/data/c.json\n+++ b/data/c.json\n@@ -1 +1,200 @@\n-{}\n"
+            + "".join(f'+  "key{i}": {i},\n' for i in range(200)))
+    w = worker()
+    out = w.summarize_data(w.cap_diff(data + CODE), snap("data/c.json", "src/z.py"), interdiff=True)
+    assert out.startswith(CODE) and SUMMARY_MARK + "188 more added lines" in out
+
+
 def test_no_newline_marks_stay_with_removed_lines_only():
     mark = "\\ No newline at end of file\n"
     diff = bumps(100) + f"@@ -2000 +2000 @@\n-old\n{mark}+new\n{mark}"
-    assert summarize_generated(diff, snap("package-lock.json")).endswith(f"@@ -2000 +2000 @@\n-old\n{mark}")
+    assert summarize_generated(diff, snap("package-lock.json")).endswith(f"@@ -2000 +2000 @@\n-old\n{mark}[+2000]\n")
 
 
 def test_a_new_generated_project_file_is_summarized_as_new_data_is():
@@ -104,22 +139,28 @@ def test_order_and_the_binary_list():
     pure = "diff --git a/p.png b/q.png\nsimilarity index 100%\nrename from p.png\nrename to q.png\n"
     code2 = CODE.replace("z.py", "y.py")
     diff = (binary("a.png", "A") + lock + CODE + binary("d.png", "D") + renamed + mode + run + quoted + pure
-            + binary("x b/m.png") + code2)
-    out = arrange(diff)
+            + binary("x b/m.png") + binary("gone.sh", "D").replace("100644", "100755")
+            + binary("tool2").replace("100644", "100755") + code2)
+    text, listed, sections = arrange(diff)
     # A pure rename has no "Binary files" line, so it stays an entry.
-    assert out == CODE + pure + code2 + lock + (
-        "[agent-bus: 7 binary files, listed here in place of a diff entry each (A added, M modified, D deleted, "
-        "R renamed, C copied):]\n"
+    assert text == CODE + pure + code2 + lock and listed == (
+        "[agent-bus: 9 binary files, listed here in place of a diff entry each (A added, M modified, D deleted, "
+        "R renamed, C copied; mode 100644 unless given):]\n"
         "A a.png\nD d.png\nR new r.png (from r.png)\nM tool (mode 100644 -> 100755)\nA run (mode 100755)\n"
-        "M né.png\nM x b/m.png\n")
-    kept = arrange(diff, binaries=False)
-    assert kept.startswith(CODE + pure + code2 + lock + binary("a.png", "A")) and len(kept) == len(diff)
-    assert arrange(CODE) == CODE and arrange("") == ""
+        "M né.png\nM x b/m.png\nD gone.sh (mode 100755)\nM tool2 (mode 100755)\n")
+    assert sections.startswith(binary("a.png", "A") + binary("d.png", "D")) and len(text + sections) == len(diff)
+    assert arrange(CODE) == (CODE, "", "") and arrange("") == ("", "", "")
+
+
+def test_binary_names_that_differ_only_in_escapes_stay_apart():
+    """codex-6 of t-f92f4b."""
+    quoted = lambda n: f'diff --git "a/{n}" "b/{n}"\nindex 1..2 100644\nBinary files "a/{n}" and "b/{n}" differ\n'  # noqa: E731
+    assert arrange(quoted("a\\nb") + quoted("a\\\\nb"))[1].endswith(":]\nM a\\x0ab\nM a\\\\nb\n")
 
 
 def test_text_that_reads_as_a_binary_or_summary_line_is_neither():
     d = CODE + f"+Binary files a/x and b/x differ\n {SUMMARY_MARK}x\n"
-    assert arrange(d + CODE.replace("z.py", "y.py")) == d + CODE.replace("z.py", "y.py")
+    assert arrange(d + CODE.replace("z.py", "y.py")) == (d + CODE.replace("z.py", "y.py"), "", "")
 
 
 def test_a_header_path_holding_b_slash():
@@ -130,12 +171,13 @@ def test_a_header_path_holding_b_slash():
 def test_code_survives_the_cap_and_the_search_text_keeps_deleted_binaries(env):
     w = worker()
     w.config.max_diff_bytes = 9_000
-    d = w.cap_diff(binary("old.png", "D") + bumps(100) + CODE)
+    d = w.cap_diff(binary("old-logo.png", "D") + bumps(100) + CODE)
     assert "+x = 2" not in d
     out = w.summarize_data(d, snap("package-lock.json", "src/z.py"))
-    assert out.startswith(CODE) and "D old.png\n" in out and not clipped(out) and not out.whole
+    assert out.startswith(CODE) and "D old-logo.png\n" in out and not clipped(out) and not out.whole
     assert out.raw == d.raw and out.overview == d.overview
     assert out.plain.startswith(CODE) and '+    "version": "2.0.0"' in out.plain  # whole changed lines
+    assert ("old-logo", False) in usages.removed_files(out.plain)  # codex-2 of t-f92f4b: whatever the cap
     w.config.max_diff_bytes = 200_000
     assert "deleted file mode" in w.summarize_data(w.cap_diff(d.raw), snap("package-lock.json")).plain
 
@@ -144,7 +186,7 @@ def test_a_diff_only_arranged_is_whole(env):
     w = worker()
     d = w.cap_diff(binary("a.png") + bumps(100) + CODE)
     out = w.arrange_diff(d)  # what a reviewer on another machine gets: nothing summarized
-    assert out == CODE + bumps(100) + arrange(binary("a.png")) and out.whole
+    assert out == CODE + bumps(100) + arrange(binary("a.png"))[1] and out.whole
     assert w.summarize_data(d, Snapshot(head="h" * 40)) == out  # no copy: nothing to point at
     w.config.max_diff_bytes = 100
     assert clipped(w.arrange_diff(d)) and not w.arrange_diff(d).whole
