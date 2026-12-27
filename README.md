@@ -1019,7 +1019,7 @@ codex 0.171.0 and 0.172.0, and agy 1.5.13:
   that isn't colocated with git, and given at most
   15 seconds, since every peer's first turn waits for it). A file list that shows a name
   escaped (a control character or non-UTF-8 byte as `\xNN`, a backslash doubled) says so. A
-  prompt too long for one argument goes in as far as fits and continues in numbered part files, each small enough for
+  prompt too long for one argument goes in as far as fits and continues in numbered part files, all listed in the first part (#442), each small enough for
   one `read_file` call (agy reads at most 800 lines or 46,080 bytes per call, counting the line
   number it puts before each line; a part stays under 750 lines and 42,000 bytes counted that
   way). Turns also
@@ -1200,7 +1200,8 @@ pinned head (issue #17). It is off unless a `repos` entry covering the repo sets
   `rg`/`grep`, a quick build of one target), never the project's whole test suite or `nix flake
   check`, which the author and CI already run, and only when reading leaves a specific doubt, not
   to see tests pass again; then the commands' `PATH` (with a test example),
-  their network (or, brokered, how to call `run_in_copy`), the time limit and progress notes, and
+  their network (or, brokered, how to call `run_in_copy`), which common runtimes and tools that
+  `PATH` finds inside the sandbox and which it doesn't (#444), the time limit and progress notes, and
   a compact example verdict. A read-only first pass gets the same block with its read-only copy
   (marked partial when it is) or a pointer to the reading notes. The block's first lines are
   the task's own (#415): the head's short id, a pointer to the requester's focus (the heading
@@ -1239,8 +1240,8 @@ pinned head (issue #17). It is off unless a `repos` entry covering the repo sets
   example verdict that closes them and a still-blocking entry with its text and line updated) and
   the interdiff; the reading, history and sandbox rules its session had on its first pass are one
   pointer line after the diff (#321, #339), and the converge, severity and verdict-format rules
-  one short checklist: settle each open finding (in full on the first pass that settles them,
-  in short after), new findings only on new code, a one-line severity rule, the verdict's fields
+  one short checklist (in full on the first pass that settles findings, in short after, #432):
+  settle each open finding, new findings only on new code, a one-line severity rule, the verdict's fields
   (#348). The long-review warning, the review-only note and the format label stay; a fresh
   session, or a head under `self_hosted_prompts` that edits those rules, gets them in full. It says plainly
   that commands get agent-bus's own `PATH`, not the project's development shell: the project's

@@ -166,9 +166,9 @@ def test_the_network_line_says_whether_a_loopback_test_can_run():
     assert "ignores NO_PROXY fails the whole command and loses its output" in on
     assert "Unix sockets" in on
     brief = " ".join(prompts.PEER_COMMANDS_NET_BRIEF.split())
-    assert "bash and zsh set NO_PROXY for loopback; with sh, start the command with both" in brief
+    assert "a test's own server on 127.0.0.1 works (with sh, start the command with both" in brief
     assert "NO_PROXY=localhost,127.0.0.1 no_proxy=localhost,127.0.0.1" in brief
-    assert "ignores NO_PROXY" in brief
+    assert "ignores NO_PROXY fails the whole command" in brief
     assert "a test that starts its own server can't run here" in " ".join(prompts.PEER_COMMANDS_NO_NET.split())
 
 

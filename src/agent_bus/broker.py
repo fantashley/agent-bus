@@ -409,6 +409,51 @@ def sandbox_path(path: str, extra: list[str], masked: list[str]) -> tuple[str, l
     return os.pathsep.join(keep), bind
 
 
+def runs(file: str, bound: list[str] | None, masked: list[str], links: list[str] = ()) -> bool:
+    """Whether a sandboxed command could run ``file`` (absolute): an executable, followed one path
+    component at a time, whose every step is there too (codex-3 of t-737051): in one of
+    ``bound``, the directories mounted (None: the whole filesystem is), a directory above one, or
+    one of ``links``, symlinks re-created there; and nothing on the way in a ``masked`` path."""
+    if not (os.path.isfile(file) and os.access(file, os.X_OK)):
+        return False
+    shown = lambda p: bound is None or any(_inside(p, b) for b in bound)  # noqa: E731
+    above = lambda p: any(_inside(m, p) for m in [*(bound or []), *links])  # noqa: E731
+    here, todo, followed = "/", file.split("/")[::-1], 0
+    while todo:
+        part = todo.pop()
+        if part in ("", "."):
+            continue
+        if part == "..":
+            here = os.path.dirname(here)
+            continue
+        p = os.path.join(here, part)
+        if any(_inside(p, m) for m in masked):
+            return False
+        if not os.path.islink(p):
+            if not (shown(p) or above(p)):
+                return False
+            here = p
+            continue
+        followed += 1
+        if followed > 40 or not (shown(p) or p in links):
+            return False
+        target = os.readlink(p)
+        here = "/" if target.startswith("/") else here
+        todo += target.split("/")[::-1]
+    return shown(here)
+
+
+def finds(path: str, extra: list[str], masked: list[str]):
+    """A function saying whether a command in the sandbox finds a name on its PATH
+    (``sandbox_path``, of the same arguments), given what ``bwrap_argv`` mounts there."""
+    kept, bind = sandbox_path(path, extra, masked)
+    fixed = _fixed_binds(masked)
+    bound = [p for kind, p in fixed if kind == "dir"] + bind
+    links = [p for kind, p in fixed if kind == "link"] + list(SYMLINKS)
+    entries = [d for d in kept.split(os.pathsep) if d]
+    return lambda name: any(runs(os.path.join(d, name), bound, masked, links) for d in entries)
+
+
 def bwrap_argv(spec: Spec, path: str, home: str, masked: list[str], seccomp_fd: int,
                bwrap: str | None = None) -> list[str]:
     """The bwrap command line one command runs under (see the module docstring), before its

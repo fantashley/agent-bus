@@ -28,8 +28,8 @@ from . import config as cfg
 from . import broker, headsearch, launcher, snapshot
 from .config import Config
 from .db import BusError, new_uuid
-from .prompts import (AGY_HEADLESS, AGY_HEADLESS_COMMANDS, AGY_HEADLESS_COMMANDS_NO_WEB, AGY_HEADLESS_NO_WEB,
-                      AGY_HEADLESS_SEARCH, AGY_HEADLESS_SEARCH_NO_WEB,
+from .prompts import (AGY_CALL_COMMANDS, AGY_CALL_SEARCH, AGY_HEADLESS, AGY_HEADLESS_COMMANDS,
+                      AGY_HEADLESS_COMMANDS_NO_WEB, AGY_HEADLESS_NO_WEB, AGY_HEADLESS_SEARCH, AGY_HEADLESS_SEARCH_NO_WEB,
                       COPILOT_HEADLESS, HEADLESS)
 
 # argv entries above this size go through stdin or a file instead.
@@ -405,6 +405,13 @@ class Adapter:
         wrapper directories among them, #334)."""
         env = {**os.environ, **self.child_env()}
         return [e for e in (env.get("PATH") or os.defpath).split(os.pathsep) if os.path.isabs(e)]
+
+    def broker_path(self, launch_dir: str) -> str:
+        """The PATH a command turn's CLI starts with, as ``anchored`` passes it from ``launch_dir``,
+        and so a brokered turn's agent-bus server, which gives it to the sandbox (``broker.run``).
+        A wrapper around the CLI or the server may still change it."""
+        path = {**os.environ, **self.child_env()}.get("PATH") or os.defpath
+        return os.pathsep.join(path_dirs(path, launch_dir))
 
     def executable(self) -> str:
         """The command a subprocess of this turn launches: a relative path to it resolved from
@@ -3131,6 +3138,8 @@ def agy_hooks(base: Path) -> list[str]:
 AGY_READ_CAP = 42_000
 AGY_READ_LINES = 750
 AGY_LINE_PREFIX = len(f"{AGY_READ_LINES}: ")
+# The most bytes of part paths a split prompt's part 1 lists, of MAX_ARG in all.
+AGY_PATHS_MAX = 16_000
 
 
 def agy_read_size(text: str) -> int:
@@ -3177,20 +3186,32 @@ def _agy_spill(guide: str, body: str, directory: str) -> str:
     each under AGY_READ_CAP bytes as read_file counts them (agy_read_size, #227) and
     AGY_READ_LINES lines and named in order, so the reviewer reads each one whole (#152).  The
     sizes count the real notices and paths (codex-6); the number of parts is settled by
-    trying again when a guess was wrong (its digits change the paths' length)."""
+    trying again when a guess was wrong (it changes how many paths part 1 lists, and their length).
+    Part 1's share only shrinks from one try to the next, so the number only grows, and the tries
+    end only when it is right: a wrong one would leave the prompt's end out (codex-1 of t-737051)."""
     tag = new_uuid()
-    n = 2
-    for _ in range(8):
+    n, share = 2, MAX_ARG
+    while True:
         paths = [os.path.join(directory, f"prompt-{tag}-part{i}-of-{n}.md") for i in range(2, n + 1)]
-        # Only part 2 is named here, so this stays small however many parts there are
-        # (codex-8): each part ends by naming the next.
+        # Every part is named, so they can be read in one step (#442), up to AGY_PATHS_MAX bytes of
+        # paths, so this stays small however many parts there are (codex-8): each part also ends by
+        # naming the next.
+        listed, room = [], AGY_PATHS_MAX
+        for i, p in enumerate(paths, 2):
+            row = f"- part {i}: {p}\n"
+            room -= _utf8_size(row)
+            if listed and room < 0:
+                listed.append(f"- parts {i} to {n}: each part ends with the path of the next\n")
+                break
+            listed.append(row)
         intro = (guide + f"This prompt is too long for one message, so it is in {n} parts: part 1 is "
-                 f"below, and parts 2 to {n} are files, each small enough to read whole in one "
-                 f"read_file call (no StartLine or EndLine needed), and each ending with the path of "
-                 f"the next. Read every part, in order, before you answer, and follow them as one "
-                 f"prompt. Part 2: {paths[0]}\n\n[part 1 of {n}]\n")
+                 f"below, and parts 2 to {n} are the files listed here, each small enough to read whole in "
+                 f"one read_file call (no StartLine or EndLine needed). Read them all, together in one "
+                 f"step, before you answer, and follow the parts in order as one prompt.\n{''.join(listed)}"
+                 f"\n[part 1 of {n}]\n")
         outro = f"\n[end of part 1 of {n}: continue with part 2, {paths[0]}]"
-        first, rest = _cut(body, MAX_ARG - _utf8_size(intro) - _utf8_size(outro))
+        share = min(share, MAX_ARG - _utf8_size(intro) - _utf8_size(outro))
+        first, rest = _cut(body, share)
         parts: list[tuple[str, str, str]] = []
         i = 2
         while rest:
@@ -3208,7 +3229,7 @@ def _agy_spill(guide: str, body: str, directory: str) -> str:
         if len(parts) + 1 == n:
             break
         n = len(parts) + 1
-    for path, (head, text, end) in zip(paths, parts):
+    for path, (head, text, end) in zip(paths, parts, strict=True):
         with open(path, "w", encoding="utf-8", errors="surrogateescape") as f:
             f.write(head + text + end)
     return intro + first + outro
@@ -3546,20 +3567,30 @@ class AntigravityAdapter(Adapter):
                 out.append({"source": str(f), "command": spec["command"], "names": names, "spec": spec})
         return out
 
+    def broker_path(self, launch_dir: str) -> str:
+        """As the base's, or the PATH the configured agent-bus server's own ``env`` sets."""
+        plugin = self.launch_plugin()
+        env = json.loads(plugin[2])["mcpServers"]["agent-bus"].get("env") if plugin else None
+        path = env.get("PATH") if isinstance(env, dict) else None
+        return path if isinstance(path, str) and path else super().broker_path(launch_dir)
+
+    def plugin_server(self, plugin) -> str:
+        """What agy calls the MCP server of agent-bus's own plugin (``plugin``, a ``peer_plugin``;
+        None: its prefix alone), in its permission rules and as call_mcp_tool's ServerName."""
+        return f"{plugin[0] if plugin else self.peer_plugin_prefix}_agent-bus"
+
     def broker_rules(self, plugin=_RESOLVE) -> list[str]:
         """The allow rule for agent-bus's run_in_copy on the server a commands turn goes through:
         the one of agent-bus's own plugin (``plugin``, by default ``launch_plugin``), named as agy
         names a plugin's server."""
         plugin = self.launch_plugin() if plugin is _RESOLVE else plugin
-        name = plugin[0] if plugin else self.peer_plugin_prefix
-        return [f"mcp({name}_agent-bus/{self.broker_tool})"]
+        return [f"mcp({self.plugin_server(plugin)}/{self.broker_tool})"]
 
     def search_rules(self, plugin=_RESOLVE) -> list[str]:
         """The allow rule of a search turn: agent-bus's search_head on that same server, and no
         other tool of it."""
         plugin = self.launch_plugin() if plugin is _RESOLVE else plugin
-        name = plugin[0] if plugin else self.peer_plugin_prefix
-        return [f"mcp({name}_agent-bus/{self.search_tool})"]
+        return [f"mcp({self.plugin_server(plugin)}/{self.search_tool})"]
 
     def allow_rules(self, plugin=_RESOLVE) -> list[str]:
         """The turn's allow rules: a commands turn's ``broker_rules``, a search turn's
@@ -3859,6 +3890,13 @@ class AntigravityAdapter(Adapter):
             guide = AGY_HEADLESS_SEARCH if self.web_search else AGY_HEADLESS_SEARCH_NO_WEB
         else:
             guide = AGY_HEADLESS if self.web_search else AGY_HEADLESS_NO_WEB
+        if plugin is not None:
+            # How to call the plugin's one tool, by the server name this launch gives it (#446).
+            server = self.plugin_server(plugin)
+            guide += (AGY_CALL_COMMANDS.format(server=server, default=broker.DEFAULT_TIMEOUT_S,
+                                               limit=broker.MAX_TIMEOUT_S) if self.commands else
+                      AGY_CALL_SEARCH.format(server=server, default=headsearch.DEFAULT_HITS,
+                                             limit=headsearch.MAX_HITS))
         prompt = guide + prompt
         # agy takes the prompt as the value of --print; there is no stdin mode
         # for plain text, so a very long prompt goes in as far as fits and continues in

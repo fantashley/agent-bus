@@ -75,7 +75,7 @@ def test_a_third_pass_has_the_short_settling_rules(env, no_spawn, monkeypatch):
     from test_papercuts_304 import _three_passes
     _, second, third = _three_passes(env, monkeypatch)
     assert prompts.FOLLOWUP_SETTLE.split("{")[0] in second and "as your last verdict did" not in second
-    assert prompts.FOLLOWUP_SETTLE_BRIEF.split("{")[0] in third and 'or wrong: say why in "note"' not in third
+    assert "as your last verdict did" in third and 'or wrong: say why in "note"' not in third
     assert len(third) < len(second)
 
 
@@ -133,7 +133,7 @@ def test_a_head_with_the_old_layout_still_loads():
     old = "{overview}{reading}\n{converge}\n{severity}\n{budget}{time_limit}\n\n{verdict_format}\n"
     assert source.count(new) == 1
     assert headprompts.parse(source.replace(new, old))["REVIEW_FOLLOWUP"].endswith(old)
-    for name in ("FOLLOWUP_CHECKLIST", "FOLLOWUP_SETTLE", "FOLLOWUP_SETTLE_BRIEF", "FOLLOWUP_APPROVED"):
+    for name in ("FOLLOWUP_CHECKLIST", "FOLLOWUP_SETTLE", "FOLLOWUP_CHECKLIST_BRIEF", "FOLLOWUP_APPROVED"):
         assert name not in headprompts.NAMES
 
 
