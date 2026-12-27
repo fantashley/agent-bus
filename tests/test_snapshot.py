@@ -15,6 +15,7 @@ from agent_bus.service import Service
 from agent_bus.worker import Worker
 
 from test_review_rounds import git_repo
+from conftest import agy_reads
 
 
 def sh(repo, *argv):
@@ -199,7 +200,7 @@ def test_every_reviewer_reads_the_snapshot(env, no_spawn, monkeypatch):
     a = by["claude"]["argv"]
     assert path in a and a[a.index(path) - 1] == "--add-dir"
     assert by["claude"]["cwd"] == os.path.realpath(repo)
-    for agent in ("codex", "antigravity", "copilot"):
+    for agent in ("codex", "copilot"):
         c = by[agent]
         assert c["cwd"] == os.path.realpath(path) and str(repo) not in c["argv"], agent
     for agent in ("codex", "copilot"):
@@ -208,6 +209,9 @@ def test_every_reviewer_reads_the_snapshot(env, no_spawn, monkeypatch):
     a = by["antigravity"]["argv"]
     scratch = str(cfg.state_dir() / "scratch" / tid)
     assert path not in a and a[a.index(scratch) - 1] == "--add-dir"  # spill files go to scratch
+    # agy starts in scratch and reads the copy by an allow rule (#442); never the checkout.
+    assert by["antigravity"]["cwd"] == os.path.realpath(scratch) and agy_reads(a) == [path]
+    assert not any(str(repo) in x for x in a[:-1])
     for agent, c in by.items():
         # The copy's path once, in the short block (#353): codex's working directory; agy's
         # workspace, not its working directory (#265).
@@ -288,7 +292,7 @@ def test_agy_in_the_snapshot_keeps_its_command_and_configured_dirs(env, no_spawn
     Worker(bus, bus.jobs(tid)[-1]["id"]).run()
     assert bus.review_standings(tid)["complete"]
     (c,) = calls(env)
-    assert c["cwd"] == os.path.realpath(snapshot.root() / tid / head)
+    assert agy_reads(c["argv"]) == [str(snapshot.root() / tid / head)]
     assert os.path.join(str(repo), "../shared") in c["argv"]
     ad = adapter("antigravity", cfg.Config.load())
     assert ad.workspace_dirs("/snap")[-1] == "/snap/../shared"  # no launch dir: from the turn's own
@@ -338,8 +342,12 @@ def test_follow_up_names_the_new_heads_snapshot(env, no_spawn, monkeypatch):
     Worker(bus, bus.jobs(tid)[-1]["id"]).run()
     second = calls(env)[-1]
     assert "--conversation" in second["argv"]  # a resumed follow-up, in the new head's copy (#249)
-    assert calls(env)[0]["cwd"] == os.path.realpath(snapshot.root() / tid / h1)
-    assert f"exactly head {h2}" in second["prompt"] and second["cwd"] == os.path.realpath(snapshot.root() / tid / h2)
+    # Only the allow rule names the head's copy: the directories agy's system prompt opens with
+    # are the same on every turn, so the conversation stays in the provider's cache (#442).
+    assert agy_reads(calls(env)[0]["argv"]) == [str(snapshot.root() / tid / h1)]
+    assert f"exactly head {h2}" in second["prompt"] and agy_reads(second["argv"]) == [str(snapshot.root() / tid / h2)]
+    dirs = [(c["cwd"], [c["argv"][i + 1] for i, a in enumerate(c["argv"]) if a == "--add-dir"]) for c in calls(env)]
+    assert dirs[0] == dirs[1] and dirs[0][0] == os.path.realpath(cfg.state_dir() / "scratch" / tid)
     first = calls(env)[0]["prompt"]
     assert "Files in the copy (1)" in first and "\na.txt\n" in first
     # The resumed session has the earlier list: only what was added or removed (#126).
@@ -377,20 +385,20 @@ def test_delta_needs_a_baseline_the_session_was_given(env, no_spawn):
     tid = claude.request_review("antigravity", str(repo), base, h1)["thread"]["id"]
     Worker(bus, bus.jobs(tid)[-1]["id"]).run()  # asks for changes, on a sparse copy
     assert "big/blob.txt" not in calls(env)[-1]["prompt"]
-    # A sparse copy is only added: the turn stays in the checkout (#249).
+    # A sparse copy is read next to the checkout (#249).
     sparse = str(snapshot.root() / tid / h1)
-    assert calls(env)[-1]["cwd"] == os.path.realpath(repo) and sparse in calls(env)[-1]["argv"]
-    assert "This copy is in your workspace" not in calls(env)[-1]["prompt"]
+    assert agy_reads(calls(env)[-1]["argv"]) == [str(repo), sparse]
+    assert "You may read this copy" not in calls(env)[-1]["prompt"]
     path.write_text(json.dumps({**conf, "max_snapshot_bytes": 10**9}))
     claude.send("Not a bug, see the spec.", thread=tid)
     claude.request_review("antigravity", str(repo), base, h1, prev_head_commit_id=h1)
     Worker(bus, bus.jobs(tid)[-1]["id"]).run()  # a resumed pushback on a full copy: no list
     assert "has not changed the code" in calls(env)[-1]["prompt"]
-    # Now full: the same session resumes in the copy, and is told so.
-    assert "--conversation" in calls(env)[-1]["argv"] and calls(env)[-1]["cwd"] == os.path.realpath(sparse)
-    assert "This copy is in your workspace" in calls(env)[-1]["prompt"]
-    # agy still lists the checkout its first pass ran in (#294): read none of the earlier ones.
-    assert "Your workspace may also list other copies of the repository\nfrom earlier turns" in calls(env)[-1]["prompt"]
+    # Now full: the same session resumes with the copy alone, and is told so.
+    assert "--conversation" in calls(env)[-1]["argv"] and agy_reads(calls(env)[-1]["argv"]) == [sparse]
+    assert "You may read this copy, whether or not your workspace lists it" in calls(env)[-1]["prompt"]
+    # The session read the checkout on its first pass (#294): it reads none of the earlier ones.
+    assert "Earlier turns of this conversation may have read\nother copies" in calls(env)[-1]["prompt"]
     h2 = commit("two\n")
     claude.request_review("antigravity", str(repo), base, h2, prev_head_commit_id=h1)
     Worker(bus, bus.jobs(tid)[-1]["id"]).run()
@@ -491,12 +499,75 @@ def test_config_rejects_a_bad_cap(env):
 
 def test_adapters_pass_read_dirs_as_added_directories(env):
     conf = cfg.Config.load()
-    for agent in ("claude", "antigravity", "copilot"):
+    for agent in ("claude", "copilot"):
         argv = adapter(agent, conf).invocation("P", None, str(env["repo"]), ["/scratch", "/snap"]).argv
         i = argv.index("/snap")
         assert argv[i - 1] == "--add-dir" and argv.index("/scratch") < i, agent
-    assert adapter("antigravity", conf).lists_files is False
+    ad = adapter("antigravity", conf)
+    inv = ad.invocation("P", None, str(env["repo"]), ["/scratch", "/snap"])
+    assert inv.cwd == "/scratch" and agy_reads(inv.argv) == [str(env["repo"]), "/snap"]
+    assert ad.launch_dir == str(env["repo"])  # a relative command is still found from the checkout
+    # A path an allow rule can't hold: the turn runs where it did, with everything added.
+    inv = ad.invocation("P", None, str(env["repo"]), ["/scratch", "/sn(a)p"])
+    assert inv.cwd == str(env["repo"]) and agy_reads(inv.argv) == [] and "/sn(a)p" in inv.argv
+    assert ad.lists_files is False
     assert all(adapter(a, conf).lists_files for a in ("claude", "codex", "copilot"))
+
+
+def agy_launch(env, launch_dir=None, cwd=None, **perms):
+    """An Antigravity launch, with the user's own agy permission rules set to ``perms``."""
+    f = env["tmp"] / "home" / ".gemini" / "antigravity-cli" / "settings.json"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps({"permissions": perms}))
+    ad = adapter("antigravity", cfg.Config.load())
+    ad.launch_dir = launch_dir
+    inv = ad.invocation("P", None, cwd or "/copy", ["/scratch", "/lib"])
+    allow = json.loads(inv.argv[inv.argv.index("--settings") + 1])["permissions"].get("allow")
+    added = [inv.argv[i + 1] for i, a in enumerate(inv.argv) if a == "--add-dir"][1:]
+    return inv.cwd, added, allow
+
+
+STAYS = ("/copy", ["/scratch", "/lib"], None)
+
+
+@pytest.mark.parametrize("rule", ["read_file(secret.txt)", "read_file(*)", "read_file", "read_file(~/x)", "*",
+                                  "Read_File(x)", "write_file(x)"])
+@pytest.mark.parametrize("kind", ["ask", "deny"])
+def test_agy_keeps_its_workspace_under_a_users_relative_read_rule(env, kind, rule):
+    # codex-1 on PR #454: agy applies such a rule inside the workspace, so a copy outside escapes it.
+    assert agy_launch(env, **{kind: ["command(git)", rule]}) == STAYS
+
+
+def test_agy_keeps_the_users_own_allow_rules(env):
+    # codex-2 on PR #454: the turn's list replaces the user's.  MCP rules never come along.
+    grants = ["read_file(/copy)", "read_file(/lib)"]
+    assert agy_launch(env) == ("/scratch", ["/scratch"], grants)
+    got = agy_launch(env, allow=["read_file(/nix/store)", "mcp(x/y)"], ask=["read_file(/etc)", "command(git)"])
+    assert got == ("/scratch", ["/scratch"], grants + ["read_file(/nix/store)"])
+
+
+def test_agy_stays_in_a_checkout_its_path_cant_be_anchored_to(env):
+    # codex-3 on PR #454.
+    assert agy_launch(env, cwd="/a:b") == ("/a:b", ["/scratch", "/lib"], None)
+    assert agy_launch(env, launch_dir="/repo", cwd="/a:b")[0] == "/scratch"  # anchored elsewhere
+
+
+def test_agy_keeps_its_workspace_when_the_users_settings_cant_be_read(env):
+    assert agy_launch(env, ask="read_file(x)") == STAYS
+    # agy ignores the case of the keys (codex-1 on PR #454).
+    assert agy_launch(env, Ask=["read_file(x)"]) == STAYS
+    assert agy_launch(env, Allow=["read_file(/nix/store)"]) == STAYS
+    f = env["tmp"] / "home" / ".gemini" / "antigravity-cli" / "settings.json"
+    ad = adapter("antigravity", cfg.Config.load())
+    for text in ('{"Permissions": {"ask": ["read_file(x)"]}}', "[]", "{",
+                 '{"permissions": {"ask": ["read_file(x)"]}, "permissions": {"ask": []}}'):
+        f.write_text(text)
+        assert ad.user_rules() is None, text
+
+
+def test_agy_keeps_its_workspace_when_the_users_rules_would_overfill_an_argument(env):
+    # codex-4 on PR #454.
+    assert agy_launch(env, allow=[f"read_file(/some/long/directory/{i})" for i in range(2500)]) == STAYS
 
 
 def test_copilot_refuses_a_snapshot_with_hooks(env, tmp_path):

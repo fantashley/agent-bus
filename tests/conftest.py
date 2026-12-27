@@ -164,6 +164,12 @@ def pass_isolation(env, participant="codex", mode="read-only", repo=None, path=N
     return fp
 
 
+def agy_reads(argv):
+    """The directories an Antigravity launch lets its turn read by an allow rule (recipe 25)."""
+    allow = json.loads(argv[argv.index("--settings") + 1])["permissions"].get("allow", [])
+    return [r[len("read_file("):-1] for r in allow if r.startswith("read_file(")]
+
+
 # A human's terminal as tests' provenance records see it: a shell under a terminal emulator.
 CLEAN_CHAIN = [{"pid": 4120, "argv": "zsh"}, {"pid": 4100, "argv": "terminal"}]
 

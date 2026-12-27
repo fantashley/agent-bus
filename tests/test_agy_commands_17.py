@@ -26,6 +26,7 @@ from test_review_rounds import git_repo
 from agent_bus.db import HUMAN
 from agent_bus.service import Service
 from agent_bus.worker import Worker
+from conftest import agy_reads
 
 LOG_ENV = "GH_TOKEN,SSH_AUTH_SOCK,AWS_SECRET_ACCESS_KEY,GIT_TERMINAL_PROMPT," + broker.SPEC_ENV
 
@@ -151,9 +152,10 @@ def test_an_opted_in_agy_review_runs_through_the_broker(env, no_spawn, monkeypat
     tid, by = run_review(env, monkeypatch, reviewers=("antigravity",))
     call = by["antigravity"]
     work = str(snapshot.work_root() / tid) + os.sep
-    assert call["cwd"].startswith(work) and not os.path.exists(call["cwd"])
+    (copy,) = agy_reads(call["argv"])
+    assert copy.startswith(work) and not os.path.exists(copy)
     spec = call["env"].pop(broker.SPEC_ENV)
-    assert spec == call["cwd"] + ".cmd/spec.json" and not os.path.exists(os.path.dirname(spec))
+    assert spec == copy + ".cmd/spec.json" and not os.path.exists(os.path.dirname(spec))
     assert call["env"] == {"GH_TOKEN": None, "SSH_AUTH_SOCK": None, "AWS_SECRET_ACCESS_KEY": None,
                            "GIT_TERMINAL_PROMPT": "0"}
     p = call["argv"][-1]
@@ -442,7 +444,7 @@ def test_live_an_agy_turn_ends_its_commands_before_the_copy_goes(env, no_spawn, 
     nap = f"sleep 1{os.getpid() % 1000}.{os.urandom(2).hex().translate(str.maketrans('abcdef', '123456'))}"
     monkeypatch.setenv("FAKE_BROKER_CMD", nap)
     _, by = run_review(env, monkeypatch, reviewers=("antigravity",))
-    copy = by["antigravity"]["cwd"]
+    (copy,) = agy_reads(by["antigravity"]["argv"])
     assert not os.path.exists(copy) and not os.path.exists(copy + ".cmd")
     assert subprocess.run(["pgrep", "-f", nap], capture_output=True).returncode == 1  # none left
 
@@ -457,7 +459,7 @@ def test_live_the_fake_server_runs_a_command_in_the_turns_copy(env, no_spawn, mo
     monkeypatch.setenv("FAKE_BROKER_OUT", str(out))
     _, by = run_review(env, monkeypatch, reviewers=("antigravity",))
     result = json.loads(out.read_text())
-    assert result["exit_code"] == 0 and by["antigravity"]["cwd"] in result["output"], result
+    assert result["exit_code"] == 0 and agy_reads(by["antigravity"]["argv"])[0] in result["output"], result
 
 
 # ------------------------------------------------------------------ review t-ab913d fixes

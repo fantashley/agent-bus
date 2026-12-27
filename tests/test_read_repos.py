@@ -15,6 +15,7 @@ from agent_bus.service import Service
 from agent_bus.worker import Worker
 
 from test_review_rounds import git_repo
+from conftest import agy_reads
 
 
 def sh(repo, *argv):
@@ -202,7 +203,8 @@ def test_every_peer_reads_the_copy_and_is_told_where(env, no_spawn, monkeypatch)
     path = str(snapshot.root() / tid / ".read" / f"0-{second}-p{snapshot.READ_POLICY}")
     by = {c["agent"]: c for c in calls(env)}
     scratch = str(cfg.state_dir() / "scratch" / tid)
-    for agent in ("claude", "copilot", "antigravity"):
+    assert path in agy_reads(by["antigravity"]["argv"])
+    for agent in ("claude", "copilot"):
         a = by[agent]["argv"]
         assert path in a and a[a.index(path) - 1] == "--add-dir", agent
         assert a.index(scratch) < a.index(path), agent  # scratch stays the first added directory
@@ -229,7 +231,7 @@ def test_a_discussion_without_a_repo_keeps_scratch_first_and_debrief_is_reminded
     scratch = str(cfg.state_dir() / "scratch" / tid)
     path = str(snapshot.root() / tid / ".read" / f"0-{first}-p{snapshot.READ_POLICY}")
     a = c["argv"]
-    assert a[a.index(scratch) - 1] == "--add-dir" and a.index(scratch) < a.index(path)
+    assert a[a.index(scratch) - 1] == "--add-dir" and agy_reads(a) == [path]
     assert f"- {lib} at commit {first} (HEAD~1): read it at {path}" in c["prompt"]
     assert "[read repo file list]" in c["prompt"]
     # A resumed round, and a debrief's resumed session, are told again where the copy is: in

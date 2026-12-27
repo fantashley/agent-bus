@@ -162,7 +162,7 @@ def test_the_search_launch_is_a_configuration_of_its_own(agy_gated):  # noqa: F8
     plain, problems = describe(agy_gated, "read-only")
     assert not problems and "agy_mcp_server" not in plain
     desc, problems = describe(agy_gated, "search")
-    assert not problems and desc["mode"] == "search" and desc["recipe"] == "antigravity/24" and desc["check"] == "5"
+    assert not problems and desc["mode"] == "search" and desc["recipe"] == "antigravity/25" and desc["check"] == "5"
     ad = ad_of()
     name, text = ad.peer_agent_text()
     assert desc["agy_agent"] == {"name": name, "sha256": hashlib.sha256(text.encode()).hexdigest()}
@@ -287,7 +287,7 @@ def test_an_agy_review_turn_searches_its_head_and_the_grant_ends_with_it(env, no
     assert call["env"][headsearch.WORK_ENV] == headsearch.work_top() and call["env"][broker.SPEC_ENV] is None
     argv = call["argv"]
     assert "-search-" in argv[argv.index("--agent") + 1] and argv[-1].startswith(prompts.AGY_HEADLESS_SEARCH)
-    assert settings_of(argv)["permissions"]["allow"][0].endswith("_agent-bus/search_head)")
+    assert settings_of(argv)["permissions"]["allow"][-1].endswith("_agent-bus/search_head)")
     # The search ran against the pinned head, while the turn ran...
     assert found[0]["status"] == "complete" and found[0]["hits"] == [{"path": "a.txt", "line": 1, "text": "one HEAD-TEXT"}]
     # ...and its grant is gone once the turn has ended: the same call is refused from then on.
@@ -337,7 +337,7 @@ def test_a_review_where_search_isnt_available_stays_on_the_plain_profile(env, no
     call = [c for c in made if c["agent"] == "antigravity"][0]
     assert call["env"][headsearch.SPEC_ENV] is None and call["argv"][-1].startswith(prompts.AGY_HEADLESS)
     assert call["argv"][call["argv"].index("--agent") + 1] == "agent-bus-peer-web"
-    assert "allow" not in settings_of(call["argv"])["permissions"]
+    assert settings_of(call["argv"])["permissions"]["allow"] == [f"read_file({snapshot.root() / tid / head})"]
     assert found[0]["error"] == "SEARCH_UNAVAILABLE"
     why = {"no-server": "no agent-bus server to search through", "old-server": "a build without search_head",
            "partial-clone": "may be a partial clone"}[case]
@@ -939,7 +939,7 @@ def test_a_binding_lost_at_the_launch_falls_back_to_the_plain_profile(env, no_sp
     call = mine[0]
     assert call["env"][headsearch.SPEC_ENV] is None and call["argv"][-1].startswith(prompts.AGY_HEADLESS)
     assert call["argv"][call["argv"].index("--agent") + 1] == "agent-bus-peer-web"
-    assert "allow" not in settings_of(call["argv"])["permissions"]
+    assert settings_of(call["argv"])["permissions"]["allow"] == [f"read_file({snapshot.root() / tid / head})"]
     said = events(env, tid)
     assert len(said) == 1 and "antigravity has no search_head on this turn" in said[0]
     assert ("executable changed after the launch was checked" if what == "executable"

@@ -120,6 +120,8 @@ class Invocation:
     # model can be called at all).
     handshake: str | None = None
     handshake_ids: tuple = ()  # the request ids in it, each to be answered
+    # Where the CLI starts, when not in the turn's directory (Antigravity's, #442).
+    cwd: str | None = None
 
 
 @dataclass
@@ -592,7 +594,7 @@ class Adapter:
                                   launched=False)
         try:
             proc = subprocess.Popen(
-                argv, cwd=cwd, stdin=subprocess.PIPE if inv.stdin is not None else subprocess.DEVNULL,
+                argv, cwd=inv.cwd or cwd, stdin=subprocess.PIPE if inv.stdin is not None else subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True, env=env,
                 pass_fds=(fence[0],) if fence else ())
         except OSError as e:
@@ -3283,7 +3285,7 @@ class AntigravityAdapter(Adapter):
     # (#227).
     # 15: the guidance says naming files by path in plain text overrides the harness's rule
     # to create clickable file links (#234).
-    # 16: a review turn runs in its head's full snapshot (the first workspace directory), without
+    # 16: a review turn runs in its head's full snapshot (until recipe 25), without
     # the checkout; its CLI, PATH and configured relative --add-dir still resolve from the
     # checkout (#249).  agy looks a conversation up by id in its
     # own store and takes the turn's workspace directories afresh (agy 1.5.13 logs).
@@ -3316,7 +3318,14 @@ class AntigravityAdapter(Adapter):
     # t-29d3ba): the server such a turn starts has that one tool.  Every other read-only turn (a
     # discussion's, a debrief's, a review's where search isn't available) keeps the plugin-free
     # agent.
-    recipe = "24"
+    # 25: a turn starts in the thread's scratch directory, and its workspace is that and the agent
+    # directory alone; the copy of the head, the checkout and any other directory it may read are
+    # allow rules (``read_grants``, which says when a turn keeps the earlier layout).  agy's
+    # system prompt opens with the working directory and the workspace directories, ahead of the conversation, so a review's new copy on each pass, and a
+    # debrief's move to scratch, left nothing of a resumed conversation's prompt cached (#442: of
+    # the resumed turns whose agy log is kept, 119 of 119 whose directories changed had no cached
+    # input on their first call, 33 of the 35 whose directories stayed had).
+    recipe = "25"
     snapshot_cwd = True
     # agy looks a conversation up by id in its own store and takes the turn's directories afresh
     # (recipe note 16; #344).
@@ -3325,7 +3334,8 @@ class AntigravityAdapter(Adapter):
     # is the sorted union of every turn's working and added directories.  A review pass in the
     # snapshot listed the agent directory, scratch and snapshot only; resuming it in the
     # checkout, as debriefs did, added the checkout, and resuming it in a new head's copy kept
-    # the earlier head's.  The model then reads the whole list as this turn's.
+    # the earlier head's.  The model then reads the whole list as this turn's.  Since
+    # recipe 25 a turn adds neither, so the list stays the same.
     keeps_workspaces = True
     # agy 1.5.13 declares search_web (Google-grounded search, run server side) but no page
     # fetch.  `search_web(*)` and `read_url(*)` deny rules are ignored, but a custom
@@ -3755,10 +3765,67 @@ class AntigravityAdapter(Adapter):
                 "instructions in the user's message.\n")
         return name, text
 
-    def deny_settings(self, plugin=_RESOLVE) -> str:
+    def user_rules(self) -> dict[str, list] | None:
+        """The permission rules of the user's own agy settings by kind ("allow", "ask", "deny"),
+        under the turn's HOME; None if they aren't plainly that.  agy ignores the case of these
+        keys and may merge repeated ones (codex-1 on PR #454), so any other key among the rules,
+        another spelling of ``permissions`` or a repeated key gives None too."""
+        def once(pairs):
+            if len({k.casefold() for k, _ in pairs}) != len(pairs):
+                raise ValueError("a repeated key")
+            return dict(pairs)
+        kinds = ("allow", "ask", "deny")
+        home = {**os.environ, **self.child_env()}.get("HOME") or str(Path.home())
+        try:
+            text = Path(home, ".gemini", "antigravity-cli", "settings.json").read_text().strip()
+            settings = json.loads(text, object_pairs_hook=once) if text else {}
+            if any(k.casefold() == "permissions" != k for k in settings):
+                return None
+            perms = settings.get("permissions") or {}
+            if not perms.keys() <= set(kinds):
+                return None
+            rules = {k: perms.get(k) or [] for k in kinds}
+        except FileNotFoundError:
+            return {k: [] for k in kinds}
+        except (OSError, UnicodeError, ValueError, AttributeError, TypeError):
+            return None
+        ok = all(isinstance(v, list) and all(isinstance(r, str) for r in v) for v in rules.values())
+        return rules if ok else None
+
+    def read_grants(self, cwd: str, add_dirs: list[str]) -> tuple[str, list[str] | None]:
+        """(where agy starts, the allow rules for what the turn reads elsewhere) for a turn in
+        ``cwd`` with ``add_dirs`` (recipe 25): it starts in the first added one, the thread's
+        scratch directory, and each other directory is a ``read_file`` rule, so the directories
+        its system prompt names stay the same from turn to turn.  Rules in the turn's settings
+        replace the user's list, so the user's own come too: every one but an MCP tool's on a
+        plugin-free turn, none on one that already had a list of its own (codex-2 on PR #454).
+
+        (``cwd``, None), everything a workspace directory as before, where that would change more
+        than the prompt: a path a rule can't hold as it is, or too many rules for one argument; an Ask or Deny rule of the user's for
+        reads that isn't an absolute path, which agy applies inside the workspace alone (codex-1);
+        a checkout that relative PATH entries can't be anchored to (``anchored``, codex-3)."""
+        stay = cwd, None
+        others = [d for d in dict.fromkeys([cwd, *add_dirs[1:]]) if d != add_dirs[0]] if add_dirs else []
+        if not others or any(not os.path.isabs(d) or re.search(r"[()*?\[\]{},\\\x00-\x1f]", d) for d in others):
+            return stay
+        if self.launch_dir is None and os.pathsep in cwd:
+            return stay
+        user = self.user_rules()
+        elsewhere = r"(read|write)_file\(/|(command|mcp|read_url|execute_url)\("  # an absolute path's, or no file's
+        if user is None or any(not re.match(elsewhere, r) for r in user["ask"] + user["deny"]):
+            return stay
+        own = [] if self.plugged else [r for r in user["allow"] if not r.lower().startswith("mcp")]
+        reads = list(dict.fromkeys([f"read_file({d})" for d in others] + own))
+        return (add_dirs[0], reads) if len(json.dumps(reads)) <= MAX_ARG // 2 else stay  # one argument (codex-4)
+
+    def deny_settings(self, plugin=_RESOLVE, reads: list[str] | None = None) -> str:
+        """The turn's --settings: its deny rules, and its allow rules: ``reads``
+        (``read_grants``) and agent-bus's run_in_copy or search_head (a headless MCP call is
+        otherwise auto-denied)."""
         perms: dict[str, list[str]] = {"deny": list(self.deny_rules)}
-        if self.plugged:  # agent-bus's run_in_copy or search_head: a headless MCP call is otherwise auto-denied
-            perms["allow"] = self.allow_rules(plugin)
+        allow = [*(reads or ())] + (self.allow_rules(plugin) if self.plugged else [])
+        if allow:
+            perms["allow"] = allow
         return json.dumps({**((self.stub_route or {}).get("settings") or {}), "permissions": perms})
 
     def isolation_request(self):
@@ -3866,15 +3933,18 @@ class AntigravityAdapter(Adapter):
                 raise SearchUnbound("PEER_SETUP: the agent-bus MCP server's executable changed after the launch "
                                     "was checked, or can't be bound to it; refusing to run the turn")
         name, agent_dir = self.peer_agent(plugin)
+        start, reads = self.read_grants(cwd, add_dirs)
+        if start != cwd and self.launch_dir is None:
+            self.launch_dir = cwd  # a relative command or PATH entry is still found from there
         # --disable-slash-commands: in print mode, no slash command or skill expands from the
         # prompt (peer text included), and no /plan meta-prompt asks for plan and walkthrough
         # artifacts and user approval (live probe, agy 1.5.13, 2026-11-24, issue #93).  It
         # also makes --mode a no-op (agy warns), so there is none: isolation comes from the
         # agent's tool list, the deny rules and --sandbox (recipe 12).
         argv = [self.command, "--sandbox", "--no-server", "--disable-slash-commands", "--output-format",
-                "stream-json", "--settings", self.deny_settings(plugin),
+                "stream-json", "--settings", self.deny_settings(plugin, reads),
                 "--agent", name, "--add-dir", agent_dir]
-        for d in add_dirs:
+        for d in add_dirs if reads is None else [start]:
             argv += ["--add-dir", d]
         if resume_id:
             argv += ["--conversation", resume_id]
@@ -3904,7 +3974,7 @@ class AntigravityAdapter(Adapter):
         if len(prompt.encode()) > MAX_ARG:
             prompt = _agy_spill(guide, prompt[len(guide):], add_dirs[0] if add_dirs else cwd)
         argv += ["--print", prompt]
-        return Invocation(argv=argv, external_id=resume_id)
+        return Invocation(argv=argv, external_id=resume_id, cwd=start)
 
     def parse_line(self, obj, st, emit):
         ev = obj.get("event")

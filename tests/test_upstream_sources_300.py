@@ -18,6 +18,7 @@ from agent_bus.worker import Worker
 
 from test_read_repos import allow, calls, library, set_repos
 from test_review_rounds import git_repo
+from conftest import agy_reads
 
 C1, C2 = "a" * 40, "b" * 40
 HM = f"nix-community/home-manager@{C1}:modules/misc/nixpkgs.nix"
@@ -245,7 +246,8 @@ def test_every_peer_is_told_each_file_s_path_and_reads_it(env, no_spawn, monkeyp
     assert made and made[0].startswith("copy of 2 of 2 upstream source files at ")
     path = made[0].rsplit(" at ", 1)[1]
     by = {c["agent"]: c for c in calls(env)}
-    for agent in ("claude", "copilot", "antigravity"):
+    assert path in agy_reads(by["antigravity"]["argv"])
+    for agent in ("claude", "copilot"):
         a = by[agent]["argv"]
         assert path in a and a[a.index(path) - 1] == "--add-dir", agent
     for agent, c in by.items():

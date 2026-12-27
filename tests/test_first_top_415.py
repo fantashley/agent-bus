@@ -78,7 +78,7 @@ def test_read_only_peers_get_the_focus_and_what_they_may_run_next_to_the_copy(en
         assert first[1] == want and first[2].startswith("- Copy: the head's read-only copy"), agent
         # Right after the copy's path, ahead of the output rules and the lookups.
         assert first[3] == commands.strip(), agent
-        assert top.index(by[agent]["cwd"] if agent != "claude" else "/snapshots/") < top.index(commands), agent
+        assert top.index(by[agent]["cwd"] if agent in ("codex", "copilot") else "/snapshots/") < top.index(commands), agent
         # The note is where the pointer says, before the diff, with the focus under it.
         note = p.index("\nNote from human when requesting this review")
         assert note < p.index(FOCUS, note) < p.index("=== DIFF ===", note), agent
