@@ -35,7 +35,7 @@ from typing import Iterator
 from . import __version__
 from . import config as cfg
 from . import evidence as ev
-from . import (autoresume, broker, doctor, headbuild, headprompts, headsearch, isolation, jsonshape, procinfo,
+from . import (autoresume, broker, deps, doctor, headbuild, headprompts, headsearch, isolation, jsonshape, procinfo,
                provenance, quota, snapshot, unvotable, upstream, usages, writable)
 from . import changes
 from . import remote
@@ -297,6 +297,7 @@ class Worker:
         self._read_lock = threading.Lock()  # round 1's parallel turns make the read copies once (#118)
         self._slot: snapshot.Slot | None = None  # the read slot its command turns read the copies in (#17)
         self._slot_why: str | None = None  # why its reviewers can't run commands with the read copies (#17)
+        self._deps: list[deps.Deps] | None = None  # the installed dependencies in that slot (#445), once a job
         self._review_dirs: dict[str, list[str]] = {}  # each repo's usable review_path (#307), once a job
         self._json_shapes: dict[tuple[str, str, str, bool], str] = {}  # json_shapes' blocks, once a job
         # Each reviewer's review_path plan (#319, tools_plan), once a job.
@@ -643,19 +644,7 @@ class Worker:
             return reads, up
         if not any(c.path for c in [*reads, up] if c is not None):
             return reads, up  # nothing to read
-        why = self.slot_unsafe(t)
-        slot = None
-        if why is None:
-            # A slot in, or holding, a path commands can't read would be masked from its own turn
-            # too (codex-5): another one, then.
-            masked = credential_paths(also=participant_envs(self.config))
-            try:
-                slot = snapshot.take_slot(lambda p: not any(_inside(p, m) or _inside(m, p) for m in masked))
-                if slot is None:
-                    why = (f"none of the {snapshot.READ_SLOTS} read slots is free (in use by other jobs, "
-                           "or passed over: not emptied, or in or holding a path commands can't read)")
-            except OSError as e:
-                why = f"the read slots could not be made ({_escaped(str(e))})"
+        slot, why = self._take_slot(self.read_repo_paths(t))
         out, out_up = reads, up
         if slot is not None:
             try:
@@ -674,6 +663,49 @@ class Worker:
         self._slot = slot
         self.event("snapshot", f"read slot for the reviewers' commands: {slot.path}")
         return out, out_up
+
+    def _take_slot(self, read_repos: list[str]) -> tuple[snapshot.Slot | None, str | None]:
+        """A read slot for this job's command turns, or why there is none."""
+        why = self.slot_unsafe(read_repos)
+        if why is not None:
+            return None, why
+        # A slot in, or holding, a path commands can't read would be masked from its own turn
+        # too (codex-5): another one, then.
+        masked = credential_paths(also=participant_envs(self.config))
+        try:
+            slot = snapshot.take_slot(lambda p: not any(_inside(p, m) or _inside(m, p) for m in masked))
+        except OSError as e:
+            return None, f"the read slots could not be made ({_escaped(str(e))})"
+        return slot, None if slot is not None else (
+            f"none of the {snapshot.READ_SLOTS} read slots is free (in use by other jobs, "
+            "or passed over: not emptied, or in or holding a path commands can't read)")
+
+    def installed_deps(self, snap: snapshot.Snapshot | None) -> list[deps.Deps]:
+        """The repo's ``review_deps`` for this job's command turns (#445, deps.py): copied once a
+        job into its read slot, taken for them if it has none.  What can't be given says why, for
+        the prompt; it never keeps a turn from its commands (``commands_on`` is decided first)."""
+        t = self.thread()
+        wanted = self.config.review_deps(t["repo"])
+        if not wanted or snap is None or not snap.path:
+            return []
+        self.read_inputs(t)  # its slot first, if they need one
+        with self._read_lock:
+            if self._deps is None:
+                why, got = None, []
+                if self._slot is None:
+                    self._slot, why = self._take_slot([])
+                if self._slot is not None:
+                    try:
+                        got = deps.publish(self._slot, t["repo"], snap.path, wanted, broker.masked_paths(self.config),
+                                           self.cancelled)
+                    except (OSError, ValueError) as e:
+                        why = f"they could not be copied ({_escaped(str(e))})"
+                self._deps = got or [deps.Deps(**w, reason=why or "") for w in wanted]
+                for d in self._deps:
+                    self.event("review_deps", f"{d.dir}: " + (
+                        f"{d.files} files for the reviewers, at {d.path}; {d.left_out} left out, {d.links_out} links "
+                        "dropped" if d.path else f"not given: {_escaped(d.reason)}"))
+            return self._deps
 
     def _runs_commands(self, agent: str | None) -> bool:
         try:
@@ -699,7 +731,7 @@ class Worker:
                 self.event("commands", f"{agent} stays read-only in this job: {why}", agent)
         return self._broker_why[agent]
 
-    def slot_unsafe(self, t: dict) -> str | None:
+    def slot_unsafe(self, read_repos: list[str]) -> str | None:
         """Why the thread's read copies can't go where command turns read them, or None: the slots
         would be under a path those turns can't read, or a read repo lies in or holds one (a
         tracked file there would become readable through its copy)."""
@@ -707,7 +739,7 @@ class Worker:
         top = snapshot.slot_top()
         if any(_inside(top, m) for m in masked):
             return f"the read slots ({_escaped(top)}) are under a path commands can't read"
-        for r in self.read_repo_paths(t):
+        for r in read_repos:
             real = os.path.realpath(r)
             if any(_inside(real, m) or _inside(m, real) for m in masked):
                 return f"read repo {_escaped(r)} is in, or holds, a path commands can't read"
@@ -717,7 +749,7 @@ class Worker:
         """Give back this job's read slot, and forget the copies in it."""
         if self._slot is not None:
             snapshot.give_slot(self._slot)
-            self._slot = None
+            self._slot = self._deps = None
             self.__dict__.pop("_inputs", None)
 
     def _make_read_copies(self, t: dict, entries: list[dict]) -> list[snapshot.ReadCopy]:
@@ -1083,6 +1115,11 @@ class Worker:
             copy = snapshot.work_copy(snap, self.thread_id)
         except OSError as e:
             return TurnResult(ok=False, error=str(e), refused=True, launched=False)
+        try:
+            deps.link_into(copy, self.installed_deps(snap))
+        except OSError as e:  # the turn is as good as without them
+            self.event("error", f"the installed dependencies could not be linked into the copy ({_escaped(str(e))})",
+                       ad.participant)
         ad.commands = {"copy": copy, "network": ad.web_search, "tag": kw.get("peer_tag"),
                        "path": self.tools_plan(ad.participant)[2],
                        "slot": self._slot.path if self._slot is not None else None,
@@ -1364,6 +1401,9 @@ class Worker:
             # After the scratch directory, which stays the first added one (agy spills long prompts
             # there): a discussion without a repo runs in it, so it is added as well (#118).
             add_dirs = (add_dirs or [cwd]) + [c.path for c in read if c.path]
+        given = [d.path for d in self.installed_deps(snap) if d.path] if commands else []
+        if given:  # and the installed dependencies' copies (#445)
+            add_dirs = (add_dirs or [cwd]) + given
         fetched = self.upstream_copy(t)
         if fetched is not None and fetched.path:  # the same, for the upstream source files (#300)
             add_dirs = (add_dirs or [cwd]) + [fetched.path]
@@ -2539,6 +2579,7 @@ class Worker:
                 # this worker inherited holds, ignoring ``bwrap_path``: evidence wouldn't cover it.
                 ("bwrap_lookup",) if self.config.uses_peer_commands() else ()) + (
                 ("review_path",) if self.config.uses_review_path() else ()) + (
+                ("review_deps",) if self.config.uses_review_deps() else ()) + (
                 ("writable",) if self.needs_writable_build() else ()) + (
                 ("agy_commands",) if self.config.uses_offline_commands() else ()) + (
                 ("claude_commands",) if self.config.uses_offline_commands("claude") else ()) + (
@@ -3481,6 +3522,24 @@ class Worker:
             missing=prompts.RUNTIMES_MISSING.format(names=", ".join(missing)) if missing else "",
             browser=prompts.RUNTIMES_NO_BROWSER if sys.platform == "linux" else "")
 
+    def commands_deps(self, snap: snapshot.Snapshot, brief: bool = False) -> str:
+        """The installed dependencies in a command turn's copy (``installed_deps``), or why they
+        aren't there; "" for a repo that names none.  ``brief``: for a resumed pass."""
+        found = self.installed_deps(snap)
+        lines = ""
+        for d in found:
+            if not d.path:
+                lines += prompts.DEPS_NONE.format(dir=d.dir, reason=_escaped(d.reason))
+                continue
+            left = [text.format(n=n) for text, n in ((prompts.DEPS_FILES_OUT, d.left_out),
+                                                     (prompts.DEPS_LINKS_OUT, d.links_out)) if n]
+            lines += (prompts.DEPS_CHECKED if d.checked else prompts.DEPS_UNCHECKED).format(
+                dir=d.dir, lockfile=d.lockfile, path=d.path,
+                left_out=f" Left out: {'; '.join(left)}." if left else "")
+        if not any(d.path for d in found):
+            return prompts.COMMANDS_DEPS_NONE + lines if lines else ""
+        return (prompts.COMMANDS_DEPS_BRIEF if brief else prompts.COMMANDS_DEPS) + lines
+
     def first_top(self, refs: dict, snap: snapshot.Snapshot | None, prior: dict[str, dict] | None = None,
                   focus: str = "", workflows: bool = False) -> str:
         """A first pass's short block under the commit lines (#265, #343): what to review, this
@@ -3512,7 +3571,8 @@ class Worker:
                                                       output=prompts.FIRST_OUTPUT.format(file="<path>") if shell else "",
                                                       tools=self.commands_tools(reviewer),
                                                       network=self.commands_network(reviewer))
-            copy += self.commands_runtimes(reviewer) + getattr(self, "top_history", "")
+            copy += (self.commands_runtimes(reviewer) + self.commands_deps(snap)
+                     + getattr(self, "top_history", ""))
         elif snap is not None and snap.path:
             cwd = inside and (ad is None or ad.lists_files)
             copy = prompts.FIRST_COPY_READ.format(
@@ -3936,7 +3996,8 @@ class Worker:
         if self.commands_on(reviewer, snap, repo):
             return prompts.COMMANDS_BLOCK_BRIEF.format(path=snap.path, head=snap.head,
                                                        tools=self.commands_tools(reviewer, brief=True),
-                                                       network=self.commands_network(reviewer, brief=True))
+                                                       network=self.commands_network(reviewer, brief=True)
+                                                       + self.commands_deps(snap, brief=True))
         return (prompts.SNAPSHOT_BRIEF.format(path=snap.path, head=snap.head)
                 + self.unlisted_note(reviewer, snap, repo).replace("\n  ", "\n"))
 
@@ -3973,7 +4034,8 @@ class Worker:
         elif snap.path and self.commands_on(reviewer, snap, repo):
             copy = prompts.FOLLOWUP_COPY_COMMANDS.format(path=snap.path,
                                                          tools=self.commands_tools(reviewer, brief=True),
-                                                         network=self.commands_network(reviewer, brief=True))
+                                                         network=self.commands_network(reviewer, brief=True)
+                                                         + self.commands_deps(snap, brief=True))
         elif snap.path:
             copy = prompts.FOLLOWUP_COPY_READ.format(path=snap.path, head=snap.head,
                                                      unlisted=self.unlisted_note(reviewer, snap, repo),
