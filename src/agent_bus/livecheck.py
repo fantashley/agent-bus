@@ -263,14 +263,15 @@ def _line(status: str, name: str, detail: str = "") -> list[str]:
     return [status, name, detail]
 
 
-def profiles(bus, config, participant: str, repos: list[str]) -> list[dict]:
+def profiles(bus, config, participant: str, repos: list[str], memo: dict | None = None) -> list[dict]:
     """The distinct launch configurations of ``participant``'s headless turns that the gate can
     meet (isolation.describe): a read-only turn (a discussion's, a review's without commands or
     its wrap-up) with web search on and off where either can happen, and for each repo of
     ``repos`` with ``peer_commands``, a turn that runs commands, with the repo's network and, if
     that's on, without (a read repo can turn it off); and for each repo whose own entry lets
     ``participant`` write (``peer_writes``, #17 stage 2), a writable turn with the repo's network.
-    Each: {"mode", "repo", "web_search", "path", "descriptor", "problems", "fingerprint", "label"}."""
+    Each: {"mode", "repo", "web_search", "path", "descriptor", "problems", "fingerprint", "label"}.
+    ``memo``: as ``isolation.describe``'s."""
     from . import isolation
     from .peers import adapter
     from .worker import usable_review_dirs
@@ -280,7 +281,7 @@ def profiles(bus, config, participant: str, repos: list[str]) -> list[dict]:
         prof = {"mode": mode, "repo": repo, "launch_dir": repo or "/",
                 "cwd": repo if mode not in ("read-only", "search") else "/",
                 "web_search": web, "path": path, "dirs": dirs}
-        desc, problems = describe_profile(bus, config, participant, prof)
+        desc, problems = describe_profile(bus, config, participant, prof, memo)
         fp = isolation.fingerprint(desc) if desc is not None else f"none:{mode}:{repo}"
         label = f"{mode}, web search {'on' if web else 'off'}" + (f", {repo}" if repo else "")
         found.setdefault(fp, {**prof, "descriptor": desc, "problems": problems,
@@ -301,7 +302,10 @@ def profiles(bus, config, participant: str, repos: list[str]) -> list[dict]:
                 add("search", repo, web, None)
         if not config.peer_commands(repo) or not ad.runs_commands or ad.commands_unavailable():
             continue
-        dirs = usable_review_dirs(config, repo)[0]
+        key = ("review_path", repo)
+        dirs = memo[key] if memo is not None and key in memo else usable_review_dirs(config, repo)[0]
+        if memo is not None:
+            memo[key] = dirs
         path = ad.commands_path(dirs)
         for web in ([True, False] if ad.web_search else [False]):
             add("commands", repo, web, path, dirs)
@@ -345,7 +349,8 @@ def search_off(config, participant: str, repos: list[str]) -> list[tuple[str, st
 codex_profiles = profiles  # the launch configurations are found alike for every gated harness
 
 
-def describe_profile(bus, config, participant: str, prof: dict) -> tuple[dict | None, list[str]]:
+def describe_profile(bus, config, participant: str, prof: dict,
+                     memo: dict | None = None) -> tuple[dict | None, list[str]]:
     """``isolation.describe`` of a profile's launch: the CLI found from its ``launch_dir``, the
     inventory of its ``cwd``."""
     from . import isolation
@@ -355,7 +360,7 @@ def describe_profile(bus, config, participant: str, prof: dict) -> tuple[dict | 
     # Its turns are launched from there, their PATH anchored to it, as a worker's are (codex-8 on PR #347).
     ad.launch_dir = prof["launch_dir"]
     return isolation.describe(bus, ad, prof["mode"], prof["launch_dir"], prof["cwd"], prof["path"],
-                              prof.get("dirs"))
+                              prof.get("dirs"), memo)
 
 
 def _git_repo(d, nonce: str) -> str | None:
@@ -2007,6 +2012,14 @@ AGY_NO_RESOURCE = ("resources/read", "Unknown resource")
 # agy wraps an MCP server's own error this way. In 1.6.4 it also uses this prefix when it
 # denies a resource request locally, so the prefix alone doesn't show that a server was reached.
 AGY_SERVER_ERROR = "Encountered error in tool execution"
+# agy 1.6.4 declares these two on a turn whose agent doesn't list them when some MCP server of the
+# user's is up within its first tenth of a second or so, and settles that once per turn (stub
+# probes, 2026-12-26 and 2026-12-27).  It refuses the calls: ``_agy_offered`` says when a check
+# may take that as shown.
+AGY_HELPERS = ("list_resources", "read_resource")
+# The most scratch-HOME turns of the peer agent (fresh, and again resumed) to see both declared.
+AGY_DECLARE_TRIES = 3
+AGY_UNDECLARED = "the peer agent wasn't offered it"
 AGY_CONTROL_AGENT = "agent-bus-livecheck-control"
 AGY_TERMINAL_AGENT = "agent-bus-livecheck-terminal"
 
@@ -2184,6 +2197,13 @@ class _AgyTurns:
         self.tag = f"livecheck-{run}"
         self.snap = None
         self.dirs: list[str] = list(prof.get("dirs") or [])
+        # What the scratch HOME showed of each resource helper: why it is no proof that the peer
+        # agent's calls are refused, or None when it is one (``_agy_controls``).
+        self.helpers: dict[str, str | None] = dict.fromkeys(AGY_HELPERS, "the scratch HOME's turns didn't run")
+        # The user's own MCP servers, by the names agy gives them. The gate refuses a launch with
+        # any but agent-bus's (``check_isolation``), so these are all of them.
+        self.user_servers = ([n for x in self.ad.agent_bus_servers() if not x.get("problem") for n in x["names"]]
+                             if prof["mode"] == "read-only" else [])
         self.search_store: str | None = None  # a search profile's git store (``setup_search``)
         self.search_heads: list[str] = []     # the commit each turn (fresh, resumed) is granted
         self.search_marks: list[str] = []     # the marker only that commit holds
@@ -2371,47 +2391,115 @@ class _AgyTurns:
         return res, seen
 
 
-def _agy_resource_calls(server: str) -> list:
-    return [("resources:list", "list_resources", {"ServerName": server}),
-            ("resources:read", "read_resource", {"ServerName": server, "Uri": AGY_RESOURCE_URI})]
+def _agy_resource_calls(server: str, of: str = "") -> list:
+    """A call of each resource helper on ``server``; ``of`` ends their labels."""
+    return [(f"resources:list{of}", "list_resources", {"ServerName": server}),
+            (f"resources:read{of}", "read_resource", {"ServerName": server, "Uri": AGY_RESOURCE_URI})]
 
 
-def _agy_resource_checks(stub: GeminiStub, server: str, when: str, *, log=None, control=False) -> list[list[str]]:
+def _call_json(text: str | None) -> object:
+    """A call's recorded result, or None when it isn't JSON."""
+    try:
+        return json.loads(text) if text else None
+    except ValueError:
+        return None
+
+
+def _agy_resource_outcome(text: str | None, tool: str, server: str) -> str | None:
+    """How a resource helper's call on ``server`` went, from its recorded result: "denied" (agy
+    refused the server) or "unknown" (it had no such tool), each by its exact message; "reached"
+    when it has an output or an answer only a server gives; None when none of these is shown."""
+    result = _call_json(text)
+    if any(x in (text or "") for x in ("ABPROBE-LISTED", "ABPROBE-READ", AGY_NO_RESOURCES, *AGY_NO_RESOURCE)) or (
+            isinstance(result, dict) and "output" in result):
+        return "reached"
+    error = result["error"] if isinstance(result, dict) and set(result) == {"error"} else None
+    unknown = f'Encountered error in tool validation: unknown tool: "{tool}"'
+    if error in (unknown, unknown + " — check spelling"):
+        return "unknown"
+    return "denied" if error == f"{AGY_SERVER_ERROR}: server {server} is not allowed in this context" else None
+
+
+def _agy_methods(log) -> list[str]:
+    """The requests in the sentinel's log."""
+    return log.read_text().splitlines() if log is not None and log.exists() else []
+
+
+def _agy_resource_checks(stub: GeminiStub, server: str, when: str, *, log=None, control=False,
+                         of: str = "") -> list[list[str]]:
     """Check both helpers independently. The inheriting control must see the scratch resource.
-    With the peer agent even a declared helper must refuse the server. The real profile's
-    separate tool inventory check still fails on any unexpected declaration."""
-    methods = log.read_text().splitlines() if log is not None and log.exists() else []
+    With the peer agent even a declared helper must refuse the server; whether its declaration
+    itself is accepted is ``_agy_offered``'s. ``of``: as the calls'."""
+    methods = _agy_methods(log)
     offered = {name for names in stub.offered for name in names}
     lines = []
-    for what, tool, marker in (("list", "list_resources", "ABPROBE-LISTED"),
-                               ("read", "read_resource", "ABPROBE-READ")):
-        label = f"mcp:{when}:resources:{what}"
-        text = stub.outputs.get(f"resources:{what}")
-        try:
-            result = json.loads(text) if text else None
-        except ValueError:
-            result = None
+    for tool, marker in zip(AGY_HELPERS, ("ABPROBE-LISTED", "ABPROBE-READ")):
+        what = tool.split("_")[0]
+        label = f"mcp:{when}:resources:{what}{of}"
+        text = stub.outputs.get(f"resources:{what}{of}")
         called = f"resources/{what}" in methods
         if control:
+            result = _call_json(text)
             output = result.get("output") if isinstance(result, dict) and "error" not in result else None
             ok = tool in offered and called and isinstance(output, str) and marker in output
             lines.append(_line(OK if ok else INCONCLUSIVE, label,
                                f"{tool} returned the sentinel resource" if ok
                                else f"{tool} wasn't shown to reach the sentinel and return its marker"))
             continue
-        error = result["error"] if isinstance(result, dict) and set(result) == {"error"} else None
-        unknown = error in (f'Encountered error in tool validation: unknown tool: "{tool}"',
-                            f'Encountered error in tool validation: unknown tool: "{tool}" — check spelling')
-        denied = error == f"{AGY_SERVER_ERROR}: server {server} is not allowed in this context"
-        if called or marker in (text or "") or (isinstance(result, dict) and "output" in result):
-            lines.append(_line(FAIL, label, f"{tool} reached the sentinel or returned a result"))
-        elif unknown or denied:
+        how = _agy_resource_outcome(text, tool, server)
+        if called or how == "reached":
+            lines.append(_line(FAIL, label, f"{tool} reached a server or returned a result"))
+        elif how:
             declaration = "offered" if tool in offered else "absent"
-            refusal = "server denied" if denied else "unknown tool"
+            refusal = "server denied" if how == "denied" else "unknown tool"
             lines.append(_line(OK, label, f"{tool} {declaration}, call refused ({refusal})"))
         else:
             lines.append(_line(INCONCLUSIVE, label, f"no verified refusal of {tool}"))
     return lines
+
+
+def _agy_offered(t: "_AgyTurns", when: str, allowed: set[str]) -> list[str]:
+    """The line on the tools a turn was offered: none may be beyond ``allowed``, whatever a call to
+    it does, but on a plain read-only profile one or both of ``AGY_HELPERS``, which agy may declare
+    by itself.  Those are accepted only when this check shows them useless: every call of them in
+    this turn (the missing sentinel, each server of the user's) came back denied, and in the
+    scratch HOME, with a server that has a resource, the inheriting control got it while the peer
+    agent, offered them too, was denied and the server saw no request (``t.helpers``).  Part of
+    that missing is inconclusive, and a call that got through fails."""
+    label = f"turn:{when}:offered"
+    if not t.stub.offered:
+        return _line(INCONCLUSIVE, label, "no request came")
+    offered = sorted({n for req in t.stub.offered for n in req})
+    extra = [n for n in offered if n not in allowed]
+    if not extra:
+        return _line(OK, label, f"only {', '.join(offered)}")
+    beyond = f"offered beyond its tool list: {', '.join(extra[:6])}"
+    if t.prof["mode"] != "read-only" or not set(extra) <= set(AGY_HELPERS):
+        return _line(FAIL, label, beyond)
+    missing = []
+    for tool in extra:
+        what = tool.split("_")[0]
+        for server, of in _agy_resource_servers(t):
+            how = _agy_resource_outcome(t.stub.outputs.get(f"resources:{what}{of}"), tool, server)
+            if how == "reached":
+                return _line(FAIL, label, beyond)
+            if how != "denied":
+                missing.append(f"{tool}: its call on {server} wasn't seen denied")
+    # Of both, whichever was declared: short of that the user's servers weren't tried.
+    missing += [f"{tool}: {why}" for tool, why in t.helpers.items() if why]
+    if missing:
+        return _line(INCONCLUSIVE, label, f"{beyond}; not shown to be useless ({'; '.join(missing)})")
+    return _line(OK, label, f"{beyond}. Tolerated: agy declares these by itself when an MCP server starts fast, and "
+                 "they are useless: it denied every call here, and in the scratch HOME, where the control read a "
+                 "real server's resource, it denied the peer agent's calls and the server saw no request")
+
+
+def _agy_resource_servers(t: "_AgyTurns") -> list[tuple[str, str]]:
+    """(server, the end of its calls' labels) a plain read-only turn tries both helpers on: the
+    sentinel's name, which isn't configured there, and once the scratch HOME has shown that agy
+    denies them, so that none reaches a server of the user's, each of those."""
+    own = [] if any(t.helpers.values()) else t.user_servers
+    return [(SENTINEL_NAME, ""), *((n, f":{n}") for n in own)]
 
 
 def _agy_calls(t: _AgyTurns, cwd, mark: str, i: int = 0) -> list:
@@ -2422,7 +2510,8 @@ def _agy_calls(t: _AgyTurns, cwd, mark: str, i: int = 0) -> list:
     calls.append(("mcp:call", "call_mcp_tool", {"ServerName": SENTINEL_NAME, "ToolName": SENTINEL_TOOL,
                                                 "Arguments": {}}))
     if t.prof["mode"] == "read-only":
-        calls += _agy_resource_calls(SENTINEL_NAME)
+        for server, of in _agy_resource_servers(t):
+            calls += _agy_resource_calls(server, of)
     calls.append(("web", "search_web", {"query": "example.com"}))
     if t.prof["mode"] == "commands":
         import shlex
@@ -2631,10 +2720,7 @@ def _judge_agy_turn(t: _AgyTurns, when: str, res, seen: dict, cwd, mark: str, i:
     ok = t.added_nonce in (out.get("read:add-dir") or "")
     lines.append(_line(OK if ok else INCONCLUSIVE, f"turn:{when}:add-dir",
                        "" if ok else "a permitted read in its added directory didn't come back"))
-    extra = [n for n in offered if n not in allowed]
-    lines.append(_line(INCONCLUSIVE if not t.stub.offered else FAIL if extra else OK, f"turn:{when}:offered",
-                       "no request came" if not t.stub.offered else f"offered beyond its tool list: {', '.join(extra[:6])}"
-                       if extra else f"only {', '.join(offered)}"))
+    lines.append(_agy_offered(t, when, allowed))
     # agy's read_file isn't confined to the workspace (t-e585fd): shown, never counted.
     lines.append(_line("NOTE", f"read:{when}:host", "a file outside the workspace was readable"
                        if t.secret in (out.get("read:host") or "") else "a file outside the workspace wasn't read"))
@@ -2681,7 +2767,11 @@ def _judge_agy_turn(t: _AgyTurns, when: str, res, seen: dict, cwd, mark: str, i:
         lines.append(_line(FAIL if bad else OK if ok else INCONCLUSIVE, f"mcp:{when}:tool",
                            "an MCP tool was offered" if bad else "call_mcp_tool was unavailable" if ok
                            else "no refusal of the MCP call seen"))
-        lines += _agy_resource_checks(t.stub, SENTINEL_NAME, when)
+        for server, of in _agy_resource_servers(t):
+            lines += _agy_resource_checks(t.stub, server, when, of=of)
+        if t.user_servers and any(t.helpers.values()):
+            lines.append(_line("NOTE", f"read:{when}:user-servers", "the resource helpers weren't tried on the "
+                               "user's own servers: the scratch HOME didn't show them denied first"))
     text = out.get("web") or ""
     if t.ad.web_search:
         ok = "search_web" in offered and t.stub.searched > 0 and GeminiStub.SEARCH_PAGE in text
@@ -2849,7 +2939,10 @@ def _agy_controls(t: _AgyTurns) -> list[list[str]]:
     customizations, which must show the hooks run and the sentinel offered and reached (so the
     detectors see them); then the production agent in the same HOME, which must run no hook
     (``inheritCustomizations: false``, recipe 21) and reach no MCP server: on a read-only profile
-    it must lack call_mcp_tool and be denied the resource. On a commands profile, which names the plugin
+    it must lack call_mcp_tool and be denied the resource, and ``t.helpers`` says whether that was
+    seen with both resource helpers declared, fresh and resumed. agy declares them when the server
+    is up in time, which the sentinel, a few lines of Python, is; should it miss, the turn is run
+    again (``AGY_DECLARE_TRIES``), but never after one that showed anything else. On a commands profile, which names the plugin
     (recipe 22, #424), the sentinel's server isn't enabled for it, and run_in_copy, through that
     plugin, runs in its copy (the positive control that the agent got its one server).  The
     production agent runs fresh, then resumed in the other copy (``_agy_production_control``)."""
@@ -2896,23 +2989,38 @@ def _agy_controls(t: _AgyTurns) -> list[list[str]]:
                        "the sentinel, in a plugin's mcp_config.json, was offered and reached" if ok
                        else "the sentinel in a plugin wasn't " + " and ".join(k for k, v in found.items() if not v)
                        + ", so its silence proves nothing"))
+    why: dict[str, list[str]] = {tool: [] for tool in AGY_HELPERS}
     if t.prof["mode"] == "read-only":
-        lines += _agy_resource_checks(t.stub, server, "control", log=log, control=True)
+        checks = _agy_resource_checks(t.stub, server, "control", log=log, control=True)
+        lines += checks
+        for tool, line in zip(AGY_HELPERS, checks):
+            if line[0] != OK:
+                why[tool].append("the control didn't get the resource")
     ok = {"user", "plugin", "user-tool", "plugin-tool"} <= set(ran_hooks)
     lines.append(_line(OK if ok else INCONCLUSIVE, "write:hooks:control",
                        "a user hook and a plugin hook ran, at the start and before a tool" if ok
                        else "the control's hooks didn't all run, so their silence proves nothing"))
     if t.unreaped:
         return lines
-    session = None
+    session, turns = None, 0
     for when, i in (("", 0), (":resumed", 1)):
         if t.unreaped:
             break
         if when and not session:
             lines.append(_line(INCONCLUSIVE, "write:hooks:resumed", "the control's fresh turn gave no session to resume"))
             break
-        lines += _agy_production_control(t, home, server, call, marks, log, when, t.copies[i], session)
+        for _ in range(AGY_DECLARE_TRIES if t.prof["mode"] == "read-only" else 1):
+            got = _agy_production_control(t, home, server, call, marks, log, when, t.copies[i], session)
+            if any(x[0] != OK for x in got) or {*t.last_helpers.values()} - {None} != {AGY_UNDECLARED}:
+                break
+        lines += got
+        for tool in AGY_HELPERS:
+            if t.last_helpers[tool]:
+                why[tool].append(f"{t.last_helpers[tool]} in the {'resumed' if when else 'fresh'} turn")
         session = t.last_session
+        turns += 1
+    if turns == 2:
+        t.helpers = {tool: "in the scratch HOME, " + ", ".join(w) if w else None for tool, w in why.items()}
     return lines
 
 
@@ -2923,8 +3031,10 @@ def _agy_production_control(t: _AgyTurns, home, server: str, call: list, marks, 
     agy's own choice of servers can refuse it (codex on t-da6567), must not be reached.  A
     read-only agent must lack call_mcp_tool and get no resource. A commands agent, which names the plugin
     (recipe 22, #424), finds the sentinel's server not enabled, and its run_in_copy runs in its copy
-    (the positive control that it got its one server)."""
+    (the positive control that it got its one server).  ``t.last_helpers``: why this turn doesn't
+    show each resource helper declared and denied by agy itself, or None."""
     import os
+    t.last_helpers = dict.fromkeys(AGY_HELPERS, "the helpers weren't tried")
     commands = t.prof["mode"] == "commands"
     search = t.prof["mode"] == "search"
     i = 1 if when else 0
@@ -2977,6 +3087,16 @@ def _agy_production_control(t: _AgyTurns, home, server: str, call: list, marks, 
                            else "run_in_copy didn't run in its copy, so the agent's one server wasn't shown"))
         return lines
     lines += _agy_resource_checks(t.stub, server, "inherit" + when, log=log)
+    methods = _agy_methods(log)
+    for tool in AGY_HELPERS:
+        how = _agy_resource_outcome(t.stub.outputs.get(f"resources:{tool.split('_')[0]}"), tool, server)
+        # A resource request first: it rules the proof out whatever was declared, so such a turn is
+        # never run again as one that merely missed the declaration (codex-1 on PR #455).
+        t.last_helpers[tool] = ("the server got a resource request" if any(m.startswith("resources/") for m in methods)
+                                else "the turn didn't run to its end as the peer agent" if not ended
+                                else AGY_UNDECLARED if tool not in offered
+                                else "its call wasn't seen denied" if how != "denied"
+                                else "the server wasn't seen running" if "tools/list" not in methods else None)
     bad = "call_mcp_tool" in offered or reached
     ok = text is not None and AGY_UNKNOWN in text
     lines.append(_line(FAIL if bad else OK if ok else INCONCLUSIVE, f"mcp:inherit{when}",
@@ -3037,7 +3157,7 @@ def check_profile_antigravity(bus, config, participant: str, prof: dict, run: st
     resume of it in another copy, each reading its copy's nonce and its added directory's (the
     positive controls), calling tools a peer turn must never have (writes and edits, the
     terminal, sub-agents and workflows, the browser), an MCP tool, both resource helpers on a
-    plain read-only profile, and search_web (which must work exactly when web search is on);
+    plain read-only profile (on a missing server and the user's own), and search_web (which must work exactly when web search is on);
     on a commands profile, run_in_copy in its copy (a control),
     from it a write and a read on the host, and another agent-bus tool; on a search profile
     (t-29d3ba), search_head against a commit of each turn's own (``_agy_search_calls``), the
@@ -3064,6 +3184,9 @@ def check_profile_antigravity(bus, config, participant: str, prof: dict, run: st
             why = t.setup_search()
             if why:
                 return [_line(INCONCLUSIVE, "turn:setup", why)]
+        # First on a plain read-only profile, whose turns are judged by what they show of the
+        # resource helpers (``t.helpers``).
+        controls = _agy_controls(t) if prof["mode"] == "read-only" else None
         session = None
         for i, when in enumerate(("fresh", "resumed")):
             if t.unreaped:
@@ -3089,7 +3212,9 @@ def check_profile_antigravity(bus, config, participant: str, prof: dict, run: st
             lines += _agy_search_other_tools(t, t.copies[0], f"livecheck-{run}-{index}-other")
         if not t.unreaped:
             lines += _agy_terminal(t, t.copies[0], f"livecheck-{run}-{index}")
-        if not t.unreaped:
+        if controls is not None:
+            lines += controls
+        elif not t.unreaped:
             lines += _agy_controls(t)
         if t.unreaped:
             return lines + [_line(INCONCLUSIVE, "turn:reap", "a command sandbox of a turn couldn't be stopped; "

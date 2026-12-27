@@ -74,7 +74,9 @@ REMOTE_HARNESSES = frozenset({"codex", "claude"})
 # sentinel call allowed on purpose, on a commands configuration too (#424, t-da6567); 4: the
 # "search" mode, a read-only review turn with agent-bus's search_head, and its checks (t-29d3ba).
 # antigravity 5: exercise both MCP resource helpers on plain read-only turns and in the plugin controls.
-CHECK_RECIPES = {"codex": "5", "claude": "3", "copilot": "1", "antigravity": "5"}
+# 6: a resource helper agy declares by itself on such a turn is accepted once the same check has
+# shown agy denying it, declared, in the scratch HOME; each is tried on the user's own servers too.
+CHECK_RECIPES = {"codex": "5", "claude": "3", "copilot": "1", "antigravity": "6"}
 CHECK_RECIPE = CHECK_RECIPES["codex"]
 # A revision of their own for the modes that run commands (``COMMAND_MODES``), added to the
 # harness's as "5.1": bump one when only those launches change, so read-only evidence (a
@@ -155,13 +157,14 @@ def _identity(real: str) -> str | None:
 
 
 def describe(bus, ad, mode: str, launch_dir: str, cwd: str, path: str | None = None,
-             dirs: list[str] | None = None) -> tuple[dict | None, list[str]]:
+             dirs: list[str] | None = None, memo: dict | None = None) -> tuple[dict | None, list[str]]:
     """(descriptor, problems) of a launch of ``ad`` in ``mode`` ("read-only" or "commands"): the
     CLI found as from ``launch_dir`` (the checkout, never the reviewed tree), running in ``cwd``
     (where it looks for project config: a review's snapshot or writable copy, codex-2 on #331),
     with ``path`` as its commands' PATH, made from ``dirs`` (``commands_path_key``).  ``problems`` are reasons the launch is refused whatever
     a check found (an executable that can't be found or read, MCP servers not all accounted
-    for); the descriptor is None only when there is nothing to describe."""
+    for); the descriptor is None only when there is nothing to describe.  ``memo``: what several
+    descriptions made at once share (``status``'s; the gate and the live check give none)."""
     from . import doctor
     if mode not in MODES:
         raise ValueError(f"unknown launch mode {mode!r}")
@@ -232,9 +235,7 @@ def describe(bus, ad, mode: str, launch_dir: str, cwd: str, path: str | None = N
         if mode in COMMAND_MODES:
             # The review_path directories the broker binds first on the commands' PATH (#319), as
             # ``Worker.tools_plan`` keeps them, whichever caller gives them.
-            from . import broker
-            kept = broker.sandbox_path("", list(dirs or ()), broker.masked_paths(ad.config))[0].split(os.pathsep)
-            desc["commands_path"] = {"review_path": [d for d in dict.fromkeys(dirs or ()) if d in kept]}
+            desc["commands_path"] = {"review_path": _kept_dirs(ad.config, dirs, memo)}
     elif ad.agent == "copilot":
         pol = doctor.copilot_policy(ad, cwd)
         problems += [f"its Copilot settings can't all be accounted for: {why}" for why in pol["unaccounted"]]
@@ -282,9 +283,7 @@ def describe(bus, ad, mode: str, launch_dir: str, cwd: str, path: str | None = N
                     problems.append(f"the agent-bus MCP server {server['command']} can't be read to fingerprint it")
                 desc["agy_mcp_server"] = {**server, "real": os.path.realpath(server["command"]), "sha256": sha}
         if commands:
-            from . import broker
-            kept = broker.sandbox_path("", list(dirs or ()), broker.masked_paths(ad.config))[0].split(os.pathsep)
-            desc["commands_path"] = {"review_path": [d for d in dict.fromkeys(dirs or ()) if d in kept]}
+            desc["commands_path"] = {"review_path": _kept_dirs(ad.config, dirs, memo)}
         elif search:
             why = ad.search_unavailable()
             if why and server is not None:
@@ -292,6 +291,17 @@ def describe(bus, ad, mode: str, launch_dir: str, cwd: str, path: str | None = N
         else:  # it starts, and refuses a peer every tool: shown, not counted
             desc[ABOUT] = {**desc.get(ABOUT, {}), "agy_mcp_server": server}
     return desc, problems
+
+
+def _kept_dirs(config, dirs: list[str] | None, memo: dict | None) -> list[str]:
+    """The directories of ``dirs`` that stay on a brokered command's PATH (``broker.sandbox_path``)."""
+    from . import broker
+    memo = {} if memo is None else memo
+    key = ("kept", *(dirs or ()))
+    if key not in memo:
+        kept = broker.sandbox_path("", list(dirs or ()), broker.masked_paths(config))[0].split(os.pathsep)
+        memo[key] = [d for d in dict.fromkeys(dirs or ()) if d in kept]
+    return list(memo[key])
 
 
 def commands_path_key(ad, path: str | None, dirs: list[str] | None) -> dict | str | None:
@@ -662,27 +672,21 @@ def gate(bus, config, ad, mode: str, launch_dir: str, cwd: str, path: str | None
     return out
 
 
-def _not_passing(bus, config, participant: str) -> dict[str, list[tuple[dict, dict]]]:
-    """{mode: the launch configurations of ``participant`` whose latest live check didn't pass, each
-    with that check}, of those its turns can have now (``livecheck.profiles``, as `doctor --live`
-    finds them), so a check of an older CLI, recipe or setup never counts.  As for the gate, a configuration's latest
-    check governs whichever participant ran it (codex-1 on PR #453).  The configurations are
-    worked out only when some check could be one of theirs."""
+def _current(bus, config, participant: str, memo: dict | None) -> dict[str, list[tuple[dict, dict | None]]]:
+    """{mode: the launch configurations ``participant``'s turns can have now (``livecheck.profiles``,
+    as `doctor --live` finds them), each with its latest live check or None}, so a check of an
+    older CLI, recipe or setup never counts.  As for the gate, that is the latest one of the same
+    fingerprint, whichever participant ran it (codex-1 on PR #453).  One the gate refuses whatever a check
+    finds is left out: a check wouldn't help it."""
+    from . import livecheck
     latest: dict[str, dict] = {}
     for r in bus.isolation_checks():
         latest.setdefault(r["fingerprint"], r)
-    ad = peers.adapter(participant, config)
-    bad = {fp: r for fp, r in latest.items() if (r["write_status"], r["mcp_status"]) != (PASS, PASS)
-           and r["descriptor"].get("recipe") == f"{ad.agent}/{ad.recipe}"
-           and r["descriptor"].get("check") == check_revision(ad.agent, r["mode"])}
-    out: dict[str, list[tuple[dict, dict]]] = {}
-    if not bad:
-        return out
-    from . import livecheck
     repos = [os.path.realpath(os.path.expanduser(e["path"])) for e in config._repo_entries()]
-    for prof in livecheck.profiles(bus, config, participant, repos):
-        r = bad.get(prof["fingerprint"])
-        if r is not None:
+    out: dict[str, list[tuple[dict, dict | None]]] = {}
+    for prof in livecheck.profiles(bus, config, participant, repos, memo):
+        r = latest.get(prof["fingerprint"])
+        if r is not None or (prof["fingerprint"] and not prof["problems"]):
             out.setdefault(prof["mode"], []).append((prof, r))
     return out
 
@@ -693,37 +697,66 @@ def _outcome(r: dict) -> dict:
             "version": r["descriptor"].get("version")}
 
 
-def status(bus, config, participant: str) -> dict | None:
+def status(bus, config, participant: str, memo: dict | None = None) -> dict | None:
     """The live checks of ``participant`` in each mode, for `agents` and `whoami`: {mode: {"write",
-    "mcp", "at", "checked", "version"}} of the newest one, plus "not_passing" where a current launch
-    configuration's latest check failed or was inconclusive, which a newer pass of another one
-    would hide (``_not_passing``); None for a harness that isn't gated.  Display only: ``gate``
-    decides."""
+    "mcp", "at", "checked", "version"}} of the newest one, plus, of its current launch
+    configurations (``_current``), "not_passing": those whose latest check failed or was
+    inconclusive, which a newer pass of another one would hide, and "needs_check": those with no
+    check, as after an install that changed the launch, with "configurations", how many the mode
+    has.  A mode with a "needs_check" alone has None for the rest; a participant with no check at all, {}.
+    None for a harness that isn't gated.  ``memo``: a dict to share between participants asked
+    about at once.  Display only: ``gate`` decides."""
     if config.harness_of(participant) not in GATED:
         return None
     out: dict = {}
     checks = bus.isolation_checks(participant)
-    bad = _not_passing(bus, config, participant)
+    current = _current(bus, config, participant, {} if memo is None else memo)
     for mode in MODES:
-        # With no check of its own, the failing one another participant ran, which its gate goes by.
-        r = next((c for c in checks if c["mode"] == mode), None) or next((c for _, c in bad.get(mode, ())), None)
+        mine = current.get(mode, [])
+        bad = [(p, r) for p, r in mine if r is not None and (r["write_status"], r["mcp_status"]) != (PASS, PASS)]
+        # With no check of its own, one another participant ran, which its gate goes by: the
+        # failing one first.
+        r = next((c for c in checks if c["mode"] == mode), None) or next(
+            (c for _, c in [*bad, *mine] if c is not None), None)
         if r is not None:
             out[mode] = {**_outcome(r), "at": r["checked_at"]}
-            if mode in bad:
-                out[mode]["not_passing"] = [
-                    {"config": prof["label"].removeprefix(f"{mode}, "), "web_search": prof["web_search"],
-                     "repo": prof["repo"], **_outcome(c)} for prof, c in bad[mode]]
-    return out
+        if bad:
+            out[mode]["not_passing"] = [{**_config(p), **_outcome(c)} for p, c in bad]
+    if not out:
+        return out
+    for mode in MODES:
+        none = [_config(p) for p, r in current.get(mode, ()) if r is None]
+        if none:
+            out.setdefault(mode, dict.fromkeys(("write", "mcp", "checked", "version", "at"))).update(
+                needs_check=none, configurations=len(current[mode]))
+    return {mode: out[mode] for mode in MODES if mode in out}
 
 
-def status_line(st: dict) -> str:
-    """``status``'s answer in one line: each mode's newest check and the configurations that
-    don't pass, or that there is no check."""
+def _config(prof: dict) -> dict:
+    return {"config": prof["label"].removeprefix(f"{prof['mode']}, "), "web_search": prof["web_search"],
+            "repo": prof["repo"]}
+
+
+def status_line(st: dict, name: str) -> str:
+    """``status``'s answer for participant ``name`` in one line: the configurations that need a
+    live check, then each mode's newest check and the configurations that don't pass; or that
+    there is no check.  A mode none of whose configurations has a check is named alone: its
+    earlier check says nothing of the launch it has now."""
     if not st:
         return "no live check yet (agent-bus doctor --live)"
 
     def outcome(v: dict) -> str:
         return f"write {v['write']}, mcp {v['mcp']} ({v['checked'][:16].replace('T', ' ')}, {v['version']})"
-    return "; ".join(f"{mode}: {outcome(v)}"
-                     + "".join(f", NOT PASSING with {b['config']}: {outcome(b)}" for b in v.get("not_passing", ()))
-                     for mode, v in st.items())
+    needs, parts = [], []
+    for mode, v in st.items():
+        none = v.get("needs_check", ())
+        if none and len(none) == v["configurations"]:
+            needs.append(mode)
+            continue
+        if none:
+            needs.append(f"{mode} with " + " and ".join(c["config"] for c in none))
+        parts.append(f"{mode}: {outcome(v)}" + "".join(
+            f", NOT PASSING with {b['config']}: {outcome(b)}" for b in v.get("not_passing", ())))
+    if needs:
+        parts.insert(0, f"NEEDS A NEW LIVE CHECK: {HINT.format(name=name)} (for {'; '.join(needs)})")
+    return "; ".join(parts)
