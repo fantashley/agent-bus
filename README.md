@@ -491,7 +491,8 @@ same things in parallel:
   sandbox). Discussions run in the checkout (Antigravity in scratch, reading the checkout). Antigravity
   keeps the earlier layout, the snapshot or checkout as its working directory, when your own agy
   settings have an `ask` or `deny` rule for `read_file` that isn't an absolute path (agy applies
-  it inside the workspace alone) or a path can't be written as a rule; its resumed review passes
+  it inside the workspace alone) or their
+  permission rules aren't in the form agent-bus knows, or a path can't be written as a rule; its resumed review passes
   then stay uncached. Debriefs resume in the thread's scratch directory
   (see [Debriefs](#debriefs)): agy lists every directory a
   conversation's turns have used under its workspace, and the checkout would join them. A

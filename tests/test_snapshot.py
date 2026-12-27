@@ -530,7 +530,8 @@ def agy_launch(env, launch_dir=None, cwd=None, **perms):
 STAYS = ("/copy", ["/scratch", "/lib"], None)
 
 
-@pytest.mark.parametrize("rule", ["read_file(secret.txt)", "read_file(*)", "read_file", "read_file(~/x)", "*"])
+@pytest.mark.parametrize("rule", ["read_file(secret.txt)", "read_file(*)", "read_file", "read_file(~/x)", "*",
+                                  "Read_File(x)", "write_file(x)"])
 @pytest.mark.parametrize("kind", ["ask", "deny"])
 def test_agy_keeps_its_workspace_under_a_users_relative_read_rule(env, kind, rule):
     # codex-1 on PR #454: agy applies such a rule inside the workspace, so a copy outside escapes it.
@@ -553,6 +554,20 @@ def test_agy_stays_in_a_checkout_its_path_cant_be_anchored_to(env):
 
 def test_agy_keeps_its_workspace_when_the_users_settings_cant_be_read(env):
     assert agy_launch(env, ask="read_file(x)") == STAYS
+    # agy ignores the case of the keys (codex-1 on PR #454).
+    assert agy_launch(env, Ask=["read_file(x)"]) == STAYS
+    assert agy_launch(env, Allow=["read_file(/nix/store)"]) == STAYS
+    f = env["tmp"] / "home" / ".gemini" / "antigravity-cli" / "settings.json"
+    ad = adapter("antigravity", cfg.Config.load())
+    for text in ('{"Permissions": {"ask": ["read_file(x)"]}}', "[]", "{",
+                 '{"permissions": {"ask": ["read_file(x)"]}, "permissions": {"ask": []}}'):
+        f.write_text(text)
+        assert ad.user_rules() is None, text
+
+
+def test_agy_keeps_its_workspace_when_the_users_rules_would_overfill_an_argument(env):
+    # codex-4 on PR #454.
+    assert agy_launch(env, allow=[f"read_file(/some/long/directory/{i})" for i in range(2500)]) == STAYS
 
 
 def test_copilot_refuses_a_snapshot_with_hooks(env, tmp_path):

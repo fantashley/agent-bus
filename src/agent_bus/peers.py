@@ -3767,15 +3767,27 @@ class AntigravityAdapter(Adapter):
 
     def user_rules(self) -> dict[str, list] | None:
         """The permission rules of the user's own agy settings by kind ("allow", "ask", "deny"),
-        under the turn's HOME; None if they can't be read as agy's rules."""
+        under the turn's HOME; None if they aren't plainly that.  agy ignores the case of these
+        keys and may merge repeated ones (codex-1 on PR #454), so any other key among the rules,
+        another spelling of ``permissions`` or a repeated key gives None too."""
+        def once(pairs):
+            if len({k.casefold() for k, _ in pairs}) != len(pairs):
+                raise ValueError("a repeated key")
+            return dict(pairs)
+        kinds = ("allow", "ask", "deny")
         home = {**os.environ, **self.child_env()}.get("HOME") or str(Path.home())
         try:
             text = Path(home, ".gemini", "antigravity-cli", "settings.json").read_text().strip()
-            perms = (json.loads(text) if text else {}).get("permissions") or {}
-            rules = {k: perms.get(k) or [] for k in ("allow", "ask", "deny")}
+            settings = json.loads(text, object_pairs_hook=once) if text else {}
+            if any(k.casefold() == "permissions" != k for k in settings):
+                return None
+            perms = settings.get("permissions") or {}
+            if not perms.keys() <= set(kinds):
+                return None
+            rules = {k: perms.get(k) or [] for k in kinds}
         except FileNotFoundError:
-            return {"allow": [], "ask": [], "deny": []}
-        except (OSError, UnicodeError, ValueError, AttributeError):
+            return {k: [] for k in kinds}
+        except (OSError, UnicodeError, ValueError, AttributeError, TypeError):
             return None
         ok = all(isinstance(v, list) and all(isinstance(r, str) for r in v) for v in rules.values())
         return rules if ok else None
@@ -3789,7 +3801,7 @@ class AntigravityAdapter(Adapter):
         plugin-free turn, none on one that already had a list of its own (codex-2 on PR #454).
 
         (``cwd``, None), everything a workspace directory as before, where that would change more
-        than the prompt: a path a rule can't hold as it is; an Ask or Deny rule of the user's for
+        than the prompt: a path a rule can't hold as it is, or too many rules for one argument; an Ask or Deny rule of the user's for
         reads that isn't an absolute path, which agy applies inside the workspace alone (codex-1);
         a checkout that relative PATH entries can't be anchored to (``anchored``, codex-3)."""
         stay = cwd, None
@@ -3799,11 +3811,12 @@ class AntigravityAdapter(Adapter):
         if self.launch_dir is None and os.pathsep in cwd:
             return stay
         user = self.user_rules()
-        elsewhere = r"read_file\(/|(?!read_file\b)\w+\("  # an absolute path's, or another tool's
+        elsewhere = r"(read|write)_file\(/|(command|mcp|read_url|execute_url)\("  # an absolute path's, or no file's
         if user is None or any(not re.match(elsewhere, r) for r in user["ask"] + user["deny"]):
             return stay
-        own = [] if self.plugged else [r for r in user["allow"] if not r.startswith("mcp")]
-        return add_dirs[0], list(dict.fromkeys([f"read_file({d})" for d in others] + own))
+        own = [] if self.plugged else [r for r in user["allow"] if not r.lower().startswith("mcp")]
+        reads = list(dict.fromkeys([f"read_file({d})" for d in others] + own))
+        return (add_dirs[0], reads) if len(json.dumps(reads)) <= MAX_ARG // 2 else stay  # one argument (codex-4)
 
     def deny_settings(self, plugin=_RESOLVE, reads: list[str] | None = None) -> str:
         """The turn's --settings: its deny rules, and its allow rules: ``reads``
