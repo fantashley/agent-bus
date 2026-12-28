@@ -158,7 +158,9 @@ def test_secrets_caches_tool_configuration_and_escaping_links_are_left_out(tree,
     for name, to in (("out", str(outside.parent)), ("env", "../.env"), ("gone", "nowhere"), ("foo/deep", "../../.env"),
                      ("foo/env", ".env"), ("abs", str(nm / "foo")), ("top", "..")):
         (nm / name).symlink_to(to)
-    [d] = publish(tree)
+    for top in tree[:2]:  # no install record, which would already refuse a package link it doesn't list
+        write(top / "yarn.lock", "y")
+    [d] = publish(tree, {"dir": "node_modules", "lockfile": "yarn.lock"})
     assert d.path and d.left_out == 9 and d.links_out == 6
     copy = copy_of(tree, env, [d])
     for top in (d.path, copy):
@@ -206,6 +208,17 @@ def test_the_head_is_compared_with_what_npm_installed(tree, change, reason):
     assert (reason in d.reason and d.path is None and os.listdir(f"{tree[2].path}") == []) if reason else d.path
 
 
+def test_a_recorded_lockfile_governs_only_its_own_directory(tree):
+    write(tree[1] / "apps" / "a" / "pnpm-lock.yaml", "x")
+    [d] = publish(tree, {"dir": "node_modules", "lockfile": "apps/a/pnpm-lock.yaml"})
+    assert d.reason == "apps/a/pnpm-lock.yaml isn't the lockfile of a directory outside its own"
+
+
+def test_nothing_in_the_slot_is_writable(tree):
+    publish(tree)
+    assert not [p for p, _, _ in os.walk(f"{tree[2].path}/d") if os.stat(p).st_mode & 0o222]
+
+
 def test_a_dev_dependency_that_is_optional_elsewhere_must_be_installed(tree):
     write(tree[1] / "package-lock.json", lock({**LOCK, "node_modules/z": {"version": "1.0.0", "devOptional": True}}))
     assert "1 are missing, e.g. node_modules/z" in publish(tree)[0].reason
@@ -217,6 +230,10 @@ def test_a_dev_dependency_that_is_optional_elsewhere_must_be_installed(tree):
     lambda nm: write(nm / "foo" / "node_modules" / "@n" / "b" / "package.json", "{}"),  # nested
     lambda nm: write(nm / "foo" / "package.json", '{"version": "0.9.0"}'),
     lambda nm: (nm / "@x" / "y" / "package.json").unlink(),
+    lambda nm: (nm / "@o" / "a").unlink(),  # a workspace package's link, listed but not there
+    lambda nm: ((nm / "@o" / "a").unlink(), (nm / "@o" / "a").symlink_to("../foo")),  # to something else
+    lambda nm: (nm / "b").symlink_to("../packages/a"),  # not listed
+    lambda nm: ((nm / "foo" / "node_modules").mkdir(), (nm / "foo" / "node_modules" / "b").symlink_to("../../@x/y")),
 ])
 def test_an_npm_record_that_isnt_what_is_installed_is_refused(tree, change):
     # An interrupted install leaves the earlier record (codex-3 on PR #456).

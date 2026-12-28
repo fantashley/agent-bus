@@ -149,16 +149,18 @@ def npm_mismatch(head: bytes, record: bytes, lockfile: str) -> str | None:
             f"{len(missing)} are missing, e.g. {_name(first)}")
 
 
-def npm_tree(top: str, d: Deps, record: bytes) -> None:
+def npm_tree(top: str, d: Deps, record: bytes, checkout: str, links: list[str]) -> None:
     """Raises Skip unless the packages in ``d``'s copy under ``top`` are the ones npm's ``record``
-    lists there, each at its version by its own package.json: npm leaves an old record behind when an
+    lists there, each at its version by its own package.json, and of the ``links`` in ``checkout``
+    those that stand for a package (a workspace's) are the ones it lists, each to its target: npm leaves an old record behind when an
     install is interrupted, and itself takes one only while no package differs from it (codex-3 on
     PR #456)."""
     where = os.path.dirname(d.lockfile)
     listed = {os.path.join(where, k): v for k, v in _packages(record, "npm's install record").items()}
-    found, todo = set(), [d.dir]
+    found, places, todo = set(), set(), [d.dir]
     while todo:
         here = todo.pop()
+        places.add(here)
         names = os.listdir(os.path.join(top, here)) if os.path.isdir(os.path.join(top, here)) else []
         for name in names:
             rel = f"{here}/{name}"
@@ -178,9 +180,15 @@ def npm_tree(top: str, d: Deps, record: bytes) -> None:
             version = None
         if str(version or "").strip().lstrip("v=") != str(want[rel].get("version") or "").strip().lstrip("v="):
             wrong.append(rel)
+    linked = {rel for rel in links if os.path.dirname(rel) in places and not os.path.basename(rel).startswith(".")}
+    for rel in sorted(linked | {k for k, v in listed.items() if _within(k, d.dir) and v.get("link")}):
+        entry = listed.get(rel, {})
+        if rel not in linked or not entry.get("link") or os.path.realpath(os.path.join(checkout, rel)) \
+                != os.path.realpath(os.path.join(checkout, where, str(entry.get("resolved")))):
+            wrong.append(rel)
     if wrong:
-        raise Skip(f"npm's install record isn't what is installed: {len(wrong)} packages are missing, unlisted or at "
-                   f"another version, e.g. {_name(wrong[0])}")
+        raise Skip(f"npm's install record isn't what is installed: {len(wrong)} packages are missing, unlisted, or at "
+                   f"another version or target, e.g. {_name(wrong[0])}")
 
 
 # The lockfiles whose installs leave a record (``_installed``).
@@ -190,8 +198,7 @@ RECORDED = ("package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml")
 def _installed(lockfile: str, head: bytes, checkout: str) -> tuple[str, bytes]:
     """(which install record shows that the head's lockfile ``head`` is what was installed in
     ``checkout``, as ``Deps.checked``; the bytes that showed it, to be read again once the copy is
-    made).  By the
-    lockfile's name: npm's and pnpm's installs leave a record, which must agree.  For any other
+    made).  By the lockfile's name: npm's and pnpm's installs leave a record, which must agree.  For any other
     the checkout's own lockfile must be the head's, which says nothing about what is installed."""
     where, name = os.path.split(lockfile)
     if name in ("package-lock.json", "npm-shrinkwrap.json"):
@@ -373,6 +380,8 @@ def _source(checkout: str, head: str, d: Deps, masked: list[str]) -> None:
         raise Skip("its name is one of those agent-bus never shows (credentials or tool configuration)")
     if os.path.basename(d.lockfile) in RECORDED and os.path.basename(d.dir) != "node_modules":
         raise Skip(f"{os.path.basename(d.lockfile)} says only what is in a node_modules")
+    if os.path.basename(d.lockfile) in RECORDED and not _within(d.dir, os.path.dirname(d.lockfile) or d.dir):
+        raise Skip(f"{d.lockfile} isn't the lockfile of a directory outside its own")
     real = os.path.join(checkout, d.dir)
     if not os.path.isdir(real):
         raise Skip("the checkout has no such directory")
@@ -402,6 +411,7 @@ def publish(slot: snapshot.Slot, stage: Path, repo: str, head: str, wanted: list
             dest = os.path.join(slot.path, SLOT_NAME)
             try:
                 os.rename(stage, dest)
+                snapshot._read_only(Path(dest))  # after: a read-only directory can't be moved
             except OSError as e:
                 if e.errno != errno.EXDEV:
                     raise
@@ -452,15 +462,13 @@ def _collect(top: str, repo: str, head: str, wanted: list[dict], masked: list[st
                     raise Skip(CHANGED)
                 copy.unchanged(d)
                 if d.checked == "npm":
-                    npm_tree(top, d, records[d.lockfile][2])
+                    npm_tree(top, d, records[d.lockfile][2], checkout, links[d.dir])
             except Skip as e:
                 drop(d, str(e))
     given = [d for d in out if d.path]
     for d in given:
         for rel in links[d.dir]:
             copy.link(d, rel, given, head)
-    for d in given:
-        snapshot._read_only(Path(d.path))
     return out
 
 
