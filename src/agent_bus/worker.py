@@ -35,7 +35,7 @@ from typing import Iterator
 from . import __version__
 from . import config as cfg
 from . import evidence as ev
-from . import (autoresume, broker, deps, doctor, headbuild, headprompts, headsearch, isolation, jsonshape, procinfo,
+from . import (autoresume, broker, deps, doctor, headbuild, headprompts, headsearch, isolation, jsonshape, keep, procinfo,
                provenance, quota, snapshot, unvotable, upstream, usages, writable)
 from . import changes
 from . import remote
@@ -346,6 +346,7 @@ class Worker:
             print(f"search grant sweep failed: {e!r}")
         try:
             snapshot.sweep(self.bus, only)
+            keep.sweep(self.bus)
         except Exception as e:  # housekeeping: never what fails a job
             print(f"snapshot sweep failed: {e!r}")
 
@@ -1124,12 +1125,21 @@ class Worker:
             self.event("error", f"the installed dependencies could not be linked into the copy ({_escaped(str(e))})",
                        ad.participant)
             prompt += prompts.DEPS_NOT_LINKED.format(why=_escaped(e.strerror or "an error"))
+        keeps = keep.offered(copy)
+        if keeps:
+            try:
+                keep.restore(copy, self.thread_id, ad.participant)
+            except OSError as e:
+                keeps = False
+                self.event("error", f"what {ad.participant} kept from its last pass could not be copied "
+                           f"({_escaped(str(e))})", ad.participant)
+                prompt += prompts.KEEP_FAILED.format(name=keep.NAME, why=_escaped(e.strerror or "an error"))
         ad.commands = {"copy": copy, "network": ad.web_search, "tag": kw.get("peer_tag"),
                        "path": self.tools_plan(ad.participant)[2],
                        "slot": self._slot.path if self._slot is not None else None,
                        "on_spawn": ((lambda pid, s=self._slot: snapshot.note_process(s, pid))
                                     if self._slot is not None else None)}
-        spec = None
+        spec, ran = None, False
         try:
             # Gated in the copy Codex will run in, whose project config it reads (codex-2 on #331).
             refused, g = self.isolation_gate(ad, True, copy)
@@ -1153,6 +1163,7 @@ class Worker:
                                       launched=False)
                 ad.commands["spec"] = spec
                 ad.commands["work"] = broker.work_top()
+            ran = True
             return self.recheck_sign_in(ad, g, ad.run(prompt.replace(snap.path, copy), copy, timeout, emit, **kw),
                                         **kw)
         finally:
@@ -1164,9 +1175,21 @@ class Worker:
             if spec is not None and not broker.reap(spec):
                 self.event("error", f"a command of {ad.participant}'s turn could not be stopped; its copy stays "
                            "until the next sweep", ad.participant)
-            elif not snapshot.remove(Path(copy)):
-                self.event("error", f"could not remove the writable copy {copy}; the next sweep tries again",
-                           ad.participant)
+            else:
+                if ran and keeps:  # nothing of the turn runs any more
+                    self.keep_files(copy, ad.participant, snap.head)
+                if not snapshot.remove(Path(copy)):
+                    self.event("error", f"could not remove the writable copy {copy}; the next sweep tries again",
+                               ad.participant)
+
+    def keep_files(self, copy: str, agent: str, head: str) -> None:
+        """Keep what ``agent`` left for its next pass in its copy (keep.py), best effort."""
+        try:
+            n = keep.save(copy, self.thread_id, agent, head)
+            if n:
+                self.event("keep", f"{n} files kept for {agent}'s next pass", agent)
+        except (keep.NotKept, OSError) as e:
+            self.event("keep", f"{agent}'s files weren't kept for its next pass: {_escaped(str(e))}", agent)
 
     def needs_writable_build(self) -> bool:
         """Whether a head build running this job's turns must have the "writable" feature: the
@@ -3526,6 +3549,18 @@ class Worker:
             missing=prompts.RUNTIMES_MISSING.format(names=", ".join(missing)) if missing else "",
             browser=prompts.RUNTIMES_NO_BROWSER if sys.platform == "linux" else "")
 
+    def commands_keep(self, reviewer: str, snap: snapshot.Snapshot, brief: bool = False) -> str:
+        """The directory of a command turn's copy whose files its next pass gets again (keep.py), and
+        what is in it now; "" when the head has a file of that name.  ``brief``: for a resumed
+        pass."""
+        if not keep.offered(snap.path):
+            return ""
+        had = keep.kept(self.thread_id, reviewer)
+        return (prompts.COMMANDS_KEEP_BRIEF if brief else prompts.COMMANDS_KEEP).format(
+            name=keep.NAME, files=keep.MAX_FILES, size=keep.MAX_BYTES >> 20) + (
+            prompts.KEEP_HAS.format(n=had.files, head=had.head[:12]) if had.files else "") + (
+            prompts.KEEP_NOT.format(why=had.why) if had.why else "")
+
     def commands_deps(self, snap: snapshot.Snapshot, brief: bool = False) -> str:
         """The installed dependencies in a command turn's copy (``installed_deps``), or why they
         aren't there; "" for a repo that names none.  ``brief``: for a resumed pass."""
@@ -3578,6 +3613,7 @@ class Worker:
                                                       tools=self.commands_tools(reviewer),
                                                       network=self.commands_network(reviewer))
             copy += (self.commands_runtimes(reviewer) + self.commands_deps(snap)
+                     + self.commands_keep(reviewer, snap)
                      + getattr(self, "top_history", ""))
         elif snap is not None and snap.path:
             cwd = inside and (ad is None or ad.lists_files)
@@ -4003,7 +4039,8 @@ class Worker:
             return prompts.COMMANDS_BLOCK_BRIEF.format(path=snap.path, head=snap.head,
                                                        tools=self.commands_tools(reviewer, brief=True),
                                                        network=self.commands_network(reviewer, brief=True)
-                                                       + self.commands_deps(snap, brief=True))
+                                                       + self.commands_deps(snap, brief=True)
+                                                       + self.commands_keep(reviewer, snap, brief=True))
         return (prompts.SNAPSHOT_BRIEF.format(path=snap.path, head=snap.head)
                 + self.unlisted_note(reviewer, snap, repo).replace("\n  ", "\n"))
 
@@ -4041,7 +4078,8 @@ class Worker:
             copy = prompts.FOLLOWUP_COPY_COMMANDS.format(path=snap.path,
                                                          tools=self.commands_tools(reviewer, brief=True),
                                                          network=self.commands_network(reviewer, brief=True)
-                                                         + self.commands_deps(snap, brief=True))
+                                                         + self.commands_deps(snap, brief=True)
+                                                         + self.commands_keep(reviewer, snap, brief=True))
         elif snap.path:
             copy = prompts.FOLLOWUP_COPY_READ.format(path=snap.path, head=snap.head,
                                                      unlisted=self.unlisted_note(reviewer, snap, repo),

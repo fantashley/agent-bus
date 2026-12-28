@@ -812,6 +812,27 @@ DEPS_FILES_OUT = "{n} files or directories that may hold secrets or tool configu
 DEPS_LINKS_OUT = "{n} links that lead elsewhere (a package that needs what one named can't load it)"
 DEPS_NONE = """
   - {dir}: not there, because {reason}."""
+# After that, on every pass of a turn that may run commands: the directory whose files the same
+# reviewer gets again on its next pass (#445, keep.py: reviewers in five threads wrote their
+# reproduction scripts again each pass), as the one exception to the copy's being deleted.  KEEP_HAS:
+# what is there now; the head's own code ran beside it, so it is no proof of anything.  KEEP_NOT: what
+# the last turn left wasn't kept.  KEEP_FAILED ends the prompt of a turn whose copy didn't get it.
+# Installed only.
+COMMANDS_KEEP = """
+- The one exception: what you leave in {name}/ in your copy (up to {files} small files, {size} MiB; no
+  links) is there again on your next pass of this review, so put a repro script there if you may need
+  it. No other reviewer sees it, nor the author."""
+COMMANDS_KEEP_BRIEF = """
+- The one exception, there again on your next pass: {name}/ in your copy (up to {files} files, {size} MiB)."""
+KEEP_HAS = """ It has {n} from your last
+  pass, at head {head}: written for that head, and code you ran could change them, so read one before
+  you run or rely on it."""
+KEEP_FAILED = """
+
+Correction to the {name}/ line above: it could not be made in your copy ({why}), so what you left
+there isn't there on this pass, and nothing you write is kept."""
+KEEP_NOT = """ What you last left there was
+  not kept: {why}."""
 BROKER_COMMANDS_BRIEF = """
 - How: agent-bus's run_in_copy tool (`sh -c` in the copy, up to {limit} s a call; no network, no
   Unix sockets)."""
