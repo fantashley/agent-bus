@@ -1586,6 +1586,24 @@ agreed on thread `t-4a3c70`), each with the tracked lockfile that says what is i
 - **Self-hosted reviews:** a config that sets `review_deps` anywhere runs a review on the head's
   build only if its `self-host-info` names the `review_deps` feature.
 
+### Files a reviewer keeps between passes
+
+Each turn that runs commands gets a new copy of the head, so a reviewer used to write its reproduction
+scripts again on every pass (issue #445, agreed on thread `t-4a3c70`). What it leaves in
+`.agent-bus-keep/` in its copy now comes back in its next pass of the same review: regular files, 64
+at most and 1 MiB in all, no links or empty directories. Over that, nothing new is kept and the next prompt
+says so.
+
+- **Who sees them:** only the same reviewer, on the same thread. The prompt says which head they were
+  written for, and to read one before running it: the reviewed code runs beside them and could change
+  them.
+- **How:** agent-bus copies them out once the turn's CLI and every command it started are gone, to
+  `~/.local/state/agent-bus/kept`, which commands can't read, and into the reviewer's next copy. Nothing
+  is mounted, and no sandbox changes. They are removed once the review is approved, finished or
+  cancelled.
+- **Not offered** when the head itself has something named `.agent-bus-keep`, to a reviewer that
+  runs no commands, or on macOS, where a command can't be shown to have ended with its turn.
+
 ### Release probes
 
 Two live probes check that the command modes in use stay confined, run from your real home
