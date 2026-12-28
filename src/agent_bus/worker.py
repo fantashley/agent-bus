@@ -1218,7 +1218,10 @@ class Worker:
         only while this worker holds its lease.  Files the turn left as they were keep their head;
         why earlier ones weren't kept is dropped once a turn has ``seen`` it: one that failed, or
         whose prompt says nothing of the directory, hasn't (antigravity-1 on PR #457)."""
-        kept = keep.load(self.thread_id, agent)
+        try:
+            kept = keep.load(self.thread_id, agent)
+        except OSError:
+            return  # the next turn's own load says so
         try:
             if not stopped or not all(_group_gone(pid) for pid in pids):
                 raise keep.NotKept("a process of that turn was still running")
@@ -3601,7 +3604,7 @@ class Worker:
 
     def commands_keep(self, snap: snapshot.Snapshot, brief: bool = False) -> str:
         """The directory of a command turn's copy whose files its next pass gets again (keep.py); ""
-        when the head has a file of that name.  ``run_cli`` adds what is in it.  ``brief``: for a
+        when it isn't offered.  ``run_cli`` adds what is in it.  ``brief``: for a
         resumed pass."""
         if not keep.offered(snap.path):
             return ""

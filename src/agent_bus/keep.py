@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import stat
+import sys
 import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -31,6 +32,9 @@ from . import snapshot
 NAME = ".agent-bus-keep"
 MAX_FILES = 64
 MAX_BYTES = 1024 * 1024
+# Only where a turn's commands are known to be gone once its CLI is: in a pid namespace, on Linux.
+# macOS has none, so a command there may outlive its turn (codex-2 on PR #457).
+CONFINED = sys.platform == "linux"
 
 
 class NotKept(Exception):
@@ -55,12 +59,13 @@ def _where(thread_id: str, agent: str) -> Path:
 
 
 def load(thread_id: str, agent: str) -> Kept:
-    """What ``agent`` has from its earlier passes on the thread."""
+    """What ``agent`` has from its earlier passes on the thread.  Raises OSError if that can't be
+    read, which isn't the same as nothing."""
     try:
         kept = Kept(**json.loads(_where(thread_id, agent).read_bytes()))
         kept.files = {p: (runs, data) for p, (runs, data) in kept.files.items()}  # as ``take`` has them
         return kept
-    except (OSError, ValueError, TypeError):
+    except (FileNotFoundError, ValueError, TypeError):
         return Kept()
 
 
@@ -77,8 +82,9 @@ def put(thread_id: str, agent: str, kept: Kept) -> None:
 
 
 def offered(head_copy: str) -> bool:
-    """Whether a turn can have the directory: not when the head's copy has something of that name."""
-    return not os.path.lexists(os.path.join(head_copy, NAME))
+    """Whether a turn can have the directory: not when the head's copy has something of that name,
+    nor on macOS."""
+    return CONFINED and not os.path.lexists(os.path.join(head_copy, NAME))
 
 
 def make(copy: str, kept: Kept) -> None:

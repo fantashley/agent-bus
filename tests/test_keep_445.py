@@ -16,6 +16,11 @@ from test_read_repos import calls
 from test_review_rounds import git_repo
 
 
+@pytest.fixture(autouse=True)
+def confined(monkeypatch):
+    monkeypatch.setattr(keep, "CONFINED", True)  # as on Linux
+
+
 @pytest.fixture
 def copy(env):
     d = env["tmp"] / "copy"
@@ -163,6 +168,19 @@ def test_a_fresh_session_after_a_failed_resume_still_sees_the_reason(env, no_spa
     assert keep.load(tid, "codex") == keep.Kept(data, h1)  # seen now
 
 
+def test_a_store_that_cant_be_read_isnt_taken_for_an_empty_one(env, copy, worker, monkeypatch):
+    (copy / keep.NAME / "ok").write_text("ok")
+    worker.keep_files(str(copy), "codex", "h1", [])
+    had = keep.load(worker.thread_id, "codex")
+
+    def fail(*a):
+        raise OSError(5, "Input/output error")
+    with monkeypatch.context() as m:
+        m.setattr(keep, "load", fail)
+        worker.keep_files(str(copy), "codex", "h2", [])
+    assert keep.load(worker.thread_id, "codex") == had
+
+
 def test_a_directory_that_couldnt_be_made_whole_isnt_left(env):
     d = env["tmp"] / "c"
     d.mkdir()
@@ -252,6 +270,8 @@ def test_a_head_with_that_name_isnt_touched(env):
     head.mkdir()
     (head / keep.NAME).write_text("the head's\n")
     assert not keep.offered(str(head)) and keep.offered(str(env["tmp"]))
+    keep.CONFINED = False  # macOS (the fixture puts it back)
+    assert not keep.offered(str(env["tmp"]))
     w = Worker.__new__(Worker)
     assert w.commands_keep(snapshot.Snapshot(head="h", path=str(head))) == ""
 

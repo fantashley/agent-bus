@@ -1590,8 +1590,8 @@ agreed on thread `t-4a3c70`), each with the tracked lockfile that says what is i
 
 Each turn that runs commands gets a new copy of the head, so a reviewer used to write its reproduction
 scripts again on every pass (issue #445, agreed on thread `t-4a3c70`). What it leaves in
-`.agent-bus-keep/` in its copy now comes back in its next pass of the same review: regular files and
-directories, 64 at most and 1 MiB in all, no links. Over that, nothing new is kept and the next prompt
+`.agent-bus-keep/` in its copy now comes back in its next pass of the same review: regular files, 64
+at most and 1 MiB in all, no links or empty directories. Over that, nothing new is kept and the next prompt
 says so.
 
 - **Who sees them:** only the same reviewer, on the same thread. The prompt says which head they were
@@ -1601,8 +1601,8 @@ says so.
   `~/.local/state/agent-bus/kept`, which commands can't read, and into the reviewer's next copy. Nothing
   is mounted, and no sandbox changes. They are removed once the review is approved, finished or
   cancelled.
-- **Not offered** when the head itself has something named `.agent-bus-keep`, or to a reviewer that
-  runs no commands.
+- **Not offered** when the head itself has something named `.agent-bus-keep`, to a reviewer that
+  runs no commands, or on macOS, where a command can't be shown to have ended with its turn.
 
 ### Release probes
 
