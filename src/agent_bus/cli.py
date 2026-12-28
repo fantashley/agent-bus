@@ -785,8 +785,8 @@ common tasks:
                                    have Codex write a change for review
 
 Commands for wiring up clients (mcp, hook, setup-codex, setup-copilot, run-job,
-self-host-info, auto-resume, stream, rex-check, remote-turn) are left out of
-this list: see "Wiring up clients" in the README.
+self-host-info, page-check, auto-resume, stream, rex-check, remote-turn) are
+left out of this list: see "Wiring up clients" in the README.
 """
 
 # The CLI's internal entry points, started by client configs, hooks and the worker.  A
@@ -1063,6 +1063,9 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("self-host-info", description="Print the review hand-off protocol this build speaks (#181), "
                                                  "for the installed worker that runs it as a head's build.")
 
+    sub.add_parser("page-check", description="Check that open_page's fetcher refuses private addresses, on a "
+                                             "scripted network (used by `agent-bus doctor --live`).")
+
     s = sub.add_parser("auto-resume", description="Resume threads parked by a usage limit that has reset. "
                                                   "Runs by itself; this shows what's planned.")
     s.add_argument("--wait", action="store_true", help="(used internally) keep sweeping until none is planned")
@@ -1161,6 +1164,9 @@ def main(argv: list[str] | None = None) -> int:
         from . import headbuild
         print(headbuild.info())
         return 0
+    if args.cmd == "page-check":  # no database, no config
+        from . import openpage
+        return openpage.self_check()
     if args.cmd == "remote-turn":  # the runner side of a turn on this machine for another's bus (#18)
         from . import remote
         return remote.serve()

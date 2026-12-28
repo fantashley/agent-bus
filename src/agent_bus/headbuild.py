@@ -72,11 +72,13 @@ PROTOCOL = 2
 # "agy_search": the MCP server has the search_head tool, the only one a peer turn with a search
 # grant is offered (headsearch.py, t-29d3ba); an Antigravity read-only review turn whose installed
 # server doesn't name it stays on its plugin-free profile (AntigravityAdapter.search_unavailable).
+# "agy_pages": the MCP server has the open_page tool (openpage.py, #462); an Antigravity turn whose
+# installed server doesn't name it isn't offered pages (AntigravityAdapter.pages_unavailable).
 # "review_deps": the repos key naming installed dependencies reviewers may read (#445); a build
 # without it refuses the config it is in.
 FEATURES = ("read_repos", "peer_commands", "evidence_amends", "root_base", "review_path", "upstream_sources",
             "read_slots", "agy_commands", "claude_commands", "writable", "bwrap_lookup", "agy_search",
-            "review_deps")
+            "review_deps", "agy_pages")
 ENV = "AGENT_BUS_HANDOFF"
 # What the head's schema adds to the installed build's (#217), for its worker's database guard
 # to refuse whatever another build may have created under those names since check_live.
