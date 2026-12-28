@@ -49,6 +49,8 @@ from .peers import (ADAPTERS, NO_GRANT, Adapter, CheckIns, TurnResult, adapter, 
 LEASE_S = 120
 # What the thread's notices on its upstream source files (#332) start with.
 UPSTREAM_NOTICE = "UPSTREAM_SOURCES_"
+# The events that hold a peer's own words, as its CLI streamed them (#462, ``Worker.given_addresses``).
+PEER_WORDS = ("text", "thinking", "tool", "tool_failed", "progress_note")
 # The longest wrap-up turn after a review pass timed out without a verdict (#289).
 WRAPUP_S = 180.0
 # When a review pass gets a check-in (#292): these shares of its time limit.
@@ -321,6 +323,9 @@ class Worker:
         # What a reviewer's read-only turns may search (t-29d3ba): (participant, head) -> (git
         # store, head), or None with an event saying why not, once a job.
         self._search_plan: dict[tuple[str, str], tuple[str, str] | None] = {}
+        # The last message each peer's prompt shows it (0: none, in a blind round), while that isn't
+        # what ``Bus.delivered`` says: its open_page may open only addresses it was shown (#462).
+        self.given_upto: dict[str, int] = {}
         self._search_refused: set[str] = set()  # the search and pages launches refused, told once a job
         # A change job's workspace while its turn runs (#17 stage 2, changes.run): the turn's working
         # directory, written in a contained run (``run_writable``); and the scopes of its runs that
@@ -1106,31 +1111,42 @@ class Worker:
     def given_addresses(self, agent: str) -> list[str]:
         """The web addresses ``agent`` was given on this thread, so its open_page may open them
         (#462, t-a6c4cf): those in the request, its evidence, notes and the other participants'
-        messages, but none that the peer's own messages brought in (``openpage.given``), which
-        could carry data out; and those of the pages it opened in earlier turns.  Not the diff's."""
+        messages, but none that the peer's own words brought in (``openpage.given``), which
+        could carry data out; and those of the pages it opened in earlier turns.  Not the diff's.
+        Only what this turn's prompt shows it (``given_upto``): never a proposal the blind round
+        withholds."""
         t = self.thread()
         refs = t["refs"] or {}
-        asked = [refs.get(k) or "" for k in ("focus", "last_focus", "testing")]
-        asked.append("\n".join(str(x) for x in refs.get("context_refs") or []))
-        items = [(it.get("round") is None, f"{it['title']}\n{it['text']}") for it in ev.of(t)]
-        own = t["initiator"] == agent
-        # In the order they were written, as far as is recorded: what a later request brought
-        # (its evidence says so) counts as written last.
-        first = [t["goal"] or "", refs.get("opening_focus") or "", *(x for early, x in items if early)]
-        last = [x for early, x in items if not early]
-        (first if len(refs.get("heads") or []) < 2 else last).extend(asked)
-        # Its progress notes are its own words too: the initiator reads them.
-        said = [(e["created_at"], True, e["text"] or "")
-                for e in self.bus.events(self.thread_id, agent=agent, kind="progress_note")]
-        for m in self.bus.history(self.thread_id)["messages"]:
+        own, opening = t["initiator"] == agent, t["round"] <= 1
+        history = self.bus.history(self.thread_id)["messages"]
+        upto = self.given_upto.get(agent, self.bus.delivered(self.thread_id, agent))
+        first, last = 0.0, float("inf")
+        # (when it was written, whether the peer wrote it, text).  A request's fields carry no
+        # time: those of the opening one come first, and a later one's count as written last,
+        # after whatever the peer said before it (codex-1 on PR #464).  A later focus is posted as
+        # a message too.
+        texts = [(first if opening or t["kind"] != "review" else last, own, t["goal"] or ""),
+                 (first, own, refs.get("opening_focus") or ""),
+                 (first, own, "\n".join(str(x) for x in refs.get("context_refs") or []))]
+        for k in ("focus", "last_focus", "testing"):
+            texts.append((first if opening else last, own, refs.get(k) or ""))
+        for it in ev.of(t):
+            # An item a follow-up brought is stamped with that pass's round, whose first message,
+            # the pass's notice, was posted after the item came and before the peer ran.
+            n = it.get("round")
+            when = first if n is None else next((m["created_at"] for m in history if (m["round"] or 0) >= n), last)
+            texts.append((when, own, f"{it['title']}\n{it['text']}"))
+        # Everything it wrote, not only its messages: `agent-bus tail` shows the rest.
+        texts += [(e["created_at"], True, e["text"] or "") for e in self.bus.events(self.thread_id, agent=agent)
+                  if e["kind"] in PEER_WORDS]
+        for m in history:
             if m["sender"] == agent:
-                said.append((m["created_at"], True, f"{m['body']}\n{json.dumps(m.get('data'), ensure_ascii=False)}"))
-            elif m["sender"] != SYSTEM:
-                said.append((m["created_at"], False, m["body"]))
-        said.sort(key=lambda x: x[0])
-        out = openpage.given([(own, x) for x in first] + [x[1:] for x in said] + [(own, x) for x in last])
+                texts.append((m["created_at"], True, f"{m['body']}\n{json.dumps(m.get('data'), ensure_ascii=False)}"))
+            elif m["sender"] != SYSTEM and m["id"] <= upto:
+                texts.append((m["created_at"], False, m["body"]))
+        texts.sort(key=lambda x: (x[0], not x[1]))  # the peer's own first, of two at one time
         opened = [e["text"] for e in self.bus.events(self.thread_id, agent=agent, kind="page")]
-        return list(dict.fromkeys(out + opened))[-openpage.MAX_GIVEN:]
+        return list(dict.fromkeys(openpage.given([x[1:] for x in texts]) + opened))[-openpage.MAX_GIVEN:]
 
     def grant_pages(self, ad, timeout: float, server: tuple[str, str] | None = None, **kw) -> str | None:
         """Write the page grant of a turn launched with open_page (``ad.pages``), and return its
@@ -1165,7 +1181,8 @@ class Worker:
         """One run of a read-only turn with agent-bus's own tools: a review's on its search profile
         (t-29d3ba), gated as a "search" launch, with a grant for ``plan`` (``search_plan``); or,
         with no ``plan``, on the "pages" profile (#462), open_page alone.  The first has open_page
-        too while web search is on.  The grants last until the turn's own time limit and are
+        too while web search is on, unless only the launch without it passed its live check
+        (``without_pages``).  The grants last until the turn's own time limit and are
         revoked as soon as the CLI has ended, whatever happened.  None when the turn should run on
         a profile with less: that launch has no passing live check (said once a job), its grant
         couldn't be written, or the launch can't be bound to the MCP executable the gate checked
@@ -1180,6 +1197,9 @@ class Worker:
         grant = pages = None
         try:
             refused, g = self.isolation_gate(ad, mode, cwd)
+            if refused and plan and paged:
+                refused, g = self.without_pages(ad, mode, cwd, refused, g)
+                paged = ad.pages is not None
             if refused:
                 if f"{mode}:{name}" not in self._search_refused:
                     self._search_refused.add(f"{mode}:{name}")
@@ -1225,6 +1245,7 @@ class Worker:
             return self.recheck_sign_in(ad, g, res, **kw)
         finally:
             ad.search = ad.pages = None
+            ad.pageless = False
             ad.peer_plugin_pin = None
             # No search or page outlives the turn: the grants are ended before anything else uses
             # its result.
@@ -1232,6 +1253,24 @@ class Worker:
                 self.event("error", f"the search grant of {name}'s turn could not be removed; the next sweep "
                            "tries again", name)
             self.end_pages(ad, pages)
+
+    def without_pages(self, ad, mode: bool | str, cwd: str, refused: TurnResult,
+                      g: dict) -> tuple[TurnResult | None, dict]:
+        """``isolation_gate`` for a search or commands turn whose launch with open_page (#462) it
+        ``refused``, on the one without: the page tool's own checks, which need the internet,
+        never cost a turn its other tool (codex-4 on PR #464).  The first answer stands when that
+        one isn't let through either."""
+        held, ad.pages, ad.pageless = ad.pages, None, True
+        no, plain = self.isolation_gate(ad, mode, cwd)
+        if no:
+            ad.pages, ad.pageless = held, False
+            return refused, g
+        name = ad.participant
+        if f"pages:{name}" not in self._search_refused:
+            self._search_refused.add(f"pages:{name}")
+            self.event("search", f"{name} can't open web pages on this turn: "
+                       + (refused.error or "").removeprefix("ISOLATION_UNVERIFIED: "), name)
+        return None, plain
 
     def note_profile(self, ad, mode: str, res: TurnResult) -> None:
         """Record how an agy conversation's latest turn was launched, as a ``profile`` event: its
@@ -1273,6 +1312,8 @@ class Worker:
                                "slot": None, "on_spawn": None, "spec": NO_GRANT, "work": broker.work_top()}
             elif mode == "search":
                 ad.search = {"spec": NO_GRANT, "work": headsearch.work_top()}
+            # As its last turn ran: without open_page where only that launch passed its check.
+            ad.pageless = mode != "pages" and not last.get("pages")
             paged = ad.pages_offered()
             ad.pages = {"spec": NO_GRANT, "work": headsearch.work_top()} if paged else None
             if why is None and paged != bool(last.get("pages")):
@@ -1304,6 +1345,7 @@ class Worker:
             return None
         finally:
             ad.commands = ad.search = ad.pages = ad.peer_plugin_pin = None
+            ad.pageless = False
 
     def run_cli(self, ad, commands: bool, snap: snapshot.Snapshot | None, prompt: str, cwd: str, timeout: float,
                 emit, search: bool = False, **kw) -> TurnResult:
@@ -1377,6 +1419,8 @@ class Worker:
         try:
             # Gated in the copy Codex will run in, whose project config it reads (codex-2 on #331).
             refused, g = self.isolation_gate(ad, True, copy)
+            if refused and ad.pages:
+                refused, g = self.without_pages(ad, True, copy, refused, g)
             if refused:
                 return refused
             if ad.brokered:
@@ -1406,6 +1450,7 @@ class Worker:
             return res
         finally:
             ad.commands = ad.pages = None
+            ad.pageless = False
             if ad.agent == "antigravity":
                 ad.peer_plugin_pin = None
             # Every command sandbox the turn's MCP server started is gone before the copy goes
@@ -2655,6 +2700,10 @@ class Worker:
                    target: str | None = None, stage: str | None = None) -> None:
         """Run one turn for ``agent`` and post its proposal or vote (only a vote on ``target``,
         when given: the reconcile turn, #234)."""
+        if blind:
+            self.given_upto[agent] = 0
+        elif delivered_upto is not None:
+            self.given_upto[agent] = delivered_upto
         res = self.turn(agent, prompt, resume=resume, fresh_prompt=fresh_prompt, stage=stage)
         if res.quota or res.format_changed or res.config_error or res.unreachable or res.discard_session:
             return  # noticed in turn(); no cursor move, no repair, no partial vote
@@ -3514,6 +3563,7 @@ class Worker:
                     f"requested from {reviewer} at head {refs['head_commit_id'][:12]}.{fallback}{merge_notice}",
                     quiet=True)
         self.turn_fresh = None
+        self.given_upto[reviewer] = upto
         res = self.turn(reviewer, prompt, resume=resume, fresh_prompt=fresh, snap=snap,
                         purpose="retry" if mode == "retry" else "pass")
         if res.quota or res.format_changed or res.config_error:

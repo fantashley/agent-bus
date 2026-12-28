@@ -688,6 +688,21 @@ def gate(bus, config, ad, mode: str, launch_dir: str, cwd: str, path: str | None
     return out
 
 
+def gate_pages(bus, config, ad, mode: str, *args) -> tuple[dict, str | None]:
+    """``gate``, for a report of a turn's launch: where a search or commands launch isn't let
+    through with Antigravity's open_page (#462) and is without it, as the worker launches it
+    (``Worker.without_pages``), that one's answer, and why it goes without the tool."""
+    g = gate(bus, config, ad, mode, *args)
+    if g["ok"] or mode not in ("search", "commands") or ad.agent != "antigravity" or not ad.web_search:
+        return g, None
+    ad.pageless = True
+    try:
+        plain = gate(bus, config, ad, mode, *args)
+    finally:
+        ad.pageless = False
+    return (plain, g["error"]) if plain["ok"] else (g, None)
+
+
 def _current(bus, config, participant: str, memo: dict | None) -> dict[str, list[tuple[dict, dict | None]]]:
     """{mode: the launch configurations ``participant``'s turns can have now (``livecheck.profiles``,
     as `doctor --live` finds them), each with its latest live check or None}, so a check of an

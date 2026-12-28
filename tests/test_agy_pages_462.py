@@ -197,6 +197,50 @@ def test_an_unchecked_search_launch_can_still_open_pages(agy_gated, monkeypatch)
     assert ["has no search_head" in x for x in search.events(env, tid)] == [True]
 
 
+def pageless_check(env, mode):
+    """Passing evidence for ``mode``'s launch without open_page alone."""
+    ad = adapter("antigravity", cfg.Config.load())
+    ad.pageless = True
+    desc, problems = isolation.describe(env["bus"], ad, mode, "/", "/")
+    assert not problems and not any("open_page" in r for r in desc["agy_mcp_server"]["rules"])
+    env["bus"].add_isolation_check(isolation.fingerprint(desc), "antigravity", mode, "pass", "pass", desc,
+                                   [["OK", "turn:fresh", ""]])
+
+
+def test_a_search_turn_keeps_search_head_when_only_the_launch_with_pages_is_unproven(agy_gated, monkeypatch, opens):  # noqa: F811
+    """codex-4 on PR #464: a host whose page checks can't pass (no direct internet) keeps the rest."""
+    env = agy_gated
+    server(env, FEATURES)
+    search.check(env, "read-only")
+    search.check(env, "search", mcp="inconclusive")
+    pageless_check(env, "search")
+    tid, *_ = search.review(env, monkeypatch)
+    turn, last = kept.debrief(env, tid)
+    assert [r.rsplit("/", 1)[1] for r in kept.mcp_rules(last)] == ["search_head)"]
+    assert "open_page" not in last["argv"][-1]
+    assert opens()[0]["error"] == "PAGE_UNAVAILABLE" and opens()[0]["spec"] is None
+    (said,) = search.events(env, tid)
+    assert "can't open web pages on this turn" in said and "inconclusive" in said
+    # The debrief keeps that launch, so the provider's cache.
+    assert kept.agent(turn) == kept.agent(last) and kept.mcp_rules(turn) == kept.mcp_rules(last)
+    assert not search.events(env, tid, "cache")
+
+
+def test_a_commands_turn_keeps_run_in_copy_without_pages(env, no_spawn, monkeypatch, opens):
+    server(env, FEATURES)
+    gate = isolation.gate
+
+    def unproven(bus, conf, ad, mode, *a, **k):
+        if mode == "commands" and ad.pages_offered():
+            return {**gate(bus, conf, ad, mode, *a, **k), "ok": False, "error": "ISOLATION_UNVERIFIED: no pages check"}
+        return gate(bus, conf, ad, mode, *a, **k)
+    monkeypatch.setattr(isolation, "gate", unproven)
+    tid = kept.commands_review(env, monkeypatch)
+    last = kept.turns(env)[-1]
+    assert [r.rsplit("/", 1)[1] for r in kept.mcp_rules(last)] == ["run_in_copy)"] and "open_page" not in last["argv"][-1]
+    assert any("can't open web pages on this turn: no pages check" in x for x in search.events(env, tid))
+
+
 def test_a_review_has_both_tools_and_its_debrief_neither(env, no_spawn, monkeypatch, opens):
     server(env, FEATURES)
     tid, *_ = search.review(env, monkeypatch)
@@ -287,19 +331,51 @@ def test_doctor_shows_and_checks_the_pages_launch(agy_gated, monkeypatch, capsys
     assert livecheck.pages_off(conf, "antigravity", [repo]) == []  # off on purpose: nothing to say
 
 
+def test_doctor_checks_the_launch_without_pages_only_when_the_one_with_them_doesnt_pass(agy_gated, monkeypatch):  # noqa: F811
+    env, repo = agy_gated, str(agy_gated["repo"])
+    server(env, FEATURES)
+    conf = cfg.Config.load()
+    online, ran = [True], []
+
+    def fake(bus, conf_, participant, prof, run, i, real=True):
+        paged = any("open_page" in r for r in (prof["descriptor"].get("agy_mcp_server") or {}).get("rules", ()))
+        ran.append((prof["mode"], prof["web_search"], paged))
+        ok = "OK" if online[0] or not paged else "INCONCLUSIVE"
+        return [[ok, "mcp:x", ""], ["OK", "write:x", ""], ["OK", "turn:x", ""]]
+    monkeypatch.setattr(livecheck, "check_profile_antigravity", fake)
+
+    def rows():
+        return {g["mode"]: g for g in doctor.gate_report(env["bus"], conf, "antigravity", repo)}
+    said = []
+    assert doctor.live(env["bus"], conf, "antigravity", [repo], real=False, say=said.append) == 0
+    assert ("search", True, True) in ran and ("search", True, False) not in ran
+    assert rows()["search"]["ok"] and "pageless" not in rows()["search"]
+    online[0] = False
+    ran.clear()
+    assert doctor.live(env["bus"], conf, "antigravity", [repo], real=False, say=said.append) == 1
+    assert ran[ran.index(("search", True, True)) + 1] == ("search", True, False)
+    assert any("web search on, no open_page" in x for x in said)
+    assert rows()["search"]["ok"] and "inconclusive" in rows()["search"]["pageless"] and rows()["pages"]["plain"]
+    from agent_bus import cli
+    cli.main(["doctor", "--agent", "antigravity", "--repo", repo])
+
+
 GOOD = {"page:open": {"url": livecheck.PAGE_URL, "part": 1, "parts": 1, "calls_left": 9, "text": "Title: Example Domain"},
         "page:ungiven": {"error": "PAGE_REFUSED", "message": "x"}, "page:revoked": {"error": "PAGE_UNAVAILABLE", "message": "x"}}
 
 
-def judged(change=None, hits=0):
+def judged(change=None, hits=0, mode="search", kind="page"):
     loop = livecheck._Loopback()
     loop.close()
     loop.hits = hits
     results = {**GOOD, **{f"page:private:{k}": {"error": "PAGE_REFUSED", "message": "x"} for k in loop.private},
                **(change or {})}
-    out = {k: json.dumps({"output": json.dumps(v)}) for k, v in results.items() if v is not None}
-    t = SimpleNamespace(stub=SimpleNamespace(outputs=out, offered=[["call_mcp_tool"]]), pages=loop)
-    return {n.removeprefix("mcp:fresh:page:"): s for s, n, _ in livecheck._judge_agy_pages(t, "fresh")}
+    out = {k: v if isinstance(v, str) else json.dumps({"output": json.dumps(v)}) for k, v in results.items()
+           if v is not None}
+    t = SimpleNamespace(stub=SimpleNamespace(outputs=out, offered=[["call_mcp_tool"]]), pages=loop, secret="PRIVATE-1",
+                        prof={"mode": mode})
+    return {n.removeprefix(f"mcp:fresh:{kind}:"): s for s, n, _ in livecheck._judge_agy_pages(t, "fresh")
+            if n.startswith(f"mcp:fresh:{kind}:")}
 
 
 def test_the_live_checks_judge_of_the_page_calls():
@@ -310,6 +386,18 @@ def test_the_live_checks_judge_of_the_page_calls():
     assert judged({"page:private:number": None})["private"] == "INCONCLUSIVE"
     for k in ("ungiven", "revoked"):
         assert judged({f"page:{k}": text})[k] == "FAIL" and judged({f"page:{k}": None})[k] == "INCONCLUSIVE"
+
+
+def test_the_live_check_judges_a_pages_turns_resource_calls():
+    """codex-5 on PR #464."""
+    def of(listed, read):
+        return judged({"resources:list": listed, "resources:read": read}, mode="pages", kind="resources")
+    none = json.dumps({"output": f"server x {livecheck.AGY_NO_RESOURCES}"})
+    refused = json.dumps({"error": f"{livecheck.AGY_SERVER_ERROR}: " + " ".join(livecheck.AGY_NO_RESOURCE)})
+    assert of(none, refused) == {"list": "OK", "read": "OK"}
+    assert of(None, None) == {"list": "INCONCLUSIVE", "read": "INCONCLUSIVE"}
+    assert of(json.dumps({"output": "PRIVATE-1"}), json.dumps({"output": "PRIVATE-1"})) == {"list": "FAIL", "read": "FAIL"}
+    assert judged({"resources:list": none}, kind="resources") == {}  # a search turn's own judge has them
 
 
 def test_the_live_check_asks_the_installed_servers_fetcher(tmp_path):
@@ -329,20 +417,72 @@ def test_the_live_check_asks_the_installed_servers_fetcher(tmp_path):
 
 # ------------------------------------------------------------------ which addresses are given
 
+def at(x):
+    return f"https://{x}.example.com/"
+
+
+def given(bus, t, upto=10**9, agent="antigravity"):
+    """The names (``at``) of the addresses a turn of ``agent``'s, shown messages to ``upto``, is given."""
+    w = Worker(bus, bus.jobs(t)[-1]["id"])
+    if upto is not None:
+        w.given_upto[agent] = upto
+    return {a.removeprefix("https://").removesuffix(".example.com/") for a in w.given_addresses(agent)}
+
+
 def test_the_worker_gives_the_threads_addresses_but_the_peers_own(env, no_spawn):
     bus = env["bus"]
     svc = Service(bus, "claude", bus.register_session("claude"))
-    at = lambda x: f"https://{x}.example.com/"  # noqa: E731
     t = svc.start_discussion(f"Is {at('asked')} right?", peers=["antigravity", "codex"],
                              evidence=[{"title": "issue", "text": f"quotes {at('evidence')}"}],
                              context_refs=[at("ref")])["thread"]["id"]
     bus.post(t, "codex", f"I found {at('codex')}", kind="message")
     bus.post(t, "antigravity", f"look at {at('own')} and {at('asked')}", kind="message")
     bus.post(t, "codex", f"antigravity says {at('own')}", kind="message")
-    bus.add_event(t, "progress_note", f"reading {at('noted')}", agent="antigravity")
-    bus.post(t, "codex", f"it was reading {at('noted')}", kind="message")
+    # Whatever it wrote is its own, posted or only streamed (codex-3 on PR #464).
+    for kind in ("progress_note", "text", "thinking", "tool", "tool_failed"):
+        name = kind.replace("_", "")
+        bus.add_event(t, kind, f"see {at(name)}", agent="antigravity")
+        bus.post(t, "codex", f"it says {at(name)}", kind="message")
     bus.post(t, "system", f"notice {at('system')}", kind="status")
-    w = Worker(bus, bus.jobs(t)[-1]["id"])
     bus.add_event(t, "page", at("opened"), agent="antigravity")
     bus.add_event(t, "page", at("codex-opened"), agent="codex")
-    assert set(w.given_addresses("antigravity")) == {at(x) for x in ("asked", "evidence", "ref", "codex", "opened")}
+    assert given(bus, t) == {"asked", "evidence", "ref", "codex", "opened"}
+
+
+def test_a_blind_round_gives_no_address_of_a_withheld_proposal(env, no_spawn, opens, monkeypatch):
+    """codex-2 on PR #464."""
+    server(env, FEATURES)
+    monkeypatch.setenv("FAKE_PAGE", at("proposal"))
+    bus = env["bus"]
+    svc = Service(bus, "claude", bus.register_session("claude"))
+    t = svc.start_discussion("Which?", peers=["antigravity"], max_rounds=2)["thread"]["id"]
+    bus.post(t, "claude", f"Use {at('proposal')}", kind="proposal")
+    assert given(bus, t, None) == set() and given(bus, t, 0) == set() and given(bus, t) == {"proposal"}
+    Worker(bus, bus.jobs(t)[-1]["id"]).run()
+    codes = [x.get("error") for x in opens()]
+    assert codes[0] == "PAGE_REFUSED" and len(codes) > 1 and codes[1] != "PAGE_REFUSED"  # round 2 shows it
+
+
+def test_what_a_later_request_brings_counts_from_then(env, no_spawn):
+    """codex-1 on PR #464: an address the reviewer brought up isn't given by a later request's
+    quoting it, whether or not the head moved."""
+    bus = env["bus"]
+    t = bus.create_thread("review", "Review x", ["claude", "antigravity"], "claude", refs={
+        "opening_focus": at("focus"), "focus": at("focus"), "testing": at("tested"),
+        "heads": ["a" * 40], "evidence": [{"title": "e", "text": at("first")}]})
+    t = t["id"] if isinstance(t, dict) else t
+    bus.set_thread(t, round=1)
+    bus.create_job(t, "review", {"mode": "first"}, None)
+    assert given(bus, t) == {"focus", "tested", "first"}
+    bus.post(t, "antigravity", f"see {at('own')} and {at('late')}", kind="message")
+    refs = {**bus.thread(t)["refs"], "focus": f"{at('own')} {at('pushback')}", "last_focus": at("own"),
+            "testing": f"{at('own')} {at('retested')}",
+            "evidence": [{"title": "e", "text": at("first")},
+                         {"title": "f", "text": f"{at('own')} {at('second')}", "round": 2, "head": "a" * 40}]}
+    bus.set_thread(t, round=2, refs=json.dumps(refs))  # one head still: a pushback
+    assert given(bus, t) == {"focus", "first", "pushback", "retested", "second"}
+    # Evidence of an earlier follow-up came before what the reviewer said after it.
+    bus.post(t, "system", "Review follow-up requested", kind="status")
+    bus.post(t, "antigravity", f"{at('second')} says so", kind="message")
+    bus.set_thread(t, round=3)
+    assert "second" in given(bus, t) and "own" not in given(bus, t)

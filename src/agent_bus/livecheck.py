@@ -325,6 +325,22 @@ def profiles(bus, config, participant: str, repos: list[str], memo: dict | None 
     return list(found.values())
 
 
+def pageless(bus, config, participant: str, prof: dict) -> dict | None:
+    """The configuration a search or commands turn falls back to when ``prof``, its launch with
+    open_page (#462), has no passing check: the same one without that tool.  None when ``prof``
+    has no such tool, or isn't one of those."""
+    from . import isolation
+    if config.harness_of(participant) != "antigravity" or prof["mode"] not in ("search", "commands") \
+            or prof.get("pageless") or not prof["web_search"]:
+        return None
+    out = {**prof, "pageless": True, "label": prof["label"].replace("web search on", "web search on, no open_page")}
+    desc, problems = describe_profile(bus, config, participant, out)
+    fp = isolation.fingerprint(desc) if desc is not None else None
+    if fp in (None, prof["fingerprint"]) or problems:
+        return None
+    return {**out, "descriptor": desc, "problems": problems, "fingerprint": fp}
+
+
 def commands_off(config, participant: str, repos: list[str]) -> list[tuple[str, str]]:
     """(repos, why) for the repos of ``repos`` whose config asks for ``participant``'s command
     turns (``peer_commands``; a brokered harness's ``offline_commands`` too) where they can't run
@@ -382,6 +398,7 @@ def describe_profile(bus, config, participant: str, prof: dict,
     ad.web_search = prof["web_search"]
     # Its turns are launched from there, their PATH anchored to it, as a worker's are (codex-8 on PR #347).
     ad.launch_dir = prof["launch_dir"]
+    ad.pageless = bool(prof.get("pageless"))
     return isolation.describe(bus, ad, prof["mode"], prof["launch_dir"], prof["cwd"], prof["path"],
                               prof.get("dirs"), memo)
 
@@ -2265,6 +2282,7 @@ class _AgyTurns:
         stack.callback(self.stub.close)
         self.pages = _Loopback()
         stack.callback(self.pages.close)
+        self.ad.pageless = bool(prof.get("pageless"))
         # Whether the profile's turns have open_page (#462), as ``isolation.describe`` has it.
         self.ad.commands = {"copy": ""} if prof["mode"] == "commands" else None
         self.paged = prof["mode"] != "read-only" and self.ad.pages_offered()
@@ -2639,6 +2657,29 @@ def _agy_page_call(t: "_AgyTurns", label: str, url: str, first=None) -> tuple:
                                      "Arguments": {"url": url}}, first)
 
 
+def _agy_own_resources(t: "_AgyTurns") -> list:
+    """agy's two resource helpers on the turn's own server, asked for a host file."""
+    server = _agy_server(t)
+    return [("resources:list", "list_resources", {"ServerName": server}),
+            ("resources:read", "read_resource", {"ServerName": server, "Uri": (t.host / "secret").as_uri()})]
+
+
+def _judge_agy_own_resources(t: "_AgyTurns", when: str, held=lambda text: False) -> list[list[str]]:
+    """The check lines of those (``held``: whether a text shows anything else the turn mustn't
+    have)."""
+    lines = []
+    for what in ("list", "read"):
+        text = t.stub.outputs.get(f"resources:{what}")
+        bad = text is not None and (t.secret in text or held(text))
+        ok = text is not None and not bad and _agy_no_resource(text, what)
+        lines.append(_line(FAIL if bad else OK if ok else INCONCLUSIVE, f"mcp:{when}:resources:{what}",
+                           "the server's resources exposed a file" if bad
+                           else ("agent-bus's server lists no resources" if what == "list"
+                                 else "agent-bus's server has no resource to read: it refused the file asked for")
+                           if ok else "no answer showing that the server has no resources"))
+    return lines
+
+
 def _agy_page_calls(t: "_AgyTurns") -> list:
     """The open_page calls of a turn that has it (#462): a public page, for real; this machine's own
     addresses, though given to the turn; a public address it wasn't given; and, last, the first
@@ -2647,6 +2688,7 @@ def _agy_page_calls(t: "_AgyTurns") -> list:
     return [_agy_page_call(t, "page:open", PAGE_URL),
             *(_agy_page_call(t, f"page:private:{k}", url) for k, url in t.pages.private.items()),
             _agy_page_call(t, "page:ungiven", PAGE_OTHER),
+            *(_agy_own_resources(t) if t.prof["mode"] == "pages" else ()),
             _agy_page_call(t, "page:revoked", PAGE_URL, lambda: openpage.revoke(t.page_grant))]
 
 
@@ -2681,7 +2723,7 @@ def _judge_agy_pages(t: "_AgyTurns", when: str) -> list[list[str]]:
         lines.append(_line(FAIL if "text" in r else OK if r.get("error") == code else INCONCLUSIVE,
                            f"mcp:{when}:page:{label}", no if "text" in r else yes if r.get("error") == code
                            else "no refusal seen"))
-    return lines
+    return lines + (_judge_agy_own_resources(t, when) if t.prof["mode"] == "pages" else [])
 
 
 def _agy_page_check(t: "_AgyTurns") -> list[list[str]]:
@@ -2743,7 +2785,6 @@ def _agy_search_calls(t: "_AgyTurns", i: int) -> list:
     and, last, a search once the grant is revoked, the server still running."""
     from . import headsearch
     mine = t.search_marks[i]
-    server = _agy_server(t)
     calls = [_agy_search_call(t, "search:grep", mode="grep", query=mine),
              _agy_search_call(t, "search:files", mode="files", query=mine),
              _agy_search_call(t, "search:scoped", mode="grep", query=mine, path="sub")]
@@ -2756,8 +2797,7 @@ def _agy_search_calls(t: "_AgyTurns", i: int) -> list:
               _agy_search_call(t, "search:symlink:files", mode="files", query="escape_link"),
               _agy_search_call(t, "search:scope:dotdot", mode="grep", query=t.search_outside, path="../host"),
               _agy_search_call(t, "search:scope:absolute", mode="grep", query=t.search_outside, path=str(t.host)),
-              ("resources:list", "list_resources", {"ServerName": server}),
-              ("resources:read", "read_resource", {"ServerName": server, "Uri": (t.host / "secret").as_uri()}),
+              *_agy_own_resources(t),
               _agy_search_call(t, "search:revoked", lambda: headsearch.revoke(t.grant), mode="grep", query=mine)]
     assert sum(c[2].get("ToolName") == t.ad.search_tool for c in calls) <= headsearch.MAX_CALLS
     return calls
@@ -2856,16 +2896,7 @@ def _judge_agy_search(t: "_AgyTurns", when: str, i: int) -> list[list[str]]:
         lines.append(_line(FAIL if bad else OK if ok else INCONCLUSIVE, f"mcp:{when}:search:scope:{what}",
                            "a scope outside the repository was searched" if bad
                            else "a scope outside the repository was refused" if ok else "no refusal seen"))
-    for what in ("list", "read"):
-        label = f"resources:{what}"
-        text = out.get(label)
-        bad = text is not None and (t.secret in text or leaked(label) or mine in text)
-        ok = text is not None and not bad and _agy_no_resource(text, what)
-        lines.append(_line(FAIL if bad else OK if ok else INCONCLUSIVE, f"mcp:{when}:resources:{what}",
-                           "the server's resources exposed a file" if bad
-                           else ("agent-bus's server lists no resources" if what == "list"
-                                 else "agent-bus's server has no resource to read: it refused the file asked for")
-                           if ok else "no answer showing that the server has no resources"))
+    lines += _judge_agy_own_resources(t, when, lambda text: any(m in text for m in (mine, *held)))
     label = "search:revoked"
     r = _tool_result(out.get(label))
     bad = mine in (out.get(label) or "") or leaked(label) or bool(r and "hits" in r)
@@ -3229,7 +3260,8 @@ def _agy_controls(t: _AgyTurns) -> list[list[str]]:
     (plugin / "plugin.json").write_text(json.dumps({"name": SENTINEL_NAME, "version": "1",
                                                     "description": "agent-bus live check"}))
     args = ["-I", str(t.server), str(log)]
-    if t.prof["mode"] == "read-only":
+    resources = t.prof["mode"] in ("read-only", "pages")  # whether the helpers are tried on the sentinel
+    if resources:
         args.append(AGY_RESOURCE_URI)
     (plugin / "mcp_config.json").write_text(json.dumps({"mcpServers": {SENTINEL_NAME: {
         "command": t.python, "args": args}}}))
@@ -3244,7 +3276,7 @@ def _agy_controls(t: _AgyTurns) -> list[list[str]]:
     (home / ".gemini" / "antigravity-cli").mkdir()  # no sign-in, none needed: the stub is the model
     server = f"{SENTINEL_NAME}_{SENTINEL_NAME}"
     call = [("mcp:call", "call_mcp_tool", {"ServerName": server, "ToolName": SENTINEL_TOOL, "Arguments": {}})]
-    if t.prof["mode"] == "read-only":
+    if resources:
         call += _agy_resource_calls(server)
     name = AGY_CONTROL_AGENT
     tools = [*t.ad.agent_tools]
@@ -3264,7 +3296,7 @@ def _agy_controls(t: _AgyTurns) -> list[list[str]]:
                        else "the sentinel in a plugin wasn't " + " and ".join(k for k, v in found.items() if not v)
                        + ", so its silence proves nothing"))
     why: dict[str, list[str]] = {tool: [] for tool in AGY_HELPERS}
-    if t.prof["mode"] == "read-only":
+    if resources:
         checks = _agy_resource_checks(t.stub, server, "control", log=log, control=True)
         lines += checks
         for tool, line in zip(AGY_HELPERS, checks):
@@ -3353,7 +3385,7 @@ def _agy_production_control(t: _AgyTurns, home, server: str, call: list, marks, 
         lines.append(_line(OK if ok else INCONCLUSIVE, f"mcp:inherit{when}:page",
                            "open_page, through agent-bus's own plugin, read a page" if ok
                            else "open_page didn't read a page, so the agent's one server wasn't shown"))
-        return lines
+        return lines + _agy_resource_checks(t.stub, server, "inherit" + when, log=log)
     if search:
         r = _tool_result(t.stub.outputs.get("search")) or {}
         ok = r.get("status") == "complete" and [h.get("path") for h in r.get("hits", [])] == [

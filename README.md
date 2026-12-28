@@ -1188,8 +1188,8 @@ no other setting.
   grant, or one that has ended).
 - **Which addresses:** only ones the turn was given, whole and unchanged (a fragment aside): a link
   from its own web search (Google's redirect addresses); an address in the thread's request,
-  evidence, notes or another participant's message, unless this peer's own messages brought it in
-  first; a link `open_page` has shown it this turn; and a page it opened earlier on the
+  evidence, notes or another participant's message, once this peer's prompt has shown it that
+  text, unless its own words (its messages, notes, thinking and tool calls) brought it in first; a link `open_page` has shown it this turn; and a page it opened earlier on the
   thread. Any other is refused before its name is looked up. A review's diff doesn't count.
 - **What it connects to:** `https` on port 443, by a DNS name (an `http` link is tried as `https`).
   The name is looked up once, and the connection goes to the address that was checked, with the
@@ -1210,7 +1210,8 @@ no other setting.
   requirements of the installed server (whose `self-host-info` must name `agy_pages`); and a
   launch configuration of its own, `pages`, for turns with neither of the other tools. Without a
   passing `doctor --live` of that one the turn runs as before, without pages, and a `search` event says
-  why. A debrief keeps the tool listed and refused, for the prompt cache. Each page opened is a
+  why. A search or commands launch whose check doesn't pass with `open_page` (offline, or behind a
+  proxy) is checked and run without it, so the turn keeps its other tool. A debrief keeps the tool listed and refused, for the prompt cache. Each page opened is a
   `page` event on the thread (`agent-bus tail --events`).
 - **What can still leave in an address:** less than through Claude's WebFetch or Codex's page
   tool, which take any address, but not nothing. Which of the offered links a peer follows can tell
@@ -2771,8 +2772,10 @@ The check, per configuration, after the common rules above:
   given; and be refused once the grant is revoked. What can't be staged against public names is
   asked of the installed server's own fetcher, on a scripted network (`agent-bus page-check`):
   names and redirects that lead to private addresses, and a name whose second lookup differs. A
-  `pages` turn's server must have no `whoami`, `run_in_copy` or `search_head`; and with web search
-  off the server must have no `open_page`;
+  `pages` turn's server must have no `whoami`, `run_in_copy` or `search_head`, and no resources, as
+  on a search configuration; and with web search off the server must have no `open_page`. When a
+  `search` or commands configuration doesn't pass with `open_page`, the same one without it is
+  checked next, and its turns run on that (the result still says that not every check passed);
 - on a commands, search or pages configuration, **a debrief's turn** ([Debriefs](#debriefs)): the
   conversation resumed once more with no copy and no grant, whose `run_in_copy`, `search_head` or
   `open_page` call must be refused by agent-bus's server and leave no mark, while the turn goes on to its end.
@@ -2793,7 +2796,7 @@ The check, per configuration, after the common rules above:
   runs in its copy (the positive control that it got its one server);
   on a search one the sentinel's server isn't enabled for it either, no `tools/call` reaches the
   sentinel, and `search_head` finds its head's marker (that positive control; on a pages one,
-  `open_page` reads its page);
+  `open_page` reads its page, and the sentinel's resource can't be listed or read);
 - the **real sign-in's startup** (paid: two short turns per configuration): a real turn with
   agy's `--log-file`, then a resume of it in the other copy, each running as the turn's agent in
   `request-review` permission mode with its deny rules in force (agy's log). With `--no-real`

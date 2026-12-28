@@ -336,6 +336,9 @@ class Adapter:
     # (openpage.py, #462; Antigravity only), beside either of those or alone: {"spec", "work",
     # "server"} as for ``search``.  It counts only while web search is on (``paged``).
     pages: dict | None = None
+    # Whether this launch goes without open_page though it could have it: the search or commands
+    # launch with it has no passing live check, and the one without has (codex-4 on PR #464).
+    pageless: bool = False
 
     def pages_offered(self) -> bool:
         """Whether this participant's turns are offered agent-bus's open_page (#462)."""
@@ -3562,6 +3565,8 @@ class AntigravityAdapter(Adapter):
         that can't be bound to what was checked."""
         if not self.web_search:
             return "web search is off for it"
+        if self.pageless:
+            return "this launch goes without it"
         server = self.agent_bus_server()
         if server is None:
             return "Antigravity's MCP config has no agent-bus server to open pages through"
