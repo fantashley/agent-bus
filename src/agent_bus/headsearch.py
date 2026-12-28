@@ -295,20 +295,8 @@ def write_grant(thread_id: str, tag: str, store: str, head: str, deadline: float
     if not _HEX.fullmatch(head) or not os.path.isabs(store):
         raise OSError("the search grant needs a full commit id and an absolute git directory")
     objects = objects_dir(store)
-    pid = os.getpid() if owner is None else owner
-    start = procinfo.start_time(pid)
-    if not start:
-        raise OSError("the search grant's owner can't be identified")
-    top = snapshot.work_root() / thread_id
-    top.mkdir(parents=True, exist_ok=True, mode=0o700)
-    top = Path(os.path.realpath(top))  # as ``load_grant`` wants it named: through no link (macOS's /var)
-    # Built whole under a name no sweep takes for a grant, then renamed into place (codex-6 on
-    # PR #437): a grant directory is never seen without its finished spec.
-    token = secrets.token_hex(8)
-    tmp = top / f"{NEW_PREFIX}{pid}-{token}"
-    d = top / (DIR_PREFIX + token)
-    tmp.mkdir(mode=0o700)
-    try:
+
+    def fill(tmp: Path) -> dict:
         g = tmp / GIT_NAME
         (g / "objects" / "info").mkdir(parents=True, mode=0o700)
         (g / "refs").mkdir(mode=0o700)
@@ -317,9 +305,32 @@ def write_grant(thread_id: str, tag: str, store: str, head: str, deadline: float
         _write(g / "config", f"[core]\n\trepositoryformatversion = {1 if sha256 else 0}\n\tbare = true\n"
                + ("[extensions]\n\tobjectformat = sha256\n" if sha256 else ""))
         _write(g / "objects" / "info" / "alternates", objects + "\n")
-        _write(tmp / SPEC_NAME, json.dumps({"version": 1, "tag": tag, "git_dir": store, "objects": objects,
-                                            "head": head, "deadline": deadline, "owner": [pid, start],
-                                            "server": list(server) if server else None}))
+        return {"git_dir": store, "objects": objects, "head": head}
+    return publish(thread_id, DIR_PREFIX, "search", fill, tag, deadline, server, owner)
+
+
+def publish(thread_id: str, prefix: str, what: str, fill, tag: str, deadline: float,
+            server: tuple[str, str] | None, owner: int | None = None) -> str:
+    """Write a grant of the kind ``prefix`` names (``what`` in its messages; openpage.py has
+    another) whole, and return its spec's path: ``fill(directory)`` puts its own files in and gives
+    its own part of the spec.  Raises OSError if it can't."""
+    pid = os.getpid() if owner is None else owner
+    start = procinfo.start_time(pid)
+    if not start:
+        raise OSError(f"the {what} grant's owner can't be identified")
+    top = snapshot.work_root() / thread_id
+    top.mkdir(parents=True, exist_ok=True, mode=0o700)
+    top = Path(os.path.realpath(top))  # as ``load_grant`` wants it named: through no link (macOS's /var)
+    # Built whole under a name no sweep takes for a grant, then renamed into place (codex-6 on
+    # PR #437): a grant directory is never seen without its finished spec.
+    token = secrets.token_hex(8)
+    tmp = top / f".new-{prefix}{pid}-{token}"
+    d = top / (prefix + token)
+    tmp.mkdir(mode=0o700)
+    try:
+        spec = fill(tmp)
+        _write(tmp / SPEC_NAME, json.dumps({"version": 1, "tag": tag, **spec, "deadline": deadline,
+                                            "owner": [pid, start], "server": list(server) if server else None}))
         os.rename(tmp, d)
     except BaseException:
         snapshot.remove(tmp)
@@ -328,7 +339,7 @@ def write_grant(thread_id: str, tag: str, store: str, head: str, deadline: float
     path = d / SPEC_NAME
     # Still in place, whole and not ended, now that it has its final name.
     if not path.is_file() or os.path.lexists(d / REVOKED_NAME):
-        raise OSError("the search grant was ended while it was written")
+        raise OSError(f"the {what} grant was ended while it was written")
     return str(path)
 
 
@@ -360,66 +371,75 @@ def load_grant(env: dict[str, str] | os._Environ | None = None, now: float | Non
     (``WORK_ENV``, as the worker names it, else this process's), whose tag is this process's
     ``AGENT_BUS_PEER``, which the worker hasn't revoked and whose deadline hasn't passed.  Raises
     GrantError saying why not."""
+    data, d, owner = read_spec(env, SPEC_ENV, DIR_PREFIX, "search", TOOL, now)
+    store, head = data.get("git_dir"), data.get("head")
+    if not isinstance(store, str) or not os.path.isabs(store) or not isinstance(head, str) or not _HEX.fullmatch(head):
+        raise GrantError("the search grant is malformed")
+    private = os.path.join(d, GIT_NAME)
+    if not os.path.isdir(store) or not os.path.isdir(private) or os.path.islink(private):
+        raise GrantError("the search grant's git store is gone")
+    return Grant(tag=data["tag"], git_dir=private, head=head, deadline=float(data["deadline"]), dir=d, owner=owner)
+
+
+def read_spec(env: dict[str, str] | os._Environ | None, spec_env: str, prefix: str, what: str, tool: str,
+              now: float | None = None) -> tuple[dict, str, tuple[int, str]]:
+    """(the spec, its directory, its owner) of the grant of the kind ``prefix`` that ``spec_env``
+    names in ``env``, with every check ``load_grant`` names but those of its own part.  ``what``
+    and ``tool``: the grant and the tool in the messages.  Raises GrantError saying why not."""
     env = os.environ if env is None else env
-    path = env.get(SPEC_ENV)
+    path = env.get(spec_env)
     if not path:
-        raise GrantError("this turn has no search grant")
+        raise GrantError(f"this turn has no {what} grant")
     tag = env.get("AGENT_BUS_PEER")
     if not tag:
-        raise GrantError("search_head is only for a headless agent-bus reviewer")
+        raise GrantError(f"{tool} is only for a headless agent-bus {'reviewer' if tool == TOOL else 'peer'}")
     work = env.get(WORK_ENV) or work_top()
     real = os.path.realpath(path)
     d = os.path.dirname(real)
     # <work top>/<bus>/<thread>/search-<random>/spec.json, the work top named as snapshot.work_root names it.
     if (not os.path.isabs(work) or not os.path.basename(os.path.realpath(work)).endswith("-work")
             or real != os.path.abspath(path) or os.path.basename(real) != SPEC_NAME
-            or not os.path.basename(d).startswith(DIR_PREFIX)
+            or not os.path.basename(d).startswith(prefix)
             or os.path.dirname(os.path.dirname(os.path.dirname(d))) != os.path.realpath(work)):
-        raise GrantError("the search grant is not agent-bus's")
+        raise GrantError(f"the {what} grant is not agent-bus's")
     if os.path.lexists(os.path.join(d, REVOKED_NAME)):
-        raise GrantError("this turn's search grant has ended")
+        raise GrantError(f"this turn's {what} grant has ended")
     try:
         st = os.lstat(real)
         dst = os.lstat(d)
     except OSError as e:
-        raise GrantError(f"the search grant can't be read ({e.strerror})") from e
+        raise GrantError(f"the {what} grant can't be read ({e.strerror})") from e
     uid = os.geteuid()
     if (not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_mode & 0o077
             or not stat.S_ISDIR(dst.st_mode) or dst.st_uid != uid or dst.st_mode & 0o077):
-        raise GrantError("the search grant is not agent-bus's")
+        raise GrantError(f"the {what} grant is not agent-bus's")
     try:
         data = json.loads(Path(real).read_text())
     except (OSError, ValueError) as e:
-        raise GrantError("the search grant can't be read") from e
+        raise GrantError(f"the {what} grant can't be read") from e
     if not isinstance(data, dict) or data.get("version") != 1:
-        raise GrantError("the search grant is from another agent-bus version")
-    store, head, deadline = data.get("git_dir"), data.get("head"), data.get("deadline")
-    owner, server = data.get("owner"), data.get("server")
-    if (not isinstance(store, str) or not os.path.isabs(store) or not isinstance(head, str)
-            or not _HEX.fullmatch(head) or not isinstance(deadline, (int, float)) or isinstance(deadline, bool)
+        raise GrantError(f"the {what} grant is from another agent-bus version")
+    deadline, owner, server = data.get("deadline"), data.get("owner"), data.get("server")
+    if (not isinstance(deadline, (int, float)) or isinstance(deadline, bool)
             or not (isinstance(owner, list) and len(owner) == 2 and isinstance(owner[0], int)
                     and not isinstance(owner[0], bool) and isinstance(owner[1], str) and owner[1])
             or not (server is None or (isinstance(server, list) and len(server) == 2
                                        and all(isinstance(x, str) and x for x in server)))):
-        raise GrantError("the search grant is malformed")
+        raise GrantError(f"the {what} grant is malformed")
     if data.get("tag") != tag:
-        raise GrantError("the search grant belongs to another turn")
+        raise GrantError(f"the {what} grant belongs to another turn")
     if os.path.lexists(os.path.join(d, REVOKED_NAME)):  # revoked while it was read
-        raise GrantError("this turn's search grant has ended")
+        raise GrantError(f"this turn's {what} grant has ended")
     # The grant lives with the worker that wrote it: one that died never revoked it (codex-4).
     if not _owner_alive((owner[0], owner[1])):
-        raise GrantError("this turn's search grant has ended (its worker is gone)")
+        raise GrantError(f"this turn's {what} grant has ended (its worker is gone)")
     # The executable the launch was checked with must still be what is there (codex-1): a
     # replaced one was never checked, whichever build is asking.
     if server is not None and exe_identity(server[0]) != (server[0], server[1]):
         raise GrantError("the agent-bus MCP server changed since this turn's launch was checked")
-    private = os.path.join(d, GIT_NAME)
-    if not os.path.isdir(store) or not os.path.isdir(private) or os.path.islink(private):
-        raise GrantError("the search grant's git store is gone")
     if (time.time() if now is None else now) >= deadline - DEADLINE_MARGIN_S:
-        raise GrantError("this turn's time for searches is up")
-    return Grant(tag=tag, git_dir=private, head=head, deadline=float(deadline), dir=d,
-                 owner=(owner[0], owner[1]))
+        raise GrantError(f"this turn's time for {'searches' if tool == TOOL else 'pages'} is up")
+    return data, d, (owner[0], owner[1])
 
 
 def revoked(grant: Grant) -> bool:
@@ -430,16 +450,17 @@ def revoked(grant: Grant) -> bool:
             or (grant.owner is not None and not _owner_alive(grant.owner)))
 
 
-def sweep() -> list[str]:
+def sweep(prefix: str = DIR_PREFIX) -> list[str]:
     """End the grants a dead worker left behind (codex-4): every grant directory under the work
-    root whose owner no longer runs, or can't be read, is revoked as the worker would have
-    (``revoke``: marked, its recorded searches killed, removed).  A live worker's is left alone.
+    root (of the kind ``prefix`` names) whose owner no longer runs, or can't be read, is revoked
+    as the worker would have (``revoke``: marked, its recorded searches killed, removed).  A live
+    worker's is left alone.
     The directories ended."""
     ended = []
     top = snapshot.work_root()
     if not top.is_dir():
         return ended
-    for d in top.glob(f"*/{DIR_PREFIX}*"):
+    for d in top.glob(f"*/{prefix}*"):
         if d.is_symlink() or not d.is_dir():
             continue
         try:
@@ -448,11 +469,12 @@ def sweep() -> list[str]:
                      and isinstance(owner[1], str) and _owner_alive((owner[0], owner[1])))
         except (OSError, ValueError, AttributeError):
             alive = False  # no readable grant: ended already, or never whole
-        if not alive and revoke(str(d / SPEC_NAME)):
+        if not alive and revoke(str(d / SPEC_NAME), prefix=prefix):
             ended.append(str(d))
     # What a writer that died left unfinished (never a grant: no call could name it).
-    for d in top.glob(f"*/{NEW_PREFIX}*"):
-        pid = d.name[len(NEW_PREFIX):].split("-", 1)[0]
+    new = f".new-{prefix}"
+    for d in top.glob(f"*/{new}*"):
+        pid = d.name[len(new):].split("-", 1)[0]
         if not d.is_symlink() and d.is_dir() and not (pid.isdigit() and procinfo.alive(int(pid))):
             snapshot.remove(d)
     return ended
@@ -497,13 +519,13 @@ def _stop(d: str, wait_s: float) -> bool:
     return not left
 
 
-def revoke(spec_path: str, wait_s: float = 5) -> bool:
+def revoke(spec_path: str, wait_s: float = 5, prefix: str = DIR_PREFIX) -> bool:
     """End a turn's grant: mark it (no call passes ``load_grant`` after this, and a running
     search stops at its next look), rename the grant away, kill the searches it recorded that
     still run (their server may be gone), then remove its directory.  The worker calls it once
     the turn's CLI has ended.  Whether it is ended."""
     d = os.path.dirname(spec_path)
-    if not os.path.basename(d).startswith(DIR_PREFIX) or os.path.islink(d) or not os.path.isdir(d):
+    if not os.path.basename(d).startswith(prefix) or os.path.islink(d) or not os.path.isdir(d):
         return not os.path.lexists(d)
     try:
         fd = os.open(os.path.join(d, REVOKED_NAME), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)

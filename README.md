@@ -2921,6 +2921,7 @@ documents each.
 | `setup-codex`, `setup-copilot` | Home Manager activation (see Install) |
 | `run-job <job>` | the MCP server or CLI, to run a queued job |
 | `self-host-info` | the installed worker, checking a head's build can run a review job (see Reviews) |
+| `page-check` | `doctor --live`, to have the installed build check that `open_page`'s fetcher refuses private addresses |
 | `auto-resume [--wait]` | itself, after a usage limit resets (see Out of usage); without `--wait`, shows what's planned |
 | `stream [thread …]` | notification hooks (see below) |
 | `rex-check` | you or an agent, diagnosing Rex status (see Rex sessions) |
