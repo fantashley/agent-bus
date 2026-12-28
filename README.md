@@ -1012,13 +1012,14 @@ codex 0.171.0 and 0.172.0, and agy 1.5.13:
   are searched, so backtick every code name you mention. A changed Python file too long for one `read_file` call (over 40,000
   characters) also gets an outline: its definitions outside functions, a class's methods in
   parentheses, each with its first and last line, and in a file that is mostly module-level
-  constants (like `prompts.py`) those constants too (at most 8,000 characters in all; a file with
-  more definitions than fit gets as many as fit, and a count of the rest). A resumed follow-up
+  constants (like `prompts.py`) those constants too (at most 15,400 characters in all; a file with
+  more definitions than fit gets those nearest its changed hunks, `...` where some are left out, and a
+  count of the rest, and each file leaves up to 1,200 characters to each changed one after it). A resumed follow-up
   gets only what changed in an outline its session was given (`A..B +7` for a run of definitions that
   moved 7 lines down; the legend for those lines only once per session), or just the file's name if nothing did. The long
   Python files the diff doesn't change but that define what the changed lines call, or hold hits of the
   names searched, or that the thread's notes, focus or evidence name by path (`src/agent_bus/service.py`), get
-  an outline in the same form after those (8,000 characters more; the files the thread names by path or
+  an outline in the same form after those (in what they leave of 16,000 characters, 8,000 at most; the files the thread names by path or
   by file name first, then outside test files, then the files defining the most of the called names,
   then those with hits of the most names). In a discussion with a `repo`, agy's prompt
   lists the repository's files at its checked-out commit (capped, like a review's snapshot list),

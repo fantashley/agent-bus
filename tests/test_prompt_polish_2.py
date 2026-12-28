@@ -1,6 +1,7 @@
 """#196, #202: an outline of the long changed Python files and a usages block for a discussion,
 for a peer that can't search; builtin types' methods are generic words."""
 import subprocess
+import time
 
 from agent_bus import prompts, snapshot, usages
 from agent_bus.db import HUMAN
@@ -46,23 +47,94 @@ def test_the_outline_is_capped_test_files_last(tmp_path, monkeypatch):
     assert done == ["src/a.py", "src/b.py", "tests/test_big.py"]
     assert all("more definitions" not in line for line in lines)
     # codex-4 of #211: a file with too many definitions for the room gets as many as fit, and a
-    # count of the rest; the files with no room for any are named; all within OUTLINE_CHARS.
+    # count of the rest, all within OUTLINE_CHARS; none takes the room of those after it.
     head = len(lines[0]) + 1
-    monkeypatch.setattr(usages, "OUTLINE_CHARS", head + len(lines[1]) + 1 + usages.COMPACT + 100)
+    monkeypatch.setattr(usages, "OUTLINE_CHARS", head + len(lines[1]) + 1 + usages.COMPACT + 1_000)
     lines, done = usages.outline(diff, scopes)
-    assert done == ["src/a.py", "src/b.py"] and sum(len(x) + 1 for x in lines) <= usages.OUTLINE_CHARS
-    assert "more definitions" not in lines[1]
-    assert lines[2].startswith("  src/b.py: b 4-5; Box 8-16 (open 12-13, shut 15-16); filler_0 19-20")
-    assert lines[2].endswith(" [+149 more definitions]")
-    assert lines[-1] == "[... no room for the outline of 1 more file: tests/test_big.py]"
-    # Cut inside or just after a class's methods: the list is closed.
-    monkeypatch.setattr(usages, "OUTLINE_CHARS", head + usages.COMPACT + 80)
+    assert done == ["src/a.py", "src/b.py", "tests/test_big.py"]
+    assert sum(len(x) + 1 for x in lines) <= usages.OUTLINE_CHARS
+    near = " (the definitions nearest its changes; ... for those left out): "
+    for line, name in zip(lines[1:], (f"src/a.py{near}a", f"src/b.py{near}b", f"tests/test_big.py{near}t")):
+        assert line.startswith(f"  {name} 4-5; Box 8-16 (open 12-13, shut 15-16); filler_0 19-20")
+        assert line.endswith(" more definitions]")
+    # Cut inside or just after a class's methods: the list is closed; a file with no room is named.
+    only = diff[:diff.index("diff --git a/src/b.py")]
+    monkeypatch.setattr(usages, "OUTLINE_CHARS", head + usages.COMPACT + 151)
+    lines, done = usages.outline(only, scopes)
+    assert lines[1] == f"  src/a.py{near}a 4-5; Box 8-16 (open 12-13, shut 15-16) [+100 more definitions]"
+    monkeypatch.setattr(usages, "OUTLINE_CHARS", head + usages.COMPACT + 135)
+    lines, done = usages.outline(only, scopes)
+    assert lines[1].startswith(f"  src/a.py{near}a 4-5; Box 8-16 (open 12-13) [+")
+    monkeypatch.setattr(usages, "OUTLINE_CHARS", head + usages.COMPACT + 30)
     lines, done = usages.outline(diff, scopes)
-    assert lines[1] == "  src/a.py: a 4-5; Box 8-16 (open 12-13, shut 15-16) [+100 more definitions]"
-    assert lines[2] == "[... no room for the outline of 2 more files: src/b.py, tests/test_big.py]"
-    monkeypatch.setattr(usages, "OUTLINE_CHARS", head + usages.COMPACT + 72)
-    lines, done = usages.outline(diff, scopes)
-    assert lines[1].startswith("  src/a.py: a 4-5; Box 8-16 (open 12-13) [+")
+    assert not done and lines[1:] == [
+        "[... no room for the outline of 3 more files: src/a.py, src/b.py, tests/test_big.py]"]
+
+
+def test_the_largest_changed_file_gets_the_definitions_nearest_its_changes(tmp_path):
+    # t-88d8aa: worker.py, the last and largest changed file, was left out while files the change
+    # didn't touch had whole outlines.
+    big = _long("w", 400) + "\n\nclass Worker:\n" + "".join(
+        f"\n    def step_{i}(self):\n        return 'STEP_{i}.'\n" for i in range(900))
+    files = {"src/a.py": _long("a", 330), "src/worker.py": big,
+             "src/lib.py": _long("helper", 300)}
+    after = {"src/a.py": files["src/a.py"].replace("return x\n", "return helper(x)\n", 1),
+             "src/worker.py": big.replace("'STEP_500.'", "helper(1)")}
+    repo, head, diff = change(tmp_path, files, after)
+    text, _, _ = usages.note(repo, head, diff)
+    changed, other = text.split("Outline of the ")[1:]
+    a, worker = changed.split("\n")[1:3]
+    assert a.startswith("  src/a.py: a 4-5; ") and "more definitions" not in a
+    assert worker.startswith("  src/worker.py (the definitions nearest its changes; ... for those left out): ...; Worker ")
+    # The class, then its methods on both sides of the change, in file order; the list is closed.
+    shown = worker.split(" (..., ")[1]
+    assert ", step_499 " in shown and ", step_500 " in shown and ", step_501 " in shown
+    assert "step_0 " not in shown and "step_899 " not in shown and ") [+" in shown
+    # The files it doesn't change come after, in what is left of the same total.
+    assert other.split("\n")[1].startswith("  src/lib.py: helper 4-5; ")
+    total = len(changed) + len(other) + 2 * len("Outline of the ") - len(usages.CLOSE)
+    assert total <= usages.OUTLINE_CHARS + usages.OTHER_OUTLINE_CHARS
+    # A file cut short isn't one the session is taken to have.
+    known = {}
+    usages.note(repo, head, diff, known=known)
+    assert "src/a.py" in known and "src/worker.py" not in known
+
+
+def _scopes(n: int, name: str = "f"):
+    return usages.PyScopes({}, [None], {}, {}, chars=50_000,
+                           outline=tuple((f"{name}{i}", i * 3 + 1, i * 3 + 2, ()) for i in range(n)))
+
+
+def _hunks(path: str, *lines: int) -> str:
+    return f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n" + "".join(
+        f"@@ -{n} +{n} @@\n-a\n+b\n" for n in lines)
+
+
+def test_an_outlines_changes_leave_room_for_the_changed_files_after_it():
+    # codex-1 on PR #459: a resumed session's delta took nearly all the room.
+    was, now = _scopes(350, "definition_"), _scopes(800, "definition_")
+    scopes = {("+", "src/a.py"): now, ("+", "src/b.py"): _scopes(400)}
+    diff = _hunks("src/a.py", 2_000) + _hunks("src/b.py", 601)
+    lines, done = usages.outline(diff, scopes, seen={"src/a.py": ("h" * 40, was.outline)}, budget=15_400)
+    assert done == ["src/a.py", "src/b.py"] and sum(len(x) + 1 for x in lines) <= 15_400
+    assert "f200 601-602" in lines[2] and len(lines[2]) > usages.SHORT_OUTLINE / 2
+
+
+def test_the_nearest_definitions_are_found_fast_in_a_large_scattered_change():
+    # codex-2 on PR #459: every definition against every hunk took 28 s for one such file.
+    diff = _hunks("src/a.py", *range(60_000, 90_000, 3))
+    t0 = time.monotonic()
+    lines, _ = usages.outline(diff, {("+", "src/a.py"): _scopes(40_000)})
+    assert time.monotonic() - t0 < 5
+    assert "): ...; f19999 59998-59999; f20000 60001-60002; " in lines[1]
+
+
+def test_a_longer_choice_of_definitions_never_makes_a_shorter_line():
+    # codex-3 on PR #459: so the search for how many fit finds the most.
+    pieces = [(f"{'fm'[i % 4 > 0]}{i} {i}-{i}", i % 4 > 0) for i in range(24)]
+    order = sorted(range(24), key=lambda i: (abs(i // 4 - 3), i))
+    sizes = [len(usages._outline_line("x.py", pieces, order[:n], near=True)) for n in range(1, 24)]
+    assert sizes == sorted(sizes)
 
 
 def test_builtin_type_methods_are_generic():
