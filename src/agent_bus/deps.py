@@ -3,16 +3,18 @@
 A review turn that may run commands works in a copy of the pinned head, which has no ignored files:
 no ``node_modules``.  A ``repos`` entry's ``review_deps`` names such directories of the checkout,
 each with the lockfile that governs it.  For each one that matches the head's lockfile
-(``_installed``), ``publish`` puts a filtered copy in the job's read slot, which both sandboxes already
-show that job read-only and hide from every other:
+(``_installed``, ``npm_tree``), ``publish`` puts a filtered copy in the job's read slot, which both
+sandboxes already show that job read-only and hide from every other, once the whole of it is made and
+checked in agent-bus's state, which no command can read:
 
     <state>-read/<k>/d/<dir>/     the copied files, read-only, at their paths in the checkout
 
 and ``link_into`` gives each turn's writable copy of the head a real directory ``<dir>`` whose
 entries are links into the slot.  So a tool can write its cache there (``node_modules/.cache``) and
 no package can be changed; Node resolves a package's own requires from where it really lies, the
-slot; a link to a workspace package goes to the head's own code in the copy; and rg, grep -r and find,
-which don't follow links, don't search the dependencies unless asked to.
+slot (so one that requires a workspace package doesn't find it: the prompt says so); a link to a
+workspace package goes to the head's own code in the copy; and rg, grep -r and find, which don't
+follow links, don't search the dependencies unless asked to.
 
 What is copied is code nobody here reviewed.  It never leaves the sandboxes, brings no new mount,
 mask or grant, and anything that goes wrong leaves it out, with the reason in the prompt: never the
@@ -21,10 +23,10 @@ turn's commands, nor the pass.
 
 from __future__ import annotations
 
+import errno
 import fnmatch
 import json
 import os
-import shutil
 import stat
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -50,6 +52,11 @@ KEY_BYTES = 1024 * 1024
 CACHES = frozenset({".cache", ".vite", ".turbo"})
 
 
+CHANGED = "it changed while agent-bus copied it"
+_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+_FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+
+
 class Skip(Exception):
     """Why a directory isn't given, for the prompt and the event."""
 
@@ -60,8 +67,9 @@ class Deps:
     dir: str
     lockfile: str
     path: str | None = None
-    # Whether an install record says that what is installed is what the head's lockfile says.
-    checked: bool = False
+    # What was compared with the head's lockfile: "npm" (npm's record, and each package's own
+    # version), "pnpm" (pnpm's record alone) or "" (nothing that is installed).
+    checked: str = ""
     files: int = 0
     left_out: int = 0      # files and directories that may hold secrets, or tool configuration
     links_out: int = 0     # links that led out of the copied directories and the head
@@ -72,22 +80,33 @@ class Deps:
 # ---------------------------------------------------------------- does the install match the head?
 
 
+def _open(top: str, rel: str, flags: int) -> int:
+    """Open ``rel`` of the directory ``top`` with ``flags``, one component at a time, so none of
+    them can be a symlink, or become one meanwhile (codex-1 on PR #456)."""
+    fd = os.open(top, _DIR)
+    *above, last = rel.split("/")
+    try:
+        for part in above:
+            fd, old = os.open(part, _DIR, dir_fd=fd), fd
+            os.close(old)
+        return os.open(last, flags, dir_fd=fd)
+    finally:
+        os.close(fd)
+
+
 def _read(top: str, rel: str, what: str) -> bytes:
     """The regular file ``rel`` of ``top``, reached through no symlink."""
-    path = os.path.join(top, rel)
-    if os.path.realpath(path) != path:
-        raise Skip(f"{what} isn't there" if not os.path.lexists(path) else f"{what} is behind a symlink")
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as f:
-            st = os.fstat(f.fileno())
-            if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_LOCK_BYTES:
-                raise Skip(f"{what} isn't a regular file of at most {MAX_LOCK_BYTES >> 20} MiB")
-            return f.read()
+        with os.fdopen(_open(top, rel, _FILE), "rb") as f:
+            data = f.read(MAX_LOCK_BYTES + 1) if stat.S_ISREG(os.fstat(f.fileno()).st_mode) else None
     except FileNotFoundError:
         raise Skip(f"{what} isn't there") from None
     except OSError as e:
-        raise Skip(f"{what} can't be read ({e.strerror})") from e
+        raise Skip(f"{what} is behind a symlink" if e.errno in (errno.ELOOP, errno.ENOTDIR)
+                   else f"{what} can't be read ({e.strerror})") from e
+    if data is None or len(data) > MAX_LOCK_BYTES:
+        raise Skip(f"{what} isn't a regular file of at most {MAX_LOCK_BYTES >> 20} MiB")
+    return data
 
 
 def _name(text: str) -> str:
@@ -118,12 +137,11 @@ def npm_mismatch(head: bytes, record: bytes, lockfile: str) -> str | None:
     def same(a: dict, b: dict) -> bool:
         if bool(a.get("link")) != bool(b.get("link")) or a.get("version") != b.get("version"):
             return False
-        key = "integrity" if a.get("integrity") and b.get("integrity") else "resolved"
+        key = "integrity" if a.get("integrity") or b.get("integrity") else "resolved"
         return a.get(key) == b.get(key)
 
     differs = sorted(k for k, v in have.items() if k not in want or not same(want[k], v))
-    missing = sorted(k for k, v in want.items()
-                     if k not in have and not (v.get("optional") or v.get("devOptional")))
+    missing = sorted(k for k, v in want.items() if k not in have and not v.get("optional"))
     if not (differs or missing):
         return None
     first = (differs or missing)[0]
@@ -131,9 +149,48 @@ def npm_mismatch(head: bytes, record: bytes, lockfile: str) -> str | None:
             f"{len(missing)} are missing, e.g. {_name(first)}")
 
 
-def _installed(lockfile: str, head: bytes, checkout: str) -> tuple[bool, bytes]:
-    """(whether an install record shows that the head's lockfile ``head`` is what is installed in
-    ``checkout``, the bytes that showed it, to be read again once the copy is made).  By the
+def npm_tree(top: str, d: Deps, record: bytes) -> None:
+    """Raises Skip unless the packages in ``d``'s copy under ``top`` are the ones npm's ``record``
+    lists there, each at its version by its own package.json: npm leaves an old record behind when an
+    install is interrupted, and itself takes one only while no package differs from it (codex-3 on
+    PR #456)."""
+    where = os.path.dirname(d.lockfile)
+    listed = {os.path.join(where, k): v for k, v in _packages(record, "npm's install record").items()}
+    found, todo = set(), [d.dir]
+    while todo:
+        here = todo.pop()
+        names = os.listdir(os.path.join(top, here)) if os.path.isdir(os.path.join(top, here)) else []
+        for name in names:
+            rel = f"{here}/{name}"
+            if name.startswith(".") or not os.path.isdir(os.path.join(top, rel)):
+                continue
+            if name.startswith("@") and os.path.basename(here) == "node_modules":
+                todo.append(rel)
+                continue
+            found.add(rel)
+            todo.append(f"{rel}/node_modules")
+    want = {k: v for k, v in listed.items() if _within(k, d.dir) and not v.get("link")}
+    wrong = sorted(found ^ set(want))
+    for rel in sorted(found & set(want)):
+        try:
+            version = json.loads(Path(top, rel, "package.json").read_bytes()).get("version")
+        except (OSError, ValueError, AttributeError, RecursionError):
+            version = None
+        if str(version or "").strip().lstrip("v=") != str(want[rel].get("version") or "").strip().lstrip("v="):
+            wrong.append(rel)
+    if wrong:
+        raise Skip(f"npm's install record isn't what is installed: {len(wrong)} packages are missing, unlisted or at "
+                   f"another version, e.g. {_name(wrong[0])}")
+
+
+# The lockfiles whose installs leave a record (``_installed``).
+RECORDED = ("package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml")
+
+
+def _installed(lockfile: str, head: bytes, checkout: str) -> tuple[str, bytes]:
+    """(which install record shows that the head's lockfile ``head`` is what was installed in
+    ``checkout``, as ``Deps.checked``; the bytes that showed it, to be read again once the copy is
+    made).  By the
     lockfile's name: npm's and pnpm's installs leave a record, which must agree.  For any other
     the checkout's own lockfile must be the head's, which says nothing about what is installed."""
     where, name = os.path.split(lockfile)
@@ -142,16 +199,16 @@ def _installed(lockfile: str, head: bytes, checkout: str) -> tuple[bool, bytes]:
         why = npm_mismatch(head, record, lockfile)
         if why:
             raise Skip(why)
-        return True, record
+        return "npm", record
     if name == "pnpm-lock.yaml":
         record = _read(checkout, os.path.join(where, "node_modules", ".pnpm", "lock.yaml"), "pnpm's install record")
         if record.replace(b"\r\n", b"\n").strip() != head.replace(b"\r\n", b"\n").strip():
             raise Skip(f"what is installed isn't what the head's {lockfile} says (pnpm's install record differs)")
-        return True, record
+        return "pnpm", record
     own = _read(checkout, lockfile, f"the checkout's {lockfile}")
     if own != head:
         raise Skip(f"the checkout's {lockfile} isn't the head's")
-    return False, own
+    return "", own
 
 
 # ---------------------------------------------------------------- the copy
@@ -159,11 +216,13 @@ def _installed(lockfile: str, head: bytes, checkout: str) -> tuple[bool, bytes]:
 
 class _Copy:
     """Copies directories of ``checkout`` under ``top``, within the job's caps, and never through
-    a symlink; the links themselves are noted, and made once every directory is there."""
+    a symlink (each is opened by ``_open``); the links themselves are noted, and made once every
+    directory is there."""
 
     def __init__(self, checkout: str, top: str, cancelled: Callable[[], bool]):
         self.checkout, self.top, self.cancelled = checkout, top, cancelled
         self.entries = self.bytes = 0
+        self.seen: dict[str, tuple] = {}  # each directory copied, as it was when it was read
 
     def tree(self, d: Deps) -> list[str]:
         """Copy ``d``'s directory; its symlinks, by their paths in the checkout."""
@@ -172,24 +231,42 @@ class _Copy:
         todo = [d.dir]
         while todo:
             here = todo.pop()
-            with os.scandir(os.path.join(self.checkout, here)) as it:
-                found = sorted(it, key=lambda e: e.name)
-            for e in found:
-                self._count()
-                rel = f"{here}/{e.name}"
-                if (_named(e.name, SECRET_NAMES) or snapshot.tool_config(e.name)
-                        or (here == d.dir and e.name.lower() in CACHES)):
-                    d.left_out += e.name.lower() not in CACHES
-                elif e.is_symlink():
-                    links.append(rel)
-                elif e.is_dir(follow_symlinks=False):
-                    os.mkdir(os.path.join(self.top, rel), 0o700)
-                    todo.append(rel)
-                elif not e.is_file(follow_symlinks=False) or not self._file(rel, e.name):
-                    d.left_out += 1
-                else:
-                    d.files += 1
+            fd = _open(self.checkout, here, _DIR)
+            try:
+                self.seen[here] = _state(fd)
+                with os.scandir(fd) as it:
+                    for e in it:
+                        self._count()
+                        rel = f"{here}/{e.name}"
+                        if _hidden(e.name) or (here == d.dir and e.name.lower() in CACHES):
+                            d.left_out += e.name.lower() not in CACHES
+                        elif e.is_symlink():
+                            links.append(rel)
+                        elif e.is_dir(follow_symlinks=False):
+                            os.mkdir(os.path.join(self.top, rel), 0o700)
+                            todo.append(rel)
+                        elif not e.is_file(follow_symlinks=False) or not self._file(fd, rel, e.name):
+                            d.left_out += 1
+                        else:
+                            d.files += 1
+            finally:
+                os.close(fd)
         return links
+
+    def unchanged(self, d: Deps) -> None:
+        """Raises Skip if anything was added to, removed from or renamed in ``d``'s directories since
+        they were read (a file that changed as it was read is ``_file``'s to notice)."""
+        for here, was in self.seen.items():
+            if _within(here, d.dir):
+                try:
+                    fd = _open(self.checkout, here, _DIR)
+                except OSError:
+                    raise Skip(CHANGED) from None
+                try:
+                    if _state(fd) != was:
+                        raise Skip(CHANGED)
+                finally:
+                    os.close(fd)
 
     def _count(self) -> None:
         self.entries += 1
@@ -198,11 +275,10 @@ class _Copy:
         if self.entries % 500 == 0 and self.cancelled():
             raise Skip("the job was cancelled")
 
-    def _file(self, rel: str, name: str) -> bool:
-        """Copy one file's bytes (never a hard link: pnpm's files are its store's); False for one
-        that isn't a regular file, or holds a private key."""
-        with os.fdopen(os.open(os.path.join(self.checkout, rel), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK),
-                       "rb") as src:
+    def _file(self, at: int, rel: str, name: str) -> bool:
+        """Copy the bytes of file ``name`` in the open directory ``at`` (never a hard link: pnpm's
+        files are its store's); False for one that isn't a regular file, or holds a private key."""
+        with os.fdopen(os.open(name, _FILE, dir_fd=at), "rb") as src:
             st = os.fstat(src.fileno())
             if not stat.S_ISREG(st.st_mode):
                 return False
@@ -217,6 +293,8 @@ class _Copy:
             with os.fdopen(fd, "wb") as dst:
                 _bytes(src, dst, st.st_size)
                 os.fchmod(dst.fileno(), 0o555 if st.st_mode & 0o100 else 0o444)
+            if _state(src.fileno()) != _state_of(st):
+                raise Skip(CHANGED)
         return True
 
     def link(self, d: Deps, rel: str, given: list[Deps], head: str) -> None:
@@ -240,7 +318,7 @@ class _Copy:
 
 
 def _bytes(src, dst, size: int) -> None:
-    """``size`` bytes of ``src``, shared with it where the filesystem can (a reflink)."""
+    """``size`` bytes of ``src`` and no more, shared with it where the filesystem can (a reflink)."""
     left = size
     try:
         while left > 0:
@@ -250,10 +328,28 @@ def _bytes(src, dst, size: int) -> None:
             left -= n
     except (AttributeError, OSError):  # macOS has none; another filesystem, or an old kernel
         pass
-    if left:
-        src.seek(size - left)
-        dst.seek(size - left)
-        shutil.copyfileobj(src, dst)
+    src.seek(size - left)
+    dst.seek(size - left)
+    while left > 0:
+        chunk = src.read(min(left, 1 << 20))
+        if not chunk:
+            break  # it shrank: ``_file`` sees that it changed
+        dst.write(chunk)
+        left -= len(chunk)
+
+
+def _state(fd: int) -> tuple:
+    return _state_of(os.fstat(fd))
+
+
+def _state_of(st: os.stat_result) -> tuple:
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+
+
+def _hidden(name: str) -> bool:
+    """Whether a file or directory of this name is never shown: a credential's, or tool
+    configuration's."""
+    return _named(name, SECRET_NAMES) or snapshot.tool_config(name)
 
 
 def _named(name: str, patterns: tuple[str, ...]) -> bool:
@@ -273,6 +369,10 @@ def _opened(name: str) -> bool:
 def _source(checkout: str, head: str, d: Deps, masked: list[str]) -> None:
     """Raises Skip unless ``d.dir`` is a directory of the checkout's own that may be shown, and
     that the head leaves free."""
+    if any(_hidden(part) for part in d.dir.split("/")):
+        raise Skip("its name is one of those agent-bus never shows (credentials or tool configuration)")
+    if os.path.basename(d.lockfile) in RECORDED and os.path.basename(d.dir) != "node_modules":
+        raise Skip(f"{os.path.basename(d.lockfile)} says only what is in a node_modules")
     real = os.path.join(checkout, d.dir)
     if not os.path.isdir(real):
         raise Skip("the checkout has no such directory")
@@ -287,16 +387,39 @@ def _source(checkout: str, head: str, d: Deps, masked: list[str]) -> None:
         raise Skip("the head has no directory for it")
 
 
-def publish(slot: snapshot.Slot, repo: str, head: str, wanted: list[dict], masked: list[str],
+def publish(slot: snapshot.Slot, stage: Path, repo: str, head: str, wanted: list[dict], masked: list[str],
             cancelled: Callable[[], bool] = lambda: False) -> list[Deps]:
     """The dependencies ``wanted`` (``Config.review_deps``) of the checkout ``repo``, copied into
     ``slot`` for the head whose full snapshot is at ``head``: one ``Deps`` each, with the reason for
-    one that isn't there.  A directory that can't be given doesn't keep the others out."""
+    one that isn't there.  A directory that can't be given doesn't keep the others out.  Everything is
+    copied and checked at ``stage`` (new, in agent-bus's state), and goes into the slot whole or, on an
+    OSError, not at all (codex-2 on PR #456)."""
+    try:
+        stage.mkdir(parents=True, mode=0o700)
+        out = _collect(str(stage), repo, head, wanted, masked, cancelled)
+        given = [d for d in out if d.path]
+        if given:
+            dest = os.path.join(slot.path, SLOT_NAME)
+            try:
+                os.rename(stage, dest)
+            except OSError as e:
+                if e.errno != errno.EXDEV:
+                    raise
+                snapshot.publish(slot, SLOT_NAME, str(stage))  # the state is a mount of its own
+            for d in given:
+                d.path = os.path.join(dest, d.dir)
+        return out
+    finally:
+        snapshot.remove(stage)
+
+
+def _collect(top: str, repo: str, head: str, wanted: list[dict], masked: list[str],
+             cancelled: Callable[[], bool]) -> list[Deps]:
+    """``publish``'s copies, at ``top``."""
     checkout, head = os.path.realpath(repo), os.path.realpath(head)
-    top = os.path.join(slot.path, SLOT_NAME)
     out = [Deps(dir=w["dir"], lockfile=w["lockfile"]) for w in wanted]
     copy = _Copy(checkout, top, cancelled)
-    records: dict[str, tuple[bytes, bool, bytes]] = {}
+    records: dict[str, tuple[bytes, str, bytes]] = {}
     links: dict[str, list[str]] = {}
 
     def drop(d: Deps, why: str) -> None:
@@ -326,9 +449,12 @@ def publish(slot: snapshot.Slot, repo: str, head: str, wanted: list[dict], maske
         if d.path:
             try:
                 if _installed(d.lockfile, records[d.lockfile][0], checkout)[1] != records[d.lockfile][2]:
-                    raise Skip("")
-            except Skip:
-                drop(d, "it changed while agent-bus copied it")
+                    raise Skip(CHANGED)
+                copy.unchanged(d)
+                if d.checked == "npm":
+                    npm_tree(top, d, records[d.lockfile][2])
+            except Skip as e:
+                drop(d, str(e))
     given = [d for d in out if d.path]
     for d in given:
         for rel in links[d.dir]:
@@ -341,12 +467,23 @@ def publish(slot: snapshot.Slot, repo: str, head: str, wanted: list[dict], maske
 def link_into(copy: str, given: list[Deps]) -> None:
     """Give a turn's writable copy of the head the directories in ``given``: each a real directory of
     links to its entries in the slot, and to the head's own code for the workspace packages.  Raises
-    OSError if it can't."""
+    OSError if it can't, with none of them left there."""
+    made: list[str] = []
+    try:
+        _link_into(copy, given, made)
+    except OSError:
+        for here in made:
+            snapshot.remove(Path(here))
+        raise
+
+
+def _link_into(copy: str, given: list[Deps], made: list[str]) -> None:
     for d in given:
         if not d.path:
             continue
         here = os.path.join(copy, d.dir)
         os.mkdir(here, 0o700)
+        made.append(here)
         for name in os.listdir(d.path):
             src = os.path.join(d.path, name)
             if _opened(name) and os.path.isdir(src) and not os.path.islink(src):

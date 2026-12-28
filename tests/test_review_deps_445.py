@@ -48,6 +48,8 @@ def install(repo, packages=LOCK):
     """What npm leaves in a checkout with a workspace package: node_modules, its record, links."""
     nm = repo / "node_modules"
     write(nm / ".package-lock.json", installed(packages))
+    for name, version in (("foo", FOO["version"]), ("@x/y", "2.0.0")):
+        write(nm / name / "package.json", json.dumps({"name": name, "version": version}))
     write(nm / "foo" / "index.js", "module.exports = 'installed'\n")
     write(nm / "foo" / "cli.js", "#!/bin/sh\n").chmod(0o755)
     write(nm / "@x" / "y" / "y.js", "y\n")
@@ -74,7 +76,13 @@ def tree(env):
 
 def publish(tree, *wanted, masked=()):
     repo, head, slot = tree
-    return deps.publish(slot, str(repo), str(head), list(wanted or [NODE]), list(masked))
+    out = deps.publish(slot, stage(), str(repo), str(head), list(wanted or [NODE]), list(masked))
+    assert not stage().exists()
+    return out
+
+
+def stage():
+    return snapshot.root() / "t-x" / ".deps-1"
 
 
 def copy_of(tree, env, given):
@@ -117,7 +125,7 @@ def test_a_malformed_setting_is_refused_when_the_config_loads(env, value):
 
 def test_the_copy_has_the_packages_read_only_and_the_heads_own_workspace_code(tree, env):
     [d] = publish(tree)
-    assert d.checked and d.path == f"{tree[2].path}/d/node_modules" and (d.left_out, d.links_out) == (0, 0)
+    assert d.checked == "npm" and d.path == f"{tree[2].path}/d/node_modules" and (d.left_out, d.links_out) == (0, 0)
     copy = copy_of(tree, env, [d])
     nm = copy / "node_modules"
     assert (nm / "foo" / "index.js").read_text() == "module.exports = 'installed'\n"
@@ -129,6 +137,8 @@ def test_the_copy_has_the_packages_read_only_and_the_heads_own_workspace_code(tr
     write(nm / ".cache" / "x")  # a tool's cache, in the writable copy only
     assert not os.path.exists(f"{d.path}/.cache") and not (tree[0] / "node_modules" / ".cache").exists()
     # A search of the copy doesn't go into them.
+    # An installed package that requires the workspace's own isn't served one: the prompt says so.
+    assert not os.path.lexists(f"{d.path}/@o/a") and d.workspace == [("@o/a", "packages/a")]
     assert "installed" not in subprocess.run(["grep", "-r", "installed", "."], cwd=copy, capture_output=True,
                                              text=True).stdout
     assert snapshot.remove(copy) and os.path.exists(f"{d.path}/foo/index.js")  # the links, not the slot
@@ -170,7 +180,7 @@ def test_a_pnpm_monorepo_with_nested_installs(tree, env):
     (repo / "packages" / "a" / "node_modules" / "foo").symlink_to("../../../node_modules/.pnpm/foo@1/node_modules/foo")
     a, b = {"dir": "packages/a/node_modules", "lockfile": "pnpm-lock.yaml"}, {**NODE, "lockfile": "pnpm-lock.yaml"}
     got = publish(tree, a, b)
-    assert all(d.path and d.checked for d in got)
+    assert all(d.path and d.checked == "pnpm" for d in got)
     copy = copy_of(tree, env, got)
     assert (copy / "packages" / "a" / "node_modules" / "foo" / "i.js").read_text() == "foo\n"
     write(repo / "node_modules" / ".pnpm" / "lock.yaml", "lockfileVersion: '6.0'\n")
@@ -184,6 +194,7 @@ def test_a_pnpm_monorepo_with_nested_installs(tree, env):
     ({"node_modules/foo": None}, "0 packages differ and 1 are missing, e.g. node_modules/foo"),
     ({"node_modules/extra": FOO}, "e.g. node_modules/extra"),
     ({"packages/a/node_modules/foo": FOO}, "e.g. packages/a/node_modules/foo"),  # a nested install counts
+    ({"node_modules/foo": {k: v for k, v in FOO.items() if k != "integrity"}}, "1 packages differ"),
     ({"node_modules/other-os": LOCK["node_modules/other-os"]}, None),
     ({"packages/a": {"version": "9"}}, None),  # the repo's own version
 ])
@@ -193,6 +204,29 @@ def test_the_head_is_compared_with_what_npm_installed(tree, change, reason):
     write(tree[0] / "package-lock.json", "the checkout's own lockfile doesn't matter")
     [d] = publish(tree)
     assert (reason in d.reason and d.path is None and os.listdir(f"{tree[2].path}") == []) if reason else d.path
+
+
+def test_a_dev_dependency_that_is_optional_elsewhere_must_be_installed(tree):
+    write(tree[1] / "package-lock.json", lock({**LOCK, "node_modules/z": {"version": "1.0.0", "devOptional": True}}))
+    assert "1 are missing, e.g. node_modules/z" in publish(tree)[0].reason
+
+
+@pytest.mark.parametrize("change", [
+    lambda nm: shutil.rmtree(nm / "foo"),  # listed, but not there
+    lambda nm: write(nm / "extra" / "package.json", "{}"),  # there, but not listed
+    lambda nm: write(nm / "foo" / "node_modules" / "@n" / "b" / "package.json", "{}"),  # nested
+    lambda nm: write(nm / "foo" / "package.json", '{"version": "0.9.0"}'),
+    lambda nm: (nm / "@x" / "y" / "package.json").unlink(),
+])
+def test_an_npm_record_that_isnt_what_is_installed_is_refused(tree, change):
+    # An interrupted install leaves the earlier record (codex-3 on PR #456).
+    write(tree[0] / "node_modules" / "foo" / "test" / "node_modules" / "fixture" / "x")  # a package's own files
+    assert publish(tree)[0].path
+    snapshot._empty(tree[2].path)
+    change(tree[0] / "node_modules")
+    [d] = publish(tree)
+    assert d.path is None and "npm's install record isn't what is installed: 1 packages" in d.reason
+    assert os.listdir(tree[2].path) == []
 
 
 def test_without_a_usable_record_npms_directory_is_not_given(tree):
@@ -227,11 +261,15 @@ def test_a_directory_that_cant_be_shown_doesnt_keep_the_others_out(tree, env):
     write(head / "tracked" / "x")
     write(repo / "new" / "node_modules" / "x")
     write(repo / "creds" / "sub" / "x")
-    want = [{"dir": d, "lockfile": "yarn.lock"} for d in ("none", "linked", "tracked", "new/node_modules", "creds")]
+    write(repo / ".claude" / "node_modules" / "x")
+    want = [{"dir": d, "lockfile": "yarn.lock"} for d in ("none", "linked", "tracked", "new/node_modules", "creds",
+                                                             ".claude/node_modules")]
     got = publish(tree, *want, NODE, masked=[str(repo / "creds" / "sub")])
     assert [d.reason for d in got] == ["the checkout has no such directory", "it is behind a symlink",
                                        "the head has files of its own there", "the head has no directory for it",
-                                       "it is in, or holds, a path commands can't read", ""]
+                                       "it is in, or holds, a path commands can't read",
+                                       "its name is one of those agent-bus never shows (credentials or tool "
+                                       "configuration)", ""]
     assert os.listdir(f"{tree[2].path}/d") == ["node_modules"]
 
 
@@ -254,8 +292,92 @@ def test_the_caps_and_a_change_during_the_copy(tree, monkeypatch):
         write(repo / "node_modules" / ".package-lock.json", installed({**LOCK, "node_modules/foo": {**FOO, "x": 1}}))
         return out
     monkeypatch.setattr(deps._Copy, "tree", reinstalled)
-    assert publish(tree)[0].reason == "it changed while agent-bus copied it" and not os.path.exists(
-        f"{tree[2].path}/d/node_modules")
+    assert publish(tree)[0].reason == deps.CHANGED and os.listdir(tree[2].path) == []
+
+
+def test_no_directory_swapped_for_a_link_meanwhile_is_followed(tree, env, monkeypatch):
+    # codex-1 on PR #456: checked as a directory, and a link by the time it is read.
+    outside = write(env["tmp"] / "outside" / "s.txt", "s3cret").parent
+    foo, orig = tree[0] / "node_modules" / "foo", deps._open
+
+    def swap(top, rel, flags):
+        if rel == "node_modules/foo" and not foo.is_symlink():
+            shutil.rmtree(foo)
+            foo.symlink_to(outside)
+        return orig(top, rel, flags)
+    monkeypatch.setattr(deps, "_open", swap)
+    [d] = publish(tree)
+    assert d.path is None and "could not be copied" in d.reason and os.listdir(tree[2].path) == []
+
+
+@pytest.mark.parametrize("change", [
+    lambda nm: write(nm / "foo" / "new.js"),
+    lambda nm: (nm / "foo" / "index.js").unlink(),
+    lambda nm: shutil.rmtree(nm / "@x"),
+])
+def test_a_tree_that_changed_after_it_was_read_isnt_given(tree, monkeypatch, change):
+    orig = deps._Copy.tree
+
+    def then(self, d):
+        out = orig(self, d)
+        change(tree[0] / "node_modules")
+        return out
+    monkeypatch.setattr(deps._Copy, "tree", then)
+    assert publish(tree)[0].reason == deps.CHANGED
+
+
+@pytest.mark.parametrize("kernel", [True, False])
+def test_a_file_that_grows_as_it_is_read_stays_within_what_was_counted(tree, monkeypatch, kernel):
+    if not kernel:
+        monkeypatch.delattr(os, "copy_file_range", raising=False)
+    orig, sizes = deps._bytes, []
+
+    def grow(src, dst, size):
+        with open(tree[0] / "node_modules" / "foo" / "index.js", "a") as f:
+            f.write("x" * 5000)
+        orig(src, dst, size)
+        dst.flush()
+        sizes.append((size, os.fstat(dst.fileno()).st_size))
+    monkeypatch.setattr(deps, "_bytes", grow)
+    assert publish(tree)[0].reason == deps.CHANGED
+    assert all(want == got for want, got in sizes)
+
+
+def test_a_failed_publication_leaves_nothing_in_the_slot(tree, monkeypatch):
+    # codex-2 on PR #456: the slot is what the commands are granted.
+    def fail(*a):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(deps._Copy, "link", fail)
+    with pytest.raises(OSError):
+        publish(tree)
+    assert os.listdir(tree[2].path) == [] and not stage().exists()
+
+
+def test_a_state_directory_on_another_mount_still_publishes_whole(tree, monkeypatch):
+    orig = os.rename
+
+    def rename(a, b, **kw):
+        if str(a) == str(stage()):
+            raise OSError(18, "Invalid cross-device link")
+        return orig(a, b, **kw)
+    monkeypatch.setattr(os, "rename", rename)
+    [d] = publish(tree)
+    assert os.listdir(tree[2].path) == ["d"] and os.path.exists(f"{d.path}/foo/index.js")
+
+
+def test_links_that_fail_halfway_are_taken_back(tree, env, monkeypatch):
+    given = publish(tree)
+    orig, n = os.symlink, []
+
+    def symlink(a, b, **kw):
+        n.append(b)
+        if len(n) == 3:
+            raise OSError(28, "No space left on device")
+        return orig(a, b, **kw)
+    monkeypatch.setattr(os, "symlink", symlink)
+    with pytest.raises(OSError):
+        copy_of(tree, env, given)
+    assert not (env["tmp"] / "copy" / "node_modules").exists() and (env["tmp"] / "copy" / "packages").is_dir()
 
 
 def test_bytes_are_copied_where_the_kernel_cant(tree, monkeypatch):
@@ -308,7 +430,7 @@ def test_a_command_turn_reads_them_and_is_told_so_again_when_resumed(env, no_spa
     slot = turns[0].split("/d/node_modules/")[0]
     assert slot in snapshot.slot_paths() and os.listdir(slot) == []  # emptied when the job ended
     line = prompts.DEPS_CHECKED.format(dir="node_modules", path=f"{slot}/d/node_modules", lockfile="package-lock.json",
-                                       left_out="")
+                                       left_out=prompts.DEPS_WORKSPACE.format(n=1))
     assert prompts.COMMANDS_DEPS + line in first["prompt"]
     # Nothing of the sandbox is wider: the slot is the one directory not masked, and isn't writable.
     fs = filesystem(flag_values(first["argv"], "-c"))
@@ -329,7 +451,7 @@ def test_an_antigravity_turn_may_read_their_copy(env, no_spawn, monkeypatch, tur
     opt_in(env, review_deps=[NODE])
     offline(env)
     monkeypatch.setattr(peers.AntigravityAdapter, "commands_unavailable", lambda self: None)
-    monkeypatch.setattr(deps, "_installed", lambda *a: (True, b""))
+    monkeypatch.setattr(deps, "_installed", lambda *a: ("pnpm", b""))
     monkeypatch.setattr(deps, "_read", lambda *a: b"")
     install(env["repo"])
     _, by = run_agy(env, monkeypatch)
@@ -345,6 +467,17 @@ def test_without_a_free_slot_the_turn_runs_its_commands_without_them(env, no_spa
     _, by = run_review(env, monkeypatch, reviewers=("codex",))
     assert by["codex"]["cwd_writable"] and turns == [False]
     assert "node_modules: not there, because none of the 0 read slots is free" in by["codex"]["prompt"]
+
+
+def test_a_turn_whose_links_failed_is_told_and_keeps_its_commands(env, no_spawn, monkeypatch, turns):
+    opt_in(env, review_deps=[NODE])
+
+    def fail(*a):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(deps, "link_into", fail)
+    _, by = run_review(env, monkeypatch, reviewers=("codex",))
+    assert by["codex"]["cwd_writable"]
+    assert by["codex"]["prompt"].endswith(prompts.DEPS_NOT_LINKED.format(why="No space left on device"))
 
 
 def test_a_repo_that_names_none_is_told_nothing(env, no_spawn, monkeypatch, turns):

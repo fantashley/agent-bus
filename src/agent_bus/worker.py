@@ -696,8 +696,11 @@ class Worker:
                     self._slot, why = self._take_slot([])
                 if self._slot is not None:
                     try:
-                        got = deps.publish(self._slot, t["repo"], snap.path, wanted, broker.masked_paths(self.config),
-                                           self.cancelled)
+                        # In the thread's directory until it is whole: hidden, so a head's build leaves it
+                        # alone, and a dead worker's goes with that directory.
+                        stage = snapshot.root() / self.thread_id / f".deps-{uuid.uuid4().hex}"
+                        got = deps.publish(self._slot, stage, t["repo"], snap.path, wanted,
+                                           broker.masked_paths(self.config), self.cancelled)
                     except (OSError, ValueError) as e:
                         why = f"they could not be copied ({_escaped(str(e))})"
                 self._deps = got or [deps.Deps(**w, reason=why or "") for w in wanted]
@@ -1117,9 +1120,10 @@ class Worker:
             return TurnResult(ok=False, error=str(e), refused=True, launched=False)
         try:
             deps.link_into(copy, self.installed_deps(snap))
-        except OSError as e:  # the turn is as good as without them
+        except OSError as e:
             self.event("error", f"the installed dependencies could not be linked into the copy ({_escaped(str(e))})",
                        ad.participant)
+            prompt += prompts.DEPS_NOT_LINKED.format(why=_escaped(e.strerror or "an error"))
         ad.commands = {"copy": copy, "network": ad.web_search, "tag": kw.get("peer_tag"),
                        "path": self.tools_plan(ad.participant)[2],
                        "slot": self._slot.path if self._slot is not None else None,
@@ -3533,9 +3537,11 @@ class Worker:
                 continue
             left = [text.format(n=n) for text, n in ((prompts.DEPS_FILES_OUT, d.left_out),
                                                      (prompts.DEPS_LINKS_OUT, d.links_out)) if n]
-            lines += (prompts.DEPS_CHECKED if d.checked else prompts.DEPS_UNCHECKED).format(
+            lines += {"npm": prompts.DEPS_CHECKED, "pnpm": prompts.DEPS_RECORD}.get(
+                d.checked, prompts.DEPS_UNCHECKED).format(
                 dir=d.dir, lockfile=d.lockfile, path=d.path,
-                left_out=f" Left out: {'; '.join(left)}." if left else "")
+                left_out=(prompts.DEPS_WORKSPACE.format(n=len(d.workspace)) if d.workspace else "")
+                + (f" Left out: {'; '.join(left)}." if left else ""))
         if not any(d.path for d in found):
             return prompts.COMMANDS_DEPS_NONE + lines if lines else ""
         return (prompts.COMMANDS_DEPS_BRIEF if brief else prompts.COMMANDS_DEPS) + lines

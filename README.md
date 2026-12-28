@@ -1552,16 +1552,18 @@ agreed on thread `t-4a3c70`), each with the tracked lockfile that says what is i
   workspace or worktree of its own needs its own install.
 - **Only when it matches the head:** by the lockfile's name. `package-lock.json` or
   `npm-shrinkwrap.json`: npm's own record of what it installed (`node_modules/.package-lock.json`, beside
-  the lockfile) must list the head's packages at the same versions and integrity; one the lockfile
-  marks optional may be missing. `pnpm-lock.yaml`: pnpm's record (`node_modules/.pnpm/lock.yaml`) must be
-  the head's lockfile. Any other (`yarn.lock`, another ecosystem's): the checkout's lockfile must be the
+  the lockfile) must list the head's packages at the same versions and integrity, but for those the
+  lockfile marks optional, and the packages there must be the ones it lists, each at that version by its own
+  `package.json`. `pnpm-lock.yaml`: pnpm's record (`node_modules/.pnpm/lock.yaml`) must be the head's
+  lockfile; the packages themselves aren't compared, and the reviewer is told so. Any other (`yarn.lock`, another ecosystem's): the checkout's lockfile must be the
   head's, byte for byte, and the reviewer is told that what is installed was **not** checked against
-  it. An edit made to an installed package by hand isn't noticed in any of them. A directory that
+  it. An edit made to an installed package's code by hand isn't noticed in any of them. A directory that
   doesn't match, or changes during the copy, is left out.
 - **What the reviewer gets:** once per pass, a copy in the job's read slot, read-only, and in its own
   copy of the head a real directory of links to it. A tool can write a cache there
   (`node_modules/.cache`), but no package can be changed. A link to a workspace package leads to the head's
-  code in the reviewer's copy, not to your checkout's. Searches (`rg`, `grep -r`, `find`) don't follow the
+  code in the reviewer's copy, not to your checkout's; an installed package that itself requires one of
+  them can't load it, and the prompt says so. Searches (`rg`, `grep -r`, `find`) don't follow the
   links, so they don't fill with dependencies. The prompt says where it is, what was checked and left
   out, or why it isn't there, and keeps the rule against running the suite. The `review_deps` event
   (`agent-bus tail`) says the same.
