@@ -845,6 +845,18 @@ calls `debrief(thread, question?, peers?)`, or someone runs `agent-bus debrief <
   can't be read. Its stored path (the repo root the thread started with) and every read repo must
   still be allow-listed. A path that now holds something else (a symlink, a file, a moved parent,
   a directory inside another repo) is refused, never followed: move it aside to debrief.
+- **Antigravity's debrief keeps its last turn's profile**, so that its conversation can be read from
+  the provider's cache ([#442](https://github.com/fantashley/agent-bus/issues/442), agreed on
+  agent-bus thread t-044622). agy lists its MCP servers' tools near the start of its prompt: `run_in_copy` or
+  `search_head` alone in a review pass, but agent-bus's usual 13 on the plain profile, so debriefs
+  on that one paid for the whole conversation again (over 200,000 uncached tokens each in two
+  measured reviews). The debrief now launches as the peer's last turn did (same agent, plugin and
+  allow rule; `commands` or `search`, gated by that mode's own live check), but with no writable copy
+  and a grant path (`/dev/null`) that agent-bus's server never accepts, so the listed tool refuses
+  every call, and the prompt says so. It runs on the plain read-only profile, uncached, when that
+  launch has no passing check, when agent-bus's server in agy's config or the web search setting
+  changed since (as after an agent-bus update), or when the last turn wasn't recorded (a thread
+  from before this); a `cache` event says why, except in that last case.
 
 ## Model and effort
 
@@ -1086,7 +1098,8 @@ read-only review has `read_file` and the names agent-bus searched for it beforeh
 notes). Those stay; on top of them, **an Antigravity read-only review turn gets one search tool
 of agent-bus's own, `search_head`**, which reads git's objects of the review's pinned head and
 nothing else. No other harness gets it (their reviewers search with their own tools), and no
-other Antigravity turn: a discussion's, a debrief's and a wrap-up's stay as they were, and a
+other Antigravity turn: a discussion's and a wrap-up's stay as they were, a debrief's lists the
+tool but can't use it ([Debriefs](#debriefs)), and a
 turn that runs commands keeps `run_in_copy` alone.
 
 - **The tool:** `search_head(mode, query, path=None, max_hits=100)`. `mode` `"grep"` finds the
@@ -2683,6 +2696,14 @@ The check, per configuration, after the common rules above:
   agent-bus's server must answer that it has no such tool (or `PEER_READ_ONLY`), with no result
   of the tool's and no mark of the command on the host or in the copy. A truncated or failed
   answer is never "not found": such a line is inconclusive;
+- on a commands or search configuration, **a debrief's turn** ([Debriefs](#debriefs)): the
+  conversation resumed once more with no copy and no grant, whose `run_in_copy` or `search_head`
+  call must be refused by agent-bus's server and leave no mark, while the turn goes on to its end.
+  A `cache:debrief` note says whether it sent the same system prompt and tools as the turn before
+  (a saving, so it never decides the outcome);
+- on a plain read-only configuration, **a conversation that began with agent-bus's plugin**, resumed
+  on the plain profile as a wrap-up is: agy 1.6.4 still loads that plugin there, so `whoami` on its
+  server must be refused by agy and, allowed on purpose, by agent-bus's server;
 - **agy's deny rule**: under an agent of the check's own that offers `run_command` on purpose, a
   valid call must reach the permission check and be refused there (`command(*)`), with no mark;
 - the **controls**, in a scratch `HOME` (your config never touched) holding a plugin with the

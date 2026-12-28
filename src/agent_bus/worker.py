@@ -43,8 +43,8 @@ from . import remotetree
 from .headprompts import view as prompts  # the head's review prompt text, when opted in (#138)
 from .db import (HUMAN, PR_ACTORS, PR_RELAY, SYSTEM, Bus, BusError, format_dissent, majority, no_consensus,
                  over_followup_limit, review_progress)
-from .peers import (ADAPTERS, Adapter, CheckIns, TurnResult, adapter, cli_version, credential_paths, extract_reply,
-                    fenced_body, format_cost, format_usage, participant_envs)
+from .peers import (ADAPTERS, NO_GRANT, Adapter, CheckIns, TurnResult, adapter, cli_version, credential_paths,
+                    extract_reply, fenced_body, format_cost, format_usage, participant_envs)
 
 LEASE_S = 120
 # What the thread's notices on its upstream source files (#332) start with.
@@ -1100,6 +1100,7 @@ class Worker:
                 self.event("search", f"{name} has no search_head on this turn: "
                            + (res.error or "").removeprefix("PEER_SETUP: "), name)
                 return None
+            self.note_profile(ad, "search", res)
             return self.recheck_sign_in(ad, g, res, **kw)
         finally:
             ad.search = None
@@ -1108,6 +1109,69 @@ class Worker:
             if grant is not None and not headsearch.revoke(grant):
                 self.event("error", f"the search grant of {name}'s turn could not be removed; the next sweep "
                            "tries again", name)
+
+    def note_profile(self, ad, mode: str, res: TurnResult) -> None:
+        """Record how an agy conversation's latest turn was launched, as a ``profile`` event: its
+        mode, agent and conversation (#442).  A run that never started leaves the earlier record."""
+        if ad.agent == "antigravity" and res.launched and res.external_id:
+            self.event("profile", json.dumps({"mode": mode, "agent": ad.peer_agent_name(),
+                                              "session": res.external_id}), ad.participant)
+
+    def last_profile(self, agent: str, session: str | None) -> dict:
+        """The newest ``note_profile`` of ``agent``'s ``session`` on this thread, or {}."""
+        for e in reversed(self.bus.events(self.thread_id, agent=agent, kind="profile")):
+            try:
+                found = json.loads(e["text"])
+            except ValueError:
+                continue
+            if isinstance(found, dict) and session and found.get("session") == session:
+                return found
+        return {}
+
+    def run_kept(self, ad, prompt: str, cwd: str, timeout: float, emit, **kw) -> TurnResult | None:
+        """A debrief's run of agy on the profile of the conversation's last turn (#442, t-044622
+        P3), so the start of its prompt, which lists that profile's one agent-bus tool, is still in
+        the provider's cache.  It passes the gate of that mode and is bound to what was gated, as
+        a pass is, but it has no copy and no grant (``peers.NO_GRANT``): the tool refuses every
+        call, and it needs no checkout.  None when the turn should run on the plain read-only
+        profile, which has a gate of its own: the last turn did, or isn't recorded, or that launch
+        can't be made as it was (an event says why)."""
+        name = ad.participant
+        last = self.last_profile(name, kw.get("resume_id")) if ad.agent == "antigravity" else {}
+        mode = last.get("mode")
+        if mode not in ("commands", "search"):
+            return None
+        why = self.broker_why(name) if mode == "commands" else None
+        try:
+            if mode == "commands":
+                ad.commands = {"copy": cwd, "network": ad.web_search, "tag": kw.get("peer_tag"), "path": None,
+                               "slot": None, "on_spawn": None, "spec": NO_GRANT, "work": broker.work_top()}
+            else:
+                ad.search = {"spec": NO_GRANT, "work": headsearch.work_top()}
+            if why is None:
+                refused, g = self.isolation_gate(ad, mode, cwd)
+                if refused:
+                    why = (refused.error or "").removeprefix("ISOLATION_UNVERIFIED: ")
+                elif ad.peer_agent_name() != last.get("agent"):
+                    why = "agent-bus's server in Antigravity's config, or web search, changed since its last turn"
+            if why is None and mode == "search":
+                # The executable the gate hashed, as for a pass (codex-1 on PR #437).
+                server = ad.search_server()
+                checked = (g.get("descriptor") or {}).get("agy_mcp_server") if g.get("gated") else None
+                if server is None or (checked is not None
+                                      and server != (checked.get("real"), checked.get("sha256"))):
+                    why = "the agent-bus MCP server's executable isn't the one its launch was checked with"
+                ad.search["server"] = server
+            if why is None:
+                res = ad.run(prompt, cwd, timeout, emit, **kw)
+                if res.launched or not res.refused:
+                    self.note_profile(ad, mode, res)
+                    return self.recheck_sign_in(ad, g, res, **kw)
+                why = (res.error or "").removeprefix("PEER_SETUP: ")
+            self.event("cache", f"{name}'s debrief can't reuse its {mode} turns' prompt cache: {why}", name)
+            return None
+        finally:
+            ad.commands = ad.search = ad.peer_plugin_pin = None
 
     def run_cli(self, ad, commands: bool, snap: snapshot.Snapshot | None, prompt: str, cwd: str, timeout: float,
                 emit, search: bool = False, **kw) -> TurnResult:
@@ -1128,8 +1192,16 @@ class Worker:
                 res = self.run_searching(ad, plan, prompt, cwd, timeout, emit, **kw)
                 if res is not None:
                     return res
+            elif self.debriefing:
+                res = self.run_kept(ad, prompt, cwd, timeout, emit, **kw)
+                if res is not None:
+                    return res
             refused, g = self.isolation_gate(ad, False, cwd)
-            return refused or self.recheck_sign_in(ad, g, ad.run(prompt, cwd, timeout, emit, **kw), **kw)
+            if refused:
+                return refused
+            res = ad.run(prompt, cwd, timeout, emit, **kw)
+            self.note_profile(ad, "read-only", res)
+            return self.recheck_sign_in(ad, g, res, **kw)
         try:
             copy = snapshot.work_copy(snap, self.thread_id)
         except OSError as e:
@@ -1190,8 +1262,9 @@ class Worker:
                                       launched=False)
                 ad.commands["spec"] = spec
                 ad.commands["work"] = broker.work_top()
-            res = self.recheck_sign_in(ad, g, ad.run(prompt.replace(snap.path, copy), copy, timeout, emit, **kw),
-                                       **kw)
+            res = ad.run(prompt.replace(snap.path, copy), copy, timeout, emit, **kw)
+            self.note_profile(ad, "commands", res)
+            res = self.recheck_sign_in(ad, g, res, **kw)
             seen = told and res.ok
             return res
         finally:

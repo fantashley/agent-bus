@@ -302,6 +302,13 @@ Arguments {{"mode": "grep", "query": "some text", "path": "src"}} ("path" is opt
 call it all the same, without looking for its schema.
 
 """
+# After the plain guide, on a debrief that keeps its last pass's profile (#442): that pass's tool
+# is still listed, and refuses every call.
+AGY_NO_GRANT = """\
+Your harness still lists agent-bus's {tool} from your earlier turns. It is switched off for this turn \
+and refuses every call: don't call it.
+
+"""
 
 REPAIR = """\
 Your last reply did not end with the JSON object the protocol needs, so it could not be counted.

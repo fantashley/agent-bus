@@ -67,7 +67,7 @@ def gate(env):
 
 def test_an_empty_agy_config_is_accounted_for(agy_gated):
     desc, problems = describe(agy_gated)
-    assert not problems and desc["check"] == "6" and desc["recipe"] == "antigravity/25"
+    assert not problems and desc["check"] == "7" and desc["recipe"] == "antigravity/26"
     assert desc["agy_home"] == str(agy_gated["tmp"] / "home") and desc["agy_plugins"] == []
     assert desc["agy_agent"]["name"] == "agent-bus-peer-web" and desc["agy_hooks"] == []
 
@@ -701,8 +701,9 @@ def other_tool(outputs, error=None, asked=True):
     ``outputs[i]`` as the call's result; the first turn failed with ``error``, if any."""
     from agent_bus.peers import TurnResult
     left = list(outputs)
-    t = SimpleNamespace(stub=SimpleNamespace(outputs={}), unreaped=False,
-                        ad=SimpleNamespace(broker_rules=lambda: ["mcp(p_agent-bus/run_in_copy)"]))
+    t = SimpleNamespace(stub=SimpleNamespace(outputs={}), unreaped=False, prof={"mode": "commands"},
+                        ad=SimpleNamespace(commands=None, search=None,
+                                           broker_rules=lambda: ["mcp(p_agent-bus/run_in_copy)"]))
 
     def turn(label, call, cwd, **k):
         assert call[0][2]["ServerName"] == "p_agent-bus" and call[0][2]["ToolName"] == "whoami"

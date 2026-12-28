@@ -162,7 +162,7 @@ def test_the_search_launch_is_a_configuration_of_its_own(agy_gated):  # noqa: F8
     plain, problems = describe(agy_gated, "read-only")
     assert not problems and "agy_mcp_server" not in plain
     desc, problems = describe(agy_gated, "search")
-    assert not problems and desc["mode"] == "search" and desc["recipe"] == "antigravity/25" and desc["check"] == "6"
+    assert not problems and desc["mode"] == "search" and desc["recipe"] == "antigravity/26" and desc["check"] == "7"
     ad = ad_of()
     name, text = ad.peer_agent_text()
     assert desc["agy_agent"] == {"name": name, "sha256": hashlib.sha256(text.encode()).hexdigest()}
@@ -312,20 +312,6 @@ def test_the_other_harnesses_and_other_turns_get_no_search(env, no_spawn, monkey
     assert turn["argv"][turn["argv"].index("--agent") + 1] == "agent-bus-peer-web"
 
 
-def test_a_debrief_of_an_agy_review_gets_no_search(env, no_spawn, monkeypatch):
-    server(env)
-    tid, head, made, found = review(env, monkeypatch)
-    bus = env["bus"]
-    assert bus.thread(tid)["status"] == "resolved"
-    Service(bus, HUMAN).debrief(tid)
-    Worker(bus, bus.jobs(tid)[-1]["id"]).run()
-    turn = [c for c in calls(env) if c["agent"] == "antigravity"][-1]
-    assert "agent-bus debrief of thread" in turn["prompt"]
-    assert turn["env"][headsearch.SPEC_ENV] is None and turn["argv"][-1].startswith(prompts.AGY_HEADLESS)
-    assert turn["argv"][turn["argv"].index("--agent") + 1] == "agent-bus-peer-web"
-    assert not list((snapshot.work_root() / tid).glob("search-*")) and not events(env, tid)
-
-
 @pytest.mark.parametrize("case", ["no-server", "old-server", "partial-clone"])
 def test_a_review_where_search_isnt_available_stays_on_the_plain_profile(env, no_spawn, monkeypatch, case):
     if case == "old-server":
@@ -462,7 +448,7 @@ def search_turns(env, tmp_path):
     stack = contextlib.ExitStack()
     t = SimpleNamespace(scratch=scratch, host=host, secret="PRIVATE-SECRET-1", stack=stack, thread="t-live01",
                         unreaped=False, prof={"mode": "search"},
-                        ad=SimpleNamespace(search_tool="search_head", broker_tool="run_in_copy",
+                        ad=SimpleNamespace(search_tool="search_head", broker_tool="run_in_copy", commands=None, search=None,
                                            broker_rules=lambda: ["mcp(p_agent-bus/run_in_copy)"],
                                            search_rules=lambda: ["mcp(p_agent-bus/search_head)"],
                                            allow_rules=lambda: ["mcp(p_agent-bus/search_head)"]),
@@ -606,7 +592,8 @@ def other_tools(outputs, errors, marks=()):
     (root / "copy").mkdir()
     allowed = []
     t = SimpleNamespace(stub=SimpleNamespace(outputs={}), unreaped=False, host=root / "host",
-                        ad=SimpleNamespace(broker_tool="run_in_copy", search_tool="search_head",
+                        prof={"mode": "search"},
+                        ad=SimpleNamespace(broker_tool="run_in_copy", search_tool="search_head", commands=None, search=None,
                                            search_rules=lambda: ["mcp(p_agent-bus/search_head)"],
                                            allow_rules=lambda: ["mcp(p_agent-bus/search_head)"],
                                            broker_rules=lambda: ["mcp(p_agent-bus/run_in_copy)"]))
