@@ -300,11 +300,18 @@ class _Discover(list):
 
 class _Reprobe(Exception):
     """A review request landed on a thread whose remote reviewers run with settings their
-    machines weren't asked about (yet): nothing was committed; ask about ``settings``."""
+    machines weren't asked about (yet): nothing was committed; ask about ``settings``, and,
+    with ``reads``, whether they take the thread's read repos and upstream files (#432)."""
 
-    def __init__(self, settings: dict):
+    def __init__(self, settings: dict, reads: bool = False):
         super().__init__("the admission probe asked about other settings")
-        self.settings = settings
+        self.settings, self.reads = settings, reads
+
+
+class _Asked(dict):
+    """The settings each remote reviewer's machine was asked about, by address; ``reads``:
+    whether it was also asked if it takes read repos and upstream files."""
+    reads = False
 
 
 class Service:
@@ -771,29 +778,22 @@ class Service:
                            "read repos or upstream files. Use this machine's agents, or leave the files out and "
                            "paste what the peers need as evidence.")
 
-    def _remote_review_files(self, names: list, read_repos: list | None, upstream_sources: list | None) -> None:
-        """REMOTE_REPO_UNSUPPORTED (#18 stage 2, t-d9e1d6 P2) when a review names a reviewer on
-        another machine together with read repos or upstream files: such a reviewer gets the
-        pinned head's files and the diff, and nothing else is sent to it."""
-        there = [n for n in names if cfg.is_remote(n)]
-        if there and (read_repos or upstream_sources):
-            raise BusError("REMOTE_REPO_UNSUPPORTED",
-                           f"{', '.join(there)} {'is' if len(there) == 1 else 'are'} on another machine: a "
-                           "reviewer there gets the diff and a copy of the pinned head, but no read repos or "
-                           "upstream files. Leave those out and paste what the reviewers need as evidence, or "
-                           "use this machine's agents.")
-
-    def _remote_review_search(self, names: list, repo_path: str) -> None:
+    def _remote_review_search(self, names: list, repo_path: str, read: list[dict] | None = None) -> None:
         """REMOTE_REPO_UNSUPPORTED when a review of a repository whose config turns web search
-        off names a reviewer on another machine (codex-2 on #383).  That setting keeps every
-        agent's queries about the repository off the web; the other machine launches its CLI
-        with its own settings, and nothing in the protocol yet makes it hold to this one."""
+        off, or one with such a read repo (``read``, #432), names a reviewer on another machine
+        (codex-2 on #383).  That setting keeps every agent's queries about the repository off the
+        web; the other machine launches its CLI with its own settings, and nothing in the
+        protocol yet makes it hold to this one."""
         there = [n for n in names if n and cfg.is_remote(n)]
-        if there and not self.config.repo_web_search(repo_path):
+        off = next((r for r in (repo_path, *(x["repo"] for x in read or [])) if not self.config.repo_web_search(r)),
+                   None)
+        if there and off:
+            which = "this repository's config" if off == repo_path else f"the config of its read repo {off}"
             raise BusError("REMOTE_REPO_UNSUPPORTED",
-                           f"{', '.join(there)} {'is' if len(there) == 1 else 'are'} on another machine, and this "
-                           "repository's config turns web search off (`web_search: false`), which agent-bus can't "
-                           "enforce there. Use this machine's agents.")
+                           f"{', '.join(there)} {'is' if len(there) == 1 else 'are'} on another machine, and "
+                           f"{which} turns web search off (`web_search: false`), which agent-bus can't "
+                           "enforce there. Use this machine's agents"
+                           + ("." if off == repo_path else ", or leave that read repo out."))
 
     def _admit_review(self, names: list[str]) -> dict | None:
         """The admission probe for a review request's reviewers on other machines, made before
@@ -811,31 +811,38 @@ class Service:
         known = getattr(self, "_reprobe", None)
         if known is None:
             return _Discover(there)
-        asked = {a: dict(known.get(a) or {}) for a in there}
-        self._admit_remote(there, asked, review=True)
+        asked = _Asked({a: dict(known.settings.get(a) or {}) for a in there})
+        asked.reads = known.reads
+        self._admit_remote(there, asked, review=True, reads=known.reads)
         return asked
 
     def _check_admitted(self, probed: dict | None, tid: str | None) -> None:
         """Last in the transaction that commits a review request, whichever thread it landed
         on and by whichever path: the settings each remote reviewer's pass will run with there
-        must be the ones its machine was asked about.  If none was asked yet, or they differ,
-        ``_Reprobe``: nothing is committed (no job, no retry spent), and the request is made
-        again asking about them."""
+        must be the ones its machine was asked about, and so must whether the thread has read
+        repos or upstream files, which only its stored refs say on a follow-up (#432).  If none
+        was asked yet, or they differ, ``_Reprobe``: nothing is committed (no job, no retry
+        spent), and the request is made again asking about them."""
         if probed is None or tid is None:
             return  # no remote reviewer; or no such thread, which the caller refuses next
-        kept = (self.bus.thread(tid)["refs"] or {}).get("peer_settings") or {}
+        refs = self.bus.thread(tid)["refs"] or {}
+        if refs.get("repo"):
+            self._remote_review_search(list(probed), refs["repo"], refs.get("read_repos"))
+        kept, reads = refs.get("peer_settings") or {}, bool(refs.get("read_repos") or refs.get("upstream_sources"))
         actual = {a: dict(kept.get(a) or {}) for a in probed}
-        if isinstance(probed, _Discover) or actual != probed:
-            raise _Reprobe(actual)
+        if isinstance(probed, _Discover) or actual != probed or reads != probed.reads:
+            raise _Reprobe(actual, reads)
 
-    def _admit_remote(self, addresses: list[str], overrides: dict | None = None, review: bool = False) -> None:
+    def _admit_remote(self, addresses: list[str], overrides: dict | None = None, review: bool = False,
+                      reads: bool = False) -> None:
         """The admission probe (#18): ask the machine of each ``agent@host`` in ``addresses``
         whether it can take a turn, before anything is created or queued; never inside a
         transaction.  Fails with HOST_UNREACHABLE, REMOTE_VERSION_MISMATCH, AGENT_UNAVAILABLE,
         ISOLATION_UNVERIFIED or USAGE_EXHAUSTED.  A harness with no live isolation check can't
         take remote turns at all, which needs no network to say.  ``review``: the machine must
         also take reviews (stage 2); one whose agent-bus is from before them is a
-        REMOTE_VERSION_MISMATCH, and is sent nothing of the change."""
+        REMOTE_VERSION_MISMATCH, and is sent nothing of the change; and with ``reads``, one from
+        before read repos and upstream files crossed (#432)."""
         from . import isolation, remote
         there = [a for a in addresses if cfg.is_remote(a)]
         for a in there:
@@ -849,7 +856,7 @@ class Service:
             # peer_settings), so a limit on one model is asked about for that model.
             remote.admit(self.config, there, settings={
                 a: self.config.check_settings(a, (overrides or {}).get(a)) for a in there},
-                need=remote.REVIEW if review else None)
+                need=((remote.REVIEW,) if review else ()) + ((remote.REVIEW_READS,) if reads else ()))
 
     def _isolation_check(self, agent: str, repo: str | None, read: list[dict] | None, kind: str) -> None:
         why = self._isolation_refusal(agent, repo, read, kind)
@@ -1054,7 +1061,7 @@ class Service:
                         model, effort, reviewers, peer_settings, thread, testing, evidence, review_only,
                         read_repos, upstream_sources, change_thread)
                 except _Reprobe as e:
-                    self._reprobe = e.settings
+                    self._reprobe = e
             raise BusError("REVIEW_BUSY", "the review's settings kept changing while its reviewer's machine was "
                                           "being asked; request again")
         finally:
@@ -1102,8 +1109,6 @@ class Service:
             raise ValueError(f"testing must be a note of at most {MAX_TESTING_NOTE} characters")
         testing = (testing.strip() or None) if testing is not None else None
         # Read-only items shown to every reviewer of the thread (#114); a later request may amend them (#265).
-        self._remote_review_files([reviewer, *(reviewers if isinstance(reviewers, list) else [])],
-                                  read_repos, upstream_sources)
         evidence = ev.check(evidence)
         if reviewers is not None:
             if reviewer is not None:
@@ -2595,7 +2600,7 @@ class Service:
             # A review's reviewers on other machines too (stage 2).
             refs = before["refs"] or {}
             self._admit_remote(refs.get("reviewers") or [refs.get("reviewer")], refs.get("peer_settings"),
-                               review=True)
+                               review=True, reads=bool(refs.get("read_repos") or refs.get("upstream_sources")))
         # One transaction from reading the thread to reopening it, so an automatic resume
         # (or its worker) can't change it in between; the worker starts after the commit.
         self._launch_later = []

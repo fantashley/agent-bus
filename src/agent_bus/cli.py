@@ -482,7 +482,9 @@ def cmd_remote_agents(conf: cfg.Config, args: argparse.Namespace) -> int:
             continue
         # Reviews need a host whose agent-bus has them (#18 stage 2): said here, so an older one
         # is found before a review is refused with REMOTE_VERSION_MISMATCH.
-        reviews = ("discussions and reviews" if remote.REVIEW in h["capabilities"] else
+        reviews = ("discussions and reviews" if remote.REVIEW_READS in h["capabilities"] else
+                   "discussions and reviews, but none with read_repos or upstream_sources: update its agent-bus for "
+                   "those" if remote.REVIEW in h["capabilities"] else
                    "discussions only: its agent-bus is from before remote reviews, update it to review there")
         print(f"{alias} ({where}): agent-bus {h['agent_bus']} on {h['platform']} ({reviews})")
         for name, a in h["agents"].items():

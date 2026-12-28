@@ -361,12 +361,12 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
         the .github/workflows/ files a pass's diff touches are shown whole in its prompt),
         symlinks and submodules, which it reads on its own machine: it has no repository or
         history, and it is read-only whatever the repo's peer_commands says, so give your
-        commands and results in `testing` and anything else it needs in `evidence`. Such a
-        review takes no read_repos or upstream_sources, and no repo whose config turns web
-        search off (REMOTE_REPO_UNSUPPORTED). Its host is
+        commands and results in `testing` and anything else it needs in `evidence`. The
+        review's read_repos and upstream_sources are sent to it too. Such a review takes no
+        repo or read repo whose config turns web search off (REMOTE_REPO_UNSUPPORTED). Its host is
         asked first, so the request can fail up front (HOST_UNREACHABLE, ISOLATION_UNVERIFIED,
-        or REMOTE_VERSION_MISMATCH when its agent-bus is from before remote reviews). A pass
-        whose diff or tree is over the size caps isn't sent: the thread waits for the human
+        or REMOTE_VERSION_MISMATCH when its agent-bus is too old for the review). A pass
+        whose diff or files are over the size caps isn't sent: the thread waits for the human
         with a notice saying which.
 
         Give `reviewers` (a list) instead of `reviewer` when several agents must all approve.

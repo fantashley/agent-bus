@@ -21,6 +21,7 @@ answer, and no ``review`` operation.  REMOTE_READY=<json> and REMOTE_TREE=<json>
 review's ``ready`` and ``tree`` frames with those keys merged in; REMOTE_FRAMES=<file> appends
 every frame type it writes to that file; REMOTE_SCOPE_WAIT=<s> is how long a review waits for
 its scope's lock, and REMOTE_MAX_TREES=<n> how many scopes' trees it keeps.
+REMOTE_NO_READS=1 makes it one from before reviews could have a second tree (#432).
 REMOTE_INSTEAD=ready|tree makes it answer with a well-formed approving result in place of that
 frame, and exit cleanly: a verdict from a runner that was never given the review.
 """
@@ -74,6 +75,10 @@ if os.environ.get("REMOTE_STAGE1"):
 
     real_run = remote._Runner.run
     remote._Runner.run = run_only
+
+if os.environ.get("REMOTE_NO_READS"):
+    remote.CAPABILITIES = (remote.REVIEW,)
+    remote.REVIEW_KEYS = remote.REVIEW_KEYS - {"reads"}
 
 if os.environ.get("REMOTE_SCOPE_WAIT"):
     remote.SCOPE_WAIT_S = float(os.environ["REMOTE_SCOPE_WAIT"])

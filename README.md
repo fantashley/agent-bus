@@ -1726,7 +1726,8 @@ usage-limit and isolation caches.
 | Discussions without files (`ask`, `start_discussion`, `advance_discussion`, `resume`), and their debriefs | yes |
 | The discussion's or review's `evidence` | yes: it is part of the prompt |
 | Reviews (`request_review`, alone or among several `reviewers`, `review_only` too, and `agent-bus pr --reviewers` when it is named), and their debriefs | yes, read-only: the diff and a copy of the pinned head are sent to it ([below](#reviews-by-an-agent-on-another-machine)) |
-| A review with `read_repos` or `upstream_sources`, or of a repository whose config sets `web_search: false` | refused up front: `REMOTE_REPO_UNSUPPORTED` |
+| A review's `read_repos` and `upstream_sources` | yes: copies of them are sent too |
+| A review of a repository, or with a read repo, whose config sets `web_search: false` | refused up front: `REMOTE_REPO_UNSUPPORTED` |
 | A discussion with `repo`, `read_repos` or `upstream_sources` | refused up front: `REMOTE_REPO_UNSUPPORTED` |
 | Commands in reviews (`peer_commands`), writable changes (`agent-bus change`), head builds | not for remote agents: a remote reviewer never runs tests or builds |
 | Default rosters | never: a remote agent joins only when named, so a laptop that is asleep never stalls a discussion |
@@ -1734,7 +1735,7 @@ usage-limit and isolation caches.
 
 Nothing is read from a checkout on the other machine, which might be on another commit or not
 exist at all. A discussion sends only its prompt: paste what the peers need as evidence. A review
-also sends the head's files.
+also sends the head's files, and those of its read repos and upstream sources.
 
 ### Reviews by an agent on another machine
 
@@ -1749,39 +1750,51 @@ of the repository, and the commits needn't be pushed anywhere.
   [read repos' copies](#other-repos-to-read) leave out, at any depth and in any case), symlinks
   and submodules. The prompt says how many files were left out; changes to them are still in
   the diff.
-- **What the reviewer has.** Those files at `head/` in its private scratch directory on its
-  machine, read-only, with no execute bit, next to nothing else: no repository, no history and
+- **Read repos and upstream files** (#432, t-c454df). A review with `read_repos` or
+  `upstream_sources` sends a second tree, made from this machine's own copies of them: the
+  pinned commits' files under the same exclusions, and the fetched files. This machine fetches the
+  upstream files, not the reviewer's. The prompt names a read repo by its directory's name, never its
+  path. A copy that couldn't be made here (a file GitHub doesn't have, a partial clone) is named
+  in the prompt as missing, as for a reviewer on this machine. A read repo off the allowlist
+  stops the pass before anything is sent.
+- **What the reviewer has.** Those files at `head/`, and the second tree at `reads/`, in its
+  private scratch directory on its machine, read-only, with no execute bit, next to nothing else: no repository, no history and
   no other commit, so its prompt offers no `git` or `jj` commands and names no path of this
   machine. Its turns are **read-only**: it never runs tests, builds or any command from the
   tree, whatever `peer_commands` says here.
 - **The whole change or no pass.** A remote reviewer can't read around a gap, so a pass is
   refused, with nothing sent, when the diff is over `max_diff_bytes`, when the head's tree
   (after the files left out) is over either machine's `max_snapshot_bytes`, 256 MiB or 50,000
-  files, or when a file name isn't valid UTF-8. The review then waits as `needs_human`, and its
+  files, or when a file name isn't valid UTF-8. The read repos and upstream files together have
+  the same caps again, of their own, and the same rule. The review then waits as `needs_human`, and its
   notice says which: raise the cap, split the change, or use a reviewer on this machine.
 - **Follow-ups.** A new head resumes the reviewer's own conversation there with the interdiff
   and sends the new head's tree, which replaces the old one at `head/`. A repair, wrap-up or
   pushback turn on the same head sends nothing again: the other machine hashes the tree it
-  holds, and only one that still matches is reused. If it no longer has the conversation, the
+  holds, and only one that still matches is reused. The same check spares the read repos and upstream
+  files, which are pinned when the review starts, on every later pass. If it no longer has the conversation, the
   pass starts a new one with the whole diff. A debrief sends no files.
 - **The gate.** As for a discussion: the other machine's own passing `doctor --live` evidence
   for its read-only launch, no waiver, asked when the review is requested or resumed and again
   before every turn. It is asked first and sent the prompt and the tree only once it has said it
   will run the turn. A machine whose agent-bus is from before remote reviews is refused at the
-  request (`REMOTE_VERSION_MISMATCH`) and sent nothing; `agent-bus agents --host <alias>` says
+  request (`REMOTE_VERSION_MISMATCH`) and sent nothing, as is one from before `read_repos` and
+  `upstream_sources` could be sent when the review has any (one that was downgraded since refuses
+  the turn before it is sent anything of the thread); `agent-bus agents --host <alias>` says
   which hosts take reviews.
 - **Which build.** A review with a reviewer on another machine is run by the installed agent-bus
   with its installed prompts on both machines, in a repository listed in `self_hosted_reviews`
   or `self_hosted_prompts` too: the head's own build isn't used, and the prompt says so.
-- **Not in a remote review:** `read_repos`, `upstream_sources`, commands, and check-ins partway
-  through a pass. A repository whose config turns web search off (`"web_search": false`) takes
+- **Not in a remote review:** commands, and check-ins partway through a pass. A repository, or a
+  read repo, whose config turns web search off (`"web_search": false`) takes
   no remote reviewer at all: the other machine launches its CLI with its own settings, and
   nothing yet makes it hold to that one. No text of the diff is left out, so a large data
   file or lockfile isn't summarized as it is for a reviewer on this machine; generated files
   still come last, and binary files in one list.
 
-On the other machine a review leaves, besides what a discussion leaves, that one `head/` tree
-per review thread and reviewer. It holds 32 of them at most, unfinished uploads included: a new
+On the other machine a review leaves, besides what a discussion leaves, that one `head/` tree,
+and `reads/` when the review has one, per review thread and reviewer. It holds the trees of 32 at
+most, unfinished uploads included: a new
 one takes the place of the one used longest ago (which is sent again if its review continues),
 never of one a turn is reading, and when all 32 are in use the upload is refused and the pass
 waits for its retry. A thread's scratch directory is removed after 30 days without a turn.
@@ -1840,7 +1853,8 @@ remote agents at all.
   absolute, no tool configuration, also under a spelling a filesystem would fold into one),
   takes each file once, in order, with its length and SHA-256, writes only new files under its
   own scratch directory, never through a link, and hashes the result from disk before any turn
-  reads it. Anything else ends the upload with nothing kept. Nothing in the tree is run, and
+  reads it. Files of read repos and upstream sources may sit only in the places for them, the
+  latter within the size limits they were fetched under. Anything else ends the upload with nothing kept. Nothing in the tree is run, and
   it is never the directory the CLI starts in, so no hook, instruction file or MCP config in a
   change under review can load there.
 - A session id proves nothing by itself: the other machine resumes only a conversation it
@@ -1888,8 +1902,8 @@ remote agents at all.
   refusals say so. A limit on one model is kept for that model, and the discussion's own model
   setting is what is asked about.
 
-**Not yet** (later stages of #18): repo-backed discussions, read repos and upstream files for
-remote agents, commands in a remote review, usage totals for
+**Not yet** (later stages of #18): repo-backed discussions, read repos and upstream files in
+a remote agent's discussions, commands in a remote review, usage totals for
 remote turns in `agent-bus usage` (a turn's tokens are in its `turn_end` event), an automatic
 resume when a host comes back, a Rex transport, acting as the human from another machine, mail
 and `stream` across machines.

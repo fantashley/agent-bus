@@ -97,7 +97,8 @@ def test_a_session_with_no_record_gets_the_note_in_full(env, no_spawn, monkeypat
 
 def test_a_note_unlike_the_sessions_gets_it_in_full(env, no_spawn, monkeypatch):
     real = Worker.reads_digest
-    monkeypatch.setattr(Worker, "reads_digest", lambda self, t, note: real(self, t, note + str(self.job["id"])))
+    monkeypatch.setattr(Worker, "reads_digest", lambda self, t, note, agent=None: real(
+        self, t, note + str(self.job["id"]), agent))
     _, (_, followup, debrief) = review(env, monkeypatch, "codex")
     for p in (followup, debrief):
         assert FULL_READ in p and FULL_UP in p
