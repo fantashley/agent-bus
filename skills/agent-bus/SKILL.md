@@ -99,6 +99,10 @@ Peers start cold: they know only what you give them and what they find in the re
   web searches about it can contradict each other. If the change relies on such a fact, run the
   command and paste it with its output (`lastcomm --help`, `systemd-analyze security <unit>`):
   one line of output can save a reviewer a whole pass of searching.
+- **Write out the full address of a public page a peer should open** (in the question, `focus`,
+  `evidence` or a note). With web search on, Antigravity can open only such addresses, its own
+  search results and links on pages it opened. A page behind a sign-in or on a private network
+  can't be opened: paste its text.
 - **Settings from elsewhere go in `evidence` too.** When the change's behavior depends on
   configuration set in another repository or system (a scrape interval, a timeout, a feature
   flag), paste the relevant excerpt and say where it is from: reviewers can't confirm it by

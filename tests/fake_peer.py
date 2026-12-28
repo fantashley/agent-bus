@@ -179,6 +179,18 @@ if os.environ.get("FAKE_SEARCH") and os.environ.get("FAKE_SEARCH_OUT"):
             "open(os.environ['FAKE_SEARCH_OUT'], 'a').write(json.dumps(r) + '\\n')\n")
     subprocess.run([sys.executable, "-c", code], env={**os.environ, "PYTHONPATH": src}, stdin=subprocess.DEVNULL)
 
+if os.environ.get("FAKE_PAGE") and os.environ.get("FAKE_PAGE_OUT"):
+    # The same for open_page (#462), its fetch replaced: every address answers with one page.
+    import subprocess
+    src = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
+    code = ("import json, os; from agent_bus import openpage\n"
+            "openpage.fetch = lambda g, url: {'url': url, 'title': '', 'cut': False,\n"
+            "    'parts': [{'text': 'PAGE', 'links': []}]}\n"
+            "for url in os.environ['FAKE_PAGE'].split():\n"
+            "    r = {**openpage.call(url), 'asked': url, 'spec': os.environ.get(openpage.SPEC_ENV)}\n"
+            "    open(os.environ['FAKE_PAGE_OUT'], 'a').write(json.dumps(r) + '\\n')\n")
+    subprocess.run([sys.executable, "-c", code], env={**os.environ, "PYTHONPATH": src}, stdin=subprocess.DEVNULL)
+
 if os.environ.get("FAKE_REPLAY") and agent in os.environ.get("FAKE_REPLAY_AGENTS", "").split(","):
     sys.stdout.write(open(os.environ["FAKE_REPLAY"]).read())
     sys.exit(int(os.environ.get("FAKE_REPLAY_EXIT", "1")))

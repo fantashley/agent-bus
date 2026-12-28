@@ -438,6 +438,11 @@ def test_a_part_lists_only_the_addresses_it_shows_whole(split):
             a in p["text"] for p in parts) == 1
 
 
+def test_an_address_too_long_for_a_part_is_split_as_text():
+    parts = w.read("https://x.example.com/#" + "\u4e2d" * 5000, "text", "https://docs.example.com/")[1]
+    assert len(parts) > 1 and all(w._size(p["text"]) <= w.MAX_PART and p["links"] == [] for p in parts)
+
+
 def test_links_before_the_main_part_dont_use_up_its_own():
     head = "".join(f"<a href='/n{i}'>n{i}</a> " for i in range(w.MAX_LINKS + 5))
     page = f"<div>{head}</div><main><p>{'text ' * 60}</p><a href='/in'>in</a></main>"

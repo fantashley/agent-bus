@@ -579,7 +579,8 @@ class Service:
             turn = turns.get(agent)
             if turn is None:
                 continue
-            if kind == "profile":  # bookkeeping, for a later debrief (``Worker.note_profile``)
+            # Bookkeeping, for a later debrief or turn (``Worker.note_profile``, ``Worker.note_given``).
+            if kind in ("profile", "given"):
                 continue
             if kind == "turn_limit":
                 # Bookkeeping, not activity: the CLI starts right after it (a fresh-session
@@ -762,8 +763,8 @@ class Service:
             # A worker launches a review's commands turn from the checkout, its PATH anchored there
             # (``Worker.run_cli``): so is the launch described here (codex-8 on PR #347).
             ad.launch_dir = repo
-            errors.insert(0, isolation.gate(self.bus, self.config, ad, "commands", where, cwd, ad.commands_path(dirs),
-                                            dirs)["error"])
+            errors.insert(0, isolation.gate_pages(self.bus, self.config, ad, "commands", where, cwd,
+                                                  ad.commands_path(dirs), dirs)[0]["error"])
         return errors[0] if all(errors) else None
 
     def _remote_only_discussions(self, names: list, what: str) -> None:
