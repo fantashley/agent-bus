@@ -303,6 +303,26 @@ def ensure(thread_id: str, sources: list[dict], max_bytes: int, cancelled: Calla
         return copy
 
 
+_PLAIN = re.compile(  # the reasons a file has no copy that are agent-bus's own words throughout
+    r"HTTP \d+|the \d+ s fetch deadline passed|its response was cut short \(\d+ of \d+ bytes\)|over \d+ (KiB|bytes)"
+    r"( \(what is left of the \d+ (KiB|bytes) the files may take together\))?"
+    + "|" + re.escape(NOT_FOUND) + r"(; nor is [0-9a-f]+ a tag object there)?")
+_AT_TAG = re.compile(r"([0-9a-f]+ is a tag object, which points at commit [0-9a-f]+; the file at that commit: )(.*)",
+                     re.DOTALL)
+
+
+def plain(why: str) -> str:
+    """``why`` (a ``failed`` entry) for a reader on another machine (#432): as it is when it is
+    all fixed words, else without what an exception said, which can hold a path of this
+    machine's (codex-1 on #461)."""
+    tag = _AT_TAG.fullmatch(why)
+    if tag:
+        return tag[1] + plain(tag[2])
+    if _PLAIN.fullmatch(why):
+        return why
+    return NOT_FOUND if why.startswith(NOT_FOUND) else "it could not be fetched"
+
+
 def _fetch_one(src: dict, limit: int, deadline: float, fetcher: Callable[[dict, int, float], bytes],
                resolver: Callable[[str, str, float], str | None], tags: dict, resolved: dict) -> bytes:
     """``src``'s bytes; on a 404, at the commit its id points at when that is a tag object's

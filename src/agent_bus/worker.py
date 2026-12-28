@@ -642,6 +642,7 @@ class Worker:
             if "_inputs" not in self.__dict__:
                 reads = self._make_read_copies(t, entries) if entries else []
                 up = self._make_upstream_copy(t, sources) if sources else None
+                self._made_inputs = reads, up  # where they were made, for ``remote_reads``
                 self._inputs = self.in_slot(t, reads, up)
             return self._inputs
 
@@ -727,6 +728,8 @@ class Worker:
             return self._deps
 
     def _runs_commands(self, agent: str | None) -> bool:
+        if agent and cfg.is_remote(agent):
+            return False  # read-only on its own machine, whatever its harness could do here (#18)
         try:
             ad = ADAPTERS[self.config.harness_of(agent)] if agent else None
         except (KeyError, ValueError):
@@ -769,7 +772,8 @@ class Worker:
         if self._slot is not None:
             snapshot.give_slot(self._slot)
             self._slot = self._deps = None
-            self.__dict__.pop("_inputs", None)
+            for name in ("_inputs", "_made_inputs", "_remote_reads"):
+                self.__dict__.pop(name, None)
 
     def _make_read_copies(self, t: dict, entries: list[dict]) -> list[snapshot.ReadCopy]:
         held = True
@@ -870,13 +874,51 @@ class Worker:
         except BusError as e:  # never what fails a turn
             self.event("error", f"upstream sources notice not posted: {e.code}: {e.message}")
 
-    def upstream_note(self, t: dict) -> str:
+    def reads_for(self, t: dict, agent: str | None) -> tuple[list[snapshot.ReadCopy], snapshot.ReadCopy | None]:
+        """``read_inputs`` as ``agent``'s prompts name them.  For one on another machine (#432,
+        t-c454df P3) the copies are the ones sent to it (``remote_reads``): at ``reads/`` in its
+        working directory, with what was sent of each and what was left out, a read repo by its
+        directory's name, and a missing copy's reason in fixed words, since the real one can hold
+        a path of this machine's (the ``snapshot`` events have it)."""
+        reads, up = self.read_inputs(t)
+        if not agent or not cfg.is_remote(agent):
+            return reads, up
+        reads, up = self._made_inputs if reads or up is not None else (reads, up)
+        sent = {i.name: i for i in self.remote_reads(t)[2]}
+        names = [os.path.basename(c.repo.rstrip("/")) or "repository" for c in reads]
+
+        out = []
+        for i, c in enumerate(reads):
+            label = names[i] + (f" (#{i + 1})" if names.count(names[i]) > 1 else "")
+            got = sent.get(f"r{i}")
+            there = got is not None and bool(got.sent)  # the runner makes a directory only for a file
+            out.append(dataclasses.replace(
+                c, repo=label, path=f"{remotetree.READS}/r{i}" if there else None, files=got.sent if there else [],
+                excluded=c.excluded + (got.excluded if got else 0), skipped=c.skipped + (got.skipped if got else 0),
+                reason="" if there else prompts.REMOTE_READS_EMPTY if got else prompts.REMOTE_READS_NONE))
+        if up is None:
+            return out, None
+        failed = {at: upstream.plain(why) for at, why in up.failed.items()}
+        files = []
+        for i, s in enumerate((t.get("refs") or {}).get("upstream_sources") or []):
+            got, at = sent.get(f"u/{i}"), upstream.local(s)
+            if got and got.sent:
+                files.append(at)
+            elif got:
+                failed[at] = prompts.REMOTE_READS_CONFIG
+        return out, dataclasses.replace(up, path=f"{remotetree.READS}/u" if files else None, files=files, failed=failed,
+                                        reason="" if files else prompts.REMOTE_READS_NONE)
+
+    def upstream_note(self, t: dict, agent: str | None = None) -> str:
         """Where the peer reads the thread's upstream source files (#300), each by its full
-        path (at most upstream.MAX_SOURCES, so every peer gets the list), or why it can't."""
+        path (at most upstream.MAX_SOURCES, so every peer gets the list), or why it can't.
+        ``agent``: whose prompt it is for (``reads_for``)."""
         sources = (t.get("refs") or {}).get("upstream_sources") or []
         if not sources:
             return ""
-        copy = self.upstream_copy(t)
+        copy = self.reads_for(t, agent)[1]
+        remote_at = ({upstream.local(s): f"{i}/{s['path']}" for i, s in enumerate(sources)}
+                     if agent and cfg.is_remote(agent) else {})
 
         def where(s: dict) -> str:
             at = upstream.local(s)
@@ -886,7 +928,7 @@ class Worker:
                 return prompts.UPSTREAM_NONE
             if at not in copy.files:
                 return prompts.UPSTREAM_FAILED.format(reason=copy.failed.get(at) or "it could not be fetched")
-            out = prompts.UPSTREAM_AT.format(path=os.path.join(copy.path, at))
+            out = prompts.UPSTREAM_AT.format(path=os.path.join(copy.path, remote_at.get(at, at)))
             if at in copy.resolved:
                 out += prompts.UPSTREAM_TAG.format(commit=copy.resolved[at], tag=s["commit_id"])
             return out
@@ -896,36 +938,44 @@ class Worker:
             reason=copy.reason or "it could not be made")
         return prompts.UPSTREAM_SOURCES.format(host=upstream.HOST, files="\n".join(lines), why=reason)
 
-    def read_note(self, t: dict, lists_files: bool = True, resumed: str | None = None) -> str:
-        """The read repos' note (``_read_note``) and the upstream sources' (``upstream_note``).
+    def read_note(self, t: dict, lists_files: bool = True, resumed: str | None = None,
+                  agent: str | None = None) -> str:
+        """The read repos' note (``_read_note``) and the upstream sources' (``upstream_note``),
+        for ``agent`` (``reads_for``; a debrief on another machine: REMOTE_READS_DEBRIEF).
         ``resumed``: the peer whose saved session takes this prompt (a resumed follow-up,
         pushback, discussion round or debrief).  When the note reads as that session was given it
         (reads_baseline), whatever the copies' paths, it is cut to where the copies are now
         (READ_REPOS_SAME, UPSTREAM_SAME: #361); only while every copy is whole, so a file
         missing now is always named.  A session with no record (an earlier build's, or one
         that never had a copy: codex-3 of #118) gets it in full."""
-        full = self._read_note(t, lists_files) + self.upstream_note(t)
+        refs = t.get("refs") or {}
+        there = bool(agent and cfg.is_remote(agent) and (refs.get("read_repos") or refs.get("upstream_sources")))
+        if there and self.debriefing:
+            return prompts.REMOTE_READS_DEBRIEF  # no tree is sent, so nothing is copied or fetched here
+        full = self._read_note(t, lists_files, agent) + self.upstream_note(t, agent)
+        if there:
+            full += prompts.REMOTE_READS_WHERE
         if not resumed or not full:
             return full
-        reads, up = self.read_inputs(t)
+        reads, up = self.reads_for(t, agent)
         if not all(c.path for c in reads) or (up is not None and (not up.path or up.failed)):
             return full
-        if self.reads_baseline(resumed) != self.reads_digest(t, full):
+        if self.reads_baseline(resumed) != self.reads_digest(t, full, agent):
             return full
         out = ""
         if reads:
             out += prompts.READ_REPOS_SAME.format(repos="\n".join(
                 prompts.READ_REPO_SAME.format(repo=c.repo, commit=c.commit[:12], path=c.path) for c in reads))
         if up is not None:
-            out += prompts.UPSTREAM_SAME.format(n=len(up.files), path=up.path)
-        return out
+            out += (prompts.UPSTREAM_SAME_REMOTE if there else prompts.UPSTREAM_SAME).format(n=len(up.files), path=up.path)
+        return out + (prompts.REMOTE_READS_WHERE if there else "")
 
-    def reads_digest(self, t: dict, note: str) -> str | None:
+    def reads_digest(self, t: dict, note: str, agent: str | None = None) -> str | None:
         """``note`` (a full read_note) as a digest, whatever the copies' paths (they can move
         between jobs: a read slot, #17), for reads_baseline; None for no note."""
         if not note:
             return None
-        reads, up = self.read_inputs(t)
+        reads, up = self.reads_for(t, agent)
         for p in sorted({c.path for c in [*reads, up] if c is not None and c.path}, key=len, reverse=True):
             note = note.replace(p, "<copy>")
         return hashlib.sha256(note.encode("utf-8", "surrogateescape")).hexdigest()[:32]
@@ -937,8 +987,7 @@ class Worker:
         refs = t.get("refs") or {}
         if not session or not (refs.get("read_repos") or refs.get("upstream_sources")):
             return
-        note = self._read_note(t, self.lists_files(agent)) + self.upstream_note(t)
-        digest = self.reads_digest(t, note)
+        digest = self.reads_digest(t, self.read_note(t, self.lists_files(agent), agent=agent), agent)
         if digest:
             self.event("reads", json.dumps({"session": session, "hash": digest}, sort_keys=True), agent)
 
@@ -955,13 +1004,13 @@ class Worker:
             return None
         return rec.get("hash") if isinstance(rec.get("hash"), str) else None
 
-    def _read_note(self, t: dict, lists_files: bool = True) -> str:
+    def _read_note(self, t: dict, lists_files: bool = True, agent: str | None = None) -> str:
         """Where the peer reads the thread's other repositories (#118): each one's commit and
         copy (or why there is none), with each copy's files for a peer that can't list
         directories, sharing one MAX_LISTING.  In every prompt, a resumed session's too: a copy
         this job could make may not be one an earlier job could, or the other way round
         (codex-3)."""
-        copies = self.read_copies(t)
+        copies = self.reads_for(t, agent)[0]
         if not copies:
             return ""
         lines, lists = [], ""
@@ -1704,6 +1753,39 @@ class Worker:
             self.set_peer_session(agent, res.external_id)
         return res
 
+    def remote_policy(self, agent: str, t: dict) -> TurnResult | None:
+        """Why no turn of a review's (or its debrief's) may go to ``agent``'s machine as the config
+        is now, or None.  Read afresh, not as when this job started: in a review by several, an
+        earlier reviewer's pass can take long, and what crosses can't be taken back (codex-2 on
+        #461).
+
+        The repository and each read repo must still be allow-listed (``refuse_repo`` parks a job
+        that starts without), and none may turn web search off: that can't be enforced on another
+        machine, whose CLI runs with its own settings (codex-2 on #383), so no turn about it goes
+        there, a resumed one or a debrief included, whatever the config said when it was
+        requested."""
+        if t["kind"] != "review":
+            return None
+        try:
+            conf = cfg.Config.load()
+        except (OSError, ValueError, BusError) as e:
+            why = f"REPO_NOT_ALLOWED: {agent}'s turn wasn't sent: the config can't be read ({type(e).__name__})"
+        else:
+            repos = [r for r in (t["repo"], *self.read_repo_paths(t)) if r]
+            gone = next((r for r in repos if not conf.repo_allowed(r)), None)
+            off = next((r for r in repos if not conf.repo_web_search(r)), None)
+            if gone:
+                why = (f"REPO_NOT_ALLOWED: {agent}'s turn wasn't sent: {gone} is no longer in the agent-bus repo "
+                       f"allowlist ({cfg.config_path()})")
+            elif off:
+                whose = "the repository" if off == t["repo"] else f"the read repo {off}"
+                why = (f"REMOTE_REPO_UNSUPPORTED: {agent} is on another machine, and the config of {whose} turns web "
+                       "search off, which can't be enforced there")
+            else:
+                return None
+        self.event("error", why, agent)
+        return TurnResult(ok=False, refused=True, launched=False, error=why)
+
     def remote_turn(self, agent: str, prompt: str, resume: bool = True, fresh_prompt: str | None = None,
                     resume_only: bool = False, purpose: str = "pass", stage: str | None = None,
                     timeout: float | None = None, snap: snapshot.Snapshot | None = None) -> TurnResult:
@@ -1712,37 +1794,33 @@ class Worker:
         machine keeps everything about the thread: the session to resume, the delivery cursor,
         and who said what (the address it scheduled, as peer data, whatever comes back).
 
-        A discussion without files, a review without read repos or upstream files (stage 2,
-        t-d9e1d6 P2), or the debrief of either: anything else is refused before the pipe opens
-        (REMOTE_REPO_UNSUPPORTED), as the request was.  A review's turn also sends the head's
-        files (``remote_tree``, from ``snap``), which the other machine reads as ``head/``; it is
-        always read-only there.  A turn that gave no acceptable result (REMOTE_UNREACHABLE) posts
-        nothing, keeps the pinned session and is never retried in a fresh session; in a
-        discussion it keeps the peer out of the later rounds until `agent-bus resume`, like
-        format drift, and a review's pass parks for its one retry."""
+        A discussion without files, a review (stage 2, t-d9e1d6 P2), or the debrief of either:
+        anything else is refused before the pipe opens (REMOTE_REPO_UNSUPPORTED), as the request
+        was.  A review's turn also sends the head's files (``remote_tree``, from ``snap``), which
+        the other machine reads as ``head/``, and the thread's read repos and upstream files
+        (``remote_reads``, #432), as ``reads/``; it is always read-only there.  A turn that gave
+        no acceptable result (REMOTE_UNREACHABLE) posts nothing, keeps the pinned session and is
+        never retried in a fresh session; in a discussion it keeps the peer out of the later
+        rounds until `agent-bus resume`, like format drift, and a review's pass parks for its one retry."""
         t = self.thread()
         refs = t["refs"] or {}
         files = refs.get("read_repos") or refs.get("upstream_sources")
-        if t["kind"] not in ("discussion", "review") or files or (t["kind"] == "discussion" and t["repo"]):
+        if t["kind"] not in ("discussion", "review") or (t["kind"] == "discussion" and (t["repo"] or files)):
             self.event("error", f"REMOTE_REPO_UNSUPPORTED: {agent} can't take this turn", agent)
             return TurnResult(ok=False, refused=True, launched=False,
                               error=f"REMOTE_REPO_UNSUPPORTED: {agent} is on another machine, which takes part only "
-                                    "in discussions without a repo, and in reviews, neither with read repos or "
-                                    "upstream files")
-        if t["kind"] == "review" and t["repo"] and not self.config.repo_web_search(t["repo"]):
-            # The repository's ``web_search: false`` can't be enforced on another machine, whose
-            # CLI runs with its own settings (codex-2 on #383): no turn about it goes there, a
-            # resumed one or a debrief included, whatever the config said when it was requested.
-            self.event("error", f"REMOTE_REPO_UNSUPPORTED: {agent} can't take this turn (web search is off for "
-                                "the repository)", agent)
-            return TurnResult(ok=False, refused=True, launched=False,
-                              error=f"REMOTE_REPO_UNSUPPORTED: {agent} is on another machine, and this repository's "
-                                    "config turns web search off, which can't be enforced there")
-        # A review's pass sends the head's tree; its debrief only resumes the conversation.
-        tree = None
+                                    "in discussions without a repo, read repos or upstream files, and in reviews")
+        refused = self.remote_policy(agent, t)
+        if refused is not None:
+            return refused
+        # A review's pass sends the head's tree, and its other files; its debrief only resumes
+        # the conversation.
+        tree = reads = None
         if t["kind"] == "review" and not self.debriefing:
             tree, why = self.remote_tree(snap)
-            if tree is None:
+            if tree is not None and files:
+                reads, why, _ = self.remote_reads(t)
+            if tree is None or (files and reads is None):
                 self.event("error", f"{agent}'s turn wasn't sent: {why}", agent)
                 return TurnResult(ok=False, refused=True, launched=False,
                                   error=f"its turn wasn't sent: {why}")
@@ -1775,6 +1853,7 @@ class Worker:
                    purpose=purpose)
         limit = self.config.turn_timeout_s if timeout is None else timeout
         started: dict = {}
+        kept: list[TurnResult] = []  # ``remote_policy``'s refusals, just before a hand-off
         scope = remote.scope_for(self.thread_id, agent)
         # A review keeps its reviewer's progress notes (#289); a discussion's round 1 is blind.
         emit = lambda kind, text: (None if kind == "progress_note" and tree is None  # noqa: E731
@@ -1792,11 +1871,15 @@ class Worker:
             left = self.deadline_left()
             if left <= 0:
                 return None
+            refused = self.remote_policy(agent, t)
+            if refused is not None:
+                kept.append(refused)
+                return refused
             budget = max(30.0, min(limit, left))
             self.event("turn_limit", f"{round(budget)} s", agent)
             return remote.run(self.config, agent, turn_id=f"{self.job['id']}.{secrets.token_hex(6)}.{attempt}",
                               prompt=text, scope=scope, timeout_s=budget, resume_id=session, settings=settings,
-                              emit=emit, cancelled=self.cancelled, on_start=on_start, tree=tree)
+                              emit=emit, cancelled=self.cancelled, on_start=on_start, tree=tree, reads=reads)
 
         res = go(prompt, resume_id, 1)
         if res is None:
@@ -1827,6 +1910,8 @@ class Worker:
         self.turn_fresh = fresh or not resume_id
         self.event("turn_end", ("ok" if res.ok else f"failed: {res.error}") + tokens(res), agent)
         self.check()  # a worker that lost its lease records nothing: a late result never posts
+        if any(res is r for r in kept):
+            return res  # in this machine's own words already, and nothing crossed
         # What the other machine said about a failure stays in the events above.  The callers
         # put a turn's error in a system notice, which must be this machine's own words.
         reason = drift_reason(res.error or "")
@@ -1898,7 +1983,48 @@ class Worker:
         if tree is None:
             return (f"can't review this head from {host}: its files can't be sent whole ({why}). Nothing was "
                     "sent. Use a reviewer on this machine")
+        reads, why, _ = self.remote_reads(self.thread())
+        if reads is None and why:
+            return (f"can't review this head from {host}: the review's read repos and upstream files can't be sent "
+                    f"whole ({why}). Nothing was sent. Use a reviewer on this machine, or start a new review without "
+                    "the ones that don't fit (they are fixed when a review starts)")
         return None
+
+    def remote_reads(self, t: dict) -> tuple[remotetree.Tree | None, str, list[remotetree.Input]]:
+        """The second tree a reviewer on another machine gets (#432, t-c454df P3): this machine's
+        own copies of the thread's read repos and upstream files, as (the tree, "", its entries),
+        or (None, why it can't be sent whole, []); (None, "", []) when the thread names none.  A
+        copy this machine couldn't make isn't in it, as a local reviewer goes on without it: the
+        prompt says so (``reads_for``).  But a read repo over the size cap by itself is as unsendable
+        as several that are together (codex-3 on #461).  Worked out once per job."""
+        refs = t.get("refs") or {}
+        sources = refs.get("upstream_sources") or []
+        if not (refs.get("read_repos") or sources):
+            return None, "", []
+        if "_remote_reads" not in self.__dict__:
+            self.read_inputs(t)
+            made, up = self._made_inputs
+            inputs = [remotetree.Input(f"r{i}", c.path, c.files) for i, c in enumerate(made) if c.path]
+            if up is not None and up.path:
+                have = set(up.files)
+                inputs += [remotetree.Input(f"u/{i}", os.path.join(up.path, s["repo"], s["commit_id"]), [s["path"]])
+                           for i, s in enumerate(sources) if upstream.local(s) in have]
+            over = next((c for c in made if c.mode == "over_cap"), None)
+            try:
+                if over is not None:
+                    raise remotetree.Unsendable(f"the read repo {os.path.basename(over.repo.rstrip('/'))} is over this "
+                                                "machine's snapshot size cap (max_snapshot_bytes)")
+                tree = remotetree.export_reads(inputs, self.config.max_snapshot_bytes)
+            except remotetree.Unsendable as e:
+                self._remote_reads = None, str(e), []
+            else:
+                self._remote_reads = tree, "", inputs
+                n = sum(1 for i in inputs if i.name.startswith("r"))
+                self.event("remote_tree", f"read repos and upstream files for reviewers on other machines: "
+                                          f"{len(tree.files)} files, {tree.bytes} bytes, from {n} of {len(made)} read "
+                                          f"repos and {len(inputs) - n} of {len(sources)} upstream files; left out "
+                                          f"{tree.excluded} more tool configuration files and {tree.skipped} symlinks")
+        return self._remote_reads
 
     def remote_tree(self, snap: snapshot.Snapshot | None) -> tuple[remotetree.Tree | None, str]:
         """The copy of the head a reviewer on another machine gets (#18 stage 2), from this
@@ -1949,8 +2075,14 @@ class Worker:
         if res.remote_code == remote.TREE_TOO_LARGE:  # this machine's own too, once the other gave its caps
             return (f"{agent}'s turn wasn't sent: the head's tree is over the size {host} takes (its "
                     "max_snapshot_bytes)")
+        if res.remote_code == remote.READS_TOO_LARGE:
+            return (f"{agent}'s turn wasn't sent: the review's read repos and upstream files are over the size {host} "
+                    "takes (its max_snapshot_bytes)")
+        if res.remote_code == remote.READS_UNSUPPORTED:
+            return (f"REMOTE_VERSION_MISMATCH: {host}'s agent-bus is from before remote reviewers could be sent read "
+                    f"repos and upstream files, so it was sent nothing of {agent}'s turn; update agent-bus on {host}")
         if res.remote_code == remote.TREE_UNREADABLE:
-            return f"{agent}'s turn wasn't sent: this machine's copy of the head couldn't be read"
+            return f"{agent}'s turn wasn't sent: this machine's copy of the review's files couldn't be read"
         if res.remote_code == "SCOPE_BUSY":
             res.retryable = True  # it passes: the requester's one retry is offered (codex-8)
             return f"{host} is still running another turn of {agent}'s for this thread"
@@ -3533,7 +3665,8 @@ class Worker:
         fields = dict(
             agent=refs["reviewer"], requester=t["initiator"], thread=t["id"],
             # No path of this machine's goes to a reviewer on another one (#18 stage 2).
-            repo=(prompts.REPO_REMOTE.format(name=os.path.basename(refs["repo"].rstrip("/")) or "repository")
+            repo=((prompts.REPO_REMOTE_READS if refs.get("read_repos") or refs.get("upstream_sources")
+                   else prompts.REPO_REMOTE).format(name=os.path.basename(refs["repo"].rstrip("/")) or "repository")
                   if cfg.is_remote(refs["reviewer"]) else refs["repo"]),
             change_id=refs.get("change_id") or "-", head=refs["head_commit_id"],
             base=(refs["base_commit_id"] if refs["base_commit_id"] != snapshot.ROOT_COMMIT else
@@ -3842,7 +3975,7 @@ class Worker:
             ad = None
         if refs.get("read_repos") or refs.get("upstream_sources"):  # other repos (#118), upstream files (#300)
             out += self.read_note(self.thread(), ad is None or ad.lists_files,
-                                  resumed=refs["reviewer"] if brief else None)
+                                  resumed=refs["reviewer"] if brief else None, agent=refs["reviewer"])
         # READ_TIP_SHELL is the first pass's Output line since #353 (FIRST_OUTPUT), and a resumed
         # session had it (#212).
         # A pushback (no listing, no new diff) still searches the names its replies give (codex-5).
@@ -4837,8 +4970,9 @@ class Worker:
         return prompts.DEBRIEF.format(thread=t["id"], kind=t["kind"], role=role, status=t["status"], step=step,
                                       asker="The human user" if asker == HUMAN else asker,
                                       question=question) + (
-            prompts.DEBRIEF_NO_CHECKOUT.format(repo=t["repo"]) if self.checkout_gone(t) else "") + self.read_note(
-            t, self.lists_files(agent), resumed=agent)
+            prompts.DEBRIEF_NO_CHECKOUT.format(repo=t["repo"])
+            if self.checkout_gone(t) and not cfg.is_remote(agent) else "") + self.read_note(
+            t, self.lists_files(agent), resumed=agent, agent=agent)
 
 
 # The most a discussion's usage search may hold up its peers' turns, in seconds (#202).

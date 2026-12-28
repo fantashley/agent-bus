@@ -264,19 +264,6 @@ def test_review_only_and_its_debrief(env, far, change, no_spawn):
 # ------------------------------------------------------------------ what is refused, and when
 
 
-def test_read_repos_and_upstream_files_are_refused_up_front(env, far, change, no_spawn, monkeypatch):
-    from agent_bus import transport as tp
-    monkeypatch.setattr(tp.Transport, "open", lambda *a: pytest.fail("no connection may be opened"))
-    for kw in ({"read_repos": [str(change["repo"])]},
-               {"upstream_sources": ["o/r@" + "a" * 40 + ":f.py"]}):
-        for who in ({"reviewer": "codex@server"}, {"reviewer": None, "reviewers": ["codex", "codex@server"]}):
-            with pytest.raises(BusError) as e:
-                human(env).request_review(repo=str(change["repo"]), base_commit_id=change["base"],
-                                          head_commit_id=change["head"], **who, **kw)
-            assert e.value.code == "REMOTE_REPO_UNSUPPORTED", (kw, who)
-    assert not env["bus"].threads()
-
-
 def test_a_stage_1_runner_fails_admission_and_gets_nothing(env, far, change, no_spawn):
     far["set"](REMOTE_STAGE1="1")
     with pytest.raises(BusError) as e:
@@ -692,7 +679,7 @@ def test_a_scope_runs_one_review_turn_at_a_time(env, far, monkeypatch):
 
 
 def test_the_probe_says_what_the_runner_can_do(env, far):
-    assert remote.probe(cfg.Config.load(), "server")["capabilities"] == ["review-v1"]
+    assert remote.probe(cfg.Config.load(), "server")["capabilities"] == ["review-reads-v1", "review-v1"]
     far["set"](REMOTE_STAGE1="1")
     assert remote.probe(cfg.Config.load(), "server")["capabilities"] == []
 

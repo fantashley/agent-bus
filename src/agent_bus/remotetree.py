@@ -17,6 +17,16 @@ the runner writes them under its private scratch directory as ``head/``:
   digest must match the manifest, and the digest is computed again from what is on disk
   (``digest``) before the directory is used.  Nothing in it is ever run.
 
+A review that names read repos or upstream files (#432, t-c454df P3) sends a second such tree,
+``reads/`` beside ``head/``, made by the owner from its own read-only copies (``export_reads``)
+and taken by the runner under the same checks and caps of its own, plus ``ReadsLayout``:
+
+    reads/r<i>/<path>    the review's i-th read repo at its pinned commit
+    reads/u/<i>/<path>   its i-th upstream source file
+
+Numbered, so no path of the owner's crosses, and no repository name (``someorg/.github``) is
+taken for tool configuration.
+
 Both sides run on Linux and macOS: nothing here is Linux-only.
 """
 
@@ -32,8 +42,9 @@ import stat
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable
 
-from . import snapshot
+from . import snapshot, upstream
 
 # The most a tree may hold, whatever either machine's ``max_snapshot_bytes`` says.
 MAX_BYTES = 256 * 1024 * 1024
@@ -46,13 +57,14 @@ MAX_PATH = 4096
 MAX_NAME = 255
 MAX_DEPTH = 64
 NAME = "head"
+READS = "reads"
 # The permissions of a received tree: nothing in it can be written or run.
 DIR_MODE, FILE_MODE = 0o555, 0o444
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 
 
 class Unsendable(Exception):
-    """The owner can't send this head's tree whole: why, in its own words."""
+    """The owner can't send this tree whole: why, in its own words."""
 
 
 class Refused(Exception):
@@ -115,6 +127,98 @@ class Tree:
         return {"digest": self.digest, "files": len(self.files), "bytes": self.bytes}
 
 
+def _collect(tree: Tree, entries, cap: int, what: str) -> list[str]:
+    """Add ``entries`` ((path to send, path judged as tool configuration, where the owner reads
+    it), ...) to ``tree``: every regular file but tool configuration.  Returns the paths added.
+    Unsendable, naming ``what``, for a name that can't be sent, a file that can't be read, or a
+    tree over ``cap`` or MAX_FILES."""
+    added = []
+    for rel, own, source in entries:
+        try:
+            rel.encode("utf-8")
+        except UnicodeEncodeError:
+            raise Unsendable(f"a file name in {what} isn't valid UTF-8, which can't be sent") from None
+        if left_out(own):
+            tree.excluded += 1
+            continue
+        if not path_ok(rel):
+            raise Unsendable(f"a file path in {what} is too long or too deep to send")
+        try:
+            st = os.lstat(source)
+            if not stat.S_ISREG(st.st_mode):  # a symlink (the snapshot keeps those inside the tree)
+                tree.skipped += 1
+                continue
+            size, sha = _hash(source)
+        except OSError as e:
+            raise Unsendable(f"this machine's copy of {what} couldn't be read ({type(e).__name__})") from None
+        tree.files.append(File(rel, source, size, sha))
+        added.append(rel)
+        tree.bytes += size
+        if tree.bytes > cap or len(tree.files) > MAX_FILES:
+            raise Unsendable(f"{what}: over the size a remote review may send ({cap // (1024 * 1024)} MiB, "
+                             f"{MAX_FILES} files)")
+    return added
+
+
+def _seal(tree: Tree) -> Tree:
+    tree.files.sort(key=lambda f: f.path.encode("utf-8"))
+    h = hashlib.sha256()
+    for f in tree.files:
+        h.update(_line(f.path, f.size, f.sha256))
+    tree.digest = h.hexdigest()
+    return tree
+
+
+@dataclass
+class Input:
+    """One entry of a ``reads/`` tree: a read repo (``r<i>``) or an upstream file (``u/<i>``), its
+    files as paths relative to ``top``, where the owner reads them.  ``export_reads`` fills in
+    what is sent of it: ``sent``, relative to it, and how many files were left out."""
+    name: str
+    top: str
+    files: list[str]
+    sent: list[str] = field(default_factory=list)
+    excluded: int = 0
+    skipped: int = 0
+
+
+def export_reads(inputs: list[Input], max_bytes: int, head: str = "") -> Tree:
+    """The ``reads/`` tree of ``inputs``, the owner's own copies of a review's read repos and
+    upstream files (whichever it could make: none gives an empty tree).  Whole or Unsendable, as
+    ``export``, within the same cap for all of them together."""
+    tree, cap = Tree(head=head), min(max_bytes, MAX_BYTES)
+    for i in inputs:
+        before = tree.excluded, tree.skipped
+        sent = _collect(tree, ((f"{i.name}/{rel}", rel, os.path.join(i.top, rel)) for rel in i.files), cap,
+                        "the read repos and upstream files")
+        i.sent = sorted(p[len(i.name) + 1:] for p in sent)
+        i.excluded, i.skipped = tree.excluded - before[0], tree.skipped - before[1]
+    return _seal(tree)
+
+
+class ReadsLayout:
+    """The runner's own check of each file of a ``reads/`` tree as it arrives (``Receiver``'s
+    ``check``): it is in one of the places the owner may fill, and the upstream files keep the
+    caps they were fetched under (one file each, ``upstream``'s sizes)."""
+
+    def __init__(self) -> None:
+        self.upstream: set[str] = set()
+        self.bytes = 0
+
+    def __call__(self, path: str, size: int) -> None:
+        parts = path.split("/")
+        if parts[0] in {f"r{i}" for i in range(snapshot.MAX_READ_REPOS)} and len(parts) > 1:
+            return
+        if parts[0] != "u" or len(parts) < 3 or parts[1] not in {str(i) for i in range(upstream.MAX_SOURCES)}:
+            raise Refused("a file outside the places of read repos and upstream files")
+        if parts[1] in self.upstream:
+            raise Refused("two files for one upstream source")
+        self.upstream.add(parts[1])
+        self.bytes += size
+        if size > upstream.MAX_FILE_BYTES or self.bytes > upstream.MAX_TOTAL_BYTES:
+            raise Refused("upstream files over their size limit")
+
+
 def export(snap: snapshot.Snapshot, max_bytes: int) -> Tree:
     """The tree to send for ``snap``, the owner's own snapshot of the head.  Unsendable when the
     snapshot isn't the head's whole tree, is over ``max_bytes`` (or MAX_BYTES, or MAX_FILES)
@@ -123,38 +227,10 @@ def export(snap: snapshot.Snapshot, max_bytes: int) -> Tree:
         raise Unsendable(snap.reason or "this machine has no complete copy of the head's tree"
                          if snap.mode != "sparse" else
                          "the head's tree is over this machine's snapshot size cap (max_snapshot_bytes)")
-    cap = min(max_bytes, MAX_BYTES)
     tree = Tree(head=snap.head, skipped=snap.skipped)
-    for rel in snap.files:
-        try:
-            rel.encode("utf-8")
-        except UnicodeEncodeError:
-            raise Unsendable("a file name at the head isn't valid UTF-8, which can't be sent") from None
-        if left_out(rel):
-            tree.excluded += 1
-            continue
-        if not path_ok(rel):
-            raise Unsendable("a file path at the head is too long or too deep to send")
-        source = os.path.join(snap.path, rel)
-        try:
-            st = os.lstat(source)
-            if not stat.S_ISREG(st.st_mode):  # a symlink (the snapshot keeps those inside the tree)
-                tree.skipped += 1
-                continue
-            size, sha = _hash(source)
-        except OSError as e:
-            raise Unsendable(f"this machine's copy of the head couldn't be read ({type(e).__name__})") from None
-        tree.files.append(File(rel, source, size, sha))
-        tree.bytes += size
-        if tree.bytes > cap or len(tree.files) > MAX_FILES:
-            raise Unsendable(f"the head's tree is over the size a remote review may send "
-                             f"({cap // (1024 * 1024)} MiB, {MAX_FILES} files)")
-    tree.files.sort(key=lambda f: f.path.encode("utf-8"))
-    h = hashlib.sha256()
-    for f in tree.files:
-        h.update(_line(f.path, f.size, f.sha256))
-    tree.digest = h.hexdigest()
-    return tree
+    _collect(tree, ((rel, rel, os.path.join(snap.path, rel)) for rel in snap.files), min(max_bytes, MAX_BYTES),
+             "the head's tree")
+    return _seal(tree)
 
 
 def _hash(path: str) -> tuple[int, str]:
@@ -204,8 +280,10 @@ class Receiver:
     """The runner's side of an upload: frames in, files under ``stage`` (a new, private
     directory), or Refused.  ``done`` once ``tree_end`` arrived and everything matched."""
 
-    def __init__(self, stage: Path, manifest: dict):
-        self.stage, self.want = stage, manifest
+    def __init__(self, stage: Path, manifest: dict, check: Callable[[str, int], None] | None = None):
+        """``check``: called with each file's path and size, once they are known to be safe, and
+        may refuse it (``ReadsLayout``)."""
+        self.stage, self.want, self.check = stage, manifest, check
         self.files = self.bytes = 0
         self.hash = hashlib.sha256()
         self.last: bytes | None = None
@@ -260,6 +338,8 @@ class Receiver:
             raise Refused("a file with no usable size or checksum")
         if self.files + 1 > self.want["files"] or self.bytes + size > self.want["bytes"]:
             raise Refused("more files or bytes than the manifest said")
+        if self.check is not None:
+            self.check(path, size)
         target = self.stage / path
         try:
             # Nothing but this receiver writes under ``stage``, and it makes no links: a parent

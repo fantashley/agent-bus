@@ -32,7 +32,14 @@ the session and its launch gate, takes its scope's lock and answers ``ready`` wi
 and the runner says whether it still holds exactly that tree (``{"type": "tree", "have"}``).  If
 not, the owner streams it (``remotetree``: ``file`` and ``chunk`` frames, then ``tree_end``), the
 runner verifies it and puts it at ``head/`` in the scope's scratch directory, the turn's working
-directory.  From ``start`` on a review is a run.  The runner reads no repository of its own, and
+directory.  From ``start`` on a review is a run.
+
+A review whose thread names read repos or upstream files (#432, t-c454df P3; capability
+``review-reads-v1``) has a second tree, at ``reads/`` beside ``head/``.  Its request says
+``"reads": true``, so a runner from before it refuses the unknown field before ``ready`` and is
+sent nothing.  Then the prompt frame carries ``"reads"``, that tree's manifest, and the runner's
+answer ``"have_reads"``; the owner streams the head's tree and then this one, whichever are
+missing.  Without it every frame is as it was, and the runner removes a ``reads/`` it still had.  The runner reads no repository of its own, and
 no path of the owner's crosses the pipe.
 
 The request has no command, path, environment, sender or trust: the runner decides what runs
@@ -48,6 +55,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -81,7 +89,8 @@ CLOSE_S = 10.0
 REQUEST_TIMEOUT_S = 60.0
 # What a runner of this build can do beyond protocol 1's probe and run (the probe says so).
 REVIEW = "review-v1"
-CAPABILITIES = (REVIEW,)
+REVIEW_READS = "review-reads-v1"  # and its second tree: the read repos and upstream files (#432)
+CAPABILITIES = (REVIEW, REVIEW_READS)
 # A review's hand-off, each step on its own clock.  READY_S: the runner's checks and launch gate
 # before it says ``ready``.  HAVE_S: hashing the tree it holds.  FRAME_S: the longest either side
 # waits for the other's next frame of an upload.  UPLOAD_S: the whole upload.  VERIFY_S: the
@@ -114,7 +123,7 @@ _SESSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}")
 
 RUN_KEYS = frozenset({"protocol", "op", "turn_id", "agent", "harness", "prompt", "scope", "timeout_s",
                       "heartbeat_s", "resume_id", "settings"})
-REVIEW_KEYS = RUN_KEYS - {"prompt"}
+REVIEW_KEYS = (RUN_KEYS - {"prompt"}) | {"reads"}
 PROMPT_KEYS = frozenset({"type", "prompt", "tree"})
 PROBE_KEYS = frozenset({"protocol", "op", "agents", "settings"})
 # Every key a result carries, and its type: a missing one, or anything else, makes it malformed.
@@ -143,6 +152,10 @@ PROMPT_TOO_LARGE = "PROMPT_TOO_LARGE"
 # couldn't read to send.
 TREE_TOO_LARGE = "TREE_TOO_LARGE"
 TREE_UNREADABLE = "TREE_UNREADABLE"
+READS_TOO_LARGE = "READS_TOO_LARGE"  # TREE_TOO_LARGE, for the read repos and upstream files
+# And for a review with that second tree, refused by a runner from before it (``REVIEW_READS``),
+# as one downgraded since it was admitted is: it was sent the request alone.
+READS_UNSUPPORTED = "READS_UNSUPPORTED"
 
 
 class RemoteError(Exception):
@@ -489,6 +502,9 @@ class _Runner:
             return self.refuse(turn_id, "BAD_REQUEST", "`settings` must be an object")
         if not _number(timeout_s, 1, 86400) or not _number(heartbeat_s, 1, 300):
             return self.refuse(turn_id, "BAD_REQUEST", "`timeout_s` and `heartbeat_s` must be numbers of seconds")
+        reads = req.get("reads", False)
+        if type(reads) is not bool:
+            return self.refuse(turn_id, "BAD_REQUEST", "`reads` must be true or false")
         try:
             conf = cfg.Config.load()
             avail = conf.availability()
@@ -537,7 +553,7 @@ class _Runner:
                 return self.refuse(turn_id, "ISOLATION_UNVERIFIED", (why or "").removeprefix("ISOLATION_UNVERIFIED: "))
             if review:
                 # Only now does the owner send anything of the thread: the prompt, then the tree.
-                prompt = self.take_review(turn_id, scratch, min(conf.max_snapshot_bytes, rt.MAX_BYTES))
+                prompt = self.take_review(turn_id, scratch, min(conf.max_snapshot_bytes, rt.MAX_BYTES), reads)
                 if prompt is None:
                     return 0  # said why, in an ``error`` frame
                 # The upload took its time: the launch is gated as it is now.
@@ -618,16 +634,20 @@ class _Runner:
             if lock is not None:
                 os.close(lock)
 
-    def take_review(self, turn_id: str, scratch: str, max_bytes: int) -> str | None:
+    def take_review(self, turn_id: str, scratch: str, max_bytes: int, reads: bool = False) -> str | None:
         """A review's second half of the hand-off, with the scope's lock held: say ``ready`` with
         this machine's caps, take the prompt and the tree's manifest, and make ``head/`` in
         ``scratch`` exactly that tree: the one already there, hashed again from disk, or the one
-        the owner now sends, checked file by file (``remotetree.Receiver``).  Returns the prompt;
-        None after an ``error`` frame, with nothing new left behind."""
+        the owner now sends, checked file by file (``remotetree.Receiver``).  ``reads``: the
+        same for its second tree, ``reads/``; without it, one left there is removed, so what is
+        on disk is what the prompt names.  Returns the prompt; None after an ``error`` frame,
+        with nothing new left behind."""
         top = Path(scratch)
-        for old in top.iterdir():
-            if old.name.startswith(".head-"):  # an upload that never finished
+        for old in _trees_of(top):
+            if old.name.startswith("."):  # an upload that never finished
                 rt.remove(old)
+        if not reads:
+            rt.remove(top / rt.READS)
         self.out({"type": "ready", "turn_id": turn_id, "max_bytes": max_bytes, "max_files": rt.MAX_FILES})
         try:
             line = self.input.line(MAX_REQUEST, FRAME_S)
@@ -637,67 +657,84 @@ class _Runner:
             frame = json.loads(line) if line else None
         except (ValueError, RecursionError):
             frame = None
-        if (not isinstance(frame, dict) or set(frame) != PROMPT_KEYS or frame["type"] != "prompt"
-                or not _encodable(frame) or not isinstance(frame["prompt"], str) or not frame["prompt"].strip()):
+        keys = PROMPT_KEYS | ({"reads"} if reads else set())
+        if (not isinstance(frame, dict) or set(frame) != keys or frame["type"] != "prompt" or not _encodable(frame)
+                or not isinstance(frame["prompt"], str) or not frame["prompt"].strip()):
             self.error("BAD_REQUEST", "no prompt frame followed the review request")
             return None
-        want = frame["tree"]
-        if not rt.manifest_ok(want, max_bytes):
-            self.error("BAD_REQUEST", "the tree's manifest is malformed, or over this machine's size caps")
+        # Each tree's directory, manifest and extra check; both manifests before either is touched.
+        want = {rt.NAME: (frame["tree"], None)}
+        if reads:
+            want[rt.READS] = (frame["reads"], rt.ReadsLayout())
+        if not all(rt.manifest_ok(m, max_bytes) for m, _ in want.values()):
+            self.error("BAD_REQUEST", "a tree's manifest is malformed, or over this machine's size caps")
             return None
-        head = top / rt.NAME
-        have = rt.digest(head, max_bytes) == (want["digest"], want["files"], want["bytes"])
-        stage = None
-        if not have:
-            # Room for it first (codex-5), and said before the owner sends a file: this scope's
+        missing = [name for name, (m, _) in want.items()
+                   if rt.digest(top / name, max_bytes) != (m["digest"], m["files"], m["bytes"])]
+        stages: dict[str, Path] = {}
+        if missing:
+            # Room for them first (codex-5), and said before the owner sends a file: this scope's
             # own tree goes (it isn't the one wanted), and its place is taken by the new stage.
-            rt.remove(head)
-            stage = _reserve_tree(top)
-            if stage is None:
+            for name in missing:
+                rt.remove(top / name)
+            made = _reserve_trees(top, missing)
+            if made is None:
                 self.error("BAD_REQUEST", f"this machine already holds {MAX_TREES} reviews' copies, all in use")
                 return None
-        self.out({"type": "tree", "turn_id": turn_id, "have": have})
-        if have:
-            return frame["prompt"]
-        receiver = rt.Receiver(stage, want)
-        end = time.monotonic() + UPLOAD_S
+            stages = made
+        answer = {"type": "tree", "turn_id": turn_id, "have": rt.NAME not in missing}
+        if reads:
+            answer["have_reads"] = rt.READS not in missing
+        self.out(answer)
+        end = time.monotonic() + UPLOAD_S  # for both
+        receiver = None
         try:
-            while not receiver.done:
-                left = end - time.monotonic()
-                try:
-                    line = self.input.line(rt.MAX_FRAME, min(FRAME_S, left)) if left > 0 else None
-                except ValueError:
-                    raise rt.Refused("a frame over the size limit") from None
-                if not line:
-                    raise rt.Refused("the upload stopped" if line is None else "the connection closed")
-                try:
-                    receiver.frame(json.loads(line))
-                except (ValueError, RecursionError):
-                    raise rt.Refused("a frame that isn't JSON") from None
-            os.rename(stage, head)
+            for name in missing:
+                receiver = rt.Receiver(stages[name], *want[name])
+                while not receiver.done:
+                    left = end - time.monotonic()
+                    try:
+                        line = self.input.line(rt.MAX_FRAME, min(FRAME_S, left)) if left > 0 else None
+                    except ValueError:
+                        raise rt.Refused("a frame over the size limit") from None
+                    if not line:
+                        raise rt.Refused("the upload stopped" if line is None else "the connection closed")
+                    try:
+                        receiver.frame(json.loads(line))
+                    except (ValueError, RecursionError):
+                        raise rt.Refused("a frame that isn't JSON") from None
+            for name in missing:
+                os.rename(stages[name], top / name)
         except (rt.Refused, OSError) as e:
-            receiver.close()
-            rt.remove(stage)
-            self.error("BAD_REQUEST", f"the copy of the head wasn't taken: {e}"[:300])
+            if receiver is not None:
+                receiver.close()
+            for each in missing:
+                rt.remove(stages[each])
+                rt.remove(top / each)
+            self.error("BAD_REQUEST", f"the copy of {'the head' if name == rt.NAME else 'the read repos and upstream files'} "
+                                      f"wasn't taken: {e}"[:300])
             return None
         return frame["prompt"]
 
 
 def _trees_of(scope: Path) -> list[Path]:
-    """What ``scope`` (a scratch directory) holds of trees: its ``head/`` and any upload's stage."""
+    """What ``scope`` (a scratch directory) holds of trees: its ``head/`` and ``reads/``, and any
+    upload's stage (``.head-*``, ``.reads-*``)."""
     try:
-        return [p for p in scope.iterdir() if p.name == rt.NAME or p.name.startswith(".head-")]
+        return [p for p in scope.iterdir() if p.name in (rt.NAME, rt.READS)
+                or p.name.startswith((f".{rt.NAME}-", f".{rt.READS}-"))]
     except OSError:
         return []
 
 
-def _reserve_tree(mine: Path) -> Path | None:
+def _reserve_trees(mine: Path, names: list[str]) -> dict[str, Path] | None:
     """A new, empty stage directory in ``mine`` (a scope's scratch directory, locked by the
-    caller and holding no tree now) for an upload, or None when this machine already holds
-    MAX_TREES scopes' trees and none can go (codex-5).
+    caller) for the upload of each tree in ``names``, or None when this machine already holds
+    MAX_TREES scopes' trees and none can go (codex-5).  A scope counts once, whichever of
+    ``head/`` and ``reads/`` it holds, and loses both together.
 
     Made under one lock for the whole machine (``remote/.trees.lock``, never removed), so two
-    uploads never count the same room: every other scope that holds a ``head/`` or a stage
+    uploads never count the same room: every other scope that holds a tree or a stage
     counts, a stage whose upload is gone is removed (its scope's lock is free), and while there
     are MAX_TREES or more the one used longest ago whose lock is free loses its tree.  A scope
     whose lock is held has a turn running and keeps what it has.  The stage is made before the
@@ -721,7 +758,7 @@ def _reserve_tree(mine: Path) -> Path | None:
             if lock is not None:
                 try:  # no turn there: a stage is an upload that died
                     for p in _trees_of(d):
-                        if p.name != rt.NAME:
+                        if p.name.startswith("."):
                             rt.remove(p)
                 finally:
                     os.close(lock)
@@ -747,12 +784,15 @@ def _reserve_tree(mine: Path) -> Path | None:
                 os.close(lock)
         if count >= MAX_TREES:
             return None
-        stage = mine / f".head-{os.urandom(8).hex()}"
+        stages = {name: mine / f".{name}-{os.urandom(8).hex()}" for name in names}
         try:
-            stage.mkdir(mode=0o700)
+            for stage in stages.values():
+                stage.mkdir(mode=0o700)
         except OSError:
+            for stage in stages.values():
+                rt.remove(stage)
             return None
-        return stage
+        return stages
     finally:
         os.close(fd)
 
@@ -1114,11 +1154,12 @@ def probe(conf: cfg.Config, alias: str, agents: list[str] | None = None,
 
 
 def admit(conf: cfg.Config, addresses: list[str], probe_fn: Callable[..., dict] | None = None,
-          settings: dict[str, dict] | None = None, need: str | None = None) -> dict[str, dict]:
+          settings: dict[str, dict] | None = None, need: tuple[str, ...] = ()) -> dict[str, dict]:
     """The admission probe: before a job that would run ``addresses`` (``agent@host``) is
     queued, ask each host whether it can, with the model and effort each would run with
-    (``settings``, by address).  ``need``: a capability each host must have (REVIEW for a review:
-    a host from before it gets nothing of the change).  Raises BusError with HOST_UNREACHABLE,
+    (``settings``, by address).  ``need``: the capabilities each host must have (REVIEW for a
+    review, REVIEW_READS for one with read repos or upstream files: a host from before one gets
+    nothing of the change).  Raises BusError with HOST_UNREACHABLE,
     REMOTE_VERSION_MISMATCH, AGENT_UNAVAILABLE, ISOLATION_UNVERIFIED, USAGE_EXHAUSTED,
     AUTH_REQUIRED or BAD_REQUEST; returns {address: its probe entry}.  One pipe per host; never
     inside a database transaction."""
@@ -1136,10 +1177,14 @@ def admit(conf: cfg.Config, addresses: list[str], probe_fn: Callable[..., dict] 
             if e.code == "REMOTE_VERSION_MISMATCH":
                 raise BusError("REMOTE_VERSION_MISMATCH", e.message) from e
             raise BusError("HOST_UNREACHABLE", e.message) from e
-        if need is not None and need not in (got.get("capabilities") or ()):
+        lacks = next((c for c in need if c not in (got.get("capabilities") or ())), None)
+        if lacks is not None:
+            what = "reviews with read repos or upstream files" if lacks == REVIEW_READS else "reviews"
             raise BusError("REMOTE_VERSION_MISMATCH",
-                           f"{alias}'s agent-bus ({got.get('agent_bus') or 'an older build'}) can't take reviews "
-                           f"(it has no {need}): update agent-bus on {alias}. Nothing of the change was sent.")
+                           f"{alias}'s agent-bus ({got.get('agent_bus') or 'an older build'}) can't take {what} "
+                           f"(it has no {lacks}): update agent-bus on {alias}"
+                           + (", or start the review without them" if lacks == REVIEW_READS else "")
+                           + ". Nothing of the change was sent.")
         for name in names:
             address = f"{name}@{alias}"
             entry = got["agents"].get(name)
@@ -1246,10 +1291,10 @@ def _result(address: str, turn_id: str, frame: dict) -> TurnResult | None:
 
 
 def _hand_off(ch: tp.Channel, alias: str, turn_id: str, prompt: str, tree: rt.Tree,
-              cancelled: Callable[[], bool], pending: list) -> tuple[str, Any]:
+              cancelled: Callable[[], bool], pending: list, reads: rt.Tree | None = None) -> tuple[str, Any]:
     """A review's hand-off after its request went out (see the module's note): wait for the
     runner's ``ready``, send the prompt and the tree's manifest, and the tree itself unless the
-    runner holds it.  Returns ("ok", None) once the runner has everything, for ``run`` to go on
+    runner holds it (and the same for ``reads``, the second tree, when there is one).  Returns ("ok", None) once the runner has everything, for ``run`` to go on
     reading; ("why", text) when nothing of the turn can be used; ("cancelled", None); or
     ("refused", TurnResult) for this machine's own refusal, with the pipe closed.  A line that
     isn't the next step of the hand-off (a ``result`` that refuses, an ``error``, the end of
@@ -1288,27 +1333,30 @@ def _hand_off(ch: tp.Channel, alias: str, turn_id: str, prompt: str, tree: rt.Tr
     cap, most = ready.get("max_bytes"), ready.get("max_files")
     if type(cap) is not int or type(most) is not int or set(ready) != {"type", "turn_id", "max_bytes", "max_files"}:
         return "why", f"{alias} sent a malformed ready frame"
-    if tree.bytes > cap or len(tree.files) > most:
-        return stop("refused", TurnResult(
-            ok=False, refused=True, launched=False, remote_code=TREE_TOO_LARGE,
-            error=f"the head's tree ({len(tree.files)} files, {tree.bytes} bytes) is over what {alias} takes"))
-    if not ch.send({"type": "prompt", "prompt": prompt, "tree": tree.manifest()}, timeout=SEND_TIMEOUT_S,
-                   cancelled=cancelled):
+    for each, what, code in ((tree, "the head's tree", TREE_TOO_LARGE),
+                             (reads, "the tree of read repos and upstream files", READS_TOO_LARGE)):
+        if each is not None and (each.bytes > cap or len(each.files) > most):
+            return stop("refused", TurnResult(
+                ok=False, refused=True, launched=False, remote_code=code,
+                error=f"{what} ({len(each.files)} files, {each.bytes} bytes) is over what {alias} takes"))
+    frame = {"type": "prompt", "prompt": prompt, "tree": tree.manifest()}
+    if reads is not None:
+        frame["reads"] = reads.manifest()
+    if not ch.send(frame, timeout=SEND_TIMEOUT_S, cancelled=cancelled):
         return stop("cancelled") if cancelled() else ("why", f"{alias} didn't take the review's prompt")
     have = await_frame("tree", HAVE_S)
     if have == "cancelled":
         return stop("cancelled")
     if have is None:
-        return "why", f"{alias} didn't say whether it holds the head's tree within {round(HAVE_S)} s"
+        return "why", f"{alias} didn't say whether it holds the review's files within {round(HAVE_S)} s"
     if have == "other":
         return "early", None
-    if type(have.get("have")) is not bool or set(have) != {"type", "turn_id", "have"}:
+    answers = {"have": tree, **({"have_reads": reads} if reads is not None else {})}
+    if any(type(have.get(k)) is not bool for k in answers) or set(have) != {"type", "turn_id", *answers}:
         return "why", f"{alias} sent a malformed tree frame"
-    if have["have"]:
-        return "ok", None
-    end = time.monotonic() + UPLOAD_S
+    end = time.monotonic() + UPLOAD_S  # for both
     try:
-        for frame in rt.frames(tree):
+        for frame in itertools.chain.from_iterable(rt.frames(each) for k, each in answers.items() if not have[k]):
             left = end - time.monotonic()
             if left <= 0 or not ch.send(frame, timeout=min(FRAME_S, max(0.0, left)), cancelled=cancelled):
                 if cancelled():
@@ -1316,20 +1364,21 @@ def _hand_off(ch: tp.Channel, alias: str, turn_id: str, prompt: str, tree: rt.Tr
                 # It may have said why (an ``error`` frame) before it stopped reading.
                 line = ch.get(5.0)
                 if line is None:
-                    return "why", f"{alias} stopped taking the head's tree"
+                    return "why", f"{alias} stopped taking the review's files"
                 pending.append(line)
                 return "early", None
     except OSError as e:
         return stop("refused", TurnResult(
             ok=False, refused=True, launched=False, remote_code=TREE_UNREADABLE,
-            error=f"this machine's copy of the head couldn't be read to send ({type(e).__name__})"))
+            error=f"this machine's copy of the review's files couldn't be read to send ({type(e).__name__})"))
     return "ok", None
 
 
 def run(conf: cfg.Config, address: str, *, turn_id: str, prompt: str, scope: str, timeout_s: float,
         resume_id: str | None = None, settings: dict | None = None, emit: Callable[[str, str], None],
         cancelled: Callable[[], bool] = lambda: False, heartbeat_s: float = HEARTBEAT_S,
-        on_start: Callable[[dict], None] | None = None, tree: rt.Tree | None = None) -> TurnResult:
+        on_start: Callable[[dict], None] | None = None, tree: rt.Tree | None = None,
+        reads: rt.Tree | None = None) -> TurnResult:
     """One turn of ``address`` on its machine.  Exactly one result is accepted: a complete,
     newline-terminated ``result`` frame with this ``turn_id``, arriving before the time limit
     plus GRACE_S, followed by nothing but the end of the stream and exit status 0 within
@@ -1342,13 +1391,16 @@ def run(conf: cfg.Config, address: str, *, turn_id: str, prompt: str, scope: str
 
     ``tree``: a review pass (``op: "review"``), whose prompt and copy of the head (``tree``) go
     out only once the runner said it is ready (``_hand_off``); the turn's time limit starts
-    after that."""
+    after that.  ``reads``: with ``tree``, the review's second tree (read repos and upstream
+    files, #432), an empty one included."""
     name, alias = cfg.split_address(address)
     req = {"protocol": PROTOCOL, "op": "run" if tree is None else "review", "turn_id": turn_id, "agent": name,
            "harness": conf.harness_of(address), "scope": scope,
            "timeout_s": float(timeout_s), "heartbeat_s": float(heartbeat_s)}
     if tree is None:
         req["prompt"] = prompt
+    elif reads is not None:
+        req["reads"] = True
     if resume_id is not None:
         req["resume_id"] = resume_id
     if settings:
@@ -1380,7 +1432,7 @@ def run(conf: cfg.Config, address: str, *, turn_id: str, prompt: str, scope: str
                 return TurnResult(ok=False, error="cancelled", launched=False)
             why = f"{alias} didn't take the request (the connection closed, or nothing there is reading it)"
         if why is None and tree is not None:
-            outcome, value = _hand_off(ch, alias or "", turn_id, prompt, tree, cancelled, pending)
+            outcome, value = _hand_off(ch, alias or "", turn_id, prompt, tree, cancelled, pending, reads)
             if outcome == "cancelled":
                 return TurnResult(ok=False, error="cancelled", launched=False)
             if outcome == "refused":
@@ -1455,6 +1507,9 @@ def run(conf: cfg.Config, address: str, *, turn_id: str, prompt: str, scope: str
                     # the prompt and the tree: a verdict from one is no verdict on this change.
                     why = f"{sent} a result for a review it was never given"
                 else:
+                    if (reads is not None and not handed and found.remote_code == "BAD_REQUEST"
+                            and "unknown field" in (found.error or "")):
+                        found.remote_code = READS_UNSUPPORTED
                     # Nothing more goes to the runner: it sees the end of its input, and must
                     # end its own side cleanly for the result to count.
                     beating = False
