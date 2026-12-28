@@ -1523,11 +1523,68 @@ beforehand in whatever way suits the project (issue #307, agreed on thread t-d5a
   (a credential store, agent-bus's state or copies), is left out, with a `review_path` event
   (`agent-bus tail`); with none left, the prompt says the test runner may be missing, as without
   the key. Each job checks them once.
+- **Node:** name the directory `node` is in (`"review_path": ["~/.nvm/versions/node/v24.1.0/bin"]`, or
+  `command -v node`'s); what a package needs from `node_modules` is the next section's.
 - **Who:** the reviewers that run commands (Codex, and Antigravity or Claude with
   `offline_commands`, whose sandbox binds the directories read-only). Copilot reviewers stay
   read-only, and their prompts don't mention it.
 - **Self-hosted reviews:** a config that sets `review_path` anywhere runs a review on the head's
   build only if its `self-host-info` names the `review_path` feature.
+
+### Installed dependencies for reviewers
+
+A reviewer's copy of the head has no ignored files, so no `node_modules`: it can't read the source of a
+package the change calls, or run one small test. A repo entry can name such directories (issue #445,
+agreed on thread `t-4a3c70`), each with the tracked lockfile that says what is installed there:
+
+```json
+{"path": "~/src/app", "peer_commands": true,
+ "review_path": ["~/.nvm/versions/node/v24.1.0/bin"],
+ "review_deps": [{"dir": "node_modules", "lockfile": "package-lock.json"}]}
+```
+
+- **Setting it:** off unless set, and only in agent-bus's own config: nothing in the reviewed
+  repository can turn it on. Only where `peer_commands` is on; the most specific entry covering the repo
+  that sets it wins, and an empty list clears a parent's. Both paths are relative to the repository's
+  root. In a monorepo list each directory with the lockfile that governs it, at most 32
+  (`{"dir": "packages/web/node_modules", "lockfile": "package-lock.json"}` for a nested install).
+  agent-bus installs nothing: the directory is the one in the checkout the review names, so a
+  workspace or worktree of its own needs its own install.
+- **Only when it matches the head:** by the lockfile's name. `package-lock.json` or
+  `npm-shrinkwrap.json`: npm's own record of what it installed (`node_modules/.package-lock.json`, beside
+  the lockfile) must list the head's packages at the same versions and integrity, but for those the
+  lockfile marks optional, and the packages there must be the ones it lists, each at that version by its own
+  `package.json`, or for a workspace package a link to it. `pnpm-lock.yaml`: pnpm's record (`node_modules/.pnpm/lock.yaml`) must be the head's
+  lockfile; the packages themselves aren't compared, and the reviewer is told so. Any other (`yarn.lock`, another ecosystem's): the checkout's lockfile must be the
+  head's, byte for byte, and the reviewer is told that what is installed was **not** checked against
+  it. An edit made to an installed package's code by hand isn't noticed in any of them. A directory that
+  doesn't match, or changes during the copy, is left out.
+- **What the reviewer gets:** once per pass, a copy in the job's read slot, read-only, and in its own
+  copy of the head a real directory of links to it. A tool can write a cache there
+  (`node_modules/.cache`), but no package can be changed. A link to a workspace package leads to the head's
+  code in the reviewer's copy, not to your checkout's; an installed package that itself requires one of
+  them can't load it, and the prompt says so. Searches (`rg`, `grep -r`, `find`) don't follow the
+  links, so they don't fill with dependencies. The prompt says where it is, what was checked and left
+  out, or why it isn't there, and keeps the rule against running the suite. The `review_deps` event
+  (`agent-bus tail`) says the same.
+- **Left out:** files named like credentials (`.env`, `.env.*`, `.npmrc`, `.yarnrc`, `.yarnrc.yml`,
+  `.netrc`, `.pypirc`, `.git-credentials`, SSH private keys, `*.p12`, `*.pfx`), a `.pem` or `.key` file
+  with a private key in it, agent tool configuration (as for read repos), `.cache`, `.vite` and `.turbo`,
+  sockets and devices, and links that lead anywhere else, such as one made by `npm link`. A directory
+  behind a symlink, in or holding a path commands can't read, or with files the head tracks isn't given.
+- **Before you turn it on:** this is code nobody reviewed, and a reviewer may run it. It runs in the same
+  sandbox as the reviewed head's code does, with nothing opened for it, but it is more code to trust that
+  sandbox with, and text in a package could try to steer the reviewer (the prompt calls it data). The
+  exclusions go by name and can't prove that a directory holds no secret, and with web search on, Codex's
+  commands can send what they read to a public host. Codex's commands can read your whole
+  checkout anyway, ignored files included; for Antigravity and Claude this is new.
+- **Cost:** each pass copies the directories, up to 100,000 files and 1 GiB in all (over it, they are left
+  out), under `~/.local/state/agent-bus-read`, and removes them at its end. A filesystem with reflinks
+  (btrfs, XFS) shares the bytes.
+- **Who:** the reviewers that run commands, on this machine. When the copy can't be made, they run their
+  commands without it.
+- **Self-hosted reviews:** a config that sets `review_deps` anywhere runs a review on the head's
+  build only if its `self-host-info` names the `review_deps` feature.
 
 ### Release probes
 

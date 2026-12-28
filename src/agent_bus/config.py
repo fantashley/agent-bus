@@ -819,11 +819,12 @@ class Config:
         return self.effective_env(agent, "AWS_PROFILE") or None
 
     def _repo_entries(self) -> list[dict]:
-        """``repos`` as {"path", "web_search"?, "peer_commands"?, "review_path"?, "peer_writes"?}
+        """``repos`` as {"path", "web_search"?, "peer_commands"?, "review_path"?, "review_deps"?,
+        "peer_writes"?}
         entries: a bare string is a path."""
         if not isinstance(self.repos, list):
             raise ValueError("config `repos` must be a list of paths or "
-                             "{path, web_search, peer_commands, review_path, peer_writes} objects")
+                             "{path, web_search, peer_commands, review_path, review_deps, peer_writes} objects")
         out = []
         for i, entry in enumerate(self.repos):
             if isinstance(entry, str):
@@ -831,10 +832,10 @@ class Config:
             where = f"repos[{i}]"
             if not isinstance(entry, dict):
                 raise ValueError(f"{where} must be a path or an object with `path` (and `web_search`)")
-            extra = set(entry) - {"path", "web_search", "peer_commands", "review_path", "peer_writes"}
+            extra = set(entry) - {"path", "web_search", "peer_commands", "review_path", "review_deps", "peer_writes"}
             if extra:
                 raise ValueError(f"unknown key(s) in {where}: {', '.join(sorted(extra))} "
-                                 "(expected path, web_search, peer_commands, review_path, peer_writes)")
+                                 "(expected path, web_search, peer_commands, review_path, review_deps, peer_writes)")
             if not isinstance(entry.get("path"), str) or not entry["path"]:
                 raise ValueError(f"{where}.path must be a non-empty string")
             for key in ("web_search", "peer_commands"):
@@ -842,6 +843,8 @@ class Config:
                     raise ValueError(f"{where}.{key} must be true or false")
             if "review_path" in entry:
                 _check_review_path(entry["review_path"], f"{where}.review_path")
+            if "review_deps" in entry:
+                _check_review_deps(entry["review_deps"], f"{where}.review_deps")
             if "peer_writes" in entry and (not isinstance(entry["peer_writes"], list) or not all(
                     isinstance(n, str) and n for n in entry["peer_writes"])):
                 raise ValueError(f"{where}.peer_writes must be a list of participant names")
@@ -897,13 +900,24 @@ class Config:
         package's ``bin``), with ``~`` expanded: from the most specific entry covering ``repo``
         that sets ``review_path`` (an empty list clears a parent's).  agent-bus builds and
         installs nothing; ``[]`` when unset or when ``peer_commands`` is off for ``repo``."""
-        if not self.peer_commands(repo):
-            return []
-        setting = [e for e in self._covering(repo) if "review_path" in e]
-        if not setting:
-            return []
-        best = max(setting, key=lambda e: len(os.path.realpath(os.path.expanduser(e["path"]))))
-        return [os.path.expanduser(d) for d in best["review_path"]]
+        return [os.path.expanduser(d) for d in self._review_setting(repo, "review_path")]
+
+    def _review_setting(self, repo: str | os.PathLike, key: str) -> list:
+        """The list ``key`` of the most specific entry covering ``repo`` that sets it; ``[]`` when
+        none does, or ``peer_commands`` is off for ``repo``."""
+        setting = [e for e in self._covering(repo) if key in e] if self.peer_commands(repo) else []
+        return max(setting, key=lambda e: len(os.path.realpath(os.path.expanduser(e["path"]))))[key] if setting else []
+
+    def review_deps(self, repo: str | os.PathLike) -> list[dict]:
+        """The ignored directories of installed dependencies a review turn that runs commands in
+        ``repo`` may read, each with the lockfile that governs it (#445, deps.py):
+        ``{"dir": "node_modules", "lockfile": "package-lock.json"}``, relative to the repo's root.
+        Inherited and cleared as ``review_path`` is."""
+        return self._review_setting(repo, "review_deps")
+
+    def uses_review_deps(self) -> bool:
+        """Whether any ``repos`` entry sets ``review_deps``, which an older build can't load."""
+        return any("review_deps" in e for e in self._repo_entries())
 
     def offline_commands(self, name: str) -> bool:
         """Whether the human lets ``name`` (an Antigravity or Claude participant) run commands in a
@@ -966,6 +980,28 @@ def _check_review_path(value, where: str) -> None:
             raise ValueError(f"{where}[{i}] may not contain {os.pathsep!r} or control characters")
         if not os.path.isabs(os.path.expanduser(d)):
             raise ValueError(f"{where}[{i}] must be an absolute path (or start with ~)")
+
+
+# A repo entry's ``review_deps`` (#445): at most this many directories.
+REVIEW_DEPS_MAX = 32
+
+
+def _check_review_deps(value, where: str) -> None:
+    """Raises ValueError unless ``value`` is a list of {"dir", "lockfile"}, each a plain path below
+    the repo's root, no directory in another."""
+    if not isinstance(value, list) or len(value) > REVIEW_DEPS_MAX:
+        raise ValueError(f"{where} must be a list of at most {REVIEW_DEPS_MAX} {{dir, lockfile}} objects")
+    for i, e in enumerate(value):
+        if not isinstance(e, dict) or set(e) != {"dir", "lockfile"}:
+            raise ValueError(f"{where}[{i}] must be an object with `dir` and `lockfile`")
+        for key, p in e.items():
+            if (not isinstance(p, str) or not p.isprintable() or len(p) > 1024
+                    or any(part in ("", ".", "..", ".git", ".jj") for part in p.split("/"))):
+                raise ValueError(f"{where}[{i}].{key} must be a path relative to the repo's root, "
+                                 "such as node_modules, with no . or .. in it")
+    dirs = [e["dir"] + "/" for e in value]
+    if any(a.startswith(b) for i, a in enumerate(dirs) for j, b in enumerate(dirs) if i != j):
+        raise ValueError(f"{where} names a directory twice, or one inside another")
 
 
 def _within(path: str | os.PathLike, root: str) -> bool:

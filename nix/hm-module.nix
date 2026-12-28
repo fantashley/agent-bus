@@ -54,9 +54,9 @@ let
   listed = harness: cfg.agents == null || lib.elem harness cfg.agents
     || lib.any (name: lib.elem name cfg.agents)
       (lib.attrNames (lib.filterAttrs (_: p: p.harness == harness) cfg.participants));
-  # Repo entries with web_search, peer_commands and review_path left null are written as plain paths.
+  # Repo entries with web_search, peer_commands, review_path and review_deps left null are written as plain paths.
   repos = map (r: if lib.isString r then r
-    else let set = lib.filterAttrs (_: x: x != null) { inherit (r) web_search peer_commands review_path; };
+    else let set = lib.filterAttrs (_: x: x != null) { inherit (r) web_search peer_commands review_path review_deps; };
     in if set == { } then r.path else { inherit (r) path; } // set) cfg.repos;
   # Only the keys that are set, so the harness's defaults apply otherwise.
   participants = lib.mapAttrs (_: v: lib.filterAttrs (_: x: x != null) v) cfg.participants;
@@ -130,6 +130,28 @@ in
               (`peer_commands`): their prompt gives a prefix that puts these first on PATH.
               agent-bus builds and installs nothing; the most specific entry that sets it wins
               (an empty list clears a parent's). See "Test tools for reviewers" in the README.
+            '';
+          };
+          review_deps = lib.mkOption {
+            type = lib.types.nullOr (lib.types.listOf (lib.types.submodule {
+              options = {
+                dir = lib.mkOption {
+                  type = lib.types.str;
+                  description = "The ignored directory, relative to the repository's root.";
+                };
+                lockfile = lib.mkOption {
+                  type = lib.types.str;
+                  description = "The tracked lockfile that says what is installed there, relative to the root.";
+                };
+              };
+            }));
+            default = null;
+            example = lib.literalExpression ''[ { dir = "node_modules"; lockfile = "package-lock.json"; } ]'';
+            description = ''
+              Installed dependencies that reviewers whose commands run in this repo
+              (`peer_commands`) may read, as a filtered read-only copy, when they match the pinned
+              head's lockfile. The most specific entry that sets it wins (an empty list clears a
+              parent's). See "Installed dependencies for reviewers" in the README.
             '';
           };
         };
