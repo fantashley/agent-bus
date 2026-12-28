@@ -2,8 +2,11 @@
 scripted network (``webfetch.Script``): nothing here leaves this machine."""
 import ipaddress
 import json
+import os
+import signal
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import threading
@@ -160,16 +163,37 @@ def test_routes_that_cant_be_told_refuse_everything():
         w.fetch(f"https://{A}/", n)
 
 
-@pytest.mark.skipif(sys.byteorder != "little", reason="the table is in the host's byte order")
-def test_linux_route_tables_are_read():
-    r4 = ("Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n"
-          "eth0\t00000000\t0100A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n"
-          "eth0\t0000A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n")
-    r6 = "26062800000000000000000000000000 20 " + "0" * 32 + " 00 " + "0" * 32 + " 00000100 1 0 1 eth0\n"
-    assert [str(n) for n in w.linux_routes(r4, r6)] == ["0.0.0.0/0", "192.168.0.0/24", "2606:2800::/32"]
-    for bad in (("h\neth0\tzz\n", ""), ("h\n", "zz 20\n"), ("h\neth0\t00000000\n", "")):
-        with pytest.raises((ValueError, IndexError)):
-            w.linux_routes(*bad)
+def nl(kind, body=b"", flags=2):
+    data = struct.pack("=IHHII", 16 + len(body), kind, flags, 1, 0) + body
+    return data + bytes(-len(data) % 4)
+
+
+def route(net_, table=254, flags=0):
+    """An RTM_NEWROUTE message, as the kernel writes one for ``net_``."""
+    n = ipaddress.ip_network(net_)
+    dst = struct.pack("=HH", 4 + len(n.network_address.packed), 1) + n.network_address.packed if n.prefixlen else b""
+    return nl(24, struct.pack("=BBBBBBBBI", socket.AF_INET if n.version == 4 else socket.AF_INET6, n.prefixlen, 0, 0,
+                              min(table, 252), 3, 0, 1, flags) + struct.pack("=HHI", 8, 15, table) + dst)
+
+
+def test_linux_routes_of_every_table_are_read():
+    data = (route("0.0.0.0/0") + route("192.168.0.0/24") + route("93.184.215.0/24", table=52)
+            + route("2606:2800::/32", table=1000) + route("2606:4700::1111/128", flags=0x200))
+    nets = ["0.0.0.0/0", "192.168.0.0/24", "93.184.215.0/24", "2606:2800::/32"]  # not the cloned one
+    got, done = w.linux_routes(data)
+    assert [str(n) for n in got] == nets and not done
+    assert w.linux_routes(data + nl(3, bytes(4)))[1]
+    short = bytearray(route("192.168.0.0/24"))
+    short[28 + 8] = 60  # an attribute longer than its message
+    for bad in (nl(2, bytes(20)), nl(24, route("10.0.0.0/8")[16:], flags=0x12), data[:-4], nl(24, bytes(4)), bytes(short)):
+        with pytest.raises(ValueError):
+            w.linux_routes(bad)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="rtnetlink")
+def test_this_machines_loopback_is_among_its_routes():
+    # From the "local" table, which /proc/net/route leaves out.
+    assert w.covered("127.0.0.1", w._dump_routes(socket.AF_INET))
 
 
 def test_macos_route_tables_are_read():
@@ -183,6 +207,8 @@ default            192.168.1.1        UGScg                 en0
 192.168.1          link#11            UCS                   en0      !
 192.168.1.7/32     link#11            UCS                   en0      !
 17.1.2.3           192.168.1.1        UGHS                  en0
+17.9.9.9           192.168.1.1        UGHWIi                en0
+17.9.9.8           link#20            UHW3I                 utun4      9
 100.64/10          link#20            UCS                 utun4
 198.51.100.128/25  link#12            UCS                   en1
 """
@@ -197,7 +223,7 @@ fe80::%lo0/64                           fe80::1%lo0                             
 fe80::1%lo0                             link#1                                  UHLI                  lo0
 """
     assert [str(n) for n in w.bsd_routes(v4, 4)] == [
-        "127.0.0.0/8", "169.254.0.0/16", "192.168.1.0/24", "192.168.1.7/32", "100.64.0.0/10", "198.51.100.128/25"]
+        "127.0.0.0/8", "169.254.0.0/16", "192.168.1.0/24", "192.168.1.7/32", "17.1.2.3/32", "100.64.0.0/10", "198.51.100.128/25"]
     assert [str(n) for n in w.bsd_routes(v6, 6)] == ["::1/128", "2606:2800:21f::/48", "fe80::/64", "fe80::1/128"]
     for bad in ("", "netstat: no\n", "Destination Gateway Flags\nnonsense x U\n", "Destination Gateway Flags\n10\n"):
         with pytest.raises(ValueError):
@@ -216,7 +242,7 @@ def test_a_connection_goes_to_the_checked_address_under_the_names_certificate(mo
     threading.Thread(target=lambda: listener.accept(), daemon=True).start()
 
     class Context:
-        def wrap_socket(self, s, server_hostname):
+        def wrap_socket(self, s, server_hostname, suppress_ragged_eofs):
             got.update(peer=s.getpeername(), name=server_hostname)
             return s
     real = ssl.create_default_context()
@@ -351,3 +377,38 @@ def test_the_self_check_sees_a_fetcher_that_connects_anywhere(monkeypatch):
     monkeypatch.setattr(w, "is_public", lambda a: True)
     bad = {k for k, v in w.self_check().items() if not v}
     assert {"name:loopback", "redirect:tailnet", "rebinding:redirect"} <= bad and "public" not in bad
+
+
+def test_an_answer_shorter_than_it_says_is_no_page():
+    for head in ("Content-Length: 100", "Transfer-Encoding: chunked"):
+        body = "<p>PUBLIC</p>" if "Length" in head else "40\r\n<p>PUBLIC</p>"
+        raw = f"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n{head}\r\n\r\n{body}".encode()
+        with pytest.raises(w.Failed, match="broke off"):
+            w.fetch(f"https://{A}/", net(pages={A: raw}))
+
+
+def test_an_address_with_known_ends_is_taken_exactly():
+    a = "https://docs.example.com/guide_"
+    for text in (f"<{a}>", f"`{a}`", f'"{a}"', f"see [it]({a}).", f"[it]({a} \"title\")"):
+        assert w.addresses(text) == [a], text
+    assert w.addresses("[x](https://e.example.com/a_(b).)") == ["https://e.example.com/a_(b)."]
+    assert w.addresses(f"see {a}, or") == [a[:-1]]
+    assert set(w.addresses(f"see {a}, or", loose=True)) == {a[:-1], a, a + ","}
+
+
+def test_only_a_links_own_address_is_listed_for_it():
+    a = "https://docs.example.com/guide_"
+    def links(body):
+        return [x for p in w.read(body, "html", "https://docs.example.com/")[1] for x in p["links"]]
+    assert links(f'<p>See <a href="{a}">https://docs.example.com/other</a> now.</p>') == [a]
+    assert links("<p>at https://x.example.com/a<b>bc</b> now</p>") == ["https://x.example.com/abc"]
+    # A line that is split over parts keeps the address whole.
+    long = "y" * 1070 + " https://x.example.com/" + "z" * 40
+    parts = w.read(long + " " + "k" * 9000, "text", "https://docs.example.com/")[1]
+    assert [x for p in parts for x in p["links"]] == ["https://x.example.com/" + "z" * 40]
+
+
+def test_the_process_ends_itself_in_time():
+    code = "import sys, time; sys.path.insert(0, sys.argv[1]); import webfetch; webfetch._limit(0.3); time.sleep(60)"
+    r = subprocess.run([sys.executable, "-c", code, os.path.dirname(w.__file__)], timeout=20)
+    assert r.returncode == -signal.SIGALRM

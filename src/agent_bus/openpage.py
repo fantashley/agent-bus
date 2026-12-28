@@ -24,6 +24,8 @@ Codex have of their own:
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import os
 import re
@@ -46,13 +48,15 @@ TOOL = "open_page"
 # What `self-host-info` names when the build's MCP server has the tool (headbuild.FEATURES).
 FEATURE = "agy_pages"
 
-TIMEOUT_S = 20
+TIMEOUT_S = webfetch.TIMEOUT_S
 MAX_FETCHES = 10
 MAX_CALLS = 20
 MAX_GIVEN = 500    # addresses from the thread
 MAX_SHOWN = 2000   # links shown in a turn
 MAX_ANSWER = 4 * 1024 * 1024  # bytes of webfetch.py's answer
-CALLS_NAME, FETCHES_NAME, SHOWN_NAME, OPENED_NAME = "calls", "fetches", "shown", "opened"
+# Beside the grant: a byte for each call and each fetch, the links shown, and a file for each page
+# opened.  The last two are each put in place whole, so a server that is stopped leaves no part of one.
+CALLS_NAME, FETCHES_NAME, SHOWN_NAME, LOCK_NAME, PAGE_PREFIX = "calls", "fetches", "shown.json", "lock", "page-"
 # What the fetch may take from the environment: where the CA certificates are, for a Python whose
 # own default isn't this system's.
 CA_ENV = ("SSL_CERT_FILE", "SSL_CERT_DIR", "NIX_SSL_CERT_FILE")
@@ -89,7 +93,7 @@ def given(texts: list[tuple[bool, str]]) -> list[str]:
     own: set[str] = set()
     out: dict[str, None] = {}
     for mine, text in texts:
-        for a in webfetch.addresses(text or ""):
+        for a in webfetch.addresses(text or "", loose=mine):
             if mine and a not in out:
                 own.add(a)
             elif not mine and a not in own:
@@ -122,12 +126,12 @@ def sweep() -> list[str]:
     return headsearch.sweep(DIR_PREFIX)
 
 
-def _append(grant: Grant, name: str, data: bytes) -> int:
-    """Append to a file beside the grant; its size afterwards."""
+def _count(grant: Grant, name: str) -> int:
+    """Add one to a count beside the grant; what it is now."""
     try:
         fd = os.open(os.path.join(grant.dir, name), os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
         try:
-            os.write(fd, data)
+            os.write(fd, b".")
             return os.fstat(fd).st_size
         finally:
             os.close(fd)
@@ -135,30 +139,54 @@ def _append(grant: Grant, name: str, data: bytes) -> int:
         raise GrantError("this turn's page grant has ended") from e
 
 
-def _lines(d: str, name: str) -> list[str]:
+def _put(d: str, name: str, data: object) -> None:
+    """Write a file beside the grant whole, in place of any earlier one.  Raises OSError."""
+    tmp = Path(d, f".{name}-{secrets.token_hex(4)}")
+    headsearch._write(tmp, json.dumps(data))
+    os.replace(tmp, Path(d, name))
+
+
+def _pages(d: str) -> list[dict]:
+    """The pages opened under the grant in ``d``, in order."""
+    out = []
+    for p in sorted(Path(d).glob(f"{PAGE_PREFIX}*.json")):
+        with contextlib.suppress(OSError, ValueError):
+            out.append(json.loads(p.read_text()))
+    return out
+
+
+def _shown(d: str) -> list[str]:
     try:
-        return Path(d, name).read_text().splitlines()
-    except (OSError, UnicodeError):
+        return json.loads(Path(d, SHOWN_NAME).read_text())
+    except (OSError, ValueError):
         return []
 
 
 def allowed(grant: Grant, url: str) -> bool:
     """Whether ``url`` (normalized) is one the peer was given."""
-    return url in grant.addresses or bool(_GROUNDING.fullmatch(url)) or url in _lines(grant.dir, SHOWN_NAME)
+    return (url in grant.addresses or bool(_GROUNDING.fullmatch(url)) or url in _shown(grant.dir)
+            or any(url == p["url"] for p in _pages(grant.dir)))
 
 
-def _show(grant: Grant, addresses: list[str]) -> None:
-    """Note addresses the peer is about to be shown, up to MAX_SHOWN a turn."""
-    have = _lines(grant.dir, SHOWN_NAME)
-    new = [a for a in dict.fromkeys(addresses) if a not in set(have)][:max(0, MAX_SHOWN - len(have))]
-    if new:
-        _append(grant, SHOWN_NAME, "".join(f"{a}\n" for a in new).encode())
+def _show(grant: Grant, links: list[str]) -> None:
+    """Note links the peer is about to be shown, up to MAX_SHOWN a turn, one call at a time."""
+    if not links:
+        return
+    fd = os.open(os.path.join(grant.dir, LOCK_NAME), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        have = _shown(grant.dir)
+        new = [a for a in dict.fromkeys(links) if a not in set(have)][:max(0, MAX_SHOWN - len(have))]
+        if new:
+            _put(grant.dir, SHOWN_NAME, have + new)
+    finally:
+        os.close(fd)
 
 
 def opened(spec_path: str) -> list[str]:
     """The final addresses of the pages opened under a grant, for the worker to record before it
     revokes it."""
-    return list(dict.fromkeys(_lines(os.path.dirname(spec_path), OPENED_NAME)))
+    return list(dict.fromkeys(p["url"] for p in _pages(os.path.dirname(spec_path))))
 
 
 def _env() -> dict[str, str]:
@@ -181,7 +209,7 @@ def fetch(grant: Grant, url: str) -> dict:
     end = time.monotonic() + limit
     try:
         try:
-            proc.stdin.write(json.dumps({"url": url}).encode())
+            proc.stdin.write(json.dumps({"url": url, "seconds": limit}).encode())
             proc.stdin.close()
         except OSError:
             pass  # it died: no answer below
@@ -209,6 +237,8 @@ def fetch(grant: Grant, url: str) -> dict:
         proc.wait()
     if headsearch.revoked(grant):  # which kills the fetch
         raise GrantError("this turn's page grant has ended")
+    if proc.returncode == -signal.SIGALRM:  # its own limit, which holds without this process too
+        raise Failed("PAGE_TIMEOUT", f"the page took over {TIMEOUT_S} seconds and was stopped")
     try:
         got = json.loads(out)
     except ValueError:
@@ -228,21 +258,14 @@ def self_check() -> int:
 
 def _kept(grant: Grant, url: str) -> dict | None:
     """The page at ``url`` as fetched earlier this turn (asked for by that address, or found there)."""
-    for p in sorted(Path(grant.dir).glob("page-*.json")):
-        try:
-            page = json.loads(p.read_text())
-        except (OSError, ValueError):
-            continue
-        if url in (page["asked"], page["url"]):
-            return page
-    return None
+    return next((p for p in _pages(grant.dir) if url in (p["asked"], p["url"])), None)
 
 
 def open_page(grant: Grant, url: object, part: object = 1) -> dict:
     """One call's result.  Raises Refused, Failed or GrantError."""
     if isinstance(part, bool) or not isinstance(part, int) or part < 1:
         raise Refused("part must be a number from 1")
-    calls = _append(grant, CALLS_NAME, b".")
+    calls = _count(grant, CALLS_NAME)
     if calls > MAX_CALLS:
         raise Failed("PAGE_BUDGET", f"this turn's {MAX_CALLS} calls are used up; go on without more pages")
     try:
@@ -254,17 +277,16 @@ def open_page(grant: Grant, url: object, part: object = 1) -> dict:
                       "open_page returned, copied exactly")
     page = _kept(grant, asked)
     if page is None:
-        if _append(grant, FETCHES_NAME, b".") > MAX_FETCHES:
+        if _count(grant, FETCHES_NAME) > MAX_FETCHES:
             raise Failed("PAGE_BUDGET", f"this turn's {MAX_FETCHES} pages are used up; further parts of a page "
                                         "already opened can still be read")
         page = {"asked": asked, **fetch(grant, asked)}
-        headsearch._write(Path(grant.dir, f"page-{secrets.token_hex(8)}.json"), json.dumps(page))
-        _append(grant, OPENED_NAME, f"{page['url']}\n".encode())
+        _put(grant.dir, f"{PAGE_PREFIX}{time.time_ns():020}-{secrets.token_hex(4)}.json", page)
     parts = page["parts"]
     if part > len(parts):
         raise Refused(f"the page has {len(parts)} part{'s' if len(parts) > 1 else ''}")
     now = parts[part - 1]
-    _show(grant, [page["url"], *now["links"]])
+    _show(grant, now["links"])
     fence = f"page-{secrets.token_hex(6)}"
     title = f"Title: {page['title']}\n\n" if part == 1 and page["title"] else ""
     out = {"url": page["url"], "part": part, "parts": len(parts), "calls_left": MAX_CALLS - calls,
