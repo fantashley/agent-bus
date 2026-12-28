@@ -260,8 +260,15 @@ _AGY_CMD = {"shell": " (run commands with agent-bus's run_in_copy tool instead, 
             # It does have a search, through the copy's shell (#442): the plain guide's "no
             # directory listing or search" was wrong here.
             "nosearch": " or search tool",
+            # The limit is agy's own, below run_in_copy's: a larger result goes to a file under its
+            # conversation's .system_generated/ and only the path comes back (agy 1.6.x, 1,248 results
+            # up to 2026-12-28: up to 10,183 bytes came back whole, 27 from 10,415 were saved), which
+            # reviewers in t-f9c201 and t-bc06e7 ran again, narrower.  read_file may read it (probe,
+            # agy 1.6.4, recipe 26, 2026-12-28).
             "search": (" To find or list anything else in the copy, run rg, grep or find with run_in_copy, "
-                       "several searches joined in one command, whose output limit they share.")}
+                       "several searches joined in one command. They share one output limit, about 10 KB: keep "
+                       "each search narrow, or end it with `| head -n 40`. A larger result is saved to a file: "
+                       "read that with read_file rather than search again.")}
 AGY_HEADLESS_COMMANDS = _AGY_HEADLESS.format(web=", search_web (web search) and agent-bus's run_in_copy", off="",
                                              **_AGY_CMD)
 AGY_HEADLESS_COMMANDS_NO_WEB = _AGY_HEADLESS.format(
