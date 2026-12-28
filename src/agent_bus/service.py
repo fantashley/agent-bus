@@ -579,7 +579,7 @@ class Service:
             turn = turns.get(agent)
             if turn is None:
                 continue
-            # Bookkeeping, for a later debrief or turn (``Worker.note_profile``, ``Worker.grant_pages``).
+            # Bookkeeping, for a later debrief or turn (``Worker.note_profile``, ``Worker.note_given``).
             if kind in ("profile", "given"):
                 continue
             if kind == "turn_limit":

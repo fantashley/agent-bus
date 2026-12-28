@@ -486,14 +486,24 @@ def test_what_a_later_request_brings_counts_from_then(env, no_spawn):
     bus.post(t, "antigravity", f"{at('second')} says so", kind="message")
     bus.set_thread(t, round=3)
     assert "second" in given(bus, t) and "own" not in given(bus, t)
+    # Only what a review's prompt shows: not another reviewer's debrief (codex-2 on PR #464).
+    bus.post(t, "codex", f"by the way {at('debriefed')}", kind="debrief")
+    bus.post(t, "codex", f"see {at('noted')}", kind="message")
+    assert "noted" in given(bus, t) and "debriefed" not in given(bus, t)
+
+
+def test_a_turn_without_pages_records_what_it_was_given(env, no_spawn, opens):
+    """codex-1 on PR #464: a later turn that can open pages still has the addresses."""
+    server(env)  # a build without open_page
+    tid = discuss(env)
+    assert DOC in " ".join(search.events(env, tid, "given")).split() and not search.events(env, tid, "page")
 
 
 @pytest.mark.parametrize("reviewers", [{"reviewer": "antigravity"}, {"reviewer": None, "reviewers": ["antigravity", "codex"]}])
-def test_an_address_stays_given_once_a_turn_had_it(env, no_spawn, monkeypatch, reviewers):
+def test_an_address_stays_given_once_a_turn_had_it(env, no_spawn, reviewers):
     """antigravity-1 on PR #464: quoting an address from the request's focus, testing or evidence
     doesn't take it away on a later pass, nor does a later request that replaces the text."""
     bus = env["bus"]
-    monkeypatch.setattr(openpage, "write_grant", lambda *a, **k: "/spec")
     svc = Service(bus, "claude", bus.register_session("claude"))
     base, commit = search.git_repo(env["repo"])
     head = commit("two\n")
@@ -504,7 +514,7 @@ def test_an_address_stays_given_once_a_turn_had_it(env, no_spawn, monkeypatch, r
     def turn():
         w = Worker(bus, bus.jobs(t)[-1]["id"])
         w.given_upto["antigravity"] = 10**9
-        w.grant_pages(SimpleNamespace(participant="antigravity", pages={}), 60)
+        w.note_given("antigravity")
         return set(w.given_addresses("antigravity"))
     asked = {at(x) for x in ("focus", "tested", "first")}
     assert asked <= turn()

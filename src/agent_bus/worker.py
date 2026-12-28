@@ -290,6 +290,12 @@ def is_ancestor(repo: str, tools: list[str], base: str, head: str) -> bool | Non
     return None
 
 
+def others_notes(msgs: list[dict], reviewer: str) -> list[dict]:
+    """Of a review's messages, those its prompts show ``reviewer`` as others' notes: never a debrief."""
+    return [m for m in msgs if m["sender"] not in (reviewer, SYSTEM)
+            and m["kind"] in ("message", "status", "review_verdict")]
+
+
 class Worker:
     def __init__(self, bus: Bus, job_id: str, config: cfg.Config | None = None,
                  handoff: tuple[str, str] | None = None):
@@ -1112,7 +1118,7 @@ class Worker:
         """The web addresses ``agent`` was given on this thread, so its open_page may open them
         (#462, t-a6c4cf): those in the request, its evidence, notes and the other participants'
         messages, but none that the peer's own words brought in (``openpage.given``), which
-        could carry data out; and those that earlier turns were given (``grant_pages`` records
+        could carry data out; and those that earlier turns were given (``note_given`` records
         them) or opened, so one stays given once the peer has quoted it, or a later request has
         replaced the text it came in (antigravity-1 on PR #464).  Not the diff's.
         Only what this turn's prompt shows it (``given_upto``): never a proposal the blind round
@@ -1122,6 +1128,8 @@ class Worker:
         own, opening = t["initiator"] == agent, t["round"] <= 1
         history = self.bus.history(self.thread_id)["messages"]
         upto = self.given_upto.get(agent, self.bus.delivered(self.thread_id, agent))
+        shown = {m["id"] for m in (others_notes(history, agent) if t["kind"] == "review" else history)
+                 if m["id"] <= upto and m["sender"] != SYSTEM}
         first, last = 0.0, float("inf")
         # (when it was written, whether the peer wrote it, text).  A request's fields carry no
         # time: those of the opening one come first, and a later one's count as written last,
@@ -1144,12 +1152,22 @@ class Worker:
         for m in history:
             if m["sender"] == agent:
                 texts.append((m["created_at"], True, f"{m['body']}\n{json.dumps(m.get('data'), ensure_ascii=False)}"))
-            elif m["sender"] != SYSTEM and m["id"] <= upto:
+            elif m["id"] in shown:
                 texts.append((m["created_at"], False, m["body"]))
         texts.sort(key=lambda x: (x[0], not x[1]))  # the peer's own first, of two at one time
         opened = [e["text"] for e in self.bus.events(self.thread_id, agent=agent, kind="page")]
         return list(dict.fromkeys(self.given_before(agent) + openpage.given([x[1:] for x in texts])
                                   + opened))[-openpage.MAX_GIVEN:]
+
+    def note_given(self, agent: str) -> None:
+        """Record the addresses a turn of ``agent``'s is given, new ones only, whether or not it
+        can open pages: a later one may (codex-1 on PR #464)."""
+        known, line = set(self.given_before(agent)), ""
+        for a in [*(a for a in self.given_addresses(agent) if a not in known), None]:
+            if line and (a is None or len(line) + len(a) >= 1900):  # as many to an event as its text holds
+                self.event("given", line, agent)
+                line = ""
+            line = f"{line} {a}".strip() if a else line
 
     def given_before(self, agent: str) -> list[str]:
         """The addresses ``agent``'s earlier turns on this thread were given."""
@@ -1160,20 +1178,14 @@ class Worker:
         path.  One that can't be written leaves the tool there, refusing: the launch stays the
         one that was checked."""
         ad.pages["spec"] = NO_GRANT
-        given = self.given_addresses(ad.participant)
         try:
-            ad.pages["spec"] = openpage.write_grant(self.thread_id, str(kw.get("peer_tag") or "1"), given,
-                                                    time.time() + timeout, server=server)
+            ad.pages["spec"] = openpage.write_grant(self.thread_id, str(kw.get("peer_tag") or "1"),
+                                                    self.given_addresses(ad.participant), time.time() + timeout,
+                                                    server=server)
         except OSError as e:
             self.event("search", f"{ad.participant} can't open web pages on this turn: its grant could not be "
                        f"written ({_escaped(str(e))})", ad.participant)
             return None
-        known, line = set(self.given_before(ad.participant)), ""
-        for a in [*(a for a in given if a not in known), None]:  # as many to an event as its text holds
-            if line and (a is None or len(line) + len(a) >= 1900):
-                self.event("given", line, ad.participant)
-                line = ""
-            line = f"{line} {a}".strip() if a else line
         return ad.pages["spec"]
 
     def end_pages(self, ad, grant: str | None) -> None:
@@ -1373,6 +1385,8 @@ class Worker:
         again (``recheck_sign_in``, #337)."""
         if self.change_ws is not None:
             return self.run_writable(ad, prompt, timeout, emit, **kw)
+        if ad.agent == "antigravity" and not self.debriefing:
+            self.note_given(ad.participant)
         if not commands:
             if self.debriefing or not search:
                 res = self.run_kept(ad, prompt, cwd, timeout, emit, **kw)
@@ -3347,8 +3361,7 @@ class Worker:
         upto = everything[-1]["id"] if everything else 0
         since = self.bus.delivered(self.thread_id, reviewer)
         # Other reviewers' verdicts are context too: what they found, on which head (#47).
-        notes = lambda msgs: [m for m in msgs if m["sender"] not in (reviewer, SYSTEM)  # noqa: E731
-                              and m["kind"] in ("message", "status", "review_verdict")]
+        notes = lambda msgs: others_notes(msgs, reviewer)  # noqa: E731
         earlier = [m for m in everything if m["sender"] == reviewer and m["kind"] == "review_verdict"]
         # Its last verdict was on another base (the change was rebased): a rebase-aware
         # interdiff, or the full diff in a fresh session if that can't be trusted (#75).
