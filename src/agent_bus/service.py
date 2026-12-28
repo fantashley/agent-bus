@@ -15,7 +15,7 @@ import time
 from typing import Any, Callable
 
 from . import config as cfg
-from . import autoresume, changes, evidence as ev, headbuild, provenance, quota, snapshot
+from . import autoresume, changes, evidence as ev, headbuild, keep, provenance, quota, snapshot
 from . import rex, unvotable, upstream, worker
 from .peers import ADAPTERS
 from .db import (HUMAN, PR_ACTORS, PR_AGENT, PR_RELAY, SYSTEM, Bus, BusError, deadline_message, head_build_attempt, is_quiet,
@@ -2345,6 +2345,7 @@ class Service:
                 self._record_finish(t, st, reason, accepted)
             if self.agent in (HUMAN, *PR_ACTORS):  # in the same transaction, on either path (#108)
                 self.bus.record_human_action(thread, detail={"finish": reason, "actor": self.agent})
+        keep.sweep(self.bus, thread)
         t = self.bus.thread(thread)
         return {"thread": thread_summary(t), **self.review_state(t),
                 "next": f"Call debrief(\"{thread}\") to ask the reviewers what got in their way."}
@@ -2769,6 +2770,7 @@ class Service:
             raise BusError("HUMAN_ONLY", "only the human user can cancel a thread")
         pids = self.bus.cancel_thread(thread)  # recorded with its provenance there (#108)
         autoresume.forget(self.bus, thread)
+        keep.sweep(self.bus, thread)
         killed = []
         for pid in pids:
             try:

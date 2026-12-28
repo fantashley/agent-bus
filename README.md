@@ -1599,7 +1599,8 @@ says so.
   them.
 - **How:** agent-bus copies them out once the turn's CLI and every command it started are gone, to
   `~/.local/state/agent-bus/kept`, which commands can't read, and into the reviewer's next copy. Nothing
-  is mounted, and no sandbox changes. They are removed once the review is closed.
+  is mounted, and no sandbox changes. They are removed once the review is approved, finished or
+  cancelled.
 - **Not offered** when the head itself has something named `.agent-bus-keep`, or to a reviewer that
   runs no commands.
 
