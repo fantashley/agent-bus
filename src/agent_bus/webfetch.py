@@ -659,7 +659,8 @@ def read(text: str, how: str, url: str) -> tuple[str, list[dict], bool]:
     whole, at = [], 0
     for start, end, _ in _spans(flat):
         try:
-            whole.append((start, end, normalize(flat[start:end])))
+            if _size(flat[start:end]) <= MAX_PART:  # a long fragment may not fit in a part
+                whole.append((start, end, normalize(flat[start:end])))
         except Refused:
             pass
     split: list[tuple[str, str | None]] = []
