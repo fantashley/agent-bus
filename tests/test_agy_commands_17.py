@@ -138,6 +138,8 @@ def test_a_command_turn_allows_only_run_in_copy_and_says_so(env):
     # It can search, through the copy's shell, and no longer says it can't (#442).
     for guide in (prompts.AGY_HEADLESS_COMMANDS, prompts.AGY_HEADLESS_COMMANDS_NO_WEB):
         assert "run rg, grep or find with run_in_copy" in guide and "listing or search," not in guide
+        # agy saves a result over about 10 KB to a file: keep searches under it (t-f9c201, t-bc06e7).
+        assert "`| head -n 40`" in guide and "read that with read_file rather than search again" in guide
     assert "listing or search," in prompts.AGY_HEADLESS and "you have no search tool" not in prompts.USAGES
     # Every step resends the conversation, so every guide asks for few (#442).
     for guide in (prompts.AGY_HEADLESS, prompts.AGY_HEADLESS_COMMANDS, prompts.AGY_HEADLESS_SEARCH):
