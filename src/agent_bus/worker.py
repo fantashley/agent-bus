@@ -1140,24 +1140,26 @@ class Worker:
             self.event("error", f"the installed dependencies could not be linked into the copy ({_escaped(str(e))})",
                        ad.participant)
             prompt += prompts.DEPS_NOT_LINKED.format(why=_escaped(e.strerror or "an error"))
-        keeps = keep.offered(copy)
+        keeps, seen = keep.offered(copy), False
+        told = f"{keep.NAME}/" in prompt  # a repair turn's prompt, say, only asks for its JSON again
         if keeps:
             try:
                 had = keep.load(self.thread_id, ad.participant)
                 keep.make(copy, had)
-                if had.files:
+                if told and had.files:
                     prompt += prompts.KEEP_HAS.format(name=keep.NAME, n=len(had.files), head=had.head[:12])
-                if had.why:
+                if told and had.why:
                     prompt += prompts.KEEP_NOT.format(name=keep.NAME, why=had.why)
             except OSError as e:
                 keeps = False
                 self.event("error", f"what {ad.participant} kept from its last pass could not be copied "
                            f"({_escaped(str(e))})", ad.participant)
-                prompt += prompts.KEEP_FAILED.format(name=keep.NAME, why=_escaped(e.strerror or "an error"))
+                if told:
+                    prompt += prompts.KEEP_FAILED.format(name=keep.NAME, why=_escaped(e.strerror or "an error"))
         pids: list[int] = []
 
         def spawned(pid: int, slot=self._slot) -> None:
-            pids.append(pid)
+            pids[:] = [p for p in pids if not _group_gone(p, 0)] + [pid]  # a turn's earlier segments
             if slot is not None:
                 snapshot.note_process(slot, pid)
         ad.commands = {"copy": copy, "network": ad.web_search, "tag": kw.get("peer_tag"),
@@ -1188,37 +1190,45 @@ class Worker:
                                       launched=False)
                 ad.commands["spec"] = spec
                 ad.commands["work"] = broker.work_top()
-            return self.recheck_sign_in(ad, g, ad.run(prompt.replace(snap.path, copy), copy, timeout, emit, **kw),
-                                        **kw)
+            res = self.recheck_sign_in(ad, g, ad.run(prompt.replace(snap.path, copy), copy, timeout, emit, **kw),
+                                       **kw)
+            seen = told and res.ok
+            return res
         finally:
             ad.commands = None
             if ad.agent == "antigravity":
                 ad.peer_plugin_pin = None
             # Every command sandbox the turn's MCP server started is gone before the copy goes
             # and the slot is let go (codex on t-ea190e).
-            if spec is not None and not broker.reap(spec):
+            stopped = spec is None or broker.reap(spec)
+            if keeps and pids:
+                self.keep_files(copy, ad.participant, snap.head, pids, stopped, seen)
+            if not stopped:
                 self.event("error", f"a command of {ad.participant}'s turn could not be stopped; its copy stays "
                            "until the next sweep", ad.participant)
-            else:
-                if keeps and pids:
-                    self.keep_files(copy, ad.participant, snap.head, pids)
-                if not snapshot.remove(Path(copy)):
-                    self.event("error", f"could not remove the writable copy {copy}; the next sweep tries again",
-                               ad.participant)
+            elif not snapshot.remove(Path(copy)):
+                self.event("error", f"could not remove the writable copy {copy}; the next sweep tries again",
+                           ad.participant)
 
-    def keep_files(self, copy: str, agent: str, head: str, pids: list[int]) -> None:
+    def keep_files(self, copy: str, agent: str, head: str, pids: list[int], stopped: bool = True,
+                   seen: bool = True) -> None:
         """Keep what ``agent`` left for its next pass in its copy (keep.py), best effort: once the
-        process groups of its CLI, ``pids``, are gone (its commands' with them: broker.reap for a
-        brokered one, and codex's die with it, ``snapshot.note_process``), and only while this
-        worker holds its lease."""
+        process groups of its CLI, ``pids``, are gone (its commands' with them: ``stopped``,
+        broker.reap's word, for brokered ones, and codex's die with it, ``snapshot.note_process``), and
+        only while this worker holds its lease.  Files the turn left as they were keep their head;
+        why earlier ones weren't kept is dropped once a turn has ``seen`` it: one that failed, or
+        whose prompt says nothing of the directory, hasn't (antigravity-1 on PR #457)."""
         kept = keep.load(self.thread_id, agent)
         try:
-            if not all(_group_gone(pid) for pid in pids):
+            if not stopped or not all(_group_gone(pid) for pid in pids):
                 raise keep.NotKept("a process of that turn was still running")
             files = keep.take(copy)
-            if not files and not kept.files and not kept.why:
+            if files != kept.files:
+                kept = keep.Kept(files, head)
+            elif kept.why and seen:
+                kept.why = ""
+            else:
                 return
-            kept = keep.Kept(files, head)
         except (keep.NotKept, OSError) as e:
             kept.why = str(e) if isinstance(e, keep.NotKept) else f"it could not be read ({e.strerror})"
         try:

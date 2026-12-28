@@ -57,7 +57,9 @@ def _where(thread_id: str, agent: str) -> Path:
 def load(thread_id: str, agent: str) -> Kept:
     """What ``agent`` has from its earlier passes on the thread."""
     try:
-        return Kept(**json.loads(_where(thread_id, agent).read_bytes()))
+        kept = Kept(**json.loads(_where(thread_id, agent).read_bytes()))
+        kept.files = {p: (runs, data) for p, (runs, data) in kept.files.items()}  # as ``take`` has them
+        return kept
     except (OSError, ValueError, TypeError):
         return Kept()
 
@@ -81,14 +83,18 @@ def offered(head_copy: str) -> bool:
 
 def make(copy: str, kept: Kept) -> None:
     """Make ``NAME`` in a turn's new writable copy, with what was kept.  Raises OSError if it
-    can't."""
+    can't, with none of it there."""
     dest = Path(copy, NAME)
-    dest.mkdir(mode=0o700)
-    for rel, (runs, data) in kept.files.items():
-        out = dest / rel
-        out.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        out.write_bytes(base64.b64decode(data))
-        out.chmod(0o700 if runs else 0o600)
+    try:
+        dest.mkdir(mode=0o700)
+        for rel, (runs, data) in kept.files.items():
+            out = dest / rel
+            out.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            out.write_bytes(base64.b64decode(data))
+            out.chmod(0o700 if runs else 0o600)
+    except OSError:
+        snapshot.remove(dest)
+        raise
 
 
 def take(copy: str) -> dict[str, tuple[bool, str]]:
@@ -109,12 +115,14 @@ def take(copy: str) -> dict[str, tuple[bool, str]]:
                 if not stat.S_ISREG(os.stat(name, dir_fd=dfd, follow_symlinks=False).st_mode):
                     continue
                 with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd), "rb") as f:
+                    mode = os.fstat(f.fileno()).st_mode
+                    if not stat.S_ISREG(mode):
+                        continue
                     data = f.read(MAX_BYTES - size + 1)
-                    runs = bool(os.fstat(f.fileno()).st_mode & 0o100)
                 size += len(data)
                 if size > MAX_BYTES:
                     raise NotKept(f"over {MAX_BYTES >> 20} MiB")
-                out[os.path.normpath(os.path.join(d, name))] = (runs, base64.b64encode(data).decode())
+                out[os.path.normpath(os.path.join(d, name))] = (bool(mode & 0o100), base64.b64encode(data).decode())
     finally:
         os.close(fd)
     return out

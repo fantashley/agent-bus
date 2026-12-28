@@ -2135,6 +2135,7 @@ class Service:
         """Resolve a review whose approvals are all in (a worker died before it could), with
         the completion notice.  Returns None: there's no job to report."""
         if self.bus.transition(t["id"], "resolved", frm=("open", "needs_human")):
+            keep.sweep(self.bus, t["id"])
             self.bus.post(t["id"], SYSTEM, f"Review complete: every required reviewer approved head "
                           f"{head[:12]}.\n{worker.format_review(self.bus.review_standings(t['id']))}",
                           kind="status", recipient=None if t["initiator"] == HUMAN else t["initiator"])

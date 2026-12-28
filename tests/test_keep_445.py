@@ -7,6 +7,7 @@ import pytest
 
 from agent_bus import keep, prompts, snapshot
 from agent_bus.db import HUMAN
+from agent_bus.peers import TurnResult
 from agent_bus.service import Service
 from agent_bus.worker import Worker, _group_gone
 
@@ -112,6 +113,64 @@ def test_nothing_is_taken_while_a_process_of_the_turn_runs(env, copy, worker, mo
     assert keep.load(worker.thread_id, "codex") == keep.Kept(why="a process of that turn was still running")
 
 
+def test_commands_that_couldnt_be_stopped_are_a_reason_too(env, copy, worker):
+    worker.keep_files(str(copy), "codex", "h1", [], stopped=False)
+    assert keep.load(worker.thread_id, "codex").why == "a process of that turn was still running"
+
+
+def test_a_turn_that_changed_nothing_keeps_the_head_and_an_unseen_reason(env, copy, worker):
+    # A resume that failed at once, or a repair turn (antigravity-1 on PR #457).
+    tid, d = worker.thread_id, copy / keep.NAME
+    (d / "ok").write_text("ok")
+    worker.keep_files(str(copy), "codex", "h1", [])
+    had = keep.load(tid, "codex")
+    had.why = "over 1 MiB"
+    keep.put(tid, "codex", had)
+    worker.keep_files(str(copy), "codex", "h2", [], seen=False)
+    assert keep.load(tid, "codex") == had
+    worker.keep_files(str(copy), "codex", "h2", [], seen=True)
+    assert keep.load(tid, "codex") == keep.Kept(had.files, "h1")
+
+
+def test_a_fresh_session_after_a_failed_resume_still_sees_the_reason(env, no_spawn, monkeypatch):
+    opt_in(env)
+    bus, repo = env["bus"], env["repo"]
+    base, commit = git_repo(repo)
+    h1 = commit("one\n")
+    tid = Service(bus, HUMAN).request_review("codex", str(repo), base, h1)["thread"]["id"]
+    Worker(bus, bus.jobs(tid)[-1]["id"]).run()
+    data = {"ok": (False, "b2s=")}
+    keep.put(tid, "codex", keep.Kept(data, h1, "over 1 MiB"))
+    run_cli, prompts_run = Worker.run_cli, []
+
+    def failing(self, ad, commands, snap, prompt, *a, **kw):
+        if kw.get("resume_id"):
+            run = ad.run
+            monkeypatch.setattr(ad, "run", lambda p, *b, **k: (run(p, *b, **k), prompts_run.append(p), TurnResult(
+                ok=False, error="no such session"))[2])
+            try:
+                return run_cli(self, ad, commands, snap, prompt, *a, **kw)
+            finally:
+                monkeypatch.setattr(ad, "run", run)
+        return run_cli(self, ad, commands, snap, prompt, *a, **kw)
+    monkeypatch.setattr(Worker, "run_cli", failing)
+    Service(bus, HUMAN).request_review("codex", str(repo), base, commit("two\n"), prev_head_commit_id=h1)
+    Worker(bus, bus.jobs(tid)[-1]["id"]).run()
+    end = (prompts.KEEP_HAS.format(name=keep.NAME, n=1, head=h1[:12])
+           + prompts.KEEP_NOT.format(name=keep.NAME, why="over 1 MiB"))
+    assert len(prompts_run) == 1 and prompts_run[0].endswith(end) and calls(env)[-1]["prompt"].endswith(end)
+    assert calls(env)[-1]["prompt"] != prompts_run[0]
+    assert keep.load(tid, "codex") == keep.Kept(data, h1)  # seen now
+
+
+def test_a_directory_that_couldnt_be_made_whole_isnt_left(env):
+    d = env["tmp"] / "c"
+    d.mkdir()
+    with pytest.raises(OSError):
+        keep.make(str(d), keep.Kept({"a": (False, ""), "a/b": (False, "")}))
+    assert not (d / keep.NAME).exists()
+
+
 def test_a_process_group_is_gone_once_its_last_member_is():
     p = subprocess.Popen(["sh", "-c", "sleep 60 & wait"], start_new_session=True)
     assert not _group_gone(p.pid, 0.1)
@@ -151,13 +210,13 @@ def test_a_reviewer_gets_its_script_again_and_it_goes_with_the_review(env, no_sp
     seen = []
     orig = Worker.keep_files
 
-    def keep_files(self, copy, agent, head, pids):  # what the turn's commands would leave
+    def keep_files(self, copy, agent, head, pids, *rest):  # what the turn's commands would leave
         script = os.path.join(copy, keep.NAME, "repro.py")
         seen.append(os.path.exists(script))
         with open(script, "a") as f:
             f.write("print(1)\n")
         assert pids
-        orig(self, copy, agent, head, pids)
+        orig(self, copy, agent, head, pids, *rest)
     monkeypatch.setattr(Worker, "keep_files", keep_files)
     h1 = commit("one\n")
     tid = Service(bus, HUMAN).request_review("codex", str(repo), base, h1)["thread"]["id"]
