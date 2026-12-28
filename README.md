@@ -1189,8 +1189,9 @@ no other setting.
 - **Which addresses:** only ones the turn was given, whole and unchanged (a fragment aside): a link
   from its own web search (Google's redirect addresses); an address in the thread's request,
   evidence, notes or another participant's message, once this peer's prompt has shown it that
-  text, unless its own words (its messages, notes, thinking and tool calls) brought it in first; a link `open_page` has shown it this turn; and a page it opened earlier on the
-  thread. Any other is refused before its name is looked up. A review's diff doesn't count.
+  text, unless its own words (its messages, notes, thinking and tool calls) brought it in first;
+  a link `open_page` has shown it this turn; and one that an earlier turn of its own on the
+  thread was given or opened. Any other is refused before its name is looked up. A review's diff doesn't count.
 - **What it connects to:** `https` on port 443, by a DNS name (an `http` link is tried as `https`).
   The name is looked up once, and the connection goes to the address that was checked, with the
   certificate checked for the name. An address is refused unless it is plain public unicast: no

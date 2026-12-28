@@ -3594,7 +3594,7 @@ class AntigravityAdapter(Adapter):
     def grantless(self) -> bool:
         """Whether this is a turn that keeps its conversation's last profile without its tools (a
         debrief, recipe 26): those of agent-bus's plugin are listed, and refuse every call."""
-        return (self.commands or self.search or self.pages or {}).get("spec") == NO_GRANT
+        return (self.commands or self.search or (self.pages if self.paged else None) or {}).get("spec") == NO_GRANT
 
     def agent_bus_server(self) -> str | None:
         """The command of the agent-bus MCP server agy loads (its config under the turn's HOME,

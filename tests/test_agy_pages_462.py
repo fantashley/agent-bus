@@ -486,3 +486,33 @@ def test_what_a_later_request_brings_counts_from_then(env, no_spawn):
     bus.post(t, "antigravity", f"{at('second')} says so", kind="message")
     bus.set_thread(t, round=3)
     assert "second" in given(bus, t) and "own" not in given(bus, t)
+
+
+@pytest.mark.parametrize("reviewers", [{"reviewer": "antigravity"}, {"reviewer": None, "reviewers": ["antigravity", "codex"]}])
+def test_an_address_stays_given_once_a_turn_had_it(env, no_spawn, monkeypatch, reviewers):
+    """antigravity-1 on PR #464: quoting an address from the request's focus, testing or evidence
+    doesn't take it away on a later pass, nor does a later request that replaces the text."""
+    bus = env["bus"]
+    monkeypatch.setattr(openpage, "write_grant", lambda *a, **k: "/spec")
+    svc = Service(bus, "claude", bus.register_session("claude"))
+    base, commit = search.git_repo(env["repo"])
+    head = commit("two\n")
+    many = " ".join(at(f"n{i}") for i in range(150))  # more than one event holds
+    t = svc.request_review(repo=str(env["repo"]), base_commit_id=base, head_commit_id=head, focus=at("focus"), testing=f"{at('tested')} {many}",
+                           evidence=[{"title": "e", "text": at("first")}], **reviewers)["thread"]["id"]
+
+    def turn():
+        w = Worker(bus, bus.jobs(t)[-1]["id"])
+        w.given_upto["antigravity"] = 10**9
+        w.grant_pages(SimpleNamespace(participant="antigravity", pages={}), 60)
+        return set(w.given_addresses("antigravity"))
+    asked = {at(x) for x in ("focus", "tested", "first")}
+    assert asked <= turn()
+    bus.post(t, "antigravity", f"{' '.join(asked)} {at('own')} {many}", kind="message")
+    refs = {**bus.thread(t)["refs"], "testing": f"{at('tested')} {at('own')}",
+            "evidence": [{"title": "e", "text": f"{at('first')} {at('own')}", "round": 2, "head": head}]}
+    bus.set_thread(t, round=2, refs=json.dumps(refs))
+    got = turn()
+    assert asked | set(many.split()) <= got and at("own") not in got
+    events = bus.events(t, agent="antigravity", kind="given")
+    assert len(events) > 1 and turn() == got and len(bus.events(t, agent="antigravity", kind="given")) == len(events)

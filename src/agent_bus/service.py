@@ -579,7 +579,8 @@ class Service:
             turn = turns.get(agent)
             if turn is None:
                 continue
-            if kind == "profile":  # bookkeeping, for a later debrief (``Worker.note_profile``)
+            # Bookkeeping, for a later debrief or turn (``Worker.note_profile``, ``Worker.grant_pages``).
+            if kind in ("profile", "given"):
                 continue
             if kind == "turn_limit":
                 # Bookkeeping, not activity: the CLI starts right after it (a fresh-session

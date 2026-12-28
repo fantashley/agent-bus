@@ -1112,7 +1112,9 @@ class Worker:
         """The web addresses ``agent`` was given on this thread, so its open_page may open them
         (#462, t-a6c4cf): those in the request, its evidence, notes and the other participants'
         messages, but none that the peer's own words brought in (``openpage.given``), which
-        could carry data out; and those of the pages it opened in earlier turns.  Not the diff's.
+        could carry data out; and those that earlier turns were given (``grant_pages`` records
+        them) or opened, so one stays given once the peer has quoted it, or a later request has
+        replaced the text it came in (antigravity-1 on PR #464).  Not the diff's.
         Only what this turn's prompt shows it (``given_upto``): never a proposal the blind round
         withholds."""
         t = self.thread()
@@ -1146,21 +1148,32 @@ class Worker:
                 texts.append((m["created_at"], False, m["body"]))
         texts.sort(key=lambda x: (x[0], not x[1]))  # the peer's own first, of two at one time
         opened = [e["text"] for e in self.bus.events(self.thread_id, agent=agent, kind="page")]
-        return list(dict.fromkeys(openpage.given([x[1:] for x in texts]) + opened))[-openpage.MAX_GIVEN:]
+        return list(dict.fromkeys(self.given_before(agent) + openpage.given([x[1:] for x in texts])
+                                  + opened))[-openpage.MAX_GIVEN:]
+
+    def given_before(self, agent: str) -> list[str]:
+        """The addresses ``agent``'s earlier turns on this thread were given."""
+        return [a for e in self.bus.events(self.thread_id, agent=agent, kind="given") for a in e["text"].split()]
 
     def grant_pages(self, ad, timeout: float, server: tuple[str, str] | None = None, **kw) -> str | None:
         """Write the page grant of a turn launched with open_page (``ad.pages``), and return its
         path.  One that can't be written leaves the tool there, refusing: the launch stays the
         one that was checked."""
         ad.pages["spec"] = NO_GRANT
+        given = self.given_addresses(ad.participant)
         try:
-            ad.pages["spec"] = openpage.write_grant(self.thread_id, str(kw.get("peer_tag") or "1"),
-                                                    self.given_addresses(ad.participant), time.time() + timeout,
-                                                    server=server)
+            ad.pages["spec"] = openpage.write_grant(self.thread_id, str(kw.get("peer_tag") or "1"), given,
+                                                    time.time() + timeout, server=server)
         except OSError as e:
             self.event("search", f"{ad.participant} can't open web pages on this turn: its grant could not be "
                        f"written ({_escaped(str(e))})", ad.participant)
             return None
+        known, line = set(self.given_before(ad.participant)), ""
+        for a in [*(a for a in given if a not in known), None]:  # as many to an event as its text holds
+            if line and (a is None or len(line) + len(a) >= 1900):
+                self.event("given", line, ad.participant)
+                line = ""
+            line = f"{line} {a}".strip() if a else line
         return ad.pages["spec"]
 
     def end_pages(self, ad, grant: str | None) -> None:
