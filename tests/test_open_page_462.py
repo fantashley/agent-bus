@@ -207,7 +207,8 @@ def test_the_fetchs_environment_is_only_where_the_certificates_are(web, monkeypa
     real = openpage.subprocess.Popen
 
     def popen(argv, **kw):
-        seen.update(argv=argv, env=kw["env"])
+        if webfetch.__file__ in argv:  # not the `ps` a process check runs on macOS
+            seen.update(argv=argv, env=kw["env"])
         return real(argv, **kw)
     monkeypatch.setattr(openpage.subprocess, "Popen", popen)
     web.open(DOC)
