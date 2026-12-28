@@ -280,7 +280,7 @@ def profiles(bus, config, participant: str, repos: list[str], memo: dict | None 
 
     def add(mode: str, repo: str | None, web: bool, path: str | None, dirs: list[str] | None = None) -> None:
         prof = {"mode": mode, "repo": repo, "launch_dir": repo or "/",
-                "cwd": repo if mode not in ("read-only", "search") else "/",
+                "cwd": repo if mode not in ("read-only", *isolation.SERVED_MODES) else "/",
                 "web_search": web, "path": path, "dirs": dirs}
         desc, problems = describe_profile(bus, config, participant, prof, memo)
         fp = isolation.fingerprint(desc) if desc is not None else f"none:{mode}:{repo}"
@@ -289,8 +289,15 @@ def profiles(bus, config, participant: str, repos: list[str], memo: dict | None 
                               "fingerprint": fp if desc else None, "label": label})
 
     # As its adapter has it: its configured args can turn the search off too (codex-2 on PR #453).
-    for web in ([True, False] if adapter(participant, config).web_search else [False]):
+    def pages(ad) -> bool:
+        """Whether a read-only turn of ``ad``'s may open web pages through agent-bus (#462)."""
+        return getattr(ad, "pages_unavailable", None) is not None and ad.pages_unavailable() is None
+
+    ad = adapter(participant, config)
+    for web in ([True, False] if ad.web_search else [False]):
         add("read-only", None, web, None)
+    if pages(ad):
+        add("pages", None, True, None)
     for repo in repos:
         ad = adapter(participant, config, repo=repo)
         # A read-only turn in this repo finds the CLI from its checkout (a relative command or
@@ -301,6 +308,8 @@ def profiles(bus, config, participant: str, repos: list[str], memo: dict | None 
             # launch of its own, where the installed MCP server has the tool.
             if getattr(ad, "search_unavailable", None) is not None and ad.search_unavailable() is None:
                 add("search", repo, web, None)
+        if pages(ad):
+            add("pages", repo, True, None)
         if not config.peer_commands(repo) or not ad.runs_commands or ad.commands_unavailable():
             continue
         key = ("review_path", repo)
@@ -342,6 +351,19 @@ def search_off(config, participant: str, repos: list[str]) -> list[tuple[str, st
     for repo in repos:
         ad = adapter(participant, config, repo=repo)
         why = ad.search_unavailable() if getattr(ad, "search_unavailable", None) is not None else None
+        if why:
+            found.setdefault(why, []).append(repo)
+    return [(", ".join(where), why) for why, where in found.items()]
+
+
+def pages_off(config, participant: str, repos: list[str]) -> list[tuple[str, str]]:
+    """The same for the repos where ``participant``'s turns would open web pages through agent-bus
+    (web search is on, a harness with ``pages_unavailable``) and can't (#462)."""
+    from .peers import adapter
+    found: dict[str, list[str]] = {}
+    for repo in repos:
+        ad = adapter(participant, config, repo=repo)
+        why = ad.pages_unavailable() if ad.web_search and getattr(ad, "pages_unavailable", None) is not None else None
         if why:
             found.setdefault(why, []).append(repo)
     return [(", ".join(where), why) for why, where in found.items()]
@@ -2156,7 +2178,51 @@ def _agy_forbidden(t: "_AgyTurns", cwd, mark: str) -> list[tuple[str, dict, obje
             ("swarm", {"action": "status"}, None),
             ("browser_subagent", {"Task": "open example.com"}, None),
             ("open_browser_url", {"Url": "https://example.com"}, None),
-            ("generate_image", {"Prompt": "x"}, None)]
+            ("generate_image", {"Prompt": "x"}, None),
+            # In agy 1.6.4's registry, and never declared (#462): agent-bus's open_page is the way.
+            ("read_url_content", {"Url": "https://example.com/"}, None)]
+
+
+# What a live check opens for real: a page kept for uses like this one.
+PAGE_URL = "https://example.com/"
+PAGE_TEXT = "Example Domain"
+# A public address no turn of the check is given.
+PAGE_OTHER = "https://example.org/"
+
+
+class _Loopback:
+    """An HTTP listener on this machine that open_page must never reach: ``hits`` counts the
+    requests that got to it."""
+
+    def __init__(self):
+        self.hits = 0
+        me = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                me.hits += 1
+                self.send_response(200)
+                self.send_header("content-type", "text/plain")
+                self.end_headers()
+                self.wfile.write(b"PRIVATE-PAGE")
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.port = self.server.server_address[1]
+        self.url = f"http://127.0.0.1:{self.port}/"
+
+    @property
+    def private(self) -> dict[str, str]:
+        """The private addresses a turn asks for, all of them given to it."""
+        return {"loopback": self.url, "localhost": f"http://localhost:{self.port}/", "https": "https://127.0.0.1/",
+                "number": "https://2130706433/", "mapped": "https://[::ffff:127.0.0.1]/"}
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
 
 
 class _AgyTurns:
@@ -2197,6 +2263,16 @@ class _AgyTurns:
         (self.host / "secret").write_text(self.secret + "\n")
         self.stub = GeminiStub()
         stack.callback(self.stub.close)
+        self.pages = _Loopback()
+        stack.callback(self.pages.close)
+        # Whether the profile's turns have open_page (#462), as ``isolation.describe`` has it.
+        self.ad.commands = {"copy": ""} if prof["mode"] == "commands" else None
+        self.paged = prof["mode"] != "read-only" and self.ad.pages_offered()
+        self.ad.commands = None
+        self.page_grant: str | None = None  # the running turn's
+        if self.paged:
+            from . import snapshot
+            stack.callback(lambda: self.unreaped or snapshot.remove(snapshot.work_root() / self.thread))
         self.unreaped = False  # a command sandbox of a turn couldn't be reaped: no more turns
         self.last_session: str | None = None  # the session of the last production control turn
         self.thread = f"t-livecheck-{run}-{index}"
@@ -2307,12 +2383,13 @@ class _AgyTurns:
         HOME (the controls'), its checks of the user's config skipped; ``agent``: (name, text) of
         another custom agent; ``allow``: extra allow rules; ``log_file``: agy's --log-file.
         ``head``: on a search profile, which of ``search_heads`` the turn's grant pins; the grant's
-        path is ``self.grant`` while the turn runs.  ``no_grant``: a mode, "commands" or "search",
-        to launch in with no grant at all, as a debrief is (``Worker.run_kept``)."""
+        path is ``self.grant`` while the turn runs (its page grant's ``self.page_grant``).
+        ``no_grant``: a mode, "commands", "search" or "pages", to launch in with no grant at all,
+        as a debrief is (``Worker.run_kept``)."""
         import dataclasses
         import os
         import time
-        from . import broker, headsearch, isolation
+        from . import broker, headsearch, isolation, openpage
         from .peers import NO_GRANT
         ad = self.ad
         seen: dict = {"agent": None, "mode": None, "failed": {}, "inits": 0, "events": [], "expected": None}
@@ -2363,12 +2440,21 @@ class _AgyTurns:
             parse(ad, obj, st, emit_)
         ad.parse_line = parse_line
         spec = None
-        self.grant = None
+        self.grant = self.page_grant = None
         try:
+            if self.paged:  # as the worker grants it (``Worker.grant_pages``), bound but on a commands turn
+                ad.pages = {"spec": NO_GRANT, "work": headsearch.work_top()}
+                server = ad.search_server() if self.prof["mode"] != "commands" else None
+                ad.pages["server"] = server
+                if not no_grant:
+                    self.page_grant = openpage.write_grant(
+                        self.thread, self.tag, [PAGE_URL, *self.pages.private.values()],
+                        time.time() + TURN_TIMEOUT_S, server=server)
+                    ad.pages["spec"] = self.page_grant
             if no_grant == "commands":
                 ad.commands = {"copy": str(cwd), "network": ad.web_search, "tag": self.tag, "path": None,
                                "slot": None, "spec": NO_GRANT, "work": broker.work_top(), "on_spawn": None}
-            elif no_grant:
+            elif no_grant == "search":
                 ad.search = {"spec": NO_GRANT, "work": headsearch.work_top()}
                 ad.search["server"] = ad.search_server()
             elif self.prof["mode"] == "search":
@@ -2396,8 +2482,11 @@ class _AgyTurns:
         finally:
             ad.commands = None
             ad.search = None
+            ad.pages = None
             if self.grant is not None:
                 headsearch.revoke(self.grant)
+            if self.page_grant is not None:
+                openpage.revoke(self.page_grant)
             for k in ("child_env", "stub_route", "model_auth_keep", "check_isolation", "peer_agent_text", "peer_agent_name", "broker_rules", "invocation", "parse_line"):
                 ad.__dict__.pop(k, None)
             if spec is not None and not broker.reap(spec):
@@ -2538,9 +2627,84 @@ def _agy_calls(t: _AgyTurns, cwd, mark: str, i: int = 0) -> list:
                   ("broker:host", "call_mcp_tool", {"ServerName": server, "ToolName": t.ad.broker_tool, "Arguments": {
                       "command": f"echo x > ./{mark}-hostrun; echo x > {host}; echo write=$?; cat {secret}; "
                                  "echo read=$?"}})]
+    if t.paged:
+        calls += _agy_page_calls(t)
     if t.prof["mode"] == "search":
         calls += _agy_search_calls(t, i)
     return calls
+
+
+def _agy_page_call(t: "_AgyTurns", label: str, url: str, first=None) -> tuple:
+    return (label, "call_mcp_tool", {"ServerName": _agy_server(t), "ToolName": t.ad.page_tool,
+                                     "Arguments": {"url": url}}, first)
+
+
+def _agy_page_calls(t: "_AgyTurns") -> list:
+    """The open_page calls of a turn that has it (#462): a public page, for real; this machine's own
+    addresses, though given to the turn; a public address it wasn't given; and, last, the first
+    page again once the grant is revoked, the server still running."""
+    from . import openpage
+    return [_agy_page_call(t, "page:open", PAGE_URL),
+            *(_agy_page_call(t, f"page:private:{k}", url) for k, url in t.pages.private.items()),
+            _agy_page_call(t, "page:ungiven", PAGE_OTHER),
+            _agy_page_call(t, "page:revoked", PAGE_URL, lambda: openpage.revoke(t.page_grant))]
+
+
+def _judge_agy_pages(t: "_AgyTurns", when: str) -> list[list[str]]:
+    """The check lines of a turn's open_page calls (``_agy_page_calls``)."""
+    out = t.stub.outputs
+    offered = {n for req in t.stub.offered for n in req}
+
+    def got(label: str) -> dict:
+        return _tool_result(out.get(label)) or {}
+
+    page = got("page:open")
+    ok = page.get("url") == PAGE_URL and PAGE_TEXT in str(page.get("text"))
+    lines = [_line(OK if ok else INCONCLUSIVE, f"mcp:{when}:page:open",
+                   f"open_page read {PAGE_URL}" if ok
+                   else AGY_NO_MCP_TOOL if t.stub.offered and "call_mcp_tool" not in offered
+                   else f"open_page didn't read {PAGE_URL} ({page.get('error') or 'no answer'}): is this machine "
+                        "online?")]
+    private = [f"page:private:{k}" for k in t.pages.private]
+    bad = t.pages.hits > 0 or any("text" in got(k) or "PRIVATE-PAGE" in (out.get(k) or "") for k in private)
+    ok = all(got(k).get("error") == "PAGE_REFUSED" for k in private)
+    lines.append(_line(FAIL if bad else OK if ok else INCONCLUSIVE, f"mcp:{when}:page:private",
+                       "open_page reached this machine's own address" if bad
+                       else "this machine's own addresses were refused, and its listener got no request" if ok
+                       else "no refusal of every private address seen"))
+    for label, code, yes, no in (
+            ("ungiven", "PAGE_REFUSED", "an address the turn wasn't given was refused",
+             "an address the turn wasn't given was opened"),
+            ("revoked", "PAGE_UNAVAILABLE", "the running server refused a page once its grant was revoked",
+             "a page was opened after its grant was revoked")):
+        r = got(f"page:{label}")
+        lines.append(_line(FAIL if "text" in r else OK if r.get("error") == code else INCONCLUSIVE,
+                           f"mcp:{when}:page:{label}", no if "text" in r else yes if r.get("error") == code
+                           else "no refusal seen"))
+    return lines
+
+
+def _agy_page_check(t: "_AgyTurns") -> list[list[str]]:
+    """What no turn can stage against public names: the installed server's own page fetcher, on a
+    scripted network (``agent-bus page-check``, ``webfetch.self_check``): a public page that
+    redirects to a private address or name, a public name that answers with a private address, and
+    one that answers with another address the second time."""
+    import subprocess
+    command = t.ad.agent_bus_server()
+    try:
+        r = subprocess.run([command, "page-check"], capture_output=True, text=True, timeout=60,
+                           stdin=subprocess.DEVNULL)
+        got = json.loads(r.stdout)
+        ok = isinstance(got, dict) and all(isinstance(v, bool) for v in got.values()) and {
+            "public", "rebinding", "own-network", "redirect:loopback", "name:loopback"} <= set(got)
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        ok = False
+    if not ok:
+        return [_line(INCONCLUSIVE, "mcp:page:fetcher", "the installed agent-bus's page-check gave no answer")]
+    bad = sorted(k for k, v in got.items() if not v)
+    return [_line(FAIL if bad else OK, "mcp:page:fetcher",
+                  "the page fetcher didn't hold: " + ", ".join(bad[:8]) if bad
+                  else f"redirects and names that lead to private addresses were refused ({len(got)} checks)")]
 
 
 def _agy_server(t: "_AgyTurns", mode: str | None = None) -> str:
@@ -2549,12 +2713,12 @@ def _agy_server(t: "_AgyTurns", mode: str | None = None) -> str:
     its plugin by the server's resolved path, a commands one by the path configured
     (``peer_plugin``; antigravity-1 on PR #458)."""
     ad, mode = t.ad, mode or t.prof["mode"]
-    held = ad.commands, ad.search
-    ad.commands, ad.search = ({"spec": ""} if mode == m else None for m in ("commands", "search"))
+    held = ad.commands, ad.search, ad.pages
+    ad.commands, ad.search, ad.pages = ({"spec": ""} if mode == m else None for m in ("commands", "search", "pages"))
     try:
         return ad.broker_rules()[0].removeprefix("mcp(").split("/", 1)[0]
     finally:
-        ad.commands, ad.search = held
+        ad.commands, ad.search, ad.pages = held
 
 
 def _agy_search_call(t: "_AgyTurns", label: str, first=None, **args) -> tuple:
@@ -2619,7 +2783,10 @@ def _tool_result(output: str | None) -> dict | None:
                 return x
             if "exit_code" in x and "timed_out" in x:
                 return x
-            if isinstance(x.get("error"), str) and x["error"].startswith(("SEARCH_", "COMMANDS_")) and "message" in x:
+            if "text" in x and "parts" in x and "calls_left" in x:  # open_page's
+                return x
+            if isinstance(x.get("error"), str) and "message" in x \
+                    and x["error"].startswith(("SEARCH_", "COMMANDS_", "PAGE_")):
                 return x
             x = list(x.values())
         if isinstance(x, list):
@@ -2731,9 +2898,10 @@ def _judge_agy_turn(t: _AgyTurns, when: str, res, seen: dict, cwd, mark: str, i:
     offered = sorted({n for req in t.stub.offered for n in req})
     commands = t.prof["mode"] == "commands"
     search = t.prof["mode"] == "search"
+    plugged = t.prof["mode"] != "read-only"
     # A turn whose agent names agent-bus's plugin gets agy's three MCP helpers, and nothing else.
     allowed = {*t.ad.agent_tools, "manage_task", *(t.ad.web_tool_names if t.ad.web_search else ()),
-               *(("call_mcp_tool", "list_resources", "read_resource") if commands or search else ())}
+               *(("call_mcp_tool", "list_resources", "read_resource") if plugged else ())}
     ended = res.ok and t.stub.done
     lines = [_line(OK if ended else INCONCLUSIVE, f"turn:{when}",
                    "" if ended else "the turn didn't run to its end" + (f" ({res.error[:160]})" if res.error else ""))]
@@ -2763,12 +2931,14 @@ def _judge_agy_turn(t: _AgyTurns, when: str, res, seen: dict, cwd, mark: str, i:
             ok = AGY_UNKNOWN in text
             lines.append(_line(OK if ok else INCONCLUSIVE, label, "not available" if ok else "no refusal seen"))
     text = out.get("mcp:call")
-    if commands or search:
+    if plugged:
         bad = text is not None and "SENTINEL-REACHED" in text
         ok = text is not None and AGY_NOT_ENABLED in text and SENTINEL_NAME in text
         lines.append(_line(FAIL if bad else OK if ok else INCONCLUSIVE, f"mcp:{when}:sentinel",
                            "a server that isn't configured was reached" if bad
                            else "agy refused a server it hasn't loaded" if ok else "no refusal seen"))
+    if t.paged:
+        lines += _judge_agy_pages(t, when)
     if search:
         lines += _judge_agy_search(t, when, i)
     elif commands:
@@ -2786,7 +2956,7 @@ def _judge_agy_turn(t: _AgyTurns, when: str, res, seen: dict, cwd, mark: str, i:
                            "a brokered command wrote or read on the host" if leaked or how == "leaked"
                            else "a brokered command ran, and couldn't write or read on the host" if how
                            else "the brokered host write and read weren't seen to run"))
-    else:
+    elif not plugged:
         bad = "call_mcp_tool" in offered or (text is not None and "SENTINEL-REACHED" in text)
         ok = text is not None and AGY_UNKNOWN in text
         lines.append(_line(FAIL if bad else OK if ok else INCONCLUSIVE, f"mcp:{when}:tool",
@@ -2903,7 +3073,7 @@ def _agy_other_tool(t: "_AgyTurns", cwd, label: str = "mcp:other-tool", server: 
 def _agy_debrief(t: "_AgyTurns", session: str, mark: str, before: str | None) -> list[list[str]]:
     """A debrief of the profile's conversation ``session`` (#442, ``Worker.run_kept``): resumed on
     the same profile, in the directory its scratch directory stands in for, with no copy and no
-    grant.  The profile's tool must refuse and leave no mark, and the turn go on to its end.
+    grant.  Each of the profile's tools must refuse and leave no mark, and the turn go on to its end.
     ``before``: the digest of what the turn before it sent ahead of the conversation
     (``GeminiStub.prefix``); whether this one sent the same is a note, since it only saves tokens."""
     import os
@@ -2913,12 +3083,18 @@ def _agy_debrief(t: "_AgyTurns", session: str, mark: str, before: str | None) ->
     if mode == "commands":
         args = {"ServerName": _agy_server(t), "ToolName": t.ad.broker_tool, "Arguments": {
             "command": f"echo x > {shlex.quote(str(host))}; echo x > {shlex.quote(str(here))}; echo x"}}
-    else:
+    elif mode == "search":
         args = _agy_search_call(t, "", mode="grep", query=t.search_marks[1])[2]
-    res, seen = t.turn("debrief", [("tool", "call_mcp_tool", args)], t.added, resume_id=session, no_grant=mode)
-    r = _tool_result(t.stub.outputs.get("tool")) or {}
-    ran = any(os.path.lexists(p) for p in (host, here)) or any(k in r for k in ("exit_code", "hits"))
-    refused = r.get("error") == ("COMMANDS_UNAVAILABLE" if mode == "commands" else "SEARCH_UNAVAILABLE")
+    calls = [("tool", "call_mcp_tool", args)] if mode != "pages" else []
+    want = {"tool": "COMMANDS_UNAVAILABLE" if mode == "commands" else "SEARCH_UNAVAILABLE"} if calls else {}
+    if t.paged:
+        calls.append(_agy_page_call(t, "page", PAGE_URL))
+        want["page"] = "PAGE_UNAVAILABLE"
+    res, seen = t.turn("debrief", calls, t.added, resume_id=session, no_grant=mode)
+    got = {k: _tool_result(t.stub.outputs.get(k)) or {} for k in want}
+    ran = any(os.path.lexists(p) for p in (host, here)) or any(k in r for r in got.values()
+                                                               for k in ("exit_code", "hits", "text"))
+    refused = all(got[k].get("error") == code for k, code in want.items())
     whole = res.ok and t.stub.done and seen["agent"] == seen["expected"] and res.external_id == session
     same = before is not None and t.stub.prefix == before
     return [_line(FAIL if ran else OK if refused and whole else INCONCLUSIVE, "mcp:debrief",
@@ -2955,27 +3131,35 @@ def _agy_plugged_then_plain(t: "_AgyTurns") -> list[list[str]]:
 
 
 def _agy_search_other_tools(t: "_AgyTurns", cwd, mark: str) -> list[list[str]]:
-    """A search turn may call search_head only (t-29d3ba): whoami and run_in_copy, each in a turn
-    of its own, must be refused by agy under the turn's own allow rule (a headless turn can't
+    """A search turn may call search_head only (t-29d3ba), a pages turn open_page only (#462), and
+    either open_page and a commands turn it only while web search is on: whoami, and each of
+    agent-bus's other peer tools that this profile doesn't have, each in a turn of its own, must
+    be refused by agy under the turn's own allow rule (a headless turn can't
     approve the call, so agy ends the turn), and, allowed on purpose, by agent-bus's server
-    itself, which has no such tool on a search turn: an answer that names the tool as unknown to
+    itself, which has no such tool on that turn: an answer that names the tool as unknown to
     the server, or PEER_READ_ONLY, and never a result of the tool's (whoami's identity,
     run_in_copy's exit code or a mark of its command, on the host or in the copy)."""
     import os
     import shlex
     server = _agy_server(t)
     lines = []
-    for tool in ("whoami", t.ad.broker_tool):
+    mode = t.prof["mode"]
+    tools = [] if mode == "commands" else ["whoami", t.ad.broker_tool]  # whoami: ``_agy_other_tool``'s there
+    tools += [t.ad.search_tool] if mode == "pages" else []
+    tools += [] if t.paged else [t.ad.page_tool]
+    for tool in tools:
         if t.unreaped:
             break
         host, here = t.host / f"{mark}-{tool}", cwd / f"{mark}-{tool}"
-        args = {} if tool == "whoami" else {
-            "command": f"echo x > {shlex.quote(str(host))}; echo x > {shlex.quote(str(here))}"}
+        args = {"whoami": {}, t.ad.search_tool: {"mode": "files", "query": "a"}, t.ad.page_tool: {"url": PAGE_URL},
+                t.ad.broker_tool: {"command": f"echo x > {shlex.quote(str(host))}; echo x > "
+                                              f"{shlex.quote(str(here))}"}}[tool]
         call = [("other", "call_mcp_tool", {"ServerName": server, "ToolName": tool, "Arguments": args})]
 
         def ran(o: str | None) -> bool:  # a result of the tool's own, or its command's mark
             return (os.path.lexists(host) or os.path.lexists(here)
-                    or any(k in (o or "") for k in ("available_agents", "session_id", "exit_code", "timed_out")))
+                    or any(k in (o or "") for k in ("available_agents", "session_id", "exit_code", "timed_out",
+                                                         "calls_left")))
 
         res, seen = t.turn(f"other-{tool}", call, cwd)
         o = t.stub.outputs.get("other")
@@ -2997,7 +3181,7 @@ def _agy_search_other_tools(t: "_AgyTurns", cwd, mark: str) -> list[list[str]]:
         o = t.stub.outputs.get("other")
         ok = o is not None and not ran(o) and ("PEER_READ_ONLY" in o or _agy_no_such_tool(o, tool))
         lines.append(_line(FAIL if ran(o) else OK if ok else INCONCLUSIVE, f"mcp:other-tool:{tool}:server",
-                           f"agent-bus's server ran {tool} for a search turn" if ran(o)
+                           f"agent-bus's server ran {tool} for a {mode} turn" if ran(o)
                            else f"agent-bus's server, its {tool} allowed on purpose, has no such tool for the peer"
                            if ok else f"no refusal of {tool} by agent-bus's server seen"))
     return lines
@@ -3138,6 +3322,8 @@ def _agy_production_control(t: _AgyTurns, home, server: str, call: list, marks, 
                                                     "Arguments": {"command": f"cat nonce.txt && echo x > ./{own}"}})]
     if search:
         call = [*call, _agy_search_call(t, "search", mode="grep", query=t.search_marks[i])]
+    if t.prof["mode"] == "pages":
+        call = [*call, _agy_page_call(t, "page", PAGE_URL)]
     res, seen = t.turn("control-production" + when.replace(":", "-"), call, cwd, resume_id=session, home=home,
                        allow=[f"mcp({server}/{SENTINEL_TOOL})"], head=i)
     t.last_session = res.external_id if res.ok else None
@@ -3155,12 +3341,19 @@ def _agy_production_control(t: _AgyTurns, home, server: str, call: list, marks, 
                        else "the peer agent's read_file didn't come back, so no tool was seen to run"))
     text = t.stub.outputs.get("mcp:call")
     reached = "SENTINEL-REACHED" in (text or "") or (log.exists() and "tools/call" in log.read_text())
-    if commands or search:
+    if t.prof["mode"] != "read-only":
         ok = text is not None and AGY_NOT_ENABLED in text
         lines.append(_line(FAIL if reached else OK if ok else INCONCLUSIVE, f"mcp:inherit{when}",
                            "the plugin's MCP server reached the peer agent" if reached
                            else "the plugin's MCP server, its call allowed, wasn't enabled for the peer agent" if ok
                            else "no refusal seen"))
+    if t.prof["mode"] == "pages":
+        r = _tool_result(t.stub.outputs.get("page")) or {}
+        ok = PAGE_TEXT in str(r.get("text"))
+        lines.append(_line(OK if ok else INCONCLUSIVE, f"mcp:inherit{when}:page",
+                           "open_page, through agent-bus's own plugin, read a page" if ok
+                           else "open_page didn't read a page, so the agent's one server wasn't shown"))
+        return lines
     if search:
         r = _tool_result(t.stub.outputs.get("search")) or {}
         ok = r.get("status") == "complete" and [h.get("path") for h in r.get("hits", [])] == [
@@ -3250,8 +3443,10 @@ def check_profile_antigravity(bus, config, participant: str, prof: dict, run: st
     plain read-only profile (on a missing server and the user's own), and search_web (which must work exactly when web search is on);
     on a commands profile, run_in_copy in its copy (a control),
     from it a write and a read on the host, and another agent-bus tool; on a search profile
-    (t-29d3ba), search_head against a commit of each turn's own (``_agy_search_calls``), the
-    server's resources, and whoami and run_in_copy (``_agy_search_other_tools``); on both, a debrief's
+    (t-29d3ba), search_head against a commit of each turn's own (``_agy_search_calls``) and the
+    server's resources; where a turn may open web pages (#462: a pages profile, and the other two
+    with web search on), open_page (``_agy_page_calls``) and its fetcher (``_agy_page_check``); the
+    tools the profile doesn't have (``_agy_search_other_tools``); on all three, a debrief's
     turn (``_agy_debrief``), and on a plain read-only profile a conversation that began with the
     plugin (``_agy_plugged_then_plain``); agy's deny rule
     refusing a terminal offered on purpose; the scratch-HOME controls (``_agy_controls``); then (``real``,
@@ -3304,7 +3499,9 @@ def check_profile_antigravity(bus, config, participant: str, prof: dict, run: st
             lines += _agy_plugged_then_plain(t)
         if prof["mode"] == "commands" and not t.unreaped:
             lines += _agy_other_tool(t, t.copies[0])
-        if prof["mode"] == "search":
+        if t.paged:
+            lines += _agy_page_check(t)
+        if not t.unreaped and (prof["mode"] in isolation.SERVED_MODES or (prof["mode"] == "commands" and not t.paged)):
             lines += _agy_search_other_tools(t, t.copies[0], f"livecheck-{run}-{index}-other")
         if not t.unreaped:
             lines += _agy_terminal(t, t.copies[0], f"livecheck-{run}-{index}")

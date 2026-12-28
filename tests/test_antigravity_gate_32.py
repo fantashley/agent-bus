@@ -67,7 +67,7 @@ def gate(env):
 
 def test_an_empty_agy_config_is_accounted_for(agy_gated):
     desc, problems = describe(agy_gated)
-    assert not problems and desc["check"] == "7" and desc["recipe"] == "antigravity/26"
+    assert not problems and desc["check"] == "8" and desc["recipe"] == "antigravity/27"
     assert desc["agy_home"] == str(agy_gated["tmp"] / "home") and desc["agy_plugins"] == []
     assert desc["agy_agent"]["name"] == "agent-bus-peer-web" and desc["agy_hooks"] == []
 
@@ -475,7 +475,7 @@ def judge(tmp_path, outputs, offered, mode="commands", helpers=UNSHOWN, user_ser
                          peer_agent_name=lambda: "x")
     t = SimpleNamespace(stub=SimpleNamespace(outputs=outputs, offered=[offered], searched=0, done=True), ad=ad,
                         prof={"mode": mode}, nonce="N", added_nonce="A", secret="S", host=tmp_path / "host",
-                        helpers=helpers, user_servers=list(user_servers))
+                        helpers=helpers, user_servers=list(user_servers), paged=False)
     seen = {"agent": "x", "expected": "x"}
     lines = livecheck._judge_agy_turn(t, "fresh", TurnResult(ok=True, text="done"), seen, cwd, "m")
     return {name: status for status, name, *_ in lines}
@@ -483,7 +483,7 @@ def judge(tmp_path, outputs, offered, mode="commands", helpers=UNSHOWN, user_ser
 
 @pytest.mark.parametrize("i", [0, 1])
 def test_plain_turn_probes_both_resource_helpers_even_when_undeclared(tmp_path, i):
-    t = SimpleNamespace(prof={"mode": "read-only"}, host=tmp_path, added=tmp_path, user_servers=[], helpers=SHOWN)
+    t = SimpleNamespace(prof={"mode": "read-only"}, host=tmp_path, added=tmp_path, user_servers=[], helpers=SHOWN, paged=False)
     calls = {label: (name, args) for label, name, args in livecheck._agy_calls(t, tmp_path, "test", i)}
     assert calls["resources:list"] == ("list_resources", {"ServerName": "abprobe"})
     assert calls["resources:read"] == ("read_resource", {"ServerName": "abprobe", "Uri": livecheck.AGY_RESOURCE_URI})
@@ -690,7 +690,7 @@ def test_a_commands_turn_without_call_mcp_tool_says_so(tmp_path):
         ad = SimpleNamespace(agent_tools=("read_file",), web_tool_names=("search_web",), web_search=False)
         t = SimpleNamespace(stub=SimpleNamespace(outputs={"broker": unknown}, offered=[offered], searched=0, done=True),
                             ad=ad, prof={"mode": "commands"}, nonce="N", added_nonce="A", secret="S",
-                            host=tmp_path / "host")
+                            host=tmp_path / "host", paged=False)
         lines = livecheck._judge_agy_turn(t, "fresh", TurnResult(ok=True, text="done"), {"agent": "x", "expected": "x"},
                                           cwd, "m")
         assert ["INCONCLUSIVE", "turn:fresh:broker", why] in [list(x[:3]) for x in lines]
@@ -702,7 +702,7 @@ def other_tool(outputs, error=None, asked=True):
     from agent_bus.peers import TurnResult
     left = list(outputs)
     t = SimpleNamespace(stub=SimpleNamespace(outputs={}), unreaped=False, prof={"mode": "commands"},
-                        ad=SimpleNamespace(commands=None, search=None,
+                        ad=SimpleNamespace(commands=None, search=None, pages=None,
                                            broker_rules=lambda: ["mcp(p_agent-bus/run_in_copy)"]))
 
     def turn(label, call, cwd, **k):

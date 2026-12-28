@@ -74,7 +74,7 @@ def test_a_debrief_after_a_search_pass_keeps_its_profile_without_a_grant(env, no
     assert found[0]["status"] == "complete" and found[-1]["error"] == "SEARCH_UNAVAILABLE"
     assert not list((snapshot.work_root() / tid).glob("search-*"))
     guide = turn["argv"][-1]
-    assert guide.startswith(prompts.AGY_HEADLESS + prompts.AGY_NO_GRANT.format(tool="search_head"))
+    assert guide.startswith(prompts.AGY_HEADLESS + prompts.AGY_NO_GRANT.format(tools="search_head"))
     assert [(p["mode"], p["agent"]) for p in profiles(env, tid)] == [("search", agent(last))] * 2
     assert not search.events(env, tid, "cache")
 
@@ -94,7 +94,7 @@ def test_a_debrief_after_a_commands_pass_keeps_its_profile_without_a_copy(env, n
     assert {k: v for k, v in turn["env"].items() if k != broker.SPEC_ENV} == {
         "GH_TOKEN": None, "SSH_AUTH_SOCK": None, "AWS_SECRET_ACCESS_KEY": None, "GIT_TERMINAL_PROMPT": "0"}
     assert turn["cwd"] == last["cwd"]
-    assert turn["argv"][-1].startswith(prompts.AGY_HEADLESS + prompts.AGY_NO_GRANT.format(tool="run_in_copy"))
+    assert turn["argv"][-1].startswith(prompts.AGY_HEADLESS + prompts.AGY_NO_GRANT.format(tools="run_in_copy"))
     assert [p["mode"] for p in profiles(env, tid)] == ["commands"] * 2
 
 
@@ -171,13 +171,14 @@ def test_a_gated_kept_profile_runs(agy_gated, monkeypatch):  # noqa: F811
 
 def test_a_run_that_never_started_records_no_profile():
     said = []
-    ad = SimpleNamespace(agent="antigravity", participant="antigravity", peer_agent_name=lambda: "a")
+    ad = SimpleNamespace(agent="antigravity", participant="antigravity", peer_agent_name=lambda: "a",
+                         paged=False)
     fake = SimpleNamespace(event=lambda *a: said.append(a))
     for res in (TurnResult(ok=False, launched=False, external_id="s"), TurnResult(ok=False, external_id=None)):
         Worker.note_profile(fake, ad, "search", res)
     assert not said
     Worker.note_profile(fake, ad, "search", TurnResult(ok=False, external_id="s"))  # it failed partway: still sent
-    assert json.loads(said[0][1]) == {"mode": "search", "agent": "a", "session": "s"}
+    assert json.loads(said[0][1]) == {"mode": "search", "agent": "a", "pages": False, "session": "s"}
     ad.agent = "codex"
     Worker.note_profile(fake, ad, "read-only", TurnResult(ok=True, external_id="s"))
     assert len(said) == 1
@@ -190,7 +191,7 @@ def test_the_kept_run_leaves_the_adapter_clear(env, monkeypatch):
     name = ad.peer_agent_name()
     ad.search = None
     said = []
-    fake = SimpleNamespace(last_profile=lambda *a: {"mode": "search", "agent": name}, broker_why=lambda a: None,
+    fake = SimpleNamespace(debriefing=True, last_profile=lambda *a: {"mode": "search", "agent": name}, broker_why=lambda a: None,
                            isolation_gate=lambda *a: (None, {}), event=lambda *a: said.append(a))
 
     def changed(*a, **k):  # found at the launch itself
@@ -218,9 +219,9 @@ def debrief_lines(tmp_path, mode, result, ok=True, session="s-1", mark=None, pre
     (tmp_path / "host").mkdir(exist_ok=True)
     (tmp_path / "added").mkdir(exist_ok=True)
     ad = SimpleNamespace(agent_tools=("read_file",), web_tool_names=("search_web",), web_search=True,
-                         search_tool="search_head", broker_tool="run_in_copy", commands=None, search=None,
+                         search_tool="search_head", broker_tool="run_in_copy", commands=None, search=None, pages=None,
                          broker_rules=lambda: ["mcp(p_agent-bus/run_in_copy)"])
-    t = SimpleNamespace(prof={"mode": mode}, ad=ad, host=tmp_path / "host", added=tmp_path / "added",
+    t = SimpleNamespace(prof={"mode": mode}, paged=False, ad=ad, host=tmp_path / "host", added=tmp_path / "added",
                         search_marks=["A", "B"], helpers={}, user_servers=[],
                         stub=SimpleNamespace(outputs={}, offered=[["read_file", "call_mcp_tool"]], done=True, prefix=None))
 
@@ -259,7 +260,7 @@ def test_the_live_check_of_a_debrief_needs_the_tools_refusal(tmp_path, mode, cod
 def plugged_lines(tmp_path, search=None, commands="off", session="s-1", agent="plain"):
     """(lines, the turns made) of the check of a plugged conversation resumed on the plain profile."""
     made = []
-    ad = SimpleNamespace(search_unavailable=lambda: search, commands_unavailable=lambda: commands, search=None,
+    ad = SimpleNamespace(search_unavailable=lambda: search, commands_unavailable=lambda: commands, search=None, pages=None,
                          commands=None, broker_rules=lambda: ["mcp(p_agent-bus/run_in_copy)"])
     t = SimpleNamespace(ad=ad, added=tmp_path, unreaped=False, stub=SimpleNamespace(outputs={}))
 
@@ -333,7 +334,7 @@ def test_the_live_check_calls_the_server_a_turn_loads_through_a_link(agy_gated, 
             livecheck._agy_search_other_tools(t, t.copies[0], "M")
         else:
             livecheck._agy_other_tool(t, t.copies[0])
-        assert len(seen) == (6 if mode == "search" else 4)
+        assert len(seen) == (8 if mode == "search" else 4)
         assert {name for loaded, names in seen for name in names} == {loaded for loaded, _ in seen}
         assert len({loaded for loaded, _ in seen}) == 1
         assert t.ad.search is None and t.ad.commands is None

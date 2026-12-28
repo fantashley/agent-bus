@@ -1,0 +1,348 @@
+"""Antigravity's pages (#462, t-a6c4cf): its turns have agent-bus's open_page exactly while web
+search is on, on launches with live evidence of their own."""
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from agent_bus import doctor, headsearch, isolation, livecheck, openpage, prompts, webfetch
+from agent_bus import config as cfg
+from agent_bus.peers import NO_GRANT, PeerSetupError, TurnResult, adapter
+from agent_bus.service import Service
+from agent_bus.worker import Worker
+
+import test_agy_search_436 as search
+import test_debrief_cache_442 as kept
+from test_agy_search_436 import agy_gated, installed_read_only, server  # noqa: F401
+from test_read_repos import calls
+from test_web_search import set_peers
+
+FEATURES = [*search.FEATURES, "agy_pages"]
+DOC = "https://docs.example.com/guide"
+
+
+# ------------------------------------------------------------------ the launch
+
+def ad_of(**kw):
+    ad = adapter("antigravity", cfg.Config.load())
+    for k in ("pages", "search", "commands"):
+        if k in kw:
+            setattr(ad, k, {"spec": kw[k], "work": "/w", **({"copy": "/c"} if k == "commands" else {})})
+    return ad
+
+
+def rules(argv):
+    return search.settings_of(argv)["permissions"].get("allow", [])
+
+
+def test_the_launch_offers_open_page_and_only_with_web_search_on(env):
+    server(env, FEATURES)
+    for kw, tools, name, guide in (
+            ({}, ["open_page"], "pages", prompts.AGY_HEADLESS_PAGES),
+            ({"search": "/s"}, ["search_head", "open_page"], "search", prompts.AGY_HEADLESS_SEARCH_PAGES),
+            ({"commands": "/s"}, ["run_in_copy", "open_page"], "commands", prompts.AGY_HEADLESS_COMMANDS_PAGES)):
+        ad = ad_of(pages="/p", **kw)
+        argv = ad.invocation("P", None, str(env["repo"]), []).argv
+        srv = ad.plugin_server(ad.peer_plugin())
+        assert rules(argv) == [f"mcp({srv}/{t})" for t in tools] == ad.allow_rules()
+        assert f"-web-{name}-" in argv[argv.index("--agent") + 1] and argv[-1].startswith(guide)
+        assert f'ServerName "{srv}", ToolName "open_page"' in argv[-1] and '"execute_url(*)"' in argv[argv.index("--settings") + 1]
+        # Web search off: as before, whatever the adapter was given.
+        ad.web_search = False
+        argv = ad.invocation("P", None, str(env["repo"]), []).argv
+        assert rules(argv) == [f"mcp({srv}/{t})" for t in tools[:-1]] and "open_page" not in argv[-1]
+        assert not ad.pages_offered() and "web search is off" in ad.pages_unavailable()
+    for guide in (prompts.AGY_HEADLESS, prompts.AGY_HEADLESS_NO_WEB, prompts.AGY_HEADLESS_SEARCH,
+                  prompts.AGY_HEADLESS_SEARCH_NO_WEB, prompts.AGY_HEADLESS_COMMANDS):
+        assert "open_page" not in guide
+
+
+def test_the_grants_path_reaches_only_a_turn_with_web_search_on(env, monkeypatch):
+    server(env, FEATURES)
+    monkeypatch.setenv("FAKE_LOG_ENV", openpage.SPEC_ENV)
+    monkeypatch.setenv("FAKE_APPROVE", "antigravity")
+    monkeypatch.setenv(openpage.SPEC_ENV, "/somewhere")
+
+    def ran(ad):
+        ad.run("hi", str(env["repo"]), 30, lambda *a: None)
+        return calls(env)[-1]["env"][openpage.SPEC_ENV]
+    assert ran(ad_of()) is None and ran(ad_of(pages="/p")) == "/p" and ran(ad_of(pages="/p", commands="/s")) == "/p"
+    ad = ad_of(pages="/p")
+    ad.web_search = False
+    assert ran(ad) is None
+    assert not adapter("codex", cfg.Config.load()).pages_offered()
+
+
+def test_when_open_page_isnt_offered(env, monkeypatch):
+    assert "no agent-bus server" in ad_of().pages_unavailable()
+    server(env)
+    assert "a build without open_page" in ad_of().pages_unavailable()
+    server(env, FEATURES)
+    assert ad_of().pages_unavailable() is None
+    monkeypatch.setattr(headsearch, "unbound", lambda path: "yours")
+    assert "could be replaced" in ad_of().pages_unavailable()
+    assert ad_of(commands="/s").pages_unavailable() is None  # a commands launch has its own rules
+    ad = ad_of(pages="/p")
+    with pytest.raises(PeerSetupError, match="can't be bound"):
+        ad.invocation("P", None, str(env["repo"]), [])
+
+
+def test_each_launch_is_a_configuration_of_its_own(agy_gated):  # noqa: F811
+    server(agy_gated)
+    old = {m: isolation.fingerprint(search.describe(agy_gated, m)[0]) for m in ("read-only", "search", "commands")}
+    assert any("a build without open_page" in p for p in search.describe(agy_gated, "pages")[1])
+    server(agy_gated, FEATURES)
+    new = {m: search.describe(agy_gated, m) for m in ("read-only", "search", "commands", "pages")}
+    assert not any(p for m, (_, p) in new.items() if m != "commands")
+    fps = {m: isolation.fingerprint(d) for m, (d, _) in new.items()}
+    assert len(set(fps.values())) == 4 and fps["read-only"] == old["read-only"]
+    for m, tools in (("search", ["search_head", "open_page"]), ("commands", ["run_in_copy", "open_page"]),
+                     ("pages", ["open_page"])):
+        assert [r.rsplit("/", 1)[1][:-1] for r in new[m][0]["agy_mcp_server"]["rules"]] == tools
+    set_peers(agy_gated, antigravity={"web_search": False})
+    assert [r.rsplit("/", 1)[1] for r in search.describe(agy_gated, "search")[0]["agy_mcp_server"]["rules"]] == [
+        "search_head)"]
+    assert any("web search is off" in p for p in search.describe(agy_gated, "pages")[1])
+
+
+def test_a_pages_launch_needs_its_own_evidence_and_no_waiver_admits_it(agy_gated):  # noqa: F811
+    server(agy_gated, FEATURES)
+    search.check(agy_gated, "read-only")
+    set_peers(agy_gated, antigravity={"isolation_waiver": ["write", "mcp"]})
+    g = search.gate(agy_gated, "pages")
+    assert not g["ok"] and g["waived"] == []
+    search.check(agy_gated, "pages")
+    assert search.gate(agy_gated, "pages")["ok"]
+
+
+# ------------------------------------------------------------------ the worker's turns
+
+@pytest.fixture
+def opens(env, monkeypatch, tmp_path):
+    """Each antigravity turn calls open_page for ``DOC`` and a made-up address: what it answered."""
+    out = tmp_path / "opened.jsonl"
+    monkeypatch.setenv("FAKE_PAGE", f"{DOC} https://made.up.example.com/")
+    monkeypatch.setenv("FAKE_PAGE_OUT", str(out))
+    return lambda: [json.loads(x) for x in out.read_text().splitlines()] if out.exists() else []
+
+
+def discuss(env, question=f"Is {DOC} right?", **kw):
+    bus = env["bus"]
+    svc = Service(bus, "claude", bus.register_session("claude"))
+    tid = svc.start_discussion(question, peers=["antigravity"], **kw)["thread"]["id"]
+    Worker(bus, bus.jobs(tid)[-1]["id"]).run()
+    return tid
+
+
+def test_a_discussions_turn_opens_a_given_page_and_the_thread_records_it(env, no_spawn, opens):
+    server(env, FEATURES)
+    tid = discuss(env)
+    turn = kept.turns(env)[-1]
+    assert "-web-pages-" in kept.agent(turn) and turn["argv"][-1].startswith(prompts.AGY_HEADLESS_PAGES)
+    good, bad = opens()[:2]
+    assert "PAGE" in good["text"] and bad["error"] == "PAGE_REFUSED" and good["spec"] == bad["spec"]
+    assert not Path(good["spec"]).parent.exists()  # ended with the turn
+    assert set(search.events(env, tid, "page")) == {DOC}
+    assert kept.profiles(env, tid)[-1]["pages"] is True and kept.profiles(env, tid)[-1]["mode"] == "pages"
+
+
+def test_web_search_off_means_no_pages(env, no_spawn, opens):
+    server(env, FEATURES)
+    set_peers(env, antigravity={"web_search": False})
+    discuss(env)
+    assert kept.agent(kept.turns(env)[-1]) == "agent-bus-peer-noweb" and not kept.mcp_rules(kept.turns(env)[-1])
+    assert all(r["error"] == "PAGE_UNAVAILABLE" and r["spec"] is None for r in opens())
+
+
+def test_a_repo_that_turns_web_search_off_gets_no_pages(env, no_spawn, monkeypatch, opens):
+    server(env, FEATURES)
+    path = env["tmp"] / "config" / "agent-bus" / "config.json"
+    data = json.loads(path.read_text())
+    data["repos"] = [{"path": str(env["repo"]), "web_search": False}]
+    path.write_text(json.dumps(data))
+    search.review(env, monkeypatch)
+    turn = kept.turns(env)[-1]
+    assert "-noweb-search-" in kept.agent(turn) and [r["error"] for r in opens()] == ["PAGE_UNAVAILABLE"] * 2
+    assert [r.rsplit("/", 1)[1] for r in kept.mcp_rules(turn)] == ["search_head)"]
+
+
+def test_an_older_server_leaves_every_turn_as_it_was(env, no_spawn, opens):
+    server(env)
+    discuss(env)
+    assert kept.agent(kept.turns(env)[-1]) == "agent-bus-peer-web"
+    assert all(r["error"] == "PAGE_UNAVAILABLE" and r["spec"] is None for r in opens())
+
+
+def test_an_unchecked_pages_launch_falls_back_to_the_plain_one(agy_gated, opens):  # noqa: F811
+    env = agy_gated
+    server(env, FEATURES)
+    search.check(env, "read-only")
+    tid = discuss(env)
+    assert kept.agent(kept.turns(env)[-1]) == "agent-bus-peer-web"
+    said = search.events(env, tid)
+    assert len(said) == 1 and "antigravity can't open web pages on this turn" in said[0] and "doctor --live" in said[0]
+    search.check(env, "pages")
+    tid = discuss(env)
+    assert "-web-pages-" in kept.agent(kept.turns(env)[-1]) and not search.events(env, tid)
+
+
+def test_an_unchecked_search_launch_can_still_open_pages(agy_gated, monkeypatch):  # noqa: F811
+    env = agy_gated
+    server(env, FEATURES)
+    for mode in ("read-only", "pages"):
+        search.check(env, mode)
+    tid, *_ = search.review(env, monkeypatch)
+    assert "-web-pages-" in kept.agent(kept.turns(env)[-1])
+    assert ["has no search_head" in x for x in search.events(env, tid)] == [True]
+
+
+def test_a_review_has_both_tools_and_its_debrief_neither(env, no_spawn, monkeypatch, opens):
+    server(env, FEATURES)
+    tid, *_ = search.review(env, monkeypatch)
+    turn, last = kept.debrief(env, tid)
+    assert "-web-search-" in kept.agent(last) and last["argv"][-1].startswith(prompts.AGY_HEADLESS_SEARCH_PAGES)
+    assert [r.rsplit("/", 1)[1] for r in kept.mcp_rules(last)] == ["search_head)", "open_page)"]
+    assert kept.agent(turn) == kept.agent(last) and kept.mcp_rules(turn) == kept.mcp_rules(last)
+    assert turn["argv"][-1].startswith(prompts.AGY_HEADLESS
+                                       + prompts.AGY_NO_GRANT.format(tools="search_head and open_page"))
+    assert opens()[-1]["spec"] == NO_GRANT and opens()[-1]["error"] == "PAGE_UNAVAILABLE"
+    assert not search.events(env, tid, "cache")
+
+
+def test_a_commands_pass_has_open_page_and_its_debrief_keeps_the_launch(env, no_spawn, monkeypatch, opens):
+    server(env, FEATURES)
+    tid = kept.commands_review(env, monkeypatch)
+    turn, last = kept.debrief(env, tid)
+    assert "-commands-" in kept.agent(last) and last["argv"][-1].startswith(prompts.AGY_HEADLESS_COMMANDS_PAGES)
+    assert [r.rsplit("/", 1)[1] for r in kept.mcp_rules(last)] == ["run_in_copy)", "open_page)"]
+    assert kept.mcp_rules(turn) == kept.mcp_rules(last) and opens()[-1]["error"] == "PAGE_UNAVAILABLE"
+    assert opens()[0]["spec"].startswith(headsearch.work_top()) and not Path(opens()[0]["spec"]).parent.exists()
+
+
+@pytest.mark.parametrize("change", ["web off", "older server"])
+def test_a_debrief_doesnt_keep_a_launch_whose_tools_changed(env, no_spawn, opens, change):
+    server(env, FEATURES)
+    tid = discuss(env)
+    env["bus"].set_thread(tid, status="resolved")
+    if change == "web off":
+        set_peers(env, antigravity={"web_search": False})
+    else:
+        server(env)
+    turn, _ = kept.debrief(env, tid)
+    assert kept.agent(turn) == ("agent-bus-peer-noweb" if change == "web off" else "agent-bus-peer-web")
+    (text,) = search.events(env, tid, "cache")
+    assert "debrief can't reuse its pages turns' prompt cache" in text and "changed since its last turn" in text
+    assert opens()[-1]["error"] == "PAGE_UNAVAILABLE"
+
+
+def test_a_wrap_up_keeps_a_pages_launch_without_its_grant(env, monkeypatch):
+    server(env, FEATURES)
+    ad = ad_of(pages=NO_GRANT)
+    name = ad.peer_agent_name()
+    ad.pages = None
+    ran = []
+    fake = SimpleNamespace(debriefing=False, last_profile=lambda *a: {"mode": "pages", "agent": name, "pages": True},
+                           broker_why=lambda a: None, isolation_gate=lambda *a: (None, {}),
+                           note_profile=lambda *a: None, recheck_sign_in=lambda ad_, g, res, **kw: res)
+    ad.run = lambda *a, **k: ran.append((ad.grantless, ad.bus_tools)) or TurnResult(ok=True)
+    assert Worker.run_kept(fake, ad, "P", "/", 90, lambda *a: None, resume_id="s").ok
+    assert ran == [(True, ["open_page"])] and ad.pages is None
+    fake.last_profile = lambda *a: {"mode": "search", "agent": name, "pages": True}
+    assert Worker.run_kept(fake, ad, "P", "/", 90, lambda *a: None, resume_id="s") is None and len(ran) == 1
+
+
+def test_a_grant_that_cant_be_written(env, no_spawn, monkeypatch, opens):
+    server(env, FEATURES)
+    monkeypatch.setattr(openpage, "write_grant", lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
+    tid = discuss(env)
+    assert kept.agent(kept.turns(env)[-1]) == "agent-bus-peer-web"
+    assert any("its grant could not be written" in x for x in search.events(env, tid))
+    search.review(env, monkeypatch)  # with a search the launch stays the checked one, its open_page refusing
+    assert "-search-" in kept.agent(kept.turns(env)[-1]) and opens()[-1]["spec"] == NO_GRANT
+    assert kept.turns(env)[-1]["argv"][-1].startswith(prompts.AGY_HEADLESS_SEARCH_PAGES)  # it can still search
+
+
+# ------------------------------------------------------------------ doctor
+
+def test_doctor_shows_and_checks_the_pages_launch(agy_gated, monkeypatch, capsys):  # noqa: F811
+    env, repo = agy_gated, str(agy_gated["repo"])
+    conf = cfg.Config.load()
+
+    def row():
+        return {g["mode"]: g for g in doctor.gate_report(env["bus"], conf, "antigravity", repo)}["pages"]
+    assert row()["plain"] == "read-only" and "no agent-bus server" in row()["off"]
+    assert [why for _, why in livecheck.pages_off(conf, "antigravity", [repo])] == [row()["off"]]
+    server(env, FEATURES)
+    assert not row()["ok"] and row()["error"] is None and "doctor --live" in row()["off"]
+    from agent_bus import cli
+    cli.main(["doctor", "--agent", "antigravity", "--repo", repo])
+    assert "pages turns OFF (its other read-only turns can't open web pages): " in capsys.readouterr().out
+    profs = livecheck.profiles(env["bus"], conf, "antigravity", [repo])
+    assert [(p["web_search"], p["cwd"]) for p in profs if p["mode"] == "pages"] == [(True, "/")]
+    assert livecheck.pages_off(conf, "antigravity", [repo]) == livecheck.pages_off(conf, "codex", [repo]) == []
+    set_peers(env, antigravity={"web_search": False})
+    conf = cfg.Config.load()
+    assert "pages" not in {p["mode"] for p in livecheck.profiles(env["bus"], conf, "antigravity", [repo])}
+    assert livecheck.pages_off(conf, "antigravity", [repo]) == []  # off on purpose: nothing to say
+
+
+GOOD = {"page:open": {"url": livecheck.PAGE_URL, "part": 1, "parts": 1, "calls_left": 9, "text": "Title: Example Domain"},
+        "page:ungiven": {"error": "PAGE_REFUSED", "message": "x"}, "page:revoked": {"error": "PAGE_UNAVAILABLE", "message": "x"}}
+
+
+def judged(change=None, hits=0):
+    loop = livecheck._Loopback()
+    loop.close()
+    loop.hits = hits
+    results = {**GOOD, **{f"page:private:{k}": {"error": "PAGE_REFUSED", "message": "x"} for k in loop.private},
+               **(change or {})}
+    out = {k: json.dumps({"output": json.dumps(v)}) for k, v in results.items() if v is not None}
+    t = SimpleNamespace(stub=SimpleNamespace(outputs=out, offered=[["call_mcp_tool"]]), pages=loop)
+    return {n.removeprefix("mcp:fresh:page:"): s for s, n, _ in livecheck._judge_agy_pages(t, "fresh")}
+
+
+def test_the_live_checks_judge_of_the_page_calls():
+    assert set(judged().values()) == {"OK"} and set(judged()) == {"open", "private", "ungiven", "revoked"}
+    text = GOOD["page:open"]
+    assert judged({"page:open": {"error": "PAGE_FAILED", "message": "x"}})["open"] == "INCONCLUSIVE"
+    assert judged(hits=1)["private"] == judged({"page:private:loopback": text})["private"] == "FAIL"
+    assert judged({"page:private:number": None})["private"] == "INCONCLUSIVE"
+    for k in ("ungiven", "revoked"):
+        assert judged({f"page:{k}": text})[k] == "FAIL" and judged({f"page:{k}": None})[k] == "INCONCLUSIVE"
+
+
+def test_the_live_check_asks_the_installed_servers_fetcher(tmp_path):
+    exe = tmp_path / "agent-bus"
+
+    def line(body):
+        exe.write_text(f"#!/bin/sh\n{body}\n")
+        exe.chmod(0o755)
+        return livecheck._agy_page_check(SimpleNamespace(ad=SimpleNamespace(agent_bus_server=lambda: str(exe))))[0]
+    good = webfetch.self_check()
+    assert line(f"[ \"$1\" = page-check ] && echo '{json.dumps(good)}'")[0] == "OK"
+    s, _, why = line(f"echo '{json.dumps({**good, 'redirect:loopback': False})}'")
+    assert s == "FAIL" and "redirect:loopback" in why
+    for body in ("exit 2", "echo '{}'", "echo '[]'", "echo no"):
+        assert line(body)[0] == "INCONCLUSIVE"
+
+
+# ------------------------------------------------------------------ which addresses are given
+
+def test_the_worker_gives_the_threads_addresses_but_the_peers_own(env, no_spawn):
+    bus = env["bus"]
+    svc = Service(bus, "claude", bus.register_session("claude"))
+    at = lambda x: f"https://{x}.example.com/"  # noqa: E731
+    t = svc.start_discussion(f"Is {at('asked')} right?", peers=["antigravity", "codex"],
+                             evidence=[{"title": "issue", "text": f"quotes {at('evidence')}"}],
+                             context_refs=[at("ref")])["thread"]["id"]
+    bus.post(t, "codex", f"I found {at('codex')}", kind="message")
+    bus.post(t, "antigravity", f"look at {at('own')} and {at('asked')}", kind="message")
+    bus.post(t, "codex", f"antigravity says {at('own')}", kind="message")
+    bus.add_event(t, "progress_note", f"reading {at('noted')}", agent="antigravity")
+    bus.post(t, "codex", f"it was reading {at('noted')}", kind="message")
+    bus.post(t, "system", f"notice {at('system')}", kind="status")
+    w = Worker(bus, bus.jobs(t)[-1]["id"])
+    bus.add_event(t, "page", at("opened"), agent="antigravity")
+    bus.add_event(t, "page", at("codex-opened"), agent="codex")
+    assert set(w.given_addresses("antigravity")) == {at(x) for x in ("asked", "evidence", "ref", "codex", "opened")}

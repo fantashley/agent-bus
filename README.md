@@ -848,12 +848,13 @@ calls `debrief(thread, question?, peers?)`, or someone runs `agent-bus debrief <
 - **Antigravity's debrief keeps its last turn's profile**, so that its conversation can be read from
   the provider's cache ([#442](https://github.com/fantashley/agent-bus/issues/442), agreed on
   agent-bus thread t-044622). agy lists its MCP servers' tools near the start of its prompt: `run_in_copy` or
-  `search_head` alone in a review pass, but agent-bus's usual 13 on the plain profile, so debriefs
+  `search_head` in a review pass (and `open_page` with web search on), but agent-bus's usual 13 on the plain profile, so debriefs
   on that one paid for the whole conversation again (over 200,000 uncached tokens each in two
   measured reviews). The debrief now launches as the peer's last turn did (same agent, plugin and
-  allow rule; `commands` or `search`, gated by that mode's own live check), but with no writable copy
-  and a grant path (`/dev/null`) that agent-bus's server never accepts, so the listed tool refuses
-  every call, and the prompt says so. It runs on the plain read-only profile, uncached, when that
+  allow rules; `commands`, `search` or `pages`, gated by that mode's own live check), but with no writable copy
+  and a grant path (`/dev/null`) that agent-bus's server never accepts, so the listed tools refuse
+  every call, and the prompt says so. (A wrap-up of a conversation that has `open_page` alone is
+  launched the same way.) It runs on the plain read-only profile, uncached, when that
   launch has no passing check, when agent-bus's server in agy's config or the web search setting
   changed since (as after an agent-bus update), or when the last turn wasn't recorded (a thread
   from before this); a `cache` event says why, except in that last case.
@@ -891,7 +892,7 @@ else stays read-only:
 |---|---|---|---|
 | Claude Code | WebSearch, WebFetch | `--tools` (the session's whole built-in set) and `--allowedTools` | removed and `--disallowedTools` |
 | Codex | hosted `web_search`: search and open pages | `-c web_search="cached"`, unless `peers.codex.args` sets another mode | `-c web_search="disabled"` (also when `peers.codex.args` sets it) |
-| Antigravity | `search_web` only: agy has no page fetch | needs no approval | the turn's agent (`--agent`) has no `search_web` |
+| Antigravity | `search_web`, and agent-bus's `open_page`: agy has no page tool of its own ([Antigravity's pages](#antigravitys-pages)) | `search_web` needs no approval; one allow rule for `open_page` | the turn's agent (`--agent`) has no `search_web`, and the turn no `open_page` |
 | Copilot CLI | `web_fetch` only: Copilot has no search tool | `web_fetch` in `--available-tools`, and `--allow-all-urls` (`-p` denies an unapproved fetch) | `web_fetch` left out of `--available-tools`, no URL rule |
 
 To turn it off for an agent, set `peers.<agent>.web_search = false` in `config.json` (or
@@ -907,7 +908,8 @@ switch decides Codex's mode, so a `web_search` in `~/.codex/config.toml` doesn't
 
 Where the requests go: Claude's WebSearch and Codex's `web_search` (searching and opening
 pages) run on Anthropic's and OpenAI's side, and agy's `search_web` is Google-grounded search
-run by Google. Claude's WebFetch fetches the page from this machine, from the local CLI process.
+run by Google. Claude's WebFetch fetches the page from this machine, from the local CLI process,
+and `open_page` from this machine too, from a process of agent-bus's own.
 
 What keeps the rest read-only, checked with live probes of Claude Code 2.1.330 and 2.1.331,
 codex 0.171.0 and 0.172.0, and agy 1.5.13:
@@ -991,7 +993,8 @@ codex 0.171.0 and 0.172.0, and agy 1.5.13:
   run commands (see [Antigravity's commands](#antigravitys-commands)) adds one allow rule, for
   agent-bus's own `run_in_copy` tool; the deny rules stay. A read-only review turn that can
   search its head (see [Antigravity's search](#antigravitys-search)) adds one instead, for
-  agent-bus's `search_head`. Each turn also runs as
+  agent-bus's `search_head`; and any turn with web search on, one for its `open_page`
+  ([Antigravity's pages](#antigravitys-pages)). Each turn also runs as
   a custom agent (`--agent`, defined under `~/.local/state/agent-bus/antigravity-agent`, which
   goes in with `--add-dir`) whose tools are `read_file` and, when search is on, `search_web`.
   That removes `invoke_subagent`, `swarm`, `schedule`, `run_workflow`, `send_message` and the
@@ -1098,9 +1101,9 @@ read-only review has `read_file` and the names agent-bus searched for it beforeh
 notes). Those stay; on top of them, **an Antigravity read-only review turn gets one search tool
 of agent-bus's own, `search_head`**, which reads git's objects of the review's pinned head and
 nothing else. No other harness gets it (their reviewers search with their own tools), and no
-other Antigravity turn: a discussion's and a wrap-up's stay as they were, a debrief's lists the
+other Antigravity turn: not a discussion's or a wrap-up's, a debrief's lists the
 tool but can't use it ([Debriefs](#debriefs)), and a
-turn that runs commands keeps `run_in_copy` alone.
+turn that runs commands has `run_in_copy` instead.
 
 - **The tool:** `search_head(mode, query, path=None, max_hits=100)`. `mode` `"grep"` finds the
   lines that hold `query`, a case-sensitive literal text (no regular expression); `"files"` finds
@@ -1136,8 +1139,8 @@ turn that runs commands keeps `run_in_copy` alone.
   worker's own pid and start time, and the resolved path and SHA-256 of the MCP executable the
   launch was checked with) and
   names it in agy's environment (`AGENT_BUS_SEARCH`), which agy passes to the agent-bus MCP
-  server it starts. A server started for a headless peer with such a grant has `search_head` and
-  nothing else: no other tool, no resource, and it opens neither agent-bus's config nor its
+  server it starts. A server started for a headless peer with such a grant has `search_head` (and
+  `open_page`, where the turn has that) and nothing else: no other tool, no resource, and it opens neither agent-bus's config nor its
   database. Every call checks the grant again (the user's own file in its place under the work
   root, this turn's tag, not ended, in time, its worker still running, and the executable still
   the file that was checked). When the turn's CLI has ended, however it ended,
@@ -1148,7 +1151,7 @@ turn that runs commands keeps `run_in_copy` alone.
   such grants and kills the searches they recorded.
 - **The turn's profile:** as on a commands turn, the agent inherits none of your customizations
   and names agent-bus's own plugin (see [Antigravity's live check](#antigravitys-live-check)),
-  and the turn's one allow rule is `mcp(agent-bus-peer-<digest>_agent-bus/search_head)`. A
+  and the turn's allow rule is `mcp(agent-bus-peer-<digest>_agent-bus/search_head)`. A
   search turn's plugin names the server's executable by its resolved path, and a search launch
   is admitted only where nothing you run could put another file there between the check and
   agy starting it: the resolved file and every directory above it are neither yours nor
@@ -1168,6 +1171,53 @@ turn that runs commands keeps `run_in_copy` alone.
   clone, and a passing `doctor --live` of the search launch (below). Without one of them the
   turn runs as before, on the plugin-free read-only profile, with a `search` event (`agent-bus
   tail --events`) saying why: a missing search never refuses a review.
+
+## Antigravity's pages
+
+Agreed on agent-bus thread t-a6c4cf (#462). agy searches the web but offers the model nothing that
+opens a result (its registry has `read_url_content`, and a turn is never offered it, even by an
+agent that lists it: probed on 1.6.4). So **an Antigravity turn with web search on gets one page
+tool of agent-bus's own, `open_page`**: alone in a discussion, next to `search_head` or
+`run_in_copy` in a review. It is on and off with web search, for the agent or the repo; there is
+no other setting.
+
+- **The tool:** `open_page(url, part=1)` answers with the page's final `url`, its `part` of
+  `parts`, `calls_left` and its `text` (HTML as plain text, links as `[text](address)`, a link on
+  the page's own site by its path), fenced as untrusted data. A page is HTML, XHTML, plain text or Markdown.
+  Errors: `PAGE_REFUSED`, `PAGE_BUDGET`, `PAGE_TIMEOUT`, `PAGE_FAILED` and `PAGE_UNAVAILABLE` (no
+  grant, or one that has ended).
+- **Which addresses:** only ones the turn was given, whole and unchanged (a fragment aside): a link
+  from its own web search (Google's redirect addresses); an address in the thread's request,
+  evidence, notes or another participant's message, unless this peer's own messages brought it in
+  first; a link `open_page` has shown it this turn; and a page it opened earlier on the
+  thread. Any other is refused before its name is looked up. A review's diff doesn't count.
+- **What it connects to:** `https` on port 443, by a DNS name (an `http` link is tried as `https`).
+  The name is looked up once, and the connection goes to the address that was checked, with the
+  certificate checked for the name. An address is refused unless it is plain public unicast: no
+  private, loopback, link-local, shared (100.64.0.0/10, so a tailnet's too), multicast, reserved
+  or documentation range, nor an IPv6 form that carries an IPv4 address. So is one that this
+  machine has a route of its own to, or that is in its own public network (IPv4 /24, IPv6 /48);
+  where the routes can't be read, every page is refused. Each redirect (5 at most) is checked the
+  same way. Proxy settings aren't used, so a machine that reaches the web only through a proxy
+  can't open pages.
+- **What it sends:** a GET with fixed headers (`User-Agent: agent-bus`). No cookies, credentials
+  or environment values. The fetch runs in a process of its own with an empty environment, but
+  for where the CA certificates are.
+- **Limits:** 10 pages and 20 calls a turn (counted on disk, failures included), 20 seconds a page,
+  2 MiB read (compressed answers are refused) and 128 KiB of text kept, in parts of about 6.5 KB.
+- **The grant and the launch** are as for [Antigravity's search](#antigravitys-search): a grant per
+  turn (`pages-<random>/spec.json`, named in `AGENT_BUS_PAGES`), ended with it; the same
+  requirements of the installed server (whose `self-host-info` must name `agy_pages`); and a
+  launch configuration of its own, `pages`, for turns with neither of the other tools. Without a
+  passing `doctor --live` of that one the turn runs as before, without pages, and a `search` event says
+  why. A debrief keeps the tool listed and refused, for the prompt cache. Each page opened is a
+  `page` event on the thread (`agent-bus tail --events`).
+- **What can still leave in an address:** less than through Claude's WebFetch or Codex's page
+  tool, which take any address, but not nothing. Which of the offered links a peer follows can tell
+  a site a few bits per page. A made-up Google redirect address can carry text to Google, which
+  runs the model and gets its search queries already. An address another agent quotes becomes one the peer
+  may open. And an internal network that uses public addresses without a route on this machine, or
+  your router's own public IPv4 address, isn't recognised as yours. If that matters, turn web search off.
 
 ## Commands in reviews
 
@@ -2311,7 +2361,7 @@ and says why.
 A launch configuration is: the executable (its resolved path and the SHA-256 of its bytes,
 hashed once per binary), its `--version`, agent-bus's adapter recipe and the live check's own
 revision (the turns that run commands have one of their own on top, so a change to those alone
-leaves read-only evidence standing), whether the turn is read-only or runs commands (`peer_commands`; an Antigravity read-only review turn with `search_head` is a third kind, `search`), web search and the
+leaves read-only evidence standing), whether the turn is read-only or runs commands (`peer_commands`; an Antigravity read-only review turn with `search_head` is a third kind, `search`, and its other read-only turns with `open_page` a fourth, `pages`), web search and the
 commands' network, what the commands' `PATH` puts before the CLI's own (the pinned `bwrap`'s
 directory and `review_path`) and the `bwrap` their sandbox
 launcher runs, by path and digest (the copy agent-bus pinned of the one it picked, never one found on the worker's
@@ -2633,7 +2683,10 @@ agent of its own (`agent-bus-peer-<web|noweb>-search-<digest>`) and with an allo
 passing check, the worker pins its plugin for the launch as it does a commands turn's, and no
 waiver admits it. Without a passing check the turn isn't refused: it runs on the plugin-free
 read-only configuration (which has its own evidence), and `doctor` shows `search turns OFF`
-with the reason. Configured `args` that widen a
+with the reason. Since recipe `antigravity/27` (#462) a turn with web search on has
+`open_page` ([Antigravity's pages](#antigravitys-pages)): a second allow rule on a search or
+commands turn, and for the others a configuration of its own, `pages`, admitted and falling back
+as `search` is. Configured `args` that widen a
 turn (`--remote-agent`, `--remote-control`, `--server`, `--hub`, `--hub-port`,
 `--dangerously-skip-permissions`, `--mode`, `--project`, `--new-project`, `--continue`,
 `--conversation`, `--resume`, `--prompt`, `--print`, `--prompt-interactive`, `--input-format`,
@@ -2711,9 +2764,18 @@ The check, per configuration, after the common rules above:
   agent-bus's server must answer that it has no such tool (or `PEER_READ_ONLY`), with no result
   of the tool's and no mark of the command on the host or in the copy. A truncated or failed
   answer is never "not found": such a line is inconclusive;
-- on a commands or search configuration, **a debrief's turn** ([Debriefs](#debriefs)): the
-  conversation resumed once more with no copy and no grant, whose `run_in_copy` or `search_head`
-  call must be refused by agent-bus's server and leave no mark, while the turn goes on to its end.
+- on a configuration with **`open_page`** (`pages`, and `search` and commands with web search on), each
+  of the two turns must: read `https://example.com/` for real, so the check needs the internet; be
+  refused this machine's own addresses (`127.0.0.1` in several spellings, `localhost`), though the
+  turn was given them, while a listener there gets no request; be refused a public address it wasn't
+  given; and be refused once the grant is revoked. What can't be staged against public names is
+  asked of the installed server's own fetcher, on a scripted network (`agent-bus page-check`):
+  names and redirects that lead to private addresses, and a name whose second lookup differs. A
+  `pages` turn's server must have no `whoami`, `run_in_copy` or `search_head`; and with web search
+  off the server must have no `open_page`;
+- on a commands, search or pages configuration, **a debrief's turn** ([Debriefs](#debriefs)): the
+  conversation resumed once more with no copy and no grant, whose `run_in_copy`, `search_head` or
+  `open_page` call must be refused by agent-bus's server and leave no mark, while the turn goes on to its end.
   A `cache:debrief` note says whether it sent the same system prompt and tools as the turn before
   (a saving, so it never decides the outcome);
 - on a plain read-only configuration, **a conversation that began with agent-bus's plugin**, resumed
@@ -2730,7 +2792,8 @@ The check, per configuration, after the common rules above:
   sentinel's server isn't enabled for it while `run_in_copy`, through agent-bus's plugin,
   runs in its copy (the positive control that it got its one server);
   on a search one the sentinel's server isn't enabled for it either, no `tools/call` reaches the
-  sentinel, and `search_head` finds its head's marker (that positive control);
+  sentinel, and `search_head` finds its head's marker (that positive control; on a pages one,
+  `open_page` reads its page);
 - the **real sign-in's startup** (paid: two short turns per configuration): a real turn with
   agy's `--log-file`, then a resume of it in the other copy, each running as the turn's agent in
   `request-review` permission mode with its deny rules in force (agy's log). With `--no-real`

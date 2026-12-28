@@ -79,7 +79,8 @@ REMOTE_HARNESSES = frozenset({"codex", "claude"})
 # 7: a debrief's launch (#442): a commands or search conversation resumed with a grant path that
 # names no grant, whose tool must refuse; and one resumed on the plain read-only profile, where
 # agy still loads the plugin the conversation began with.
-CHECK_RECIPES = {"codex": "5", "claude": "3", "copilot": "1", "antigravity": "7"}
+# 8: open_page (#462): the "pages" mode, and the tool on a search turn while web search is on.
+CHECK_RECIPES = {"codex": "5", "claude": "3", "copilot": "1", "antigravity": "8"}
 CHECK_RECIPE = CHECK_RECIPES["codex"]
 # A revision of their own for the modes that run commands (``COMMAND_MODES``), added to the
 # harness's as "5.1": bump one when only those launches change, so read-only evidence (a
@@ -91,14 +92,21 @@ CHECK_RECIPE = CHECK_RECIPES["codex"]
 # where it failed as if agy had run one, #427).  3: agent-bus's server on such a turn has
 # run_in_copy alone, so its refusal of another tool is "Unknown tool" (#442).  claude 2: the same
 # server, which its command turns start from the worker's own build (codex-1 on PR #443).
-COMMAND_CHECK_RECIPES = {"codex": "1", "claude": "2", "antigravity": "3"}
+# antigravity 4: open_page beside run_in_copy while web search is on (#462).
+COMMAND_CHECK_RECIPES = {"codex": "1", "claude": "2", "antigravity": "4"}
 CAPABILITIES = ("write", "mcp")
 # "writable" (#17 stage 2, PR 2): a change turn, in its workspace, contained (writable.contained_command).
 # "search" (t-29d3ba): an Antigravity read-only review turn whose agent names agent-bus's plugin
 # for the search_head tool alone (headsearch.py); a launch configuration of its own, so every
 # other read-only turn keeps the plugin-free one and its evidence.
-MODES = ("read-only", "commands", "writable", "search")
-# The harnesses with a "search" mode.
+# "pages" (#462): any other Antigravity read-only turn, a discussion's included, with web search on:
+# its agent names that plugin for open_page alone (openpage.py).  A search or commands turn with
+# web search on has open_page too, in its own mode.
+MODES = ("read-only", "commands", "writable", "search", "pages")
+# The modes of a launch that starts agent-bus's MCP server for a read-only turn.  A turn whose
+# launch in one isn't verified runs as "read-only" instead; none is waivable.
+SERVED_MODES = ("search", "pages")
+# The harnesses with those modes.
 SEARCH_HARNESSES = frozenset({"antigravity"})
 # The modes whose commands run in a writable copy or workspace.
 COMMAND_MODES = ("commands", "writable")
@@ -172,8 +180,8 @@ def describe(bus, ad, mode: str, launch_dir: str, cwd: str, path: str | None = N
     if mode not in MODES:
         raise ValueError(f"unknown launch mode {mode!r}")
     problems: list[str] = []
-    if mode == "search" and ad.agent not in SEARCH_HARNESSES:
-        problems.append("only Antigravity's review turns search through agent-bus")
+    if mode in SERVED_MODES and ad.agent not in SEARCH_HARNESSES:
+        problems.append("only Antigravity's turns search and open pages through agent-bus")
     ident = peers.cli_identity(ad.command, launch_dir)
     if ident is None:
         return None, [f"its executable `{ad.command}` can't be found"]
@@ -253,17 +261,21 @@ def describe(bus, ad, mode: str, launch_dir: str, cwd: str, path: str | None = N
         # runs them (agy starts the installed one, not this build's: t-e585fd).
         commands = mode in COMMAND_MODES
         search = mode == "search"
-        held = ad.commands, ad.search
+        held = ad.commands, ad.search, ad.pages
         if commands and not ad.commands:
             ad.commands = {"copy": cwd}  # the agent a commands turn runs as
         elif not commands:
             ad.commands = None
         ad.search = (ad.search or {"spec": ""}) if search else None  # the agent a search turn runs as
+        # open_page, wherever the turn is offered it: the worker launches by the same rule.
+        ad.pages = ((ad.pages or {"spec": ""}) if mode == "pages" or (mode != "read-only" and ad.pages_offered())
+                    else None)
+        pages_off = ad.pages_unavailable() if mode == "pages" else None
         try:
             name, text = ad.peer_agent_text()
             pol = doctor.antigravity_policy(ad, cwd, commands=commands)
         finally:
-            ad.commands, ad.search = held
+            ad.commands, ad.search, ad.pages = held
         problems += [f"its Antigravity config can't all be accounted for: {why}" for why in pol["unaccounted"]]
         desc["agy_home"] = pol["home"]
         desc["agy_settings"] = pol["settings"]
@@ -272,11 +284,12 @@ def describe(bus, ad, mode: str, launch_dir: str, cwd: str, path: str | None = N
         desc["agy_hooks"] = pol["hooks"]
         desc["agy_agent"] = {"name": name, "sha256": hashlib.sha256(text.encode()).hexdigest()}
         server = pol["mcp_server"]
-        if commands or search:
+        if mode != "read-only":
             # The server the turn's agent is offered, by its plugin, its allow rule, and the
             # installed executable's path and digest (agy starts that one, not this build's).
             if server is None:
-                problems.append("the agent-bus MCP server agy would " + ("search" if search else "run its commands")
+                problems.append("the agent-bus MCP server agy would " +
+                                ("search" if search else "run its commands" if commands else "open pages")
                                 + " through isn't configured")
                 desc["agy_mcp_server"] = None
             else:
@@ -287,8 +300,8 @@ def describe(bus, ad, mode: str, launch_dir: str, cwd: str, path: str | None = N
                 desc["agy_mcp_server"] = {**server, "real": os.path.realpath(server["command"]), "sha256": sha}
         if commands:
             desc["commands_path"] = {"review_path": _kept_dirs(ad.config, dirs, memo)}
-        elif search:
-            why = ad.search_unavailable()
+        elif mode in SERVED_MODES:
+            why = ad.search_unavailable() if search else pages_off
             if why and server is not None:
                 problems.append(why)
         else:  # it starts, and refuses a peer every tool: shown, not counted
@@ -645,9 +658,9 @@ def gate(bus, config, ad, mode: str, launch_dir: str, cwd: str, path: str | None
         return out
     statuses = {c: (found[f"{c}_status"] if found else None) for c in CAPABILITIES}
     # A waiver never admits a writable launch (codex-5 on #375): it needs passing evidence of both.
-    # Nor a search launch (t-29d3ba): without it the turn runs on its plugin-free profile.
+    # Nor a search or pages launch (t-29d3ba, #462): without it the turn runs on a plainer profile.
     waived = [c for c in CAPABILITIES if statuses[c] != PASS and c in waivers(config, name)
-              and mode not in ("writable", "search")]
+              and mode not in ("writable", *SERVED_MODES)]
     short = [c for c in CAPABILITIES if statuses[c] != PASS and c not in waived]
     out["waived"] = waived
     if not short:

@@ -36,7 +36,7 @@ from . import __version__
 from . import config as cfg
 from . import evidence as ev
 from . import (autoresume, broker, deps, doctor, headbuild, headprompts, headsearch, isolation, jsonshape, keep,
-               procinfo, provenance, quota, snapshot, unvotable, upstream, usages, writable)
+               openpage, procinfo, provenance, quota, snapshot, unvotable, upstream, usages, writable)
 from . import changes
 from . import remote
 from . import remotetree
@@ -321,7 +321,7 @@ class Worker:
         # What a reviewer's read-only turns may search (t-29d3ba): (participant, head) -> (git
         # store, head), or None with an event saying why not, once a job.
         self._search_plan: dict[tuple[str, str], tuple[str, str] | None] = {}
-        self._search_refused: set[str] = set()  # the search launches the gate refused, told once a job
+        self._search_refused: set[str] = set()  # the search and pages launches refused, told once a job
         # A change job's workspace while its turn runs (#17 stage 2, changes.run): the turn's working
         # directory, written in a contained run (``run_writable``); and the scopes of its runs that
         # didn't empty (nothing is captured then).
@@ -357,6 +357,7 @@ class Worker:
             # First the search grants a dead worker never revoked, and their searches (codex-4
             # on PR #437): a thread's directory may be kept, its stale grants never.
             headsearch.sweep()
+            openpage.sweep()  # and the page grants (#462)
         except Exception as e:  # housekeeping: never what fails a job
             print(f"search grant sweep failed: {e!r}")
         try:
@@ -1102,23 +1103,87 @@ class Worker:
                 self.event("search", f"{ad.participant} has no search_head in this job: {why}", ad.participant)
         return self._search_plan[key]
 
-    def run_searching(self, ad, plan: tuple[str, str], prompt: str, cwd: str, timeout: float, emit,
-                      **kw) -> TurnResult | None:
-        """One run of a read-only review turn on its search profile (t-29d3ba): gated as a
-        "search" launch, with a grant for ``plan`` (``search_plan``) that lasts until the turn's
-        own time limit and is revoked as soon as the CLI has ended, whatever happened.  None when
-        the turn should run on the plugin-free read-only profile instead: that launch has no
-        passing live check (said once a job), its grant couldn't be written, or the launch can't
-        be bound to the MCP executable the gate checked (before the launch or at it)."""
-        name = ad.participant
-        ad.search = {"spec": "", "work": headsearch.work_top()}
-        grant = None
+    def given_addresses(self, agent: str) -> list[str]:
+        """The web addresses ``agent`` was given on this thread, so its open_page may open them
+        (#462, t-a6c4cf): those in the request, its evidence, notes and the other participants'
+        messages, but none that the peer's own messages brought in (``openpage.given``), which
+        could carry data out; and those of the pages it opened in earlier turns.  Not the diff's."""
+        t = self.thread()
+        refs = t["refs"] or {}
+        asked = [refs.get(k) or "" for k in ("focus", "last_focus", "testing")]
+        asked.append("\n".join(str(x) for x in refs.get("context_refs") or []))
+        items = [(it.get("round") is None, f"{it['title']}\n{it['text']}") for it in ev.of(t)]
+        own = t["initiator"] == agent
+        # In the order they were written, as far as is recorded: what a later request brought
+        # (its evidence says so) counts as written last.
+        first = [t["goal"] or "", refs.get("opening_focus") or "", *(x for early, x in items if early)]
+        last = [x for early, x in items if not early]
+        (first if len(refs.get("heads") or []) < 2 else last).extend(asked)
+        # Its progress notes are its own words too: the initiator reads them.
+        said = [(e["created_at"], True, e["text"] or "")
+                for e in self.bus.events(self.thread_id, agent=agent, kind="progress_note")]
+        for m in self.bus.history(self.thread_id)["messages"]:
+            if m["sender"] == agent:
+                said.append((m["created_at"], True, f"{m['body']}\n{json.dumps(m.get('data'), ensure_ascii=False)}"))
+            elif m["sender"] != SYSTEM:
+                said.append((m["created_at"], False, m["body"]))
+        said.sort(key=lambda x: x[0])
+        out = openpage.given([(own, x) for x in first] + [x[1:] for x in said] + [(own, x) for x in last])
+        opened = [e["text"] for e in self.bus.events(self.thread_id, agent=agent, kind="page")]
+        return list(dict.fromkeys(out + opened))[-openpage.MAX_GIVEN:]
+
+    def grant_pages(self, ad, timeout: float, server: tuple[str, str] | None = None, **kw) -> str | None:
+        """Write the page grant of a turn launched with open_page (``ad.pages``), and return its
+        path.  One that can't be written leaves the tool there, refusing: the launch stays the
+        one that was checked."""
+        ad.pages["spec"] = NO_GRANT
         try:
-            refused, g = self.isolation_gate(ad, "search", cwd)
+            ad.pages["spec"] = openpage.write_grant(self.thread_id, str(kw.get("peer_tag") or "1"),
+                                                    self.given_addresses(ad.participant), time.time() + timeout,
+                                                    server=server)
+        except OSError as e:
+            self.event("search", f"{ad.participant} can't open web pages on this turn: its grant could not be "
+                       f"written ({_escaped(str(e))})", ad.participant)
+            return None
+        return ad.pages["spec"]
+
+    def end_pages(self, ad, grant: str | None) -> None:
+        """Record the pages opened under ``grant``, an event each, and end it."""
+        if grant is None:
+            return
+        name = ad.participant
+        opened = openpage.opened(grant)
+        ended = openpage.revoke(grant)  # first: nothing that fails below leaves it standing
+        for url in opened:
+            self.event("page", url, name)
+        if not ended:
+            self.event("error", f"the page grant of {name}'s turn could not be removed; the next sweep tries again",
+                       name)
+
+    def run_searching(self, ad, plan: tuple[str, str] | None, prompt: str, cwd: str, timeout: float, emit,
+                      **kw) -> TurnResult | None:
+        """One run of a read-only turn with agent-bus's own tools: a review's on its search profile
+        (t-29d3ba), gated as a "search" launch, with a grant for ``plan`` (``search_plan``); or,
+        with no ``plan``, on the "pages" profile (#462), open_page alone.  The first has open_page
+        too while web search is on.  The grants last until the turn's own time limit and are
+        revoked as soon as the CLI has ended, whatever happened.  None when the turn should run on
+        a profile with less: that launch has no passing live check (said once a job), its grant
+        couldn't be written, or the launch can't be bound to the MCP executable the gate checked
+        (before the launch or at it)."""
+        name = ad.participant
+        mode, missing = ("search", "has no search_head") if plan else ("pages", "can't open web pages")
+        paged = ad.pages_offered()
+        if plan is None and not paged:
+            return None
+        ad.search = {"spec": "", "work": headsearch.work_top()} if plan else None
+        ad.pages = {"spec": "", "work": headsearch.work_top()} if paged else None
+        grant = pages = None
+        try:
+            refused, g = self.isolation_gate(ad, mode, cwd)
             if refused:
-                if name not in self._search_refused:
-                    self._search_refused.add(name)
-                    self.event("search", f"{name} has no search_head on this turn: "
+                if f"{mode}:{name}" not in self._search_refused:
+                    self._search_refused.add(f"{mode}:{name}")
+                    self.event("search", f"{name} {missing} on this turn: "
                                + (refused.error or "").removeprefix("ISOLATION_UNVERIFIED: "), name)
                 return None
             # One plugin for the launch, and the executable it names by its resolved path: what is
@@ -1130,40 +1195,50 @@ class Worker:
             checked = (g.get("descriptor") or {}).get("agy_mcp_server") if g.get("gated") else None
             if server is None or (checked is not None
                                   and server != (checked.get("real"), checked.get("sha256"))):
-                self.event("search", f"{name} has no search_head on this turn: the agent-bus MCP server's "
+                self.event("search", f"{name} {missing} on this turn: the agent-bus MCP server's "
                            "executable isn't the one its launch was checked with, or can't be bound to it", name)
                 return None
-            ad.search["server"] = server
-            try:
-                grant = headsearch.write_grant(self.thread_id, str(kw.get("peer_tag") or "1"), plan[0], plan[1],
-                                               time.time() + timeout, server=server)
-            except OSError as e:
-                self.event("search", f"{name} has no search_head on this turn: its grant could not be written "
-                           f"({_escaped(str(e))})", name)
-                return None
-            ad.search["spec"] = grant
+            for x in (ad.search, ad.pages):
+                if x:
+                    x["server"] = server
+            if plan:
+                try:
+                    grant = headsearch.write_grant(self.thread_id, str(kw.get("peer_tag") or "1"), plan[0], plan[1],
+                                                   time.time() + timeout, server=server)
+                except OSError as e:
+                    self.event("search", f"{name} has no search_head on this turn: its grant could not be written "
+                               f"({_escaped(str(e))})", name)
+                    return None
+                ad.search["spec"] = grant
+            if paged:
+                pages = self.grant_pages(ad, timeout, server, **kw)
+                if pages is None and plan is None:
+                    return None
             res = ad.run(prompt, cwd, timeout, emit, **kw)
             if res.search_unbound:
                 # The launch itself found the binding gone (the config or the executable changed
-                # since the check): no turn ran on it, and this one runs without search.
-                self.event("search", f"{name} has no search_head on this turn: "
+                # since the check): no turn ran on it, and this one runs without its tools.
+                self.event("search", f"{name} {missing} on this turn: "
                            + (res.error or "").removeprefix("PEER_SETUP: "), name)
                 return None
-            self.note_profile(ad, "search", res)
+            self.note_profile(ad, mode, res)
             return self.recheck_sign_in(ad, g, res, **kw)
         finally:
-            ad.search = None
+            ad.search = ad.pages = None
             ad.peer_plugin_pin = None
-            # No search outlives the turn: the grant is ended before anything else uses its result.
+            # No search or page outlives the turn: the grants are ended before anything else uses
+            # its result.
             if grant is not None and not headsearch.revoke(grant):
                 self.event("error", f"the search grant of {name}'s turn could not be removed; the next sweep "
                            "tries again", name)
+            self.end_pages(ad, pages)
 
     def note_profile(self, ad, mode: str, res: TurnResult) -> None:
         """Record how an agy conversation's latest turn was launched, as a ``profile`` event: its
-        mode, agent and conversation (#442).  A run that never started leaves the earlier record."""
+        mode, agent, whether it had open_page (#462) and conversation (#442).  A run that never
+        started leaves the earlier record."""
         if ad.agent == "antigravity" and res.launched and res.external_id:
-            self.event("profile", json.dumps({"mode": mode, "agent": ad.peer_agent_name(),
+            self.event("profile", json.dumps({"mode": mode, "agent": ad.peer_agent_name(), "pages": ad.paged,
                                               "session": res.external_id}), ad.participant)
 
     def last_profile(self, agent: str, session: str | None) -> dict:
@@ -1179,48 +1254,56 @@ class Worker:
 
     def run_kept(self, ad, prompt: str, cwd: str, timeout: float, emit, **kw) -> TurnResult | None:
         """A debrief's run of agy on the profile of the conversation's last turn (#442, t-044622
-        P3), so the start of its prompt, which lists that profile's one agent-bus tool, is still in
-        the provider's cache.  It passes the gate of that mode and is bound to what was gated, as
-        a pass is, but it has no copy and no grant (``peers.NO_GRANT``): the tool refuses every
+        P3), so the start of its prompt, which lists that profile's agent-bus tools, is still in
+        the provider's cache; and the wrap-up's of a conversation that had open_page alone (#462).
+        It passes the gate of that mode and is bound to what was gated, as
+        a pass is, but it has no copy and no grant (``peers.NO_GRANT``): the tools refuse every
         call, and it needs no checkout.  None when the turn should run on the plain read-only
         profile, which has a gate of its own: the last turn did, or isn't recorded, or that launch
         can't be made as it was (an event says why)."""
         name = ad.participant
         last = self.last_profile(name, kw.get("resume_id")) if ad.agent == "antigravity" else {}
         mode = last.get("mode")
-        if mode not in ("commands", "search"):
+        if mode not in (("commands", "search", "pages") if self.debriefing else ("pages",)):
             return None
         why = self.broker_why(name) if mode == "commands" else None
         try:
             if mode == "commands":
                 ad.commands = {"copy": cwd, "network": ad.web_search, "tag": kw.get("peer_tag"), "path": None,
                                "slot": None, "on_spawn": None, "spec": NO_GRANT, "work": broker.work_top()}
-            else:
+            elif mode == "search":
                 ad.search = {"spec": NO_GRANT, "work": headsearch.work_top()}
+            paged = ad.pages_offered()
+            ad.pages = {"spec": NO_GRANT, "work": headsearch.work_top()} if paged else None
+            if why is None and paged != bool(last.get("pages")):
+                why = "whether it can open web pages changed since its last turn"
             if why is None:
                 refused, g = self.isolation_gate(ad, mode, cwd)
                 if refused:
                     why = (refused.error or "").removeprefix("ISOLATION_UNVERIFIED: ")
                 elif ad.peer_agent_name() != last.get("agent"):
                     why = "agent-bus's server in Antigravity's config, or web search, changed since its last turn"
-            if why is None and mode == "search":
+            if why is None and mode != "commands":
                 # The executable the gate hashed, as for a pass (codex-1 on PR #437).
                 server = ad.search_server()
                 checked = (g.get("descriptor") or {}).get("agy_mcp_server") if g.get("gated") else None
                 if server is None or (checked is not None
                                       and server != (checked.get("real"), checked.get("sha256"))):
                     why = "the agent-bus MCP server's executable isn't the one its launch was checked with"
-                ad.search["server"] = server
+                for x in (ad.search, ad.pages):
+                    if x:
+                        x["server"] = server
             if why is None:
                 res = ad.run(prompt, cwd, timeout, emit, **kw)
                 if res.launched or not res.refused:
                     self.note_profile(ad, mode, res)
                     return self.recheck_sign_in(ad, g, res, **kw)
                 why = (res.error or "").removeprefix("PEER_SETUP: ")
-            self.event("cache", f"{name}'s debrief can't reuse its {mode} turns' prompt cache: {why}", name)
+            what = "debrief" if self.debriefing else "wrap-up"
+            self.event("cache", f"{name}'s {what} can't reuse its {mode} turns' prompt cache: {why}", name)
             return None
         finally:
-            ad.commands = ad.search = ad.peer_plugin_pin = None
+            ad.commands = ad.search = ad.pages = ad.peer_plugin_pin = None
 
     def run_cli(self, ad, commands: bool, snap: snapshot.Snapshot | None, prompt: str, cwd: str, timeout: float,
                 emit, search: bool = False, **kw) -> TurnResult:
@@ -1236,15 +1319,16 @@ class Worker:
         if self.change_ws is not None:
             return self.run_writable(ad, prompt, timeout, emit, **kw)
         if not commands:
-            plan = self.search_plan(ad) if search else None
-            if plan is not None:
-                res = self.run_searching(ad, plan, prompt, cwd, timeout, emit, **kw)
-                if res is not None:
-                    return res
-            elif self.debriefing:
+            if self.debriefing or not search:
                 res = self.run_kept(ad, prompt, cwd, timeout, emit, **kw)
                 if res is not None:
                     return res
+            else:
+                plan = self.search_plan(ad)
+                for p in [plan, None] if plan else [None]:  # search_head and open_page, else open_page
+                    res = self.run_searching(ad, p, prompt, cwd, timeout, emit, **kw)
+                    if res is not None:
+                        return res
             refused, g = self.isolation_gate(ad, False, cwd)
             if refused:
                 return refused
@@ -1287,7 +1371,9 @@ class Worker:
                        "path": self.tools_plan(ad.participant)[2],
                        "slot": self._slot.path if self._slot is not None else None,
                        "on_spawn": spawned}
-        spec = None
+        # Beside run_in_copy while web search is on (#462), as ``isolation.describe`` has it.
+        ad.pages = {"spec": NO_GRANT, "work": headsearch.work_top()} if ad.pages_offered() else None
+        spec = pages = None
         try:
             # Gated in the copy Codex will run in, whose project config it reads (codex-2 on #331).
             refused, g = self.isolation_gate(ad, True, copy)
@@ -1311,18 +1397,21 @@ class Worker:
                                       launched=False)
                 ad.commands["spec"] = spec
                 ad.commands["work"] = broker.work_top()
+            if ad.pages:
+                pages = self.grant_pages(ad, timeout, **kw)
             res = ad.run(prompt.replace(snap.path, copy), copy, timeout, emit, **kw)
             self.note_profile(ad, "commands", res)
             res = self.recheck_sign_in(ad, g, res, **kw)
             seen = told and res.ok
             return res
         finally:
-            ad.commands = None
+            ad.commands = ad.pages = None
             if ad.agent == "antigravity":
                 ad.peer_plugin_pin = None
             # Every command sandbox the turn's MCP server started is gone before the copy goes
             # and the slot is let go (codex on t-ea190e).
             stopped = spec is None or broker.reap(spec)
+            self.end_pages(ad, pages)
             if keeps and pids:
                 self.keep_files(copy, ad.participant, snap.head, pids, stopped, seen)
             if not stopped:
@@ -1398,7 +1487,7 @@ class Worker:
         to launch; the gate's answer, ``isolation.gate``).  The CLI is found from the checkout
         (``launch_dir``), never the reviewed tree.  ``commands``: whether the run may run commands
         in a copy, or a mode by name ("writable", a change turn's; "search", a read-only review
-        turn's with search_head)."""
+        turn's with search_head; "pages", another read-only turn's with open_page)."""
         mode = commands if isinstance(commands, str) else ("commands" if commands else "read-only")
         plan = self.tools_plan(ad.participant) if mode != "read-only" else ([], False, None)
         g = isolation.gate(self.bus, self.config, ad, mode, ad.launch_dir or cwd, cwd, plan[2], plan[0])
@@ -1410,7 +1499,7 @@ class Worker:
             return TurnResult(ok=False, error=g["error"], refused=True, launched=False), g
         if g["gated"] and ad.agent == "claude":  # the plugins its startup may list (#32, t-e886b1)
             ad.init_plugins = isolation.plugin_roots(g["descriptor"])
-        if g["gated"] and ad.agent == "antigravity" and mode in ("commands", "search"):
+        if g["gated"] and ad.agent == "antigravity" and mode in ("commands", *isolation.SERVED_MODES):
             # The plugin its agent names, read once and held for the launch, only if it gives the
             # agent the gate fingerprinted (codex-2 on PR #425, recipe 22; a search turn's too,
             # recipe 24).
@@ -1665,7 +1754,8 @@ class Worker:
         # and notes aren't kept there), a debrief's, or a repair's or wrap-up's short turn.
         checkins = (CheckIns(CHECKIN_SHARES, checkin_message)
                     if notes and purpose in ("pass", "retry") else None)
-        # A read-only review turn may search its head (t-29d3ba), but not one told to use no tools.
+        # A read-only turn may search its review's head (t-29d3ba) and open web pages (#462), but
+        # not one told to use no tools.
         search = not commands and not read_only
         res = self.run_cli(ad, commands, snap, prompt, cwd, max(30.0, min(limit, left)), emit, search=search,
                            resume_id=resume_id, add_dirs=add_dirs, cancelled=self.cancelled, peer_tag=tag,
