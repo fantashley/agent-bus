@@ -108,6 +108,7 @@ still named a deleted ``machines/macbook-work.nix``).
 from __future__ import annotations
 
 import ast
+import bisect
 import builtins
 import difflib
 import keyword
@@ -166,16 +167,22 @@ DEF_HITS = 3
 DEF_CHARS = 1_200
 # The outline of a changed Python file longer than LONG_FILE characters (#196), which a reviewer
 # that can't search can't read whole either (Antigravity's read_file returns at most 46,080
-# bytes): its definitions with their line ranges, at most OUTLINE_CHARS for all such files.
+# bytes): its definitions with their line ranges.  A review's changed files come first in
+# OUTLINE_CHARS + OTHER_OUTLINE_CHARS, less OTHER_LEAST for the other files' heading and count.
 LONG_FILE = 40_000
 OUTLINE_CHARS = 8_000
+# What a changed file's outline leaves of the room to each changed file after it (or an even
+# share, or that file's whole outline, if less), so the last one, often the largest, isn't left
+# out: it gets the definitions nearest its changes (t-88d8aa's worker.py had none).
+SHORT_OUTLINE = 1_200
 # The same for the long Python files the diff doesn't change but that define what the changed
 # lines call or use the names searched (#266): a reviewer that can't search otherwise guesses
 # the ranges to read in them (41 of the 87 reads #275's replay left unpointed were in such
 # files).  Outside test files first, then those defining the most called names, then those with
-# hits of the most names (not counting names too common to list); in this many more
-# characters, after the changed files' outlines.
+# hits of the most names (not counting names too common to list); after the changed files'
+# outlines, in this many characters at most and only the room those leave.
 OTHER_OUTLINE_CHARS = 8_000
+OTHER_LEAST = 600
 # At most this many of those files are parsed (the first by that order; a blob two paths share
 # once), so many generated modules can't make the prompt wait (codex-2).
 MAX_OTHER_FILES = 12
@@ -2015,6 +2022,32 @@ def _render_defs(defs: dict[str, list[Span]], mark, cut: bool = False,
             + (["[the definition search's output was cut short: some definitions may be missing]"] if cut else []))
 
 
+def _outline_line(name: str, pieces: list[tuple[str, bool]], taken: Collection[int], near: bool = False) -> str:
+    """A file's line of the outline, with the definitions ``taken`` (indexes into ``pieces``,
+    each its text and whether it is in the list of the class before it, whose own index is then
+    taken too) in file order.  Those left out are counted at the end, and shown as ``...``
+    before a later one that is given.  ``near``: they are the nearest to its changes, which a
+    line that leaves some out says; so one more never makes such a line shorter."""
+    shown = sorted(taken)
+    cut = near and len(shown) < len(pieces)
+    line = f"  {name}{' (the definitions nearest its changes; ... for those left out)' if cut else ''}: "
+    last = -1
+    for i in shown:
+        text, inside = pieces[i]
+        gap = i != last + 1
+        if inside:
+            line += ", " if pieces[last][1] else " ("
+            line += "..., " if gap else ""
+        else:
+            line += (")" if pieces[last][1] else "") + "; " if last >= 0 else ""
+            line += "...; " if gap else ""
+        line += text
+        last = i
+    if shown and pieces[last][1]:
+        line += ")"
+    return line + (f" [+{len(pieces) - len(shown)} more definitions]" if len(shown) < len(pieces) else "")
+
+
 def outline(diff: str, scopes: dict[tuple[str, str], PyScopes],
             readable: frozenset[str] | set[str] | None = None,
             seen: dict[str, tuple[str, Outline]] | None = None,
@@ -2023,9 +2056,10 @@ def outline(diff: str, scopes: dict[tuple[str, str], PyScopes],
     """(The outline lines, the paths outlined) of ``diff``'s long changed Python files at the
     head (#196), outside test files first: ``path: name first-last (method first-last, ...);
     ...``, from their PyScopes (see pinned_python), for those over LONG_FILE characters.  At
-    most OUTLINE_CHARS in all, the notices included: a file's definitions are listed in order
-    while they fit, and how many more there are is said (codex-4 of #211); a file with no room
-    for any is named at the end, while that fits.  ``readable``: as for render, a file outside
+    most OUTLINE_CHARS in all, the notices included: a file with too many definitions for the
+    room gets those nearest its changed hunks (with no hunks here, its first ones), and how many
+    more there are is said (codex-4 of #211); each changed file leaves some room to those after
+    it (SHORT_OUTLINE); a file with no room for any is named at the end, while that fits.  ``readable``: as for render, a file outside
     it is marked.
     ``seen``: for a resumed follow-up, the outline its session was given of a file (path ->
     (the head it was given at, the outline)): a file whose outline is the same is only named,
@@ -2033,16 +2067,18 @@ def outline(diff: str, scopes: dict[tuple[str, str], PyScopes],
     when that is shorter and fits, else its outline as usual.  ``known`` gets the paths whose
     whole outline at the head the reader now has (one cut short is left out).  ``legend``:
     False when the reader was given OUTLINE_DELTA before (#212), so a changes line comes without it.
-    ``paths``, ``heading``, ``budget``: for other files than the diff's (see note, #266): the
-    long files to outline, in order, the line before theirs, and the characters in place of
+    ``paths``, ``heading``: for other files than the diff's (see note, #266): the long files to
+    outline, in order, and the line before theirs.  ``budget``: the characters in place of
     OUTLINE_CHARS."""
     heading = heading or ("Outline of the changed files too long to read whole (definitions outside functions, a "
                           "class's methods in parentheses, first-last line):")
     budget = OUTLINE_CHARS if budget is None else budget
-    tail = " [+99999 more definitions]"
+    hunks: dict[str, list[tuple[int, int]]] = {}  # path -> its hunks' (first, last) lines at the head
     if paths is None:
-        paths = sorted(dict.fromkeys(f.new for f in _files(diff) if not f.deleted and ("+", f.new) in scopes),
-                       key=is_test)
+        for f in _files(diff):
+            if not f.deleted and ("+", f.new) in scopes:
+                hunks.setdefault(f.new, []).extend((h[2], h[2] + max(h[3], 1) - 1) for h in f.hunks)
+        paths = sorted(hunks, key=is_test)
     paths = [p for p in paths if ("+", p) in scopes and scopes["+", p].chars > LONG_FILE and scopes["+", p].outline]
     seen = seen or {}
 
@@ -2059,24 +2095,38 @@ def outline(diff: str, scopes: dict[tuple[str, str], PyScopes],
     # The last lines, for the files left out and the unchanged ones counted, share COMPACT.
     room = budget - COMPACT
     given_legend = False
-    for p in paths:
-        if p in done:
-            continue
+
+    def pieces_of(p: str) -> list[tuple[str, bool]]:
+        return [x for n, a, b, ms in scopes["+", p].outline
+                for x in ((f"{n} {a}-{b}", False), *((f"{m} {c}-{d}", True) for m, c, d in ms))]
+
+    def nearest(p: str) -> list[int]:
+        """The indexes of ``p``'s pieces, those nearest its hunks first, then in file order: a
+        class is never farther than its methods, so it comes before them."""
+        spans = [x for _, a, b, ms in scopes["+", p].outline for x in ((a, b), *((c, d) for _, c, d in ms))]
+        at_head = sorted(hunks.get(p, ()))
+        firsts = [first for first, _ in at_head]
+
+        def far(a: int, b: int) -> int:  # from the last hunk that starts by b, or the next one
+            i = bisect.bisect_right(firsts, b)
+            return min([max(a - last, 0) for _, last in at_head[max(i - 1, 0):i]]
+                       + [first - b for first in firsts[i:i + 1]], default=0)
+        away = [far(a, b) for a, b in spans]
+        return sorted(range(len(spans)), key=lambda i: away[i])
+    todo = [p for p in paths if p not in done]
+    lengths = {p: len(_outline_line(mark(p), ps, range(len(ps)))) + 1 for p in todo for ps in [pieces_of(p)]}
+    for at, p in enumerate(todo):
         sc = scopes["+", p]
-        # The pieces in order, each with what goes before it: "; " between definitions, " ("
-        # and ", " for a class's methods; a cut inside a class's list still closes it.
-        pieces: list[tuple[str, str, bool]] = []  # (before, text, inside a class's list)
-        for n, a, b, ms in sc.outline:
-            pieces.append((("); " if pieces[-1][2] else "; ") if pieces else "", f"{n} {a}-{b}", False))
-            pieces += [(" (" if i == 0 else ", ", f"{m} {c}-{d}", True) for i, (m, c, d) in enumerate(ms)]
-        line = f"  {mark(p)}: "
-        whole = line + "".join(before + text for before, text, _ in pieces) + (")" if pieces[-1][2] else "")
+        free = room - used
+        if hunks:  # the changed files: some room for each one after this
+            share = min(SHORT_OUTLINE, free // (len(todo) - at))
+            free -= sum(min(lengths[q], share) for q in todo[at + 1:])
         change = _outline_delta(seen[p][1], sc.outline) if p in seen else ""
         if change:
             # Its cost with the legend, if this is the first such line; only when it is cheaper and fits.
             short = f"  {mark(p)} (changes since your outline at head {seen[p][0][:12]}): {change}"
             cost = len(short) + 1 + (0 if given_legend or not legend else len(OUTLINE_DELTA))
-            if cost < len(whole) + 1 and used + cost <= room:
+            if cost < lengths[p] and cost <= free:
                 lines.append(short)
                 done.append(p)
                 used += cost
@@ -2084,24 +2134,25 @@ def outline(diff: str, scopes: dict[tuple[str, str], PyScopes],
                 if known is not None:
                     known.add(p)
                 continue
-        taken = 0
-        for before, text, inside in pieces:
-            if used + len(line) + len(before) + len(text) + len(")") + len(tail) + 1 > room:
-                break
-            line += before + text
-            taken += 1
-        if not taken:
+        pieces = pieces_of(p)
+        order = nearest(p)
+        fits, over = 0, len(pieces) + 1  # how many of ``order`` fit, and a number that doesn't
+        if lengths[p] <= free:
+            fits = len(pieces)
+        while fits < len(pieces) and over - fits > 1:
+            n = (fits + over) // 2
+            if len(_outline_line(mark(p), pieces, order[:n], near=bool(hunks))) + 1 <= free:
+                fits = n
+            else:
+                over = n
+        if not fits:
             left.append(_defuse(p))
             continue
-        if pieces[taken - 1][2]:
-            line += ")"
-        if taken < len(pieces):
-            line += f" [+{len(pieces) - taken} more definitions]"
-        elif known is not None:
+        if fits == len(pieces) and known is not None:
             known.add(p)
-        lines.append(line)
+        lines.append(_outline_line(mark(p), pieces, order[:fits], near=bool(hunks)))
         done.append(p)
-        used += len(line) + 1
+        used += len(lines[-1]) + 1
     if not lines and not left and not same:
         return [], []
     footer = f"[... no room for the outline of {_plural(len(left), 'more file')}" if left else ""
@@ -2346,7 +2397,8 @@ def note(repo: str, head: str, diff: str, readable: frozenset[str] | set[str] | 
     given = seen_outlines(repo, seen, [p for (side, p), sc in scopes.items()
                                        if side == "+" and sc.chars > LONG_FILE]) if seen else None
     full: set[str] = set()
-    outlined, outlined_paths = outline(raw, scopes, readable, seen=given, known=full, legend=legend)
+    outlined, outlined_paths = outline(raw, scopes, readable, seen=given, known=full, legend=legend,
+                                       budget=OUTLINE_CHARS + OTHER_OUTLINE_CHARS - OTHER_LEAST)
     # A file the notes name by its path is outlined even with nothing else to show (codex-1).
     if not found and not called and not extra and not outlined and not _paths(files or ()):
         return "", False, False
@@ -2376,7 +2428,7 @@ def note(repo: str, head: str, diff: str, readable: frozenset[str] | set[str] | 
     inside = enclosing(repo, head, _needed_paths(u, changed), parsed)
     # The outline of the long files the diff doesn't change but that define what it calls or
     # use its names (#266), after the changed files'; a resumed session given one before gets
-    # it as for those.  Parsed once: their scopes serve the hits' lookup too.
+    # it as for those, all in the room the changed files leave.  Parsed once: their scopes serve the hits' lookup too.
     others = long_python(repo, head, _other_files(u, defs, changed, files or ()))
     for (_, p), sc in others.items():
         parsed.setdefault(p, sc)
@@ -2384,7 +2436,9 @@ def note(repo: str, head: str, diff: str, readable: frozenset[str] | set[str] | 
         order = [p for _, p in others]
         more, more_paths = outline("", others, readable, seen_outlines(repo, seen, order) if seen else None,
                                    known=full, legend=legend and not any(OUTLINE_DELTA in x for x in outlined),
-                                   paths=order, heading=OTHER_HEADING, budget=OTHER_OUTLINE_CHARS)
+                                   paths=order, heading=OTHER_HEADING,
+                                   budget=min(OTHER_OUTLINE_CHARS, OUTLINE_CHARS + OTHER_OUTLINE_CHARS
+                                              - sum(len(x) + 1 for x in outlined)))
         outlined, outside = outlined + more, outside or (readable is not None and any(p not in readable
                                                                                          for p in more_paths))
         if known is not None:
