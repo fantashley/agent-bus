@@ -138,9 +138,11 @@ def linux_routes(data: bytes) -> tuple[list, bool]:
         size, kind, flags = struct.unpack_from("=IHH", data, at)
         if size < 16 or at + size > len(data):
             raise ValueError("a route message can't be read")
-        if kind == 2 or flags & 0x10:  # NLMSG_ERROR; NLM_F_DUMP_INTR, the tables changed meanwhile
+        if kind in (2, 4) or flags & 0x10:  # NLMSG_ERROR, NLMSG_OVERRUN; NLM_F_DUMP_INTR, the tables changed
             raise ValueError("the routes couldn't be listed")
-        if kind == 3:  # NLMSG_DONE
+        if kind == 3:  # NLMSG_DONE, with 0 or what went wrong
+            if size < 20 or struct.unpack_from("=i", data, at + 16)[0]:
+                raise ValueError("the routes couldn't be listed")
             return out, True
         if kind == 24:  # RTM_NEWROUTE: a struct rtmsg, then attributes
             if size < 28:
@@ -161,6 +163,8 @@ def linux_routes(data: bytes) -> tuple[list, bool]:
                 out.append(ipaddress.ip_network(
                     (dest or bytes(4 if family == socket.AF_INET else 16), length), strict=False))
         at += (size + 3) & ~3
+    if at < len(data) or not data:
+        raise ValueError("a route message can't be read")
     return out, False
 
 
@@ -412,7 +416,6 @@ class _Reader(HTMLParser):
         self.pre = 0
         self.link: list | None = None   # [address, its text so far]
         self.main: list[int] = []       # where the first <main> starts and ends in ``out``
-        self.links = 0
 
     def handle_starttag(self, tag, attrs):
         if self.skip:
@@ -501,7 +504,7 @@ class _Reader(HTMLParser):
         if not label:
             return
         address = None
-        if link[0] and not link[0].lstrip().startswith("#") and self.links < MAX_LINKS:
+        if link[0] and not link[0].lstrip().startswith("#"):
             try:
                 address = normalize(urljoin(self.base, link[0].strip()), True)
             except (Refused, ValueError):
@@ -509,7 +512,6 @@ class _Reader(HTMLParser):
         if address is None:
             self.out.append(("t", label))
             return
-        self.links += 1
         self.out.append(("a", label if len(label) <= MAX_LABEL else label[:MAX_LABEL] + "...", address))
 
     def pieces(self) -> list[tuple]:
@@ -538,39 +540,64 @@ def _size(text: str) -> int:
     return len(json.dumps(text, ensure_ascii=False).encode("utf-8", "replace")) - 2
 
 
-_ADDRESS = re.compile(r"https?://[^\s<>\"'`\]\[{}|\\^]+")
-_STOPS = ".,;:!?*_~"
+_ADDRESS = re.compile(r"https?://[^\s<>\"`{}|\\^]+")
+_STOPS, _CLOSE = ".,;:!?*_~", ")]'"
 
 
-def _spans(text: str) -> list[tuple[int, str, str]]:
-    """(end, address, all that could be of it) of each address written out in ``text``.  One in
-    <>, quotes or backticks, or a Markdown link's, is taken exactly; else punctuation at its end
-    is the sentence's."""
-    out = []
-    for m in _ADDRESS.finditer(text):
-        raw, before, after = m.group(), text[max(0, m.start() - 2):m.start()], text[m.end():m.end() + 1]
-        if before == "](":
-            depth = 0
-            for i, c in enumerate(raw):
-                depth += (c == "(") - (c == ")")
-                if depth < 0:
-                    raw = raw[:i]
-                    break
-        elif not after or before[-1:] + after not in ("<>", "``", '""', "''"):
-            raw = raw.rstrip(_STOPS)
-            while raw.endswith(")") and raw.count(")") > raw.count("("):
-                raw = raw[:-1].rstrip(_STOPS)
-        out.append((m.start() + len(raw), raw, m.group()))
+def _unbalanced(text: str) -> int:
+    """Where ``text`` closes a parenthesis or bracket it didn't open, or its end."""
+    depth = {")": 0, "]": 0}
+    for i, c in enumerate(text):
+        if c in "([":
+            depth[")" if c == "(" else "]"] += 1
+        elif c in depth:
+            depth[c] -= 1
+            if depth[c] < 0:
+                return i
+    return len(text)
+
+
+def _end(token: str, before: str, after: str) -> int:
+    """Where the address at the start of ``token`` (what could be of it) ends, given the two
+    characters before it and the one after.  In <>, quotes or backticks, or as a Markdown link's,
+    it is exactly what they hold; else the punctuation at its end is the sentence's."""
+    if before == "](":
+        return _unbalanced(token)
+    if after and before[-1:] + after in ("<>", "``", '""'):
+        return len(token)
+    if before[-1:] == "'" and "'" in token and not token[token.rindex("'"):].strip(_STOPS + _CLOSE):
+        return token.rindex("'")
+    return len(token[:_unbalanced(token)].rstrip(_STOPS + "'"))
+
+
+def _spans(text: str) -> list[tuple[int, int, str]]:
+    """(start, end, what could be of it) of each address written out in ``text``."""
+    out, at = [], 0
+    while m := _ADDRESS.search(text, at):
+        n = _end(m.group(), text[max(0, m.start() - 2):m.start()], text[m.end():m.end() + 1])
+        out.append((m.start(), m.start() + n, m.group()))
+        at = m.start() + max(n, len("https://"))
     return out
 
 
+def _endings(token: str) -> list[str]:
+    """Every address ``_end`` could make of ``token``, whatever is around it, without a fragment
+    (an address is matched without one)."""
+    token = token.partition("#")[0][:MAX_URL + 8]  # a port or a final dot more than is opened
+    ends = set()
+    for e in [i for i, c in enumerate(token) if c in _CLOSE] + [len(token)]:
+        ends.update(range(len(token[:e].rstrip(_STOPS + _CLOSE)), e + 1))
+    out = [token[:n] for n in sorted(ends)]
+    # One that leaves a parenthesis open takes what closes it from the text around it.
+    return out + [a + shut for a in out for open_, shut in ("()", "[]") if a.count(open_) > a.count(shut)]
+
+
 def addresses(text: str, loose: bool = False) -> list[str]:
-    """The addresses written out in ``text``, normalized, in order, each once.  ``loose``: each
-    also with any of the punctuation that ends it, for a list of what not to open."""
+    """The addresses written out in ``text``, normalized, in order, each once.  ``loose``: with
+    each other end one could be read with, for a list of what not to open."""
     out: dict[str, None] = {}
-    for _, address, whole in _spans(text):
-        core = len(whole.rstrip(_STOPS + ")"))
-        for a in [whole[:n] for n in range(core, min(len(whole), MAX_URL) + 1)] if loose else [address]:
+    for start, end, token in _spans(text):
+        for a in _endings(token) if loose else [text[start:end]]:
             try:
                 out[normalize(a)] = None
             except Refused:
@@ -591,6 +618,7 @@ def read(text: str, how: str, url: str) -> tuple[str, list[dict], bool]:
     runs: list[tuple[str, str | None]] = []
     site = "https://" + urlsplit(url).netloc
     breaks, space = 2, False  # line ends just written; whether a space is due
+    anchors = 0
     for p in pieces:
         if p[0] == "n":
             if breaks < 1:
@@ -617,23 +645,37 @@ def read(text: str, how: str, url: str) -> tuple[str, list[dict], bool]:
         if (space or lead) and not breaks:
             body = " " + body
         address = None
-        if p[0] == "a":
+        if p[0] == "a" and anchors < MAX_LINKS:
+            anchors += 1
             address = p[2]
             shown = address.removeprefix(site) if address.startswith(site + "/") else address
             lead_space, body = body[:body.startswith(" ")], body.lstrip()
             body = f"{lead_space}[{body.replace('[', '(').replace(']', ')')}]({shown})"
         runs.append((body, address))
         breaks, space = 0, trail
-    # The addresses written out in the text itself, by where they end.  A link's own is known
-    # exactly, so its text isn't searched for one.
-    written = []
-    for end, address, _ in _spans("".join(" " * len(body) if address else body for body, address in runs)):
+    # The addresses written out in the text itself.  A link's own is known exactly, so its text
+    # isn't searched for one.  Each is a run of its own, so that a part shows it whole or not at all.
+    flat = "".join(" " * len(body) if address else body for body, address in runs)
+    whole, at = [], 0
+    for start, end, _ in _spans(flat):
         try:
-            written.append((end, normalize(address)))
+            whole.append((start, end, normalize(flat[start:end])))
         except Refused:
             pass
-    written.reverse()
-    at = 0
+    split: list[tuple[str, str | None]] = []
+    for body, address in runs:
+        first, at = at, at + len(body)
+        while whole and whole[0][1] <= first:
+            whole.pop(0)
+        for start, end, found in whole:
+            if start >= at or address:
+                break
+            if start >= first:
+                split += [(flat[first:start], None), (flat[start:end], found)]
+            first = end
+        if first < at:
+            split.append((body[first - at:], address))
+    runs = [r for r in split if r[0]]
     parts: list[dict] = []
     now, links, size, total, cut, room = [], [], 0, 0, False, MAX_LINKS
 
@@ -657,11 +699,8 @@ def read(text: str, how: str, url: str) -> tuple[str, list[dict], bool]:
             if size + n > MAX_PART:
                 close()
             now.append(piece)
-            at += len(piece)
             if address:
                 links.append(address)
-            while written and written[-1][0] <= at:
-                links.append(written.pop()[1])
             size, total = size + n, total + n
         if cut:
             break

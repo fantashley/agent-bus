@@ -185,7 +185,7 @@ def test_linux_routes_of_every_table_are_read():
     assert w.linux_routes(data + nl(3, bytes(4)))[1]
     short = bytearray(route("192.168.0.0/24"))
     short[28 + 8] = 60  # an attribute longer than its message
-    for bad in (nl(2, bytes(20)), nl(24, route("10.0.0.0/8")[16:], flags=0x12), data[:-4], nl(24, bytes(4)), bytes(short)):
+    for bad in (b"", data + bytes(8), nl(3, struct.pack("=i", -12)), nl(3), nl(4, bytes(4)), nl(2, bytes(20)), nl(24, route("10.0.0.0/8")[16:], flags=0x12), data[:-4], nl(24, bytes(4)), bytes(short)):
         with pytest.raises(ValueError):
             w.linux_routes(bad)
 
@@ -394,6 +394,23 @@ def test_an_address_with_known_ends_is_taken_exactly():
     assert w.addresses("[x](https://e.example.com/a_(b).)") == ["https://e.example.com/a_(b)."]
     assert w.addresses(f"see {a}, or") == [a[:-1]]
     assert set(w.addresses(f"see {a}, or", loose=True)) == {a[:-1], a, a + ","}
+    b = "https://docs.example.com/author's-guide"
+    for text in (f"<{b}>", f"`{b}`", f"'{b}'", f"('{b}').", f"[it]({b})", f"({b})", f"at {b}."):
+        assert w.addresses(text) == [b], text
+    assert w.addresses("[https://a.example.com/x](https://b.example.com/y)") == [
+        "https://a.example.com/x", "https://b.example.com/y"]
+
+
+def test_every_end_an_address_can_be_read_with_is_among_its_endings():
+    import itertools
+    around = [("", ""), ("<", ">"), ("`", "`"), ('"', '"'), ("'", "'"), ("](", ")"), ("(", ")"), ("[", "]"), ("", " x")]
+    for tail in map("".join, itertools.product("a._)]'(", repeat=4)):
+        url = "https://x.example.com/p" + tail
+        own = set(w.addresses(f"see {url}#frag, or", loose=True)) | set(w.addresses(url, loose=True))
+        for before, after in around:
+            assert set(w.addresses(before + url + after)) <= own, (url, before)
+    long = "https://x.example.com/p#" + "f" * 9000
+    assert "https://x.example.com/p" in w.addresses(long, loose=True)
 
 
 def test_only_a_links_own_address_is_listed_for_it():
@@ -402,10 +419,29 @@ def test_only_a_links_own_address_is_listed_for_it():
         return [x for p in w.read(body, "html", "https://docs.example.com/")[1] for x in p["links"]]
     assert links(f'<p>See <a href="{a}">https://docs.example.com/other</a> now.</p>') == [a]
     assert links("<p>at https://x.example.com/a<b>bc</b> now</p>") == ["https://x.example.com/abc"]
+    assert links('<p>https://x.example.com/a<a href="/b">b</a></p>') == ["https://x.example.com/a",
+                                                                         "https://docs.example.com/b"]
     # A line that is split over parts keeps the address whole.
     long = "y" * 1070 + " https://x.example.com/" + "z" * 40
     parts = w.read(long + " " + "k" * 9000, "text", "https://docs.example.com/")[1]
     assert [x for p in parts for x in p["links"]] == ["https://x.example.com/" + "z" * 40]
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_a_part_lists_only_the_addresses_it_shows_whole(split):
+    a = "https://x.example.com/" + "z" * 300
+    shown = f"{a[:60]}<b>{a[60:]}</b>" if split else a
+    for before in range(w.MAX_PART - 400, w.MAX_PART + 40, 7):
+        text = "<p>" + "word " * (before // 5) + "k" * (before % 5) + f" {shown} end</p>"
+        parts = w.read(text, "html", "https://docs.example.com/")[1]
+        assert [a in p["text"] for p in parts] == [p["links"] == [a] for p in parts] and sum(
+            a in p["text"] for p in parts) == 1
+
+
+def test_links_before_the_main_part_dont_use_up_its_own():
+    head = "".join(f"<a href='/n{i}'>n{i}</a> " for i in range(w.MAX_LINKS + 5))
+    page = f"<div>{head}</div><main><p>{'text ' * 60}</p><a href='/in'>in</a></main>"
+    assert w.read(page, "html", "https://docs.example.com/")[1][0]["links"] == ["https://docs.example.com/in"]
 
 
 def test_the_process_ends_itself_in_time():
