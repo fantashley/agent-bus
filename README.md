@@ -1756,7 +1756,8 @@ of the repository, and the commits needn't be pushed anywhere.
   upstream files, not the reviewer's. The prompt names a read repo by its directory's name, never its
   path. A copy that couldn't be made here (a file GitHub doesn't have, a partial clone) is named
   in the prompt as missing, as for a reviewer on this machine. A read repo off the allowlist
-  stops the pass before anything is sent.
+  stops the pass before anything is sent, as does turning its web search off; both are read
+  again from the config just before each turn is sent.
 - **What the reviewer has.** Those files at `head/`, and the second tree at `reads/`, in its
   private scratch directory on its machine, read-only, with no execute bit, next to nothing else: no repository, no history and
   no other commit, so its prompt offers no `git` or `jj` commands and names no path of this

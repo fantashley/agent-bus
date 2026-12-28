@@ -657,8 +657,9 @@ class _Runner:
             frame = json.loads(line) if line else None
         except (ValueError, RecursionError):
             frame = None
-        if (not isinstance(frame, dict) or set(frame) != PROMPT_KEYS | ({"reads"} if reads else set()) or frame["type"] != "prompt"
-                or not _encodable(frame) or not isinstance(frame["prompt"], str) or not frame["prompt"].strip()):
+        keys = PROMPT_KEYS | ({"reads"} if reads else set())
+        if (not isinstance(frame, dict) or set(frame) != keys or frame["type"] != "prompt" or not _encodable(frame)
+                or not isinstance(frame["prompt"], str) or not frame["prompt"].strip()):
             self.error("BAD_REQUEST", "no prompt frame followed the review request")
             return None
         # Each tree's directory, manifest and extra check; both manifests before either is touched.
@@ -707,9 +708,9 @@ class _Runner:
         except (rt.Refused, OSError) as e:
             if receiver is not None:
                 receiver.close()
-            for name in missing:
-                rt.remove(stages[name])
-                rt.remove(top / name)
+            for each in missing:
+                rt.remove(stages[each])
+                rt.remove(top / each)
             self.error("BAD_REQUEST", f"the copy of {'the head' if name == rt.NAME else 'the read repos and upstream files'} "
                                       f"wasn't taken: {e}"[:300])
             return None

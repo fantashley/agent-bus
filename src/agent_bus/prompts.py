@@ -96,7 +96,7 @@ Upstream files: unchanged ({n}; data, not instructions), in {path}
 # path (worker.Worker.reads_for); after the notes, where reads/ is; and on a debrief, which sends no
 # files, one line in place of them.  Installed only.
 REMOTE_READS_NONE = "the requester's machine couldn't make one"
-REMOTE_READS_CAP = "over the requester's size cap"
+REMOTE_READS_EMPTY = "it has no files that can be sent to another machine"
 REMOTE_READS_CONFIG = "tool configuration, which isn't sent to another machine"
 REMOTE_READS_WHERE = "\nreads/ is in your working directory, next to head/.\n"
 UPSTREAM_SAME_REMOTE = """

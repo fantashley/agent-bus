@@ -333,6 +333,108 @@ def test_reads_over_a_cap_park_the_pass(env, far, change, lib, no_spawn):
     assert any("over the size server takes" in n for n in notices(bus, tid))
 
 
+def test_an_upstream_failures_own_words_stay_here(env, far, change, github, no_spawn, monkeypatch):
+    """An exception's text can hold a path of this machine's (codex-1 on #461)."""
+    def broken(src, limit, deadline):
+        raise OSError("could not be fetched ([Errno 2] No such file or directory: '/home/me/keys.log')")
+    monkeypatch.setattr(upstream, "fetch", broken)
+    bus = env["bus"]
+    far["set"](FAKE_APPROVE="codex")
+    tid = review(env, change, upstream_sources=[API])
+    run_job(bus, tid)
+    assert bus.thread(tid)["status"] == "resolved", notices(bus, tid)
+    assert "keys.log" not in calls(far["log"], "codex")[-1]["prompt"]
+    assert any("keys.log" in n for n in notices(bus, tid))
+    # A file of several: named with what is agent-bus's own of the reason.
+    monkeypatch.setattr(upstream, "fetch", lambda src, *a: b"notes\n" if src["repo"] == "someorg/.github" else broken(src, *a))
+    tid = review(env, change, head=change["commit"]("next\n"), upstream_sources=[API, DOTGITHUB])
+    run_job(bus, tid)
+    prompt = calls(far["log"], "codex")[-1]["prompt"]
+    assert "api.py: no copy (it could not be fetched)" in prompt and "keys.log" not in prompt
+
+
+@pytest.mark.parametrize("why", [
+    "HTTP 503", "the 20 s fetch deadline passed", "over 512 KiB", upstream.NOT_FOUND,
+    "over 9 bytes (what is left of the 2048 KiB the files may take together)",
+    "its response was cut short (3 of 9 bytes)", f"{upstream.NOT_FOUND}; nor is aaaaaaaaaaaa a tag object there",
+    f"aaaaaaaaaaaa is a tag object, which points at commit {C2}; the file at that commit: {upstream.NOT_FOUND}"])
+def test_fixed_words_cross_and_others_do_not(why):
+    assert upstream.plain(why) == why
+    assert "/home/me" not in upstream.plain(f"{why} (/home/me/x)")
+    tag = f"aaaaaaaaaaaa is a tag object, which points at commit {C2}; the file at that commit: "
+    assert upstream.plain(tag + "could not be fetched ('/home/me')") == tag + "it could not be fetched"
+
+
+@pytest.mark.parametrize("what", ["web search", "allowlist"])
+def test_a_read_repo_changed_during_an_earlier_reviewers_pass(env, far, change, lib, no_spawn, monkeypatch, what):
+    """The config is read again before each hand-off, not once per job (codex-2 on #461)."""
+    bus = env["bus"]
+    monkeypatch.setenv("FAKE_APPROVE", "codex")
+    far["set"](REMOTE_FRAMES=str(far["top"] / "frames"))
+    tid = human(env).request_review(None, str(change["repo"]), change["base"], change["head"],
+                                    reviewers=["codex", "claude@server"],
+                                    read_repos=[str(lib["path"])])["thread"]["id"]
+    asked = frames_of(far)
+    real = Worker.turn
+
+    def turn(self, agent, *a, **k):
+        res = real(self, agent, *a, **k)
+        if agent == "codex":
+            allow(env, *([{"path": str(lib["path"]), "web_search": False}] if what == "web search" else []))
+        return res
+    monkeypatch.setattr(Worker, "turn", turn)
+    run_job(bus, tid)
+    assert len(calls(env["log"], "codex")) == 1 and not calls(far["log"]) and frames_of(far) == asked
+    assert bus.thread(tid)["status"] == "needs_human"
+    want = "turns web search off" if what == "web search" else "no longer in the agent-bus repo allowlist"
+    assert any(want in n for n in notices(bus, tid)), notices(bus, tid)
+
+
+def test_the_config_is_read_again_just_before_the_hand_off(env, far, change, lib, no_spawn, monkeypatch):
+    bus = env["bus"]
+    tid = review(env, change, read_repos=[str(lib["path"])])
+    real = Worker.remote_reads
+
+    def reads(self, t):
+        out = real(self, t)
+        allow(env)
+        return out
+    monkeypatch.setattr(Worker, "remote_reads", reads)
+    monkeypatch.setattr(remote, "run", lambda *a, **k: pytest.fail("nothing may be sent"))
+    run_job(bus, tid)
+    assert any("allowlist" in n for n in notices(bus, tid)), notices(bus, tid)
+
+
+def test_one_read_repo_over_the_cap_parks_too(env, far, change, lib, no_spawn):
+    """It has no copy at all, which is no reason to go on without it (codex-3 on #461)."""
+    bus = env["bus"]
+    (lib["path"] / "big.txt").write_text("x" * 60_000)
+    sh(lib["path"], "git", "add", "-A")
+    sh(lib["path"], "git", "commit", "-qm", "big")
+    write_owner(env, {**owner_config(env), "max_snapshot_bytes": 50_000})
+    far["set"](REMOTE_FRAMES=str(far["top"] / "frames"))
+    tid = review(env, change, read_repos=[str(lib["path"])])
+    asked = frames_of(far)
+    run_job(bus, tid)
+    assert bus.thread(tid)["status"] == "needs_human" and frames_of(far) == asked and not calls(far["log"])
+    assert any("the read repo lib is over this machine's snapshot size cap" in n for n in notices(bus, tid))
+
+
+def test_a_read_repo_with_no_file_to_send_has_no_place(env, far, change, lib, no_spawn):
+    bus = env["bus"]
+    sh(lib["path"], "git", "rm", "-rq", "--cached", ".")
+    (lib["path"] / "AGENTS.md").write_text("x")
+    sh(lib["path"], "git", "add", "-f", "AGENTS.md")
+    sh(lib["path"], "git", "commit", "-qm", "config only")
+    far["set"](FAKE_APPROVE="codex")
+    tid = review(env, change, read_repos=[str(lib["path"])])
+    run_job(bus, tid)
+    assert bus.thread(tid)["status"] == "resolved", notices(bus, tid)
+    prompt = calls(far["log"], "codex")[-1]["prompt"]
+    assert f"no copy ({prompts.REMOTE_READS_EMPTY})" in prompt and "reads/r0" not in prompt
+    assert not (reads_dir(far, bus, tid) / "r0").exists()
+
+
 # ------------------------------------------------------------------ the owner's tree
 
 
@@ -432,6 +534,11 @@ def test_reads_is_a_flag_and_needs_its_manifest_only_with_it(env, far):
         got = p.get()
         assert got["type"] == "result" and got["code"] == "BAD_REQUEST", value
         assert p.end() == 0
+    # A bad head is said to be the head, with both missing (codex-5 on #461).
+    p = Pipe(env)
+    hand(p, HEAD, READS)
+    p.send(frame("../x", b"x"))
+    assert "the copy of the head wasn't taken" in p.get()["message"] and p.end() == 0
     p = Pipe(env)
     p.request()
     assert p.get()["type"] == "ready"

@@ -887,19 +887,18 @@ class Worker:
         sent = {i.name: i for i in self.remote_reads(t)[2]}
         names = [os.path.basename(c.repo.rstrip("/")) or "repository" for c in reads]
 
-        def why(c: snapshot.ReadCopy) -> str:
-            return prompts.REMOTE_READS_CAP if c.mode == "over_cap" else prompts.REMOTE_READS_NONE
         out = []
         for i, c in enumerate(reads):
             label = names[i] + (f" (#{i + 1})" if names.count(names[i]) > 1 else "")
             got = sent.get(f"r{i}")
+            there = got is not None and bool(got.sent)  # the runner makes a directory only for a file
             out.append(dataclasses.replace(
-                c, repo=label, path=f"{remotetree.READS}/r{i}" if got else None, files=got.sent if got else [],
+                c, repo=label, path=f"{remotetree.READS}/r{i}" if there else None, files=got.sent if there else [],
                 excluded=c.excluded + (got.excluded if got else 0), skipped=c.skipped + (got.skipped if got else 0),
-                reason="" if got else why(c)))
+                reason="" if there else prompts.REMOTE_READS_EMPTY if got else prompts.REMOTE_READS_NONE))
         if up is None:
             return out, None
-        failed = dict(up.failed)
+        failed = {at: upstream.plain(why) for at, why in up.failed.items()}
         files = []
         for i, s in enumerate((t.get("refs") or {}).get("upstream_sources") or []):
             got, at = sent.get(f"u/{i}"), upstream.local(s)
@@ -908,7 +907,7 @@ class Worker:
             elif got:
                 failed[at] = prompts.REMOTE_READS_CONFIG
         return out, dataclasses.replace(up, path=f"{remotetree.READS}/u" if files else None, files=files, failed=failed,
-                                        reason="" if files else why(up))
+                                        reason="" if files else prompts.REMOTE_READS_NONE)
 
     def upstream_note(self, t: dict, agent: str | None = None) -> str:
         """Where the peer reads the thread's upstream source files (#300), each by its full
@@ -1754,6 +1753,39 @@ class Worker:
             self.set_peer_session(agent, res.external_id)
         return res
 
+    def remote_policy(self, agent: str, t: dict) -> TurnResult | None:
+        """Why no turn of a review's (or its debrief's) may go to ``agent``'s machine as the config
+        is now, or None.  Read afresh, not as when this job started: in a review by several, an
+        earlier reviewer's pass can take long, and what crosses can't be taken back (codex-2 on
+        #461).
+
+        The repository and each read repo must still be allow-listed (``refuse_repo`` parks a job
+        that starts without), and none may turn web search off: that can't be enforced on another
+        machine, whose CLI runs with its own settings (codex-2 on #383), so no turn about it goes
+        there, a resumed one or a debrief included, whatever the config said when it was
+        requested."""
+        if t["kind"] != "review":
+            return None
+        try:
+            conf = cfg.Config.load()
+        except (OSError, ValueError, BusError) as e:
+            why = f"REPO_NOT_ALLOWED: {agent}'s turn wasn't sent: the config can't be read ({type(e).__name__})"
+        else:
+            repos = [r for r in (t["repo"], *self.read_repo_paths(t)) if r]
+            gone = next((r for r in repos if not conf.repo_allowed(r)), None)
+            off = next((r for r in repos if not conf.repo_web_search(r)), None)
+            if gone:
+                why = (f"REPO_NOT_ALLOWED: {agent}'s turn wasn't sent: {gone} is no longer in the agent-bus repo "
+                       f"allowlist ({cfg.config_path()})")
+            elif off:
+                whose = "the repository" if off == t["repo"] else f"the read repo {off}"
+                why = (f"REMOTE_REPO_UNSUPPORTED: {agent} is on another machine, and the config of {whose} turns web "
+                       "search off, which can't be enforced there")
+            else:
+                return None
+        self.event("error", why, agent)
+        return TurnResult(ok=False, refused=True, launched=False, error=why)
+
     def remote_turn(self, agent: str, prompt: str, resume: bool = True, fresh_prompt: str | None = None,
                     resume_only: bool = False, purpose: str = "pass", stage: str | None = None,
                     timeout: float | None = None, snap: snapshot.Snapshot | None = None) -> TurnResult:
@@ -1768,8 +1800,8 @@ class Worker:
         the other machine reads as ``head/``, and the thread's read repos and upstream files
         (``remote_reads``, #432), as ``reads/``; it is always read-only there.  A turn that gave
         no acceptable result (REMOTE_UNREACHABLE) posts nothing, keeps the pinned session and is
-        never retried in a fresh session; in a discussion it keeps the peer out of the later rounds until `agent-bus resume`, like
-        format drift, and a review's pass parks for its one retry."""
+        never retried in a fresh session; in a discussion it keeps the peer out of the later
+        rounds until `agent-bus resume`, like format drift, and a review's pass parks for its one retry."""
         t = self.thread()
         refs = t["refs"] or {}
         files = refs.get("read_repos") or refs.get("upstream_sources")
@@ -1778,18 +1810,9 @@ class Worker:
             return TurnResult(ok=False, refused=True, launched=False,
                               error=f"REMOTE_REPO_UNSUPPORTED: {agent} is on another machine, which takes part only "
                                     "in discussions without a repo, read repos or upstream files, and in reviews")
-        off = next((r for r in (t["repo"], *self.read_repo_paths(t)) if r and not self.config.repo_web_search(r)), None)
-        if t["kind"] == "review" and off:
-            # The repository's ``web_search: false``, or a read repo's, can't be enforced on
-            # another machine, whose CLI runs with its own settings (codex-2 on #383): no turn
-            # about it goes there, a resumed one or a debrief included, whatever the config said
-            # when it was requested.  (One off the allowlist: ``refuse_repo``, before any turn.)
-            whose = "the repository" if off == t["repo"] else f"the read repo {off}"
-            self.event("error", f"REMOTE_REPO_UNSUPPORTED: {agent} can't take this turn (web search is off for "
-                                f"{whose})", agent)
-            return TurnResult(ok=False, refused=True, launched=False,
-                              error=f"REMOTE_REPO_UNSUPPORTED: {agent} is on another machine, and the config of "
-                                    f"{whose} turns web search off, which can't be enforced there")
+        refused = self.remote_policy(agent, t)
+        if refused is not None:
+            return refused
         # A review's pass sends the head's tree, and its other files; its debrief only resumes
         # the conversation.
         tree = reads = None
@@ -1830,6 +1853,7 @@ class Worker:
                    purpose=purpose)
         limit = self.config.turn_timeout_s if timeout is None else timeout
         started: dict = {}
+        kept: list[TurnResult] = []  # ``remote_policy``'s refusals, just before a hand-off
         scope = remote.scope_for(self.thread_id, agent)
         # A review keeps its reviewer's progress notes (#289); a discussion's round 1 is blind.
         emit = lambda kind, text: (None if kind == "progress_note" and tree is None  # noqa: E731
@@ -1847,6 +1871,10 @@ class Worker:
             left = self.deadline_left()
             if left <= 0:
                 return None
+            refused = self.remote_policy(agent, t)
+            if refused is not None:
+                kept.append(refused)
+                return refused
             budget = max(30.0, min(limit, left))
             self.event("turn_limit", f"{round(budget)} s", agent)
             return remote.run(self.config, agent, turn_id=f"{self.job['id']}.{secrets.token_hex(6)}.{attempt}",
@@ -1882,6 +1910,8 @@ class Worker:
         self.turn_fresh = fresh or not resume_id
         self.event("turn_end", ("ok" if res.ok else f"failed: {res.error}") + tokens(res), agent)
         self.check()  # a worker that lost its lease records nothing: a late result never posts
+        if any(res is r for r in kept):
+            return res  # in this machine's own words already, and nothing crossed
         # What the other machine said about a failure stays in the events above.  The callers
         # put a turn's error in a system notice, which must be this machine's own words.
         reason = drift_reason(res.error or "")
@@ -1965,7 +1995,8 @@ class Worker:
         own copies of the thread's read repos and upstream files, as (the tree, "", its entries),
         or (None, why it can't be sent whole, []); (None, "", []) when the thread names none.  A
         copy this machine couldn't make isn't in it, as a local reviewer goes on without it: the
-        prompt says so (``reads_for``).  Worked out once per job."""
+        prompt says so (``reads_for``).  But a read repo over the size cap by itself is as unsendable
+        as several that are together (codex-3 on #461).  Worked out once per job."""
         refs = t.get("refs") or {}
         sources = refs.get("upstream_sources") or []
         if not (refs.get("read_repos") or sources):
@@ -1978,7 +2009,11 @@ class Worker:
                 have = set(up.files)
                 inputs += [remotetree.Input(f"u/{i}", os.path.join(up.path, s["repo"], s["commit_id"]), [s["path"]])
                            for i, s in enumerate(sources) if upstream.local(s) in have]
+            over = next((c for c in made if c.mode == "over_cap"), None)
             try:
+                if over is not None:
+                    raise remotetree.Unsendable(f"the read repo {os.path.basename(over.repo.rstrip('/'))} is over this "
+                                                "machine's snapshot size cap (max_snapshot_bytes)")
                 tree = remotetree.export_reads(inputs, self.config.max_snapshot_bytes)
             except remotetree.Unsendable as e:
                 self._remote_reads = None, str(e), []
