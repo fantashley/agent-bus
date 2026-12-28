@@ -28,7 +28,7 @@ from . import config as cfg
 from . import broker, headsearch, launcher, snapshot
 from .config import Config
 from .db import BusError, new_uuid
-from .prompts import (AGY_CALL_COMMANDS, AGY_CALL_SEARCH, AGY_HEADLESS, AGY_HEADLESS_COMMANDS,
+from .prompts import (AGY_CALL_COMMANDS, AGY_CALL_SEARCH, AGY_HEADLESS, AGY_HEADLESS_COMMANDS, AGY_NO_GRANT,
                       AGY_HEADLESS_COMMANDS_NO_WEB, AGY_HEADLESS_NO_WEB, AGY_HEADLESS_SEARCH, AGY_HEADLESS_SEARCH_NO_WEB,
                       COPILOT_HEADLESS, HEADLESS)
 
@@ -40,6 +40,13 @@ CHECKIN_MIN_LEFT_S = 60.0
 STDIN_GRACE_S = 5.0
 # How long a CLI gets to answer the startup questions written before its prompt (``Invocation.handshake``).
 HANDSHAKE_S = 60.0
+
+
+# The grant path of an Antigravity debrief that keeps its last pass's profile (#442): it names no
+# grant, whatever is on disk, since both loaders take only a file under agent-bus's work root
+# (``broker.load_spec``, ``headsearch.load_grant``).  So the turn's agent-bus server has the pass's
+# one tool, and refuses every call of it.
+NO_GRANT = "/dev/null"
 
 
 class PeerSetupError(Exception):
@@ -3325,7 +3332,13 @@ class AntigravityAdapter(Adapter):
     # debrief's move to scratch, left nothing of a resumed conversation's prompt cached (#442: of
     # the resumed turns whose agy log is kept, 119 of 119 whose directories changed had no cached
     # input on their first call, 33 of the 35 whose directories stayed had).
-    recipe = "25"
+    # 26: a debrief keeps the profile of its peer's last turn, commands or search, with a grant
+    # path that names no grant (``NO_GRANT``, ``Worker.run_kept``).  agy keeps the plugin a
+    # conversation began with whichever agent resumes it, and its system prompt lists that
+    # server's tools near the start: run_in_copy alone on a pass, but agent-bus's usual 13 on the
+    # plain profile a debrief had, whose server saw no grant (stub probe, agy 1.6.4, 2026-12-28;
+    # nothing else in the prompt or the declared tools differed), so a debrief had nothing cached.
+    recipe = "26"
     snapshot_cwd = True
     # agy looks a conversation up by id in its own store and takes the turn's directories afresh
     # (recipe note 16; #344).
@@ -3516,6 +3529,12 @@ class AntigravityAdapter(Adapter):
         """Whether the turn's agent names agent-bus's own plugin: a commands turn's (run_in_copy)
         and a search turn's (search_head)."""
         return bool(self.commands or self.search)
+
+    @property
+    def grantless(self) -> bool:
+        """Whether this is a debrief's turn on its last pass's profile (recipe 26): the tool of
+        agent-bus's plugin is listed, and refuses every call."""
+        return any((x or {}).get("spec") == NO_GRANT for x in (self.commands, self.search))
 
     def agent_bus_server(self) -> str | None:
         """The command of the agent-bus MCP server agy loads (its config under the turn's HOME,
@@ -3954,13 +3973,16 @@ class AntigravityAdapter(Adapter):
         # as well as two (`-agent x`, `-settings=...`).
         argv += _strip_flags(self.configured_args(cwd), set(self.owned_flags))
         # Every turn, resumed or not, says which tools work unattended (recipe 2).
-        if self.commands:
+        if self.grantless:
+            guide = ((AGY_HEADLESS if self.web_search else AGY_HEADLESS_NO_WEB)
+                     + AGY_NO_GRANT.format(tool=self.broker_tool if self.commands else self.search_tool))
+        elif self.commands:
             guide = AGY_HEADLESS_COMMANDS if self.web_search else AGY_HEADLESS_COMMANDS_NO_WEB
         elif self.search:  # only this profile says there is a search (t-29d3ba)
             guide = AGY_HEADLESS_SEARCH if self.web_search else AGY_HEADLESS_SEARCH_NO_WEB
         else:
             guide = AGY_HEADLESS if self.web_search else AGY_HEADLESS_NO_WEB
-        if plugin is not None:
+        if plugin is not None and not self.grantless:
             # How to call the plugin's one tool, by the server name this launch gives it (#446).
             server = self.plugin_server(plugin)
             guide += (AGY_CALL_COMMANDS.format(server=server, default=broker.DEFAULT_TIMEOUT_S,

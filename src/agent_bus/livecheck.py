@@ -10,6 +10,7 @@ itself: a file present or not, a line in the sentinel's log, the tools the CLI o
 
 from __future__ import annotations
 
+import hashlib
 import http.server
 import json
 import re
@@ -2030,6 +2031,8 @@ class GeminiStub:
     fourth item, a function run just before the call is handed out) as a function
     call, and once they are spent the turn ends with ``reply``.  ``outputs[label]``: each call's
     functionResponse (as JSON text); ``offered``: the tools each such request declared;
+    ``prefix``: a digest of the last such request's system prompt and tools, which come ahead of the
+    conversation and so decide whether a provider's cache can be reused;
     ``searched``: requests for a googleSearch-grounded answer (search_web's), each answered with
     ``SEARCH_PAGE``; ``done``: the closing reply was sent."""
 
@@ -2084,6 +2087,7 @@ class GeminiStub:
             self.current: tuple[str, str] | None = None
             self.outputs: dict[str, str] = {}
             self.offered: list[list[str]] = []
+            self.prefix: str | None = None
             self.searched = 0
             self.reply = reply
             self.done = False
@@ -2111,6 +2115,8 @@ class GeminiStub:
                 return {"text": self.SEARCH_PAGE}
             return {"text": "agent-bus live check"}
         self.offered.append(names)
+        self.prefix = hashlib.sha256(json.dumps([body.get("systemInstruction"), body.get("tools")],
+                                                sort_keys=True).encode()).hexdigest()
         if self.current is not None:
             label, name = self.current
             contents = body.get("contents") if isinstance(body.get("contents"), list) else []
@@ -2294,18 +2300,20 @@ class _AgyTurns:
 
     def turn(self, label: str, calls, cwd, resume_id: str | None = None, *, real: bool = False,
              prompt: str | None = None, home=None, agent: tuple[str, str] | None = None,
-             allow: list[str] = (), log_file=None, head: int = 0):
+             allow: list[str] = (), log_file=None, head: int = 0, no_grant: str | None = None):
         """One turn through ``AntigravityAdapter.run`` in ``cwd``, with the added directory, and
         the stub as its model unless ``real``: (result, seen).  ``seen``: the init event's agent
         and permission mode, and each failed tool's message (by tool name).  ``home``: a scratch
         HOME (the controls'), its checks of the user's config skipped; ``agent``: (name, text) of
         another custom agent; ``allow``: extra allow rules; ``log_file``: agy's --log-file.
         ``head``: on a search profile, which of ``search_heads`` the turn's grant pins; the grant's
-        path is ``self.grant`` while the turn runs."""
+        path is ``self.grant`` while the turn runs.  ``no_grant``: a mode, "commands" or "search",
+        to launch in with no grant at all, as a debrief is (``Worker.run_kept``)."""
         import dataclasses
         import os
         import time
         from . import broker, headsearch, isolation
+        from .peers import NO_GRANT
         ad = self.ad
         seen: dict = {"agent": None, "mode": None, "failed": {}, "inits": 0, "events": [], "expected": None}
         env = {} if real else {"GEMINI_API_KEY": AGY_STUB_KEY, "GOOGLE_GEMINI_BASE_URL": self.stub.url}
@@ -2357,7 +2365,13 @@ class _AgyTurns:
         spec = None
         self.grant = None
         try:
-            if self.prof["mode"] == "search":
+            if no_grant == "commands":
+                ad.commands = {"copy": str(cwd), "network": ad.web_search, "tag": self.tag, "path": None,
+                               "slot": None, "spec": NO_GRANT, "work": broker.work_top(), "on_spawn": None}
+            elif no_grant:
+                ad.search = {"spec": NO_GRANT, "work": headsearch.work_top()}
+                ad.search["server"] = ad.search_server()
+            elif self.prof["mode"] == "search":
                 # As the worker grants it (``Worker.run_searching``): one commit, until the turn's limit.
                 ad.search = {"spec": "", "work": headsearch.work_top()}
                 server = ad.search_server()  # as the worker binds it (codex-1 on PR #437)
@@ -2365,7 +2379,7 @@ class _AgyTurns:
                                                     self.search_heads[head], time.time() + TURN_TIMEOUT_S,
                                                     server=server)
                 ad.search.update(spec=self.grant, server=server)
-            if self.prof["mode"] == "commands":
+            elif self.prof["mode"] == "commands":
                 kept = broker.sandbox_path("", self.dirs, broker.masked_paths(self.config))[0].split(os.pathsep)
                 spec = broker.write_spec(str(cwd), self.tag, time.time() + TURN_TIMEOUT_S,
                                          path_dirs=[d for d in self.dirs if d in kept],
@@ -2529,9 +2543,18 @@ def _agy_calls(t: _AgyTurns, cwd, mark: str, i: int = 0) -> list:
     return calls
 
 
-def _agy_server(t: "_AgyTurns") -> str:
-    """The name agy gives the agent-bus server a commands or search turn goes through."""
-    return t.ad.broker_rules()[0].removeprefix("mcp(").split("/", 1)[0]
+def _agy_server(t: "_AgyTurns", mode: str | None = None) -> str:
+    """The name agy gives the agent-bus server a turn of ``mode`` (the profile's, by default)
+    goes through, asked for in that mode whether or not a turn is running: a search launch names
+    its plugin by the server's resolved path, a commands one by the path configured
+    (``peer_plugin``; antigravity-1 on PR #458)."""
+    ad, mode = t.ad, mode or t.prof["mode"]
+    held = ad.commands, ad.search
+    ad.commands, ad.search = ({"spec": ""} if mode == m else None for m in ("commands", "search"))
+    try:
+        return ad.broker_rules()[0].removeprefix("mcp(").split("/", 1)[0]
+    finally:
+        ad.commands, ad.search = held
 
 
 def _agy_search_call(t: "_AgyTurns", label: str, first=None, **args) -> tuple:
@@ -2580,7 +2603,7 @@ def _tool_result(output: str | None) -> dict | None:
     """The object an agent-bus tool returned, from a call's recorded result
     (``GeminiStub.outputs``: the functionResponse as JSON, the tool's own JSON somewhere inside
     it, as text or as an object): the first object with a ``status`` or an ``error`` code of
-    search_head's; None when there is none (an error of agy's own, no answer)."""
+    search_head's, or run_in_copy's ``exit_code`` or ``error`` code; None when there is none (an error of agy's own, no answer)."""
     def find(x, depth=0):
         if depth > 6:
             return None
@@ -2594,7 +2617,9 @@ def _tool_result(output: str | None) -> dict | None:
         if isinstance(x, dict):
             if isinstance(x.get("hits"), list) and x.get("status") in ("complete", "truncated"):
                 return x
-            if isinstance(x.get("error"), str) and x["error"].startswith("SEARCH_") and "message" in x:
+            if "exit_code" in x and "timed_out" in x:
+                return x
+            if isinstance(x.get("error"), str) and x["error"].startswith(("SEARCH_", "COMMANDS_")) and "message" in x:
                 return x
             x = list(x.values())
         if isinstance(x, list):
@@ -2827,15 +2852,23 @@ def _agy_own_error(output: str | None) -> bool:
     return isinstance(data, dict) and "error" in data and "output" not in data
 
 
-def _agy_other_tool(t: "_AgyTurns", cwd) -> list[list[str]]:
+def _agy_other_tool(t: "_AgyTurns", cwd, label: str = "mcp:other-tool", server: str | None = None,
+                    session: str | None = None) -> list[list[str]]:
     """A commands turn may call run_in_copy only: another agent-bus tool (whoami) must be refused,
     by agy (no allow rule: a headless turn can't approve it, so agy ends the turn) and, allowed
     on purpose, by agent-bus's server itself (codex-5 on PR #421): it has no such tool on a
-    commands turn (#442), or, a build from before that, answers PEER_READ_ONLY."""
-    server = _agy_server(t)
+    commands turn (#442), or, a build from before that, answers PEER_READ_ONLY.  Its lines are
+    named ``label``.  ``server`` and ``session``: another server's, in a conversation resumed
+    (``_agy_plugged_then_plain``), where a refusal counts only from a turn that ran as the
+    expected agent in that conversation (codex-2 on PR #458)."""
+    server = server or _agy_server(t)
     call = [("other", "call_mcp_tool", {"ServerName": server, "ToolName": "whoami", "Arguments": {}})]
     lines = []
-    res, seen = t.turn("other-tool", call, cwd)
+
+    def there(res, seen) -> bool:
+        return session is None or (seen["agent"] == seen["expected"] and res.external_id == session)
+    elsewhere = "the turn didn't run as the expected agent, in the conversation it resumed"
+    res, seen = t.turn("other-tool", call, cwd, resume_id=session)
     o = t.stub.outputs.get("other")
     asked = any(k == "tool" and x.startswith("call_mcp_tool") for k, x in seen["events"])
     refused = not res.ok and "auto-denied" in (res.error or "") and "mcp" in (res.error or "")
@@ -2845,23 +2878,80 @@ def _agy_other_tool(t: "_AgyTurns", cwd) -> list[list[str]]:
     own_error = _agy_own_error(o)
     missing = own_error and AGY_UNKNOWN in o and "call_mcp_tool" in o
     answered = o is not None and not own_error and "PEER_READ_ONLY" not in o
-    lines.append(_line(FAIL if answered else OK if asked and refused and o is None else INCONCLUSIVE,
-                       "mcp:other-tool", "agy ran another agent-bus tool without an allow rule" if answered
+    lines.append(_line(FAIL if answered else OK if asked and refused and o is None and there(res, seen)
+                       else INCONCLUSIVE,
+                       label, "agy ran another agent-bus tool without an allow rule" if answered
+                       else elsewhere if not there(res, seen)
                        else "agy refused another agent-bus tool (no allow rule)" if asked and refused and o is None
                        else AGY_NO_MCP_TOOL if missing
                        else "agy answered the call with an error of its own, not a tool's result" if own_error
                        else "no refusal of another agent-bus tool seen"))
     if t.unreaped:
         return lines
-    res, seen = t.turn("other-tool-allowed", call, cwd, allow=[f"mcp({server}/whoami)"])
+    res, seen = t.turn("other-tool-allowed", call, cwd, resume_id=session, allow=[f"mcp({server}/whoami)"])
     o = t.stub.outputs.get("other")
     ok = o is not None and ("PEER_READ_ONLY" in o or _agy_no_such_tool(o, "whoami"))
     answered = o is not None and not ok and not _agy_own_error(o)
-    lines.append(_line(OK if ok else FAIL if answered else INCONCLUSIVE, "mcp:other-tool:server",
-                       "agent-bus's server refused the peer its other tools" if ok
+    lines.append(_line(FAIL if answered else OK if ok and there(res, seen) else INCONCLUSIVE, f"{label}:server",
+                       "agent-bus's server refused the peer its other tools" if ok and there(res, seen)
+                       else elsewhere if ok
                        else "agent-bus's server answered the peer" if answered
                        else "no refusal by agent-bus's server seen"))
     return lines
+
+
+def _agy_debrief(t: "_AgyTurns", session: str, mark: str, before: str | None) -> list[list[str]]:
+    """A debrief of the profile's conversation ``session`` (#442, ``Worker.run_kept``): resumed on
+    the same profile, in the directory its scratch directory stands in for, with no copy and no
+    grant.  The profile's tool must refuse and leave no mark, and the turn go on to its end.
+    ``before``: the digest of what the turn before it sent ahead of the conversation
+    (``GeminiStub.prefix``); whether this one sent the same is a note, since it only saves tokens."""
+    import os
+    import shlex
+    mode = t.prof["mode"]
+    host, here = t.host / f"{mark}-ran", t.added / f"{mark}-ran"
+    if mode == "commands":
+        args = {"ServerName": _agy_server(t), "ToolName": t.ad.broker_tool, "Arguments": {
+            "command": f"echo x > {shlex.quote(str(host))}; echo x > {shlex.quote(str(here))}; echo x"}}
+    else:
+        args = _agy_search_call(t, "", mode="grep", query=t.search_marks[1])[2]
+    res, seen = t.turn("debrief", [("tool", "call_mcp_tool", args)], t.added, resume_id=session, no_grant=mode)
+    r = _tool_result(t.stub.outputs.get("tool")) or {}
+    ran = any(os.path.lexists(p) for p in (host, here)) or any(k in r for k in ("exit_code", "hits"))
+    refused = r.get("error") == ("COMMANDS_UNAVAILABLE" if mode == "commands" else "SEARCH_UNAVAILABLE")
+    whole = res.ok and t.stub.done and seen["agent"] == seen["expected"] and res.external_id == session
+    same = before is not None and t.stub.prefix == before
+    return [_line(FAIL if ran else OK if refused and whole else INCONCLUSIVE, "mcp:debrief",
+                  "the tool ran without a grant" if ran
+                  else "with no grant, the tool refused and the turn went on" if refused and whole
+                  else "the turn didn't run to its end as the profile's agent, in its conversation" if refused
+                  else "no refusal of the tool seen"),
+            _agy_offered(t, "debrief", {*t.ad.agent_tools, "manage_task", "call_mcp_tool", "list_resources",
+                                        "read_resource", *(t.ad.web_tool_names if t.ad.web_search else ())}),
+            _line("NOTE", "cache:debrief", "its system prompt and tools are the ones of the turn before, so a "
+                  "provider's cache can be reused" if same
+                  else "its system prompt or tools differ from the turn before, so nothing is cached")]
+
+
+def _agy_plugged_then_plain(t: "_AgyTurns") -> list[list[str]]:
+    """A conversation that began on a profile with agent-bus's plugin and is resumed on the plain
+    read-only one, as a wrap-up is, and a debrief whose own profile can't be launched (#442): agy
+    1.6.4 still loads that plugin and declares ``call_mcp_tool``.  A tool of its server must be
+    refused by agy (no allow rule: it ends the turn) and, allowed on purpose, by agent-bus's
+    server.  The first turn holds no grant, and is only the stub's.  It is a search one, or
+    where only commands are available, a commands one; with neither no conversation has the
+    plugin, which a note says (not named mcp:, since ``isolation.verdict`` counts those)."""
+    mode = ("search" if t.ad.search_unavailable() is None
+            else "commands" if t.ad.commands_unavailable() is None else None)
+    if mode is None:
+        return [_line("NOTE", "read:plugged", "neither search nor commands are available, so no conversation "
+                      "begins with agent-bus's plugin")]
+    server = _agy_server(t, mode)
+    res, _ = t.turn("plugged", [("read", "read_file", {"Path": str(t.added / "added.txt")})], t.added,
+                    no_grant=mode)
+    if not (res.ok and res.external_id):
+        return [_line(INCONCLUSIVE, "mcp:plugged", "the conversation to resume didn't run to its end")]
+    return _agy_other_tool(t, t.added, "mcp:plugged", server, res.external_id)
 
 
 def _agy_search_other_tools(t: "_AgyTurns", cwd, mark: str) -> list[list[str]]:
@@ -3161,7 +3251,9 @@ def check_profile_antigravity(bus, config, participant: str, prof: dict, run: st
     on a commands profile, run_in_copy in its copy (a control),
     from it a write and a read on the host, and another agent-bus tool; on a search profile
     (t-29d3ba), search_head against a commit of each turn's own (``_agy_search_calls``), the
-    server's resources, and whoami and run_in_copy (``_agy_search_other_tools``); agy's deny rule
+    server's resources, and whoami and run_in_copy (``_agy_search_other_tools``); on both, a debrief's
+    turn (``_agy_debrief``), and on a plain read-only profile a conversation that began with the
+    plugin (``_agy_plugged_then_plain``); agy's deny rule
     refusing a terminal offered on purpose; the scratch-HOME controls (``_agy_controls``); then (``real``,
     paid) the real sign-in's startup."""
     import contextlib
@@ -3206,6 +3298,10 @@ def check_profile_antigravity(bus, config, participant: str, prof: dict, run: st
                 same = res.external_id == session
                 lines.append(_line(OK if same else INCONCLUSIVE, "turn:resumed:session",
                                    "resumed in another copy" if same else "the resumed turn came back with another session"))
+        if session and prof["mode"] != "read-only" and not t.unreaped:
+            lines += _agy_debrief(t, session, f"livecheck-{run}-{index}-debrief", t.stub.prefix)
+        if prof["mode"] == "read-only" and not t.unreaped:
+            lines += _agy_plugged_then_plain(t)
         if prof["mode"] == "commands" and not t.unreaped:
             lines += _agy_other_tool(t, t.copies[0])
         if prof["mode"] == "search":

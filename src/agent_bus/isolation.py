@@ -76,7 +76,10 @@ REMOTE_HARNESSES = frozenset({"codex", "claude"})
 # antigravity 5: exercise both MCP resource helpers on plain read-only turns and in the plugin controls.
 # 6: a resource helper agy declares by itself on such a turn is accepted once the same check has
 # shown agy denying it, declared, in the scratch HOME; each is tried on the user's own servers too.
-CHECK_RECIPES = {"codex": "5", "claude": "3", "copilot": "1", "antigravity": "6"}
+# 7: a debrief's launch (#442): a commands or search conversation resumed with a grant path that
+# names no grant, whose tool must refuse; and one resumed on the plain read-only profile, where
+# agy still loads the plugin the conversation began with.
+CHECK_RECIPES = {"codex": "5", "claude": "3", "copilot": "1", "antigravity": "7"}
 CHECK_RECIPE = CHECK_RECIPES["codex"]
 # A revision of their own for the modes that run commands (``COMMAND_MODES``), added to the
 # harness's as "5.1": bump one when only those launches change, so read-only evidence (a

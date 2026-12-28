@@ -572,6 +572,8 @@ class Service:
             turn = turns.get(agent)
             if turn is None:
                 continue
+            if kind == "profile":  # bookkeeping, for a later debrief (``Worker.note_profile``)
+                continue
             if kind == "turn_limit":
                 # Bookkeeping, not activity: the CLI starts right after it (a fresh-session
                 # fallback's run sets a new limit from its own start).
