@@ -20,8 +20,10 @@ import http.client
 import ipaddress
 import json
 import re
+import signal
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 from html.parser import HTMLParser
@@ -36,6 +38,7 @@ MAX_LINKS = 500          # links of a page
 MAX_LABEL = 200          # characters of a link's text
 MAX_TITLE = 150
 CONNECT_S = 5
+TIMEOUT_S = 20           # of the whole process
 TRIES = 3                # addresses of one name tried
 USER_AGENT = "agent-bus"
 TYPES = {"text/html": "html", "application/xhtml+xml": "html", "text/plain": "text", "text/markdown": "text",
@@ -126,27 +129,69 @@ def is_public(address: str) -> bool:
     return getattr(ip, "scope_id", None) is None and ip in _GLOBAL6 and ip.is_global and not any(ip in n for n in _NO6)
 
 
-def linux_routes(route4: str, route6: str) -> list:
-    """The networks of ``/proc/net/route`` and ``/proc/net/ipv6_route``.  Raises ValueError when a
-    line can't be read."""
-    out = []
-    for line in route4.splitlines()[1:]:
-        if line.strip():
-            f = line.split()
-            dest, mask = (ipaddress.IPv4Address(bytes.fromhex(f[i])[::-1] if sys.byteorder == "little"
-                                                else bytes.fromhex(f[i])) for i in (1, 7))
-            out.append(ipaddress.ip_network(f"{dest}/{mask}", strict=False))
-    for line in route6.splitlines():
-        if line.strip():
-            f = line.split()
-            out.append(ipaddress.ip_network((bytes.fromhex(f[0]), int(f[1], 16)), strict=False))
-    return out
+def linux_routes(data: bytes) -> tuple[list, bool]:
+    """(the networks in ``data``, whether the dump ends there): rtnetlink messages that answer a
+    dump of one family's routes, which has every table's, a VPN's own included (``/proc/net/route``
+    has the main one's only).  Raises ValueError when they can't be read or aren't the whole."""
+    out, at = [], 0
+    while at + 16 <= len(data):
+        size, kind, flags = struct.unpack_from("=IHH", data, at)
+        if size < 16 or at + size > len(data):
+            raise ValueError("a route message can't be read")
+        if kind in (2, 4) or flags & 0x10:  # NLMSG_ERROR, NLMSG_OVERRUN; NLM_F_DUMP_INTR, the tables changed
+            raise ValueError("the routes couldn't be listed")
+        if kind == 3:  # NLMSG_DONE, with 0 or what went wrong
+            if size < 20 or struct.unpack_from("=i", data, at + 16)[0]:
+                raise ValueError("the routes couldn't be listed")
+            return out, True
+        if kind == 24:  # RTM_NEWROUTE: a struct rtmsg, then attributes
+            if size < 28:
+                raise ValueError("a route message can't be read")
+            family, length = data[at + 16], data[at + 17]
+            cloned = struct.unpack_from("=I", data, at + 24)[0] & 0x200  # RTM_F_CLONED: a remote host's
+            dest, a = None, at + 28
+            while a + 4 <= at + size:
+                n, what = struct.unpack_from("=HH", data, a)
+                if n < 4 or a + n > at + size:
+                    raise ValueError("a route message can't be read")
+                if what == 1:  # RTA_DST
+                    dest = data[a + 4:a + n]
+                a += (n + 3) & ~3
+            if family not in (socket.AF_INET, socket.AF_INET6) or (dest is None and length):
+                raise ValueError("a route message can't be read")
+            if not cloned:
+                out.append(ipaddress.ip_network(
+                    (dest or bytes(4 if family == socket.AF_INET else 16), length), strict=False))
+        at += (size + 3) & ~3
+    if at < len(data) or not data:
+        raise ValueError("a route message can't be read")
+    return out, False
+
+
+def _dump_routes(family: int) -> list:
+    """Every route of ``family`` the kernel has.  Raises OSError or ValueError."""
+    out: list = []
+    with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 0) as s:  # NETLINK_ROUTE
+        s.settimeout(CONNECT_S)
+        s.bind((0, 0))
+        # RTM_GETROUTE, NLM_F_REQUEST | NLM_F_DUMP, and a struct rtmsg that asks for the family.
+        s.sendto(struct.pack("=IHHII", 28, 26, 0x301, 1, 0) + bytes([family]) + bytes(11), (0, 0))
+        while True:
+            data, _, flags, sender = s.recvmsg(1 << 20)
+            if flags & socket.MSG_TRUNC:
+                raise ValueError("the routes don't fit")
+            if sender[0] != 0:  # not the kernel's
+                continue
+            more, done = linux_routes(data)
+            out += more
+            if done:
+                return out
 
 
 def bsd_routes(text: str, version: int) -> list:
     """The networks of macOS's ``netstat -rn -f inet`` (``version`` 4) or ``inet6`` (6), without the
-    host routes the kernel clones for remote peers (flags G and H).  Raises ValueError when a line
-    can't be read, or there is no table."""
+    ones the kernel cloned (flag W) from another for a host it talks to.  Raises ValueError when a
+    line can't be read, or there is no table."""
     out, table = [], False
     for line in text.splitlines():
         f = line.split()
@@ -158,7 +203,7 @@ def bsd_routes(text: str, version: int) -> list:
         if len(f) < 3:
             raise ValueError("a route line can't be read")
         dest, flags = f[0], f[2]
-        if dest == "default" or ("G" in flags and "H" in flags):
+        if dest == "default" or "W" in flags:
             continue
         name, _, length = dest.partition("/")
         name, _, zone = name.partition("%")  # fe80::%en0/64
@@ -197,8 +242,7 @@ class Net:
     def routes(self) -> list:
         """Every route of this machine.  Raises OSError or ValueError when they can't be told."""
         if sys.platform.startswith("linux"):
-            with open("/proc/net/route") as f4, open("/proc/net/ipv6_route") as f6:
-                return linux_routes(f4.read(), f6.read())
+            return _dump_routes(socket.AF_INET) + _dump_routes(socket.AF_INET6)
         if sys.platform == "darwin":
             out = []
             for family, version in (("inet", 4), ("inet6", 6)):
@@ -227,7 +271,8 @@ class Net:
             s.connect(addr)
             if ipaddress.ip_address(s.getpeername()[0]) != ipaddress.ip_address(addr[0]):
                 raise Refused("the connection went to another address than the one checked")
-            return ssl.create_default_context().wrap_socket(s, server_hostname=host)
+            return ssl.create_default_context().wrap_socket(
+                s, server_hostname=host, suppress_ragged_eofs=False)  # a cut connection is an error
         except BaseException:
             s.close()
             raise
@@ -319,6 +364,8 @@ def fetch(url: str, net=None) -> dict:
                 body = resp.read(MAX_BODY + 1)
             except (OSError, http.client.HTTPException):
                 raise Failed("the server's answer broke off") from None
+            if resp.length and len(body) <= MAX_BODY:  # less than it said it would send
+                raise Failed("the server's answer broke off")
             text = decode(body[:MAX_BODY], resp.headers.get_content_charset(), how == "html")
         finally:
             conn.close()
@@ -369,7 +416,6 @@ class _Reader(HTMLParser):
         self.pre = 0
         self.link: list | None = None   # [address, its text so far]
         self.main: list[int] = []       # where the first <main> starts and ends in ``out``
-        self.links = 0
 
     def handle_starttag(self, tag, attrs):
         if self.skip:
@@ -458,7 +504,7 @@ class _Reader(HTMLParser):
         if not label:
             return
         address = None
-        if link[0] and not link[0].lstrip().startswith("#") and self.links < MAX_LINKS:
+        if link[0] and not link[0].lstrip().startswith("#"):
             try:
                 address = normalize(urljoin(self.base, link[0].strip()), True)
             except (Refused, ValueError):
@@ -466,7 +512,6 @@ class _Reader(HTMLParser):
         if address is None:
             self.out.append(("t", label))
             return
-        self.links += 1
         self.out.append(("a", label if len(label) <= MAX_LABEL else label[:MAX_LABEL] + "...", address))
 
     def pieces(self) -> list[tuple]:
@@ -495,20 +540,68 @@ def _size(text: str) -> int:
     return len(json.dumps(text, ensure_ascii=False).encode("utf-8", "replace")) - 2
 
 
-_ADDRESS = re.compile(r"https?://[^\s<>\"'`\]\[{}|\\^]+")
+_ADDRESS = re.compile(r"https?://[^\s<>\"`{}|\\^]+")
+_STOPS, _CLOSE = ".,;:!?*_~", ")]'"
 
 
-def addresses(text: str) -> list[str]:
-    """The addresses written out in ``text``, normalized, in order, each once."""
+def _unbalanced(text: str) -> int:
+    """Where ``text`` closes a parenthesis or bracket it didn't open, or its end."""
+    depth = {")": 0, "]": 0}
+    for i, c in enumerate(text):
+        if c in "([":
+            depth[")" if c == "(" else "]"] += 1
+        elif c in depth:
+            depth[c] -= 1
+            if depth[c] < 0:
+                return i
+    return len(text)
+
+
+def _end(token: str, before: str, after: str) -> int:
+    """Where the address at the start of ``token`` (what could be of it) ends, given the two
+    characters before it and the one after.  In <>, quotes or backticks, or as a Markdown link's,
+    it is exactly what they hold; else the punctuation at its end is the sentence's."""
+    if before == "](":
+        return _unbalanced(token)
+    if after and before[-1:] + after in ("<>", "``", '""'):
+        return len(token)
+    if before[-1:] == "'" and "'" in token and not token[token.rindex("'"):].strip(_STOPS + _CLOSE):
+        return token.rindex("'")
+    return len(token[:_unbalanced(token)].rstrip(_STOPS + "'"))
+
+
+def _spans(text: str) -> list[tuple[int, int, str]]:
+    """(start, end, what could be of it) of each address written out in ``text``."""
+    out, at = [], 0
+    while m := _ADDRESS.search(text, at):
+        n = _end(m.group(), text[max(0, m.start() - 2):m.start()], text[m.end():m.end() + 1])
+        out.append((m.start(), m.start() + n, m.group()))
+        at = m.start() + max(n, len("https://"))
+    return out
+
+
+def _endings(token: str) -> list[str]:
+    """Every address ``_end`` could make of ``token``, whatever is around it, without a fragment
+    (an address is matched without one)."""
+    token = token.partition("#")[0][:MAX_URL + 8]  # a port or a final dot more than is opened
+    ends = set()
+    for e in [i for i, c in enumerate(token) if c in _CLOSE] + [len(token)]:
+        ends.update(range(len(token[:e].rstrip(_STOPS + _CLOSE)), e + 1))
+    out = [token[:n] for n in sorted(ends)]
+    # One that leaves a parenthesis open takes what closes it from the text around it.
+    return out + [a + shut for a in out for open_, shut in ("()", "[]") if a.count(open_) > a.count(shut)]
+
+
+def addresses(text: str, loose: bool = False) -> list[str]:
+    """The addresses written out in ``text``, normalized, in order, each once.  ``loose``: with
+    each other end one could be read with, for a list of what not to open."""
     out: dict[str, None] = {}
-    for m in _ADDRESS.finditer(text):
-        raw = m.group().rstrip(".,;:!?*_~")
-        while raw.endswith(")") and raw.count(")") > raw.count("("):
-            raw = raw[:-1].rstrip(".,;:!?*_~")
-        try:
-            out[normalize(raw)] = None
-        except Refused:
-            pass
+    for start, end, token in _spans(text):
+        for a in _endings(token) if loose else [text[start:end]]:
+            try:
+                out[normalize(a)] = None
+            except Refused:
+                pass
     return list(out)
 
 
@@ -525,6 +618,7 @@ def read(text: str, how: str, url: str) -> tuple[str, list[dict], bool]:
     runs: list[tuple[str, str | None]] = []
     site = "https://" + urlsplit(url).netloc
     breaks, space = 2, False  # line ends just written; whether a space is due
+    anchors = 0
     for p in pieces:
         if p[0] == "n":
             if breaks < 1:
@@ -551,13 +645,37 @@ def read(text: str, how: str, url: str) -> tuple[str, list[dict], bool]:
         if (space or lead) and not breaks:
             body = " " + body
         address = None
-        if p[0] == "a":
+        if p[0] == "a" and anchors < MAX_LINKS:
+            anchors += 1
             address = p[2]
             shown = address.removeprefix(site) if address.startswith(site + "/") else address
             lead_space, body = body[:body.startswith(" ")], body.lstrip()
             body = f"{lead_space}[{body.replace('[', '(').replace(']', ')')}]({shown})"
         runs.append((body, address))
         breaks, space = 0, trail
+    # The addresses written out in the text itself.  A link's own is known exactly, so its text
+    # isn't searched for one.  Each is a run of its own, so that a part shows it whole or not at all.
+    flat = "".join(" " * len(body) if address else body for body, address in runs)
+    whole, at = [], 0
+    for start, end, _ in _spans(flat):
+        try:
+            whole.append((start, end, normalize(flat[start:end])))
+        except Refused:
+            pass
+    split: list[tuple[str, str | None]] = []
+    for body, address in runs:
+        first, at = at, at + len(body)
+        while whole and whole[0][1] <= first:
+            whole.pop(0)
+        for start, end, found in whole:
+            if start >= at or address:
+                break
+            if start >= first:
+                split += [(flat[first:start], None), (flat[start:end], found)]
+            first = end
+        if first < at:
+            split.append((body[first - at:], address))
+    runs = [r for r in split if r[0]]
     parts: list[dict] = []
     now, links, size, total, cut, room = [], [], 0, 0, False, MAX_LINKS
 
@@ -567,7 +685,7 @@ def read(text: str, how: str, url: str) -> tuple[str, list[dict], bool]:
         if how == "html":  # list marks, cells and headings with nothing in them
             shown = "\n".join(x for x in shown.split("\n") if not re.fullmatch(r"\s*(?:-|\||#{1,6})\s*", x))
         if shown.strip():
-            here = list(dict.fromkeys(links + addresses(shown)))[:room]
+            here = list(dict.fromkeys(links))[:room]
             room -= len(here)
             parts.append({"text": shown, "links": here})
         now, links, size = [], [], 0
@@ -687,7 +805,12 @@ def self_check() -> dict:
     return out
 
 
-def _limit() -> None:
+def _limit(seconds: float = TIMEOUT_S) -> None:
+    """End this process after ``seconds``, whatever it is waiting for and whether or not its parent
+    is still there, and cap what it may use."""
+    signal.signal(signal.SIGALRM, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, [signal.SIGALRM])
+    signal.setitimer(signal.ITIMER_REAL, max(0.01, min(seconds, TIMEOUT_S)))
     try:
         import resource
     except ImportError:
@@ -696,7 +819,7 @@ def _limit() -> None:
         try:
             resource.setrlimit(getattr(resource, name), (value, value))
         except (AttributeError, OSError, ValueError):
-            pass  # macOS takes no address-space limit; the parent's deadline still holds
+            pass  # macOS takes no address-space limit; the time limit still holds
 
 
 def main(argv: list[str]) -> int:
@@ -705,7 +828,10 @@ def main(argv: list[str]) -> int:
         return 0
     _limit()
     try:
-        got = {"page": fetch(json.loads(sys.stdin.buffer.read())["url"])}
+        asked = json.loads(sys.stdin.buffer.read())
+        if "seconds" in asked:
+            _limit(asked["seconds"])
+        got = {"page": fetch(asked["url"])}
     except Refused as e:
         got = {"refused": str(e)}
     except Failed as e:

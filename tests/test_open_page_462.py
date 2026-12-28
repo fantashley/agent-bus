@@ -3,6 +3,7 @@ only at an address the turn was given, under a grant that ends with the turn."""
 import asyncio
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -103,7 +104,54 @@ def test_the_links_of_a_turn_are_capped(web, monkeypatch):
     web.serve(**{DOC: page("X", links=[f"https://x.example.com/{i}" for i in range(9)])})
     web.open(DOC)
     assert [web.open(f"https://x.example.com/{i}")["error"] for i in range(3)] == [
-        "PAGE_FAILED", "PAGE_FAILED", "PAGE_REFUSED"]  # the page's own address is the third
+        "PAGE_FAILED", "PAGE_FAILED", "PAGE_FAILED"]
+    assert web.open("https://x.example.com/3")["error"] == "PAGE_REFUSED"
+
+
+def test_calls_at_once_keep_to_the_cap_and_a_pages_final_address_stays_open(web, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    monkeypatch.setattr(openpage, "MAX_SHOWN", 5)
+    g = openpage.load_grant(web.env)
+    real = openpage._shown
+    monkeypatch.setattr(openpage, "_shown", lambda d: (real(d), time.sleep(0.02))[0])  # widen the gap
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(lambda i: openpage._show(g, [f"https://x.example.com/{i}/{j}" for j in range(3)]), range(8)))
+    assert len(real(g.dir)) == 5
+    web.serve(**{GROUNDING: page("FOUND", url="https://found.example.com/a")})
+    assert "FOUND" in web.open(GROUNDING)["text"] and "FOUND" in web.open("https://found.example.com/a")["text"]
+
+
+def test_a_record_cut_short_gives_nothing(web):
+    d = Path(web.spec).parent
+    (d / "shown.json").write_text('["https://x.example.com/abc", "https://x.example.com/a')
+    (d / "page-1.json").write_text('{"asked": "https://x.example.com/ab", "url": "https://x.example.com/ab')
+    for u in ("abc", "ab", "a"):
+        assert web.open(f"https://x.example.com/{u}")["error"] == "PAGE_REFUSED"
+    assert openpage.opened(web.spec) == [] and "BODY" in web.open(DOC)["text"] and openpage.opened(web.spec) == [DOC]
+    assert "https://docs.example.com/next" in openpage._shown(str(d))
+
+
+def test_a_fetch_ends_in_time_though_its_server_was_killed(env, tmp_path):
+    src = os.path.dirname(os.path.dirname(openpage.__file__))
+    slow, server = tmp_path / "slow.py", tmp_path / "server.py"
+    slow.write_text(f"import sys, time; sys.path.insert(0, {os.path.join(src, 'agent_bus')!r})\nimport webfetch\n"
+                    "webfetch.fetch = lambda url: time.sleep(60)\nwebfetch.main([])\n")
+    spec = openpage.write_grant("t-abc123", "tag-1", [DOC], time.time() + headsearch.DEADLINE_MARGIN_S + 4)
+    server.write_text(f"import sys; sys.path.insert(0, {src!r})\nfrom agent_bus import openpage, webfetch\n"
+                      f"webfetch.__file__ = {str(slow)!r}\nprint(openpage.call({DOC!r}))\n")
+    p = subprocess.Popen([sys.executable, str(server)], stdout=subprocess.DEVNULL,
+                         env={**os.environ, openpage.SPEC_ENV: spec, "AGENT_BUS_PEER": "tag-1"})
+    pids, end = Path(spec).parent / headsearch.PIDS_NAME, time.time() + 4
+    while not pids.exists() and time.time() < end:
+        time.sleep(0.02)
+    pid = int(pids.read_text().split()[0])
+    p.kill()
+    p.wait()
+    assert _runs(pid)
+    end = time.time() + 10
+    while _runs(pid) and time.time() < end:
+        time.sleep(0.05)
+    assert not _runs(pid)
 
 
 def test_pages_and_calls_are_counted_on_disk(web, monkeypatch):
@@ -195,7 +243,6 @@ def test_a_page_still_loading_when_its_grant_ends_is_stopped(web):
 
 
 def test_a_dead_workers_grant_is_swept(web):
-    import subprocess
     gone = subprocess.Popen(["sleep", "30"])
     left = openpage.write_grant("t-abc123", "tag-1", [DOC], time.time() + 300, owner=gone.pid)
     gone.kill()
@@ -221,6 +268,9 @@ def test_a_whole_result_fits_agys_limit(web):
 def test_an_address_the_peer_brought_in_is_never_given_back_to_it():
     a, b, c = (f"https://{x}.example.com/" for x in "abc")
     assert openpage.given([(False, f"see {a}"), (True, f"{a} and {b}"), (False, f"you said {b}, and {c}")]) == [a, c]
+    # Nor with an end that its own message left open.
+    assert openpage.given([(True, "at https://x.example.com/secret_, now"),
+                           (False, "it opened <https://x.example.com/secret_>")]) == []
     assert openpage.given([(False, " ".join(f"https://x.example.com/{i}" for i in range(600)))])[0].endswith("/100")
 
 
