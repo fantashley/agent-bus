@@ -124,6 +124,7 @@ def test_a_malformed_setting_is_refused_when_the_config_loads(env, value):
 
 
 def test_the_copy_has_the_packages_read_only_and_the_heads_own_workspace_code(tree, env):
+    write(tree[0] / "node_modules" / ".vite-temp" / "vite.config.ts.timestamp-1.mjs")
     [d] = publish(tree)
     assert d.checked == "npm" and d.path == f"{tree[2].path}/d/node_modules" and (d.left_out, d.links_out) == (0, 0)
     copy = copy_of(tree, env, [d])
@@ -135,6 +136,7 @@ def test_the_copy_has_the_packages_read_only_and_the_heads_own_workspace_code(tr
     # The workspace package is the head's, not the live checkout's.
     assert (nm / "@o" / "a" / "index.js").read_text() == "head\n"
     write(nm / ".cache" / "x")  # a tool's cache, in the writable copy only
+    write(nm / ".vite-temp" / "vite.config.ts.timestamp-2.mjs")  # though the checkout has one (#468)
     assert not os.path.exists(f"{d.path}/.cache") and not (tree[0] / "node_modules" / ".cache").exists()
     # A search of the copy doesn't go into them.
     # An installed package that requires the workspace's own isn't served one: the prompt says so.
@@ -212,6 +214,43 @@ def test_a_recorded_lockfile_governs_only_its_own_directory(tree):
     write(tree[1] / "apps" / "a" / "pnpm-lock.yaml", "x")
     [d] = publish(tree, {"dir": "node_modules", "lockfile": "apps/a/pnpm-lock.yaml"})
     assert d.reason == "apps/a/pnpm-lock.yaml isn't the lockfile of a directory outside its own"
+
+
+def test_a_package_bundled_in_anothers_tarball_is_that_ones(tree):
+    """#471: npm's record lists what a tarball bundles; its lockfile may list only the package itself."""
+    nm = tree[0] / "node_modules"
+    outer = {**FOO, "bundleDependencies": ["b"]}
+    inner = {"node_modules/foo/node_modules/b": {"version": "3.0.0", "inBundle": True},
+             # A bundled package's own dependency, nested or beside it, is named by nobody.
+             "node_modules/foo/node_modules/b/node_modules/c": {"version": "4.0.0", "inBundle": True},
+             "node_modules/foo/node_modules/@s/d": {"version": "5.0.0", "inBundle": True}}
+    for k, v in inner.items():
+        write(tree[0] / k / "package.json", json.dumps({"version": v["version"]}))
+
+    def given(head=outer, record=outer, **more):
+        write(tree[1] / "package-lock.json", lock({**LOCK, "node_modules/foo": head}))
+        write(nm / ".package-lock.json", installed({**LOCK, "node_modules/foo": record, **inner, **more}))
+        snapshot._empty(tree[2].path)
+        return publish(tree)[0]
+
+    d = given()
+    assert d.checked == "npm" and os.path.exists(f"{d.path}/foo/node_modules/b/node_modules/c/package.json")
+    # Each of these leaves the bundle without a package that vouches for it.
+    assert "3 packages differ" in given(head=FOO, record=outer).reason  # the head's bundles nothing
+    assert "4 packages differ" in given(record={**outer, "integrity": "sha512-other"}).reason
+    no_sum = {k: v for k, v in outer.items() if k != "integrity"}
+    assert "3 packages differ" in given(head=no_sum, record=no_sum).reason
+    assert "1 packages differ" in given(**{"node_modules/z": {"version": "1", "inBundle": True}}).reason
+    assert "1 packages differ" in given(**{"node_modules/foo/node_modules/z": {"version": "1"}}).reason
+    # npm calls one inBundle that it fetched itself, too: nothing in the head's lockfile covers that.
+    b = "node_modules/foo/node_modules/b"
+    for own in ({"integrity": "sha512-b"}, {"resolved": "https://r/b.tgz"}):
+        fetched = {**inner[b], **own}
+        assert "2 packages differ" in given(**{b: fetched}).reason  # and the one nested in it
+        assert "1 packages differ" in given(**{f"{b}/node_modules/c": {**fetched, "version": "4.0.0"}}).reason
+    # What is there is still compared with the record.
+    write(nm / "foo" / "node_modules" / "b" / "package.json", '{"version": "3.0.1"}')
+    assert "isn't what is installed: 1 packages" in given().reason
 
 
 def test_nothing_in_the_slot_is_writable(tree):

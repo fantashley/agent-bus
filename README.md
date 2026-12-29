@@ -1625,7 +1625,7 @@ agreed on thread `t-4a3c70`), each with the tracked lockfile that says what is i
 - **Only when it matches the head:** by the lockfile's name. `package-lock.json` or
   `npm-shrinkwrap.json`: npm's own record of what it installed (`node_modules/.package-lock.json`, beside
   the lockfile) must list the head's packages at the same versions and integrity, but for those the
-  lockfile marks optional, and the packages there must be the ones it lists, each at that version by its own
+  lockfile marks optional and those bundled in the tarball of a package it lists, and the packages there must be the ones it lists, each at that version by its own
   `package.json`, or for a workspace package a link to it. `pnpm-lock.yaml`: pnpm's record (`node_modules/.pnpm/lock.yaml`) must be the head's
   lockfile; the packages themselves aren't compared, and the reviewer is told so. Any other (`yarn.lock`, another ecosystem's): the checkout's lockfile must be the
   head's, byte for byte, and the reviewer is told that what is installed was **not** checked against
@@ -1641,8 +1641,8 @@ agreed on thread `t-4a3c70`), each with the tracked lockfile that says what is i
   (`agent-bus tail`) says the same.
 - **Left out:** files named like credentials (`.env`, `.env.*`, `.npmrc`, `.yarnrc`, `.yarnrc.yml`,
   `.netrc`, `.pypirc`, `.git-credentials`, SSH private keys, `*.p12`, `*.pfx`), a `.pem` or `.key` file
-  with a private key in it, agent tool configuration (as for read repos), `.cache`, `.vite` and `.turbo`,
-  sockets and devices, and links that lead anywhere else, such as one made by `npm link`. A directory
+  with a private key in it, agent tool configuration (as for read repos), `.cache`, `.vite`, `.vite-temp`
+  and `.turbo`, sockets and devices, and links that lead anywhere else, such as one made by `npm link`. A directory
   behind a symlink, in or holding a path commands can't read, or with files the head tracks isn't given.
 - **Before you turn it on:** this is code nobody reviewed, and a reviewer may run it. It runs in the same
   sandbox as the reviewed head's code does, with nothing opened for it, but it is more code to trust that
