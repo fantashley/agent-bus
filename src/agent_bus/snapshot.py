@@ -1051,10 +1051,32 @@ def escaped(path: str) -> str:
     return re.sub(r"[\x00-\x1f\x7f]", lambda m: f"\\x{ord(m.group()):02x}", path)
 
 
+# Files a peer can't read as text, or that a tool writes, by the end of their name: listed after
+# every other file when the list is cut (#466).
+_LISTED_LAST = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp", ".ico", ".icns", ".tif", ".tiff", ".svg",
+                ".woff", ".woff2", ".ttf", ".otf", ".eot", ".mp3", ".mp4", ".wav", ".ogg", ".webm", ".mov", ".pdf",
+                ".zip", ".gz", ".xz", ".zst", ".tar", ".jar", ".so", ".dylib", ".dll", ".exe", ".wasm", ".bin", ".map",
+                ".snap", ".pbxproj", ".xcscheme", ".xcworkspacedata", ".storyboard", ".min.js", ".min.css")
+
+
+def _spread(files: list[str]) -> list[str]:
+    """``files`` (sorted) in the order a cut list takes them (#466): one of each directory in turn,
+    then a second of each, and so on, so no directory's files hide another's; _LISTED_LAST's only
+    after all the others."""
+    seen: dict[tuple[bool, str], int] = {}
+    ranked = []
+    for p in files:
+        last = p.lower().endswith(_LISTED_LAST)
+        turn = seen[last, _parent(p)] = seen.get((last, _parent(p)), 0) + 1
+        ranked.append((last, turn, p))
+    return [p for _, _, p in sorted(ranked)]
+
+
 def listing(snap: Snapshot, limit: int = MAX_LISTING) -> str:
     """The snapshot's files, one per line, capped at ``limit`` characters.  When they don't
-    all fit, the changed files' directories and the top level come first, then a count of
-    files per directory, so a peer that can't list directories still sees the layout."""
+    all fit, the changed files' directories and the top level come first, then a few files of
+    every other directory (``_spread``), then a count of files per directory, so a peer that
+    can't list directories still sees the layout."""
     # A non-UTF-8 name (kept as surrogates for the filesystem) is shown escaped, and so is a line
     # break or other control character in one, so each name stays on its own line (#186, codex-1).
     files = [escaped(p) for p in snap.files]
@@ -1073,12 +1095,15 @@ def listing(snap: Snapshot, limit: int = MAX_LISTING) -> str:
     summary = [f"{d}/ ({n} files)" for d, n in sorted(counts.items())]
     budget = limit // 2
     shown, used = [], 0
-    for p in first + rest:
+    for p in first + _spread(rest):
         if used + len(p) + 1 > budget:
             break
         shown.append(p)
         used += len(p) + 1
-    out = "\n".join(shown) + f"\n[... {len(files) - len(shown)} more files not listed ...]"
+    kept = set(shown)
+    out = "\n".join([p for p in first if p in kept] + [p for p in rest if p in kept])
+    out += (f"\n[... {len(files) - len(shown)} more files not listed, from any of the directories below: "
+            "the list above may show only some of a directory's files ...]")
     dir_text, used = [], 0
     for line in summary:
         if used + len(line) + 1 > limit - budget:
