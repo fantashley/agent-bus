@@ -274,7 +274,9 @@ def open_page(grant: Grant, url: object, part: object = 1) -> dict:
         raise Refused(f"that address isn't opened: {e}") from None
     if not allowed(grant, asked):
         raise Refused("that address wasn't given to you: open only links from your web search, the thread or a page "
-                      "open_page returned, copied exactly")
+                      "open_page returned, copied exactly. A search result's link is its "
+                      "https://vertexaisearch.cloud.google.com/grounding-api-redirect/... address under \"Sources:\", "
+                      "not the page's own address or one in the summary's text")
     page = _kept(grant, asked)
     if page is None:
         if _count(grant, FETCHES_NAME) > MAX_FETCHES:

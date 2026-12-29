@@ -48,8 +48,11 @@ SECRET_NAMES = (".env", ".env.*", ".npmrc", ".yarnrc", ".yarnrc.yml", ".netrc", 
 # Left out when they hold a private key: certificates and test data have these names too.
 KEY_NAMES = ("*.pem", "*.key")
 KEY_BYTES = 1024 * 1024
-# Left out at a directory's top: caches, which a tool then makes in the writable copy.
-CACHES = frozenset({".cache", ".vite", ".turbo"})
+# Left out at a directory's top: caches, which a tool then makes in the writable copy.  Vite writes
+# its bundled config to .vite-temp and leaves the directory behind: as a link to the read-only copy,
+# it kept Vitest from starting (#468).  By name, not every dot directory: some are part of the
+# install (.bin, .pnpm, npm's .store, Prisma's generated .prisma).
+CACHES = frozenset({".cache", ".vite", ".vite-temp", ".turbo"})
 
 
 CHANGED = "it changed while agent-bus copied it"

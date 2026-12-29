@@ -170,6 +170,24 @@ def test_listing_is_capped_and_keeps_the_changed_directories(env):
     assert "vendor/pkg0/ (10 files)" in short and "src/ (2 files)" in short
 
 
+def test_a_cut_listing_takes_files_from_every_directory_and_binary_ones_last(env):
+    """#466: a discussion has no changed files, and generated files that sort first hid all of src/."""
+    icons = [f"src-tauri/icons/android/icon-{i:03d}.png" for i in range(150)]
+    gen = [f"src-tauri/gen/apple/file{i:03d}.xml" for i in range(150)]
+    code = [f"src/{d}/{n}{i:02d}.ts" for d in ("components", "matrix") for n in ("alpha", "beta") for i in range(30)]
+    files = sorted([*icons, *gen, *code, "package.json"])
+    text = snapshot.listing(snapshot.Snapshot(head="h", files=files), limit=4000)
+    listed = text[:text.index("\n[... ")].splitlines()
+    assert listed[0] == "package.json" and listed[1:] == sorted(listed[1:]) and set(listed) <= set(files)
+    by_dir = {d: sum(p.startswith(d) for p in listed) for d in ("src-tauri/gen", "src/components", "src/matrix")}
+    assert min(by_dir.values()) >= 10 and max(by_dir.values()) - min(by_dir.values()) <= 1
+    assert not any(p.endswith(".png") for p in listed) and "src-tauri/icons/android/ (150 files)" in text
+    assert f"{len(files) - len(listed)} more files not listed" in text
+    # With room to spare for the rest, the binary ones are listed too.
+    some = snapshot.listing(snapshot.Snapshot(head="h", files=sorted([*icons, "src/a.ts"])), limit=4000)
+    assert "src/a.ts\n" in some and "icon-000.png" in some
+
+
 # ------------------------------------------------------------------ the review turns
 
 
