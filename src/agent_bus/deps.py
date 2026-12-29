@@ -12,8 +12,9 @@ checked in agent-bus's state, which no command can read:
 and ``link_into`` gives each turn's writable copy of the head a real directory ``<dir>`` whose
 entries are links into the slot.  So a tool can write its cache there (``node_modules/.cache``) and
 no package can be changed; Node resolves a package's own requires from where it really lies, the
-slot (so one that requires a workspace package doesn't find it: the prompt says so); a link to a
-workspace package goes to the head's own code in the copy; and rg, grep -r and find, which don't
+slot (so one that requires a workspace package doesn't find it: the prompt says so).  Of pnpm's store
+(``node_modules/.pnpm``), only the packages that the named directories lead to are copied, at their
+own places in the slot (#469, design t-37af46 P2).  A link to a workspace package goes to the head's own code in the copy; and rg, grep -r and find, which don't
 follow links, don't search the dependencies unless asked to.
 
 What is copied is code nobody here reviewed.  It never leaves the sandboxes, brings no new mount,
@@ -73,6 +74,8 @@ class Deps:
     files: int = 0
     left_out: int = 0      # files and directories that may hold secrets, or tool configuration
     links_out: int = 0     # links that led out of the copied directories and the head
+    store: str = ""        # pnpm's store beside the lockfile, by its path in the checkout
+    reach: set[str] = field(default_factory=set)  # the directories of it that this one's links lead to
     workspace: list[tuple[str, str]] = field(default_factory=list)  # (link in dir, path in the head)
     reason: str = ""
 
@@ -243,12 +246,102 @@ class _Copy:
         self.checkout, self.top, self.cancelled = checkout, top, cancelled
         self.entries = self.bytes = 0
         self.seen: dict[str, tuple] = {}  # each directory copied, as it was when it was read
+        self.stored: dict[str, list[str]] = {}  # each directory of a pnpm store copied, and its links
 
     def tree(self, d: Deps) -> list[str]:
-        """Copy ``d``'s directory; its symlinks, by their paths in the checkout."""
+        """Copy ``d``'s directory, and what it leads to in pnpm's store; its symlinks, by their paths
+        in the checkout.  If that fails, what it added is gone again, and the others have their room."""
+        before, stored = (self.entries, self.bytes), set(self.stored)
+        try:
+            links = self._tree(d, d.dir)
+            todo = [self._in_store(d, rel) for rel in links]
+            while todo:
+                there = todo.pop()
+                if there is None or there in d.reach:
+                    continue
+                d.reach.add(there)
+                if there not in self.stored:
+                    self.stored[there] = []  # so that a failure in it removes it
+                    self.stored[there] = self._tree(d, there)
+                todo += [self._in_store(d, rel) for rel in self.stored[there]]
+            return links
+        except (Skip, OSError):
+            self.forget(d, set(self.stored) - stored)
+            self.entries, self.bytes = before
+            raise
+
+    def _in_store(self, d: Deps, rel: str) -> str | None:
+        """The directory of ``d``'s pnpm store that link ``rel`` leads into (``.pnpm/foo@1.0.0``).
+        Never ``.pnpm/node_modules``, whose links lead to nearly all of it (``hoisted``)."""
+        target = self._target(rel)
+        if not d.store or not target.startswith(d.store + "/"):
+            return None
+        name = target[len(d.store) + 1:].split("/")[0]
+        there = f"{d.store}/{name}"
+        return there if name != "node_modules" and not _hidden(name) \
+            and os.path.isdir(os.path.join(self.checkout, there)) else None
+
+    def _target(self, rel: str) -> str:
+        """Where the link ``rel`` really leads, from the checkout's root."""
+        return os.path.relpath(os.path.realpath(os.path.join(self.checkout, rel)), self.checkout)
+
+    def forget(self, d: Deps, stored: set[str]) -> None:
+        """Remove ``d``'s directory from the copy, and ``stored`` of the pnpm stores; never what else
+        of a store lies in it (codex and antigravity in t-37af46)."""
+        here = os.path.join(self.top, d.dir)
+        gone = [os.path.join(here, n) for n in os.listdir(here) if f"{d.dir}/{n}" != d.store] \
+            if os.path.isdir(here) else []
+        if d.store != f"{d.dir}/.pnpm":
+            gone = [here]
+        for path in [*gone, *(os.path.join(self.top, s) for s in stored)]:
+            if os.path.islink(path) or os.path.isfile(path):
+                os.unlink(path)
+            elif not snapshot.remove(Path(path)):
+                raise OSError(f"{path} could not be removed")
+        for s in stored:
+            self.stored.pop(s, None)
+
+    def hoisted(self, store: str) -> None:
+        """Make the links of ``store``'s own ``node_modules`` that lead to packages which are copied:
+        Node finds there what a package uses without declaring it.  The rest aren't followed, or
+        nearly the whole store would come along (t-37af46).  None at all where they don't fit."""
+        top = f"{store}/node_modules"
+        made: list[tuple[str, str]] = []
+        todo = [top]
+        while todo:
+            here = todo.pop()
+            try:
+                fd = _open(self.checkout, here, _DIR)
+            except OSError:
+                continue
+            try:
+                with os.scandir(fd) as it:
+                    for e in it:
+                        rel = f"{here}/{e.name}"
+                        if e.is_symlink() and not _hidden(e.name):
+                            target = self._target(rel)
+                            if "/".join(target.split("/")[:store.count("/") + 2]) in self.stored \
+                                    and os.path.lexists(os.path.join(self.top, target)):
+                                made.append((rel, target))
+                        elif here == top and e.name.startswith("@") and e.is_dir(follow_symlinks=False):
+                            todo.append(rel)
+            finally:
+                os.close(fd)
+        if self.entries + len(made) > MAX_ENTRIES:
+            return
+        self.entries += len(made)
+        for rel, target in made:
+            self._symlink(rel, target)
+
+    def _symlink(self, rel: str, target: str) -> None:
+        os.makedirs(os.path.dirname(os.path.join(self.top, rel)), mode=0o700, exist_ok=True)
+        os.symlink(os.path.relpath(target, os.path.dirname(rel)), os.path.join(self.top, rel))
+
+    def _tree(self, d: Deps, top: str) -> list[str]:
+        """Copy the directory ``top`` for ``d``; its symlinks.  Not the pnpm store in it."""
         links: list[str] = []
-        os.makedirs(os.path.join(self.top, d.dir), mode=0o700)
-        todo = [d.dir]
+        os.makedirs(os.path.join(self.top, top), mode=0o700, exist_ok=True)
+        todo = [top]
         while todo:
             here = todo.pop()
             fd = _open(self.checkout, here, _DIR)
@@ -256,8 +349,10 @@ class _Copy:
                 self.seen[here] = _state(fd)
                 with os.scandir(fd) as it:
                     for e in it:
-                        self._count()
                         rel = f"{here}/{e.name}"
+                        if d.store and rel == d.store:
+                            continue
+                        self._count()
                         if _hidden(e.name) or (here == d.dir and e.name.lower() in CACHES):
                             d.left_out += e.name.lower() not in CACHES
                         elif e.is_symlink():
@@ -274,10 +369,13 @@ class _Copy:
         return links
 
     def unchanged(self, d: Deps) -> None:
-        """Raises Skip if anything was added to, removed from or renamed in ``d``'s directories since
-        they were read (a file that changed as it was read is ``_file``'s to notice)."""
+        """Raises Skip if anything was added to, removed from or renamed in ``d``'s directories, or
+        in those of pnpm's store it leads to, since they were read (a file that changed as it was
+        read is ``_file``'s to notice)."""
+        depth = d.store.count("/") + 2
         for here, was in self.seen.items():
-            if _within(here, d.dir):
+            if "/".join(here.split("/")[:depth]) in d.reach if d.store and _within(here, d.store) \
+                    else _within(here, d.dir):
                 try:
                     fd = _open(self.checkout, here, _DIR)
                 except OSError:
@@ -291,7 +389,8 @@ class _Copy:
     def _count(self) -> None:
         self.entries += 1
         if self.entries > MAX_ENTRIES:
-            raise Skip(f"the installed dependencies are over agent-bus's cap of {MAX_ENTRIES:,} files")
+            raise Skip(f"the installed dependencies are over agent-bus's cap of {MAX_ENTRIES:,} files, with those "
+                       "named before it: name fewer directories")
         if self.entries % 500 == 0 and self.cancelled():
             raise Skip("the job was cancelled")
 
@@ -308,7 +407,8 @@ class _Copy:
                 src.seek(0)
             self.bytes += st.st_size
             if self.bytes > MAX_BYTES:
-                raise Skip(f"the installed dependencies are over agent-bus's cap of {MAX_BYTES >> 20:,} MiB")
+                raise Skip(f"the installed dependencies are over agent-bus's cap of {MAX_BYTES >> 20:,} MiB, with those "
+                       "named before it: name fewer directories")
             fd = os.open(os.path.join(self.top, rel), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
             with os.fdopen(fd, "wb") as dst:
                 _bytes(src, dst, st.st_size)
@@ -319,14 +419,17 @@ class _Copy:
 
     def link(self, d: Deps, rel: str, given: list[Deps], head: str) -> None:
         """Make the copy of link ``rel``, by where it really leads: a relative link to a file that was
-        copied; for a top-level link (or one in an @scope or .bin) to a path the head has, one for
+        copied, in a given directory or pnpm's store; for a top-level link (or one in an @scope or .bin) to a path the head has, one for
         ``link_into`` to make in each turn's copy; otherwise none."""
-        target = os.path.relpath(os.path.realpath(os.path.join(self.checkout, rel)), self.checkout)
-        if any(_within(target, g.dir) for g in given):
+        target = self._target(rel)
+        if any(_within(target, g.dir) or (g.store and _within(target, g.store)) for g in given):
             if os.path.lexists(os.path.join(self.top, target)):
-                os.symlink(os.path.relpath(target, os.path.dirname(rel)), os.path.join(self.top, rel))
+                self._symlink(rel, target)
             else:
                 d.links_out += 1
+            return
+        if d.store and _within(rel, d.store):  # a package's own link: the slot has nothing for it
+            d.links_out += 1
             return
         inner = os.path.relpath(rel, d.dir)
         top, _, rest = inner.partition("/")
@@ -404,6 +507,15 @@ def _source(checkout: str, head: str, d: Deps, masked: list[str]) -> None:
         raise Skip("it is in, or holds, a path commands can't read")
     if os.path.lexists(os.path.join(head, d.dir)):
         raise Skip("the head has files of its own there")
+    if os.path.basename(d.lockfile) == "pnpm-lock.yaml":
+        d.store = os.path.join(os.path.dirname(d.lockfile), "node_modules", ".pnpm")
+        store = os.path.join(checkout, d.store)
+        if _within(d.dir, d.store):
+            raise Skip("it is in pnpm's own store: name the directory whose links lead there")
+        if os.path.realpath(store) != store:
+            raise Skip("pnpm's store is behind a symlink")
+        if any(_within(store, m) or _within(m, store) for m in masked):
+            raise Skip("pnpm's store is in, or holds, a path commands can't read")
     parent = os.path.dirname(os.path.join(head, d.dir))
     if not os.path.isdir(parent) or os.path.realpath(parent) != parent:
         raise Skip("the head has no directory for it")
@@ -447,8 +559,7 @@ def _collect(top: str, repo: str, head: str, wanted: list[dict], masked: list[st
 
     def drop(d: Deps, why: str) -> None:
         d.reason, d.path = why, None
-        if not snapshot.remove(Path(top, d.dir)):
-            raise OSError(f"{os.path.join(top, d.dir)} could not be removed")
+        copy.forget(d, d.reach - {s for o in out if o.path for s in o.reach} if d.dir in links else set())
 
     for d in out:
         try:
@@ -457,12 +568,7 @@ def _collect(top: str, repo: str, head: str, wanted: list[dict], masked: list[st
                 lock = _read(head, d.lockfile, f"the head's {d.lockfile}")
                 records[d.lockfile] = (lock, *_installed(d.lockfile, lock, checkout))
             d.checked = records[d.lockfile][1]
-            before = copy.entries, copy.bytes
-            try:
-                links[d.dir] = copy.tree(d)
-            except (Skip, OSError):
-                copy.entries, copy.bytes = before  # it goes again, and leaves the others their room
-                raise
+            links[d.dir] = copy.tree(d)
             d.path = os.path.join(top, d.dir)
         except Skip as e:
             drop(d, str(e))
@@ -482,6 +588,14 @@ def _collect(top: str, repo: str, head: str, wanted: list[dict], masked: list[st
     for d in given:
         for rel in links[d.dir]:
             copy.link(d, rel, given, head)
+    linked: set[str] = set()
+    for d in given:
+        for there in sorted(d.reach - linked):
+            for rel in copy.stored[there]:
+                copy.link(d, rel, given, head)
+        linked |= d.reach
+    for store in sorted({d.store for d in given if d.reach}):
+        copy.hoisted(store)
     return out
 
 

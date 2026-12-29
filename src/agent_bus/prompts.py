@@ -849,7 +849,9 @@ DEPS_CHECKED = """
     {lockfile} (an edit made to a package's code since wouldn't show).{left_out}"""
 DEPS_RECORD = """
   - {dir}, at {path}: pnpm's record of its last install is the head's {lockfile}, but the packages
-    themselves weren't compared with it.{left_out}"""
+    themselves weren't compared with it. Of pnpm's store only what the named directories lead to is
+    there: a package may not find one it uses without declaring it, which says nothing about the
+    change.{left_out}"""
 DEPS_UNCHECKED = """
   - {dir}, at {path}: the checkout's {lockfile} is the head's, but what is installed was NOT checked
     against it: confirm a version that matters in the package's own metadata.{left_out}"""

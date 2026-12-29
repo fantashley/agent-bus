@@ -190,6 +190,118 @@ def test_a_pnpm_monorepo_with_nested_installs(tree, env):
     assert ["pnpm's install record differs" in d.reason for d in publish(tree, a, b)] == [True, True]
 
 
+PNPM = {"lockfile": "pnpm-lock.yaml"}
+STORE = "node_modules/.pnpm"
+
+
+@pytest.fixture
+def monorepo(tree):
+    """``tree`` installed by pnpm: the root uses root-dep; packages a (foo, which needs bar and the
+    undeclared ghost and near) and b (bar, big); each package a directory of the store."""
+    repo, head, _ = tree
+    shutil.rmtree(repo / "node_modules")
+    for top in (repo, head):
+        write(top / "pnpm-lock.yaml", "l")
+        write(top / "packages" / "b" / "index.js", "b")
+    write(repo / STORE / "lock.yaml", "l")
+    needs = {"foo": ["bar", "@s/deep"], "bar": ["near"], "near": ["foo"], "@s/deep": [], "big": ["bar"], "ghost": [],
+             "root-dep": []}
+    at = {n: f"{STORE}/{n.replace('/', '+')}@1/node_modules" for n in needs}
+
+    def link(where, name):
+        where = repo / where / name
+        where.parent.mkdir(parents=True, exist_ok=True)
+        where.symlink_to(os.path.relpath(repo / at[name] / name, where.parent))
+    for name, uses in needs.items():
+        write(repo / at[name] / name / "i.js", name)
+        for n in uses:
+            link(at[name], n)
+        link(f"{STORE}/node_modules", name)
+    for i in range(20):
+        write(repo / at["big"] / "big" / f"{i}.js")
+    link("node_modules", "root-dep")
+    link("packages/a/node_modules", "foo")
+    link("packages/b/node_modules", "bar")
+    link("packages/b/node_modules", "big")
+    return {k: {"dir": d, **PNPM} for k, d in (("root", "node_modules"), ("a", "packages/a/node_modules"),
+                                               ("b", "packages/b/node_modules"))}
+
+
+def in_store(tree):
+    return sorted(n for n in os.listdir(f"{tree[2].path}/d/{STORE}") if n != "node_modules")
+
+
+def test_of_pnpms_store_only_what_a_directory_leads_to_is_copied(tree, env, monorepo):
+    """#469: naming one package's node_modules is enough for it, and brings nothing of the others'."""
+    [a] = got = publish(tree, monorepo["a"])
+    assert a.checked == "pnpm" and a.links_out == 0 and in_store(tree) == ["@s+deep@1", "bar@1", "foo@1", "near@1"]
+    copy = copy_of(tree, env, got)
+    foo = copy / "packages" / "a" / "node_modules" / "foo"
+    beside = os.path.dirname(os.path.realpath(foo))  # where Node looks up what foo requires
+    assert (foo / "i.js").read_text() == "foo" and open(f"{beside}/bar/i.js").read() == "bar"
+    assert open(f"{beside}/@s/deep/i.js").read() == "@s/deep"
+    # What a package uses undeclared is found if something leads to it, and only then.
+    hoisted = f"{tree[2].path}/d/{STORE}/node_modules"
+    assert sorted(os.listdir(hoisted)) == ["@s", "bar", "foo", "near"] and open(f"{hoisted}/near/i.js").read() == "near"
+    assert not os.path.lexists(copy / "node_modules")  # the store itself isn't in the copy
+    assert not [p for p, _, _ in os.walk(f"{tree[2].path}/d") if os.stat(p).st_mode & 0o222]
+
+
+def test_directories_share_what_they_lead_to(tree, env, monorepo):
+    got = publish(tree, monorepo["root"], monorepo["b"], monorepo["a"])
+    assert all(d.path for d in got) and in_store(tree) == ["@s+deep@1", "bar@1", "big@1", "foo@1", "near@1",
+                                                           "root-dep@1"]
+    copy = copy_of(tree, env, got)
+    assert (copy / "node_modules" / "root-dep" / "i.js").read_text() == "root-dep"
+    assert (copy / "packages" / "b" / "node_modules" / "big" / "0.js").exists()
+
+
+@pytest.mark.parametrize("over", ["b", "root"])
+def test_a_directory_over_the_cap_takes_only_its_own_packages_with_it(tree, env, monorepo, monkeypatch, over):
+    if over == "root":  # the store lies in the directory that goes
+        (tree[0] / "node_modules" / "big").symlink_to(".pnpm/big@1/node_modules/big")
+    monkeypatch.setattr(deps, "MAX_ENTRIES", 30)
+    a, gone, last = got = publish(tree, monorepo["a"], monorepo[over], monorepo["b" if over == "root" else "root"])
+    assert a.path and gone.path is None and "cap of 30 files" in gone.reason
+    assert (last.path is None) == (over == "root")
+    assert in_store(tree) == ["@s+deep@1", "bar@1", "foo@1", "near@1"] + ["root-dep@1"] * (over == "b")
+    copy = copy_of(tree, env, got)
+    assert (copy / "packages" / "a" / "node_modules" / "foo" / "i.js").read_text() == "foo"
+    assert not os.path.lexists(copy / gone.dir)
+
+
+def test_a_store_package_that_changes_meanwhile_takes_only_those_that_lead_to_it(tree, monorepo, monkeypatch):
+    orig = deps._Copy.tree
+
+    def changing(self, d):
+        out = orig(self, d)
+        if d.dir == monorepo["b"]["dir"]:
+            write(tree[0] / STORE / "big@1" / "node_modules" / "big" / "new.js")
+        return out
+    monkeypatch.setattr(deps._Copy, "tree", changing)
+    a, b, root = publish(tree, monorepo["a"], monorepo["b"], monorepo["root"])
+    assert a.path and root.path and b.reason == deps.CHANGED
+    assert in_store(tree) == ["@s+deep@1", "bar@1", "foo@1", "near@1", "root-dep@1"]
+
+
+def test_what_is_never_shown_isnt_in_pnpms_store_either(tree, env, monorepo):
+    foo = tree[0] / STORE / "foo@1" / "node_modules" / "foo"
+    write(foo / ".env", "s3cret")
+    (foo / "out").symlink_to(write(env["tmp"] / "outside" / "x"))
+    (foo / "ws").symlink_to(tree[0] / "packages" / "b")
+    [a] = publish(tree, monorepo["a"])
+    assert a.path and a.left_out == 1 and a.links_out == 2 and a.workspace == []
+    assert sorted(os.listdir(f"{tree[2].path}/d/{STORE}/foo@1/node_modules/foo")) == ["i.js"]
+    snapshot._empty(tree[2].path)
+    [a] = publish(tree, monorepo["a"], masked=[str(tree[0] / STORE / "foo@1")])
+    assert "pnpm's store is in, or holds, a path commands can't read" in a.reason
+    [inner] = publish(tree, {"dir": f"{STORE}/foo@1/node_modules", **PNPM})
+    assert "it is in pnpm's own store" in inner.reason
+    (tree[0] / STORE).rename(env["tmp"] / "store")
+    (tree[0] / STORE).symlink_to(env["tmp"] / "store")
+    assert "symlink" in publish(tree, monorepo["a"])[0].reason
+
+
 @pytest.mark.parametrize("change, reason", [
     ({"node_modules/foo": {**FOO, "version": "0.9.0"}}, "1 packages differ and 0 are missing, e.g. node_modules/foo"),
     ({"node_modules/foo": {**FOO, "integrity": "sha512-z"}}, "1 packages differ"),

@@ -1633,6 +1633,12 @@ agreed on thread `t-4a3c70`), each with the tracked lockfile that says what is i
   links, so they don't fill with dependencies. The prompt says where it is, what was checked and left
   out, or why it isn't there, and keeps the rule against running the suite. The `review_deps` event
   (`agent-bus tail`) says the same.
+- **pnpm:** a package's `node_modules` holds only links into the store beside the lockfile
+  (`node_modules/.pnpm`), so what it leads to there is copied with it, and nothing else of the store
+  (issue #469, agreed on thread `t-37af46`). In a monorepo, name the `node_modules` of the packages
+  reviewers should be able to test, and of the workspace packages those import; the root's isn't needed for
+  them. What a package uses without declaring it (pnpm's hoisted links) is there only if something named
+  leads to it, and the prompt says so.
 - **Left out:** files named like credentials (`.env`, `.env.*`, `.npmrc`, `.yarnrc`, `.yarnrc.yml`,
   `.netrc`, `.pypirc`, `.git-credentials`, SSH private keys, `*.p12`, `*.pfx`), a `.pem` or `.key` file
   with a private key in it, agent tool configuration (as for read repos), `.cache`, `.vite` and `.turbo`,
@@ -1644,8 +1650,8 @@ agreed on thread `t-4a3c70`), each with the tracked lockfile that says what is i
   exclusions go by name and can't prove that a directory holds no secret, and with web search on, Codex's
   commands can send what they read to a public host. Codex's commands can read your whole
   checkout anyway, ignored files included; for Antigravity and Claude this is new.
-- **Cost:** each pass copies the directories, up to 100,000 files and 1 GiB in all (over it, they are left
-  out), under `~/.local/state/agent-bus-read`, and removes them at its end. A filesystem with reflinks
+- **Cost:** each pass copies the directories, up to 100,000 files and 1 GiB in all (in the order you list
+  them: one that would go over is left out, and the next is tried), under `~/.local/state/agent-bus-read`, and removes them at its end. A filesystem with reflinks
   (btrfs, XFS) shares the bytes.
 - **Who:** the reviewers that run commands, on this machine. When the copy can't be made, they run their
   commands without it.
