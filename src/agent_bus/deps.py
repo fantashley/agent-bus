@@ -142,9 +142,12 @@ def npm_mismatch(head: bytes, record: bytes, lockfile: str) -> str | None:
         return a.get(key) == b.get(key)
 
     def bundled(k: str) -> bool:
-        while have.get(k, {}).get("inBundle"):  # up to the package whose tarball it came in
+        # Up to the package whose tarball it came in.  npm sets inBundle by who depends on it, also on
+        # one it had to fetch because the tarball lacked it: that one has a source of its own (codex-1
+        # on PR #473).
+        while (v := have.get(k, {})).get("inBundle"):
             k, inside, _ = k.rpartition("/node_modules/")
-            if not inside:
+            if not inside or v.get("resolved") or v.get("integrity"):
                 return False
         by = want.get(k, {})
         return bool(k in have and by.get("bundleDependencies") and by.get("integrity") and same(by, have[k]))

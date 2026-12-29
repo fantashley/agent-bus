@@ -240,6 +240,12 @@ def test_a_package_bundled_in_anothers_tarball_is_that_ones(tree):
     assert "3 packages differ" in given(head=no_sum, record=no_sum).reason
     assert "1 packages differ" in given(**{"node_modules/z": {"version": "1", "inBundle": True}}).reason
     assert "1 packages differ" in given(**{"node_modules/foo/node_modules/z": {"version": "1"}}).reason
+    # npm calls one inBundle that it fetched itself, too: nothing in the head's lockfile covers that.
+    b = "node_modules/foo/node_modules/b"
+    for own in ({"integrity": "sha512-b"}, {"resolved": "https://r/b.tgz"}):
+        fetched = {**inner[b], **own}
+        assert "2 packages differ" in given(**{b: fetched}).reason  # and the one nested in it
+        assert "1 packages differ" in given(**{f"{b}/node_modules/c": {**fetched, "version": "4.0.0"}}).reason
     # What is there is still compared with the record.
     write(nm / "foo" / "node_modules" / "b" / "package.json", '{"version": "3.0.1"}')
     assert "isn't what is installed: 1 packages" in given().reason
