@@ -1339,7 +1339,7 @@ class Service:
         refs = t["refs"] or {}
         try:
             conf = cfg.Config.load()  # what the worker will read (as for ``_build_note``)
-            if all(conf.sets(refs["repo"], k) for k in ("review_path", "review_deps")) \
+            if not reviewtools.applies(conf, refs["repo"]) \
                     or not any(self._runs_commands(conf, r, refs["repo"]) for r in reviewers):
                 return {}
             gaps = reviewtools.missing(conf, refs["repo"], reviewtools.files_at(refs["repo"], refs["head_commit_id"]))

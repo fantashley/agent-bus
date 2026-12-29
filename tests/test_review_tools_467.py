@@ -1,6 +1,7 @@
 """#467: a repo whose reviewers run commands but have no test tools or dependencies, because nobody
 set ``review_path`` or ``review_deps`` for it, is named to whoever requests a review, and in doctor."""
 import json
+import os
 import subprocess
 
 import pytest
@@ -72,6 +73,31 @@ def test_nothing_is_said_without_snapshots_which_commands_need(env, no_spawn):
     conf = env["tmp"] / "config" / "agent-bus" / "config.json"
     conf.write_text(json.dumps({**json.loads(conf.read_text()), "max_snapshot_bytes": 0}))
     assert "reviewer_tools" not in request(env, "go.mod")[-1]
+    assert reviewtools.survey(cfg.Config.load()) == []
+
+
+@pytest.mark.parametrize("off", [{"max_snapshot_bytes": 0}, {"repos": []}])
+def test_nothing_is_looked_at_where_reviewers_run_no_commands(env, no_spawn, monkeypatch, off):
+    opt_in(env)
+    conf = env["tmp"] / "config" / "agent-bus" / "config.json"
+    data = {**json.loads(conf.read_text()), **off}
+    if "repos" in off:
+        data["repos"] = [str(env["tmp"])]
+    conf.write_text(json.dumps(data))
+    looked = []
+    monkeypatch.setattr(reviewtools, "files_at", lambda *a: looked.append(a) or [])
+    monkeypatch.setattr(Service, "_runs_commands", staticmethod(lambda *a: looked.append(a) or True))
+    request(env, "go.mod")
+    reviewtools.survey(cfg.Config.load())
+    assert looked == []
+
+
+def test_a_name_that_isnt_utf8_can_be_printed(env, monkeypatch):
+    opt_in(env)
+    git_repo(env["repo"])
+    monkeypatch.setattr(reviewtools, "files_at", lambda *a: [os.fsdecode(b"\xff/go.mod")])
+    [gap] = reviewtools.survey(cfg.Config.load())
+    assert gap["missing"] == {"review_path": "\\xff/go.mod"} and str(gap).encode()
 
 
 def test_the_retry_of_a_dead_first_pass_says_nothing_again(env, no_spawn):
@@ -83,12 +109,14 @@ def test_the_retry_of_a_dead_first_pass_says_nothing_again(env, no_spawn):
     assert again["job"]["id"] != res["job"]["id"] and again["thread"]["round"] == 1 and "reviewer_tools" not in again
 
 
-def test_the_files_looked_at_are_the_roots_and_one_directory_down(env):
+def test_the_files_looked_at_are_the_roots_and_one_directory_down(env, monkeypatch):
     base, commit = git_repo(env["repo"])
     track(env["repo"], "go.mod", "web/yarn.lock", "*/x", "a/b/go.mod", "tests/go.mod")
     head = commit("one\n")
     assert sorted(reviewtools.files_at(str(env["repo"]), head)) == ["*/x", "a.txt", "go.mod", "web/yarn.lock"]
     assert reviewtools.files_at(str(env["repo"]), "f" * 40) == []
+    monkeypatch.setenv("GIT_GLOB_PATHSPECS", "1")  # git refuses it beside GIT_LITERAL_PATHSPECS
+    assert "web/yarn.lock" in reviewtools.files_at(str(env["repo"]), head)
     subprocess.run(["git", "config", "remote.o.promisor", "true"], cwd=env["repo"], check=True)
     assert reviewtools.files_at(str(env["repo"]), head) == []  # git might fetch
 

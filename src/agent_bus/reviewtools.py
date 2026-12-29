@@ -41,12 +41,19 @@ def _lockfiles(files: Iterable[str]) -> list[str]:
     return sorted(found, key=lambda p: (p.count("/"), p))
 
 
+def applies(config: cfg.Config, repo: str) -> bool:
+    """Whether reviewers may run commands in ``repo`` (``peer_commands``, and only in a snapshot) while
+    no entry covering it has one of the settings: only then is anything looked at
+    (antigravity-1 on PR #472)."""
+    return config.peer_commands(repo) and config.max_snapshot_bytes > 0 \
+        and not (config.sets(repo, "review_path") and config.sets(repo, "review_deps"))
+
+
 def missing(config: cfg.Config, repo: str, files: Iterable[str]) -> dict[str, str]:
     """The settings no entry covering ``repo`` has, of those its tracked ``files`` call for, each
     with the lockfile that does: {"review_path": "go.mod"}.  Empty where its reviewers run no
-    commands (``peer_commands``, and only in a snapshot).  An empty list in the config is a choice,
-    and says nothing."""
-    if not config.peer_commands(repo) or config.max_snapshot_bytes <= 0:
+    commands.  An empty list in the config is a choice, and says nothing."""
+    if not applies(config, repo):
         return {}
     found = _lockfiles(files)
     out = {}
@@ -64,6 +71,8 @@ def files_at(repo: str, commit: str) -> list[str]:
     env = snapshot._git_env(repo)
     if env is None or snapshot.partial_clone(repo, GIT_S):
         return []
+    # Git refuses GIT_LITERAL_PATHSPECS beside the others (antigravity-3).
+    env = {k: v for k, v in env.items() if not (k.startswith("GIT_") and k.endswith("_PATHSPECS"))}
 
     def entries(*paths: str) -> list[tuple[str, str]]:  # (type, path)
         out = subprocess.run(["git", "ls-tree", "-z", "--full-tree", f"{commit}^{{tree}}", "--", *paths], cwd=repo,
@@ -112,13 +121,14 @@ def _repos(config: cfg.Config) -> list[str]:
 
 def survey(config: cfg.Config) -> list[dict]:
     """Every allow-listed repo with something ``missing`` at its checked-out commit, for doctor:
-    [{"repo", "missing"}]."""
-    repos = [r for r in _repos(config) if config.peer_commands(r)
-             and not (config.sets(r, "review_path") and config.sets(r, "review_deps"))]
+    [{"repo", "missing"}], its paths escaped, to be printed (antigravity-2)."""
+    if config.max_snapshot_bytes <= 0:
+        return []
+    repos = [r for r in _repos(config) if applies(config, r)]
 
     def look(repo: str) -> dict[str, str]:
         state, ids = snapshot.resolve_rev(repo, None)
         return missing(config, repo, files_at(repo, ids[0])) if state == "found" else {}
 
     with ThreadPoolExecutor(max_workers=8) as pool:
-        return [{"repo": r, "missing": gaps} for r, gaps in zip(repos, pool.map(look, repos)) if gaps]
+        return [{"repo": snapshot.escaped(r), "missing": {k: snapshot.escaped(p) for k, p in gaps.items()}} for r, gaps in zip(repos, pool.map(look, repos)) if gaps]
