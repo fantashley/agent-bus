@@ -1491,7 +1491,10 @@ def report(bus, conf: Config, repo: str, only: str | None = None) -> dict:
             agents[name] = {"available": False, "reason": v["reason"]}
             continue
         agents[name] = {"available": True, **inspect(bus, conf, name, repo)}
+    from . import reviewtools
     return {"checkout": repo, "passive": True, "agents": agents,
+            # About the repos, not one agent (#467).
+            **({"reviewer_tools": reviewtools.survey(conf)} if only is None else {}),
             "failed": sum(len(a.get("failed_checks", [])) for a in agents.values())}
 
 
@@ -1586,6 +1589,12 @@ def format_report(rep: dict) -> str:
             if g.get("changed"):
                 lines.append(f"               run `agent-bus doctor --live --agent {name}`, then retry")
         lines.append("")
+    if rep.get("reviewer_tools"):
+        lines.append("Reviewers run commands in these repos, but may lack test tools or dependencies: their `repos` "
+                     "entries in the config don't set")
+        for r in rep["reviewer_tools"]:
+            lines.append(f"  {r['repo']}: " + ", ".join(f"{k} ({lock})" for k, lock in r["missing"].items()))
+        lines.append("  (README: \"Test tools for reviewers\"; an empty list says it is left out on purpose)")
     # Names, paths and details can come from a checkout's own files: no terminal controls.
     return "\n".join(printable(line) for line in lines).rstrip() + "\n"
 

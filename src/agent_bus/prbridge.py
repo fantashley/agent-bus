@@ -1284,6 +1284,7 @@ def cmd_review(bus: Bus, url: str, checkout: str, reviewers: list[str] | None = 
         info = pr_info(store.host, store.repo, store.pr)
         if info.get("state") != "OPEN":
             raise Fail(f"{store.label} is {str(info.get('state')).lower()}")
+        tools = ""
         if adopt:
             if adopt in earlier or retired(bus, adopt):
                 raise Fail(f"{adopt} is an earlier review of a pull request reviewed again since: a new review "
@@ -1314,6 +1315,8 @@ def cmd_review(bus: Bus, url: str, checkout: str, reviewers: list[str] | None = 
                 raise Fail(f"the review request returned {thread}, an earlier review of {store.label}")
             note = (f"started {thread}: {', '.join(reviewers)} review {store.label} at {head[:12]}"
                     + (f" (again, after {earlier[-1]})" if earlier else ""))
+            if res.get("reviewer_tools"):  # (#467)
+                tools = f"\nnote: {res['reviewer_tools']}"
         by = actor(bus) if adopt or old is not None else None
         state = new_state(store.host, store.repo, store.pr, thread, co, info["baseRefName"], base, head)
         try:
@@ -1329,7 +1332,7 @@ def cmd_review(bus: Bus, url: str, checkout: str, reviewers: list[str] | None = 
         except Exception as e:
             raise Fail(f"{note}, but recording it failed ({e}): map it with `agent-bus pr review {store.url} "
                        f"--checkout {shlex.quote(co)} --adopt {thread}`") from e
-    out = f"{note}\nnext: `agent-bus tail {thread}`; once every reviewer has a verdict, `agent-bus pr draft {store.url}`"
+    out = f"{note}{tools}\nnext: `agent-bus tail {thread}`; once every reviewer has a verdict, `agent-bus pr draft {store.url}`"
     if watch:
         from . import prwatch
         try:  # under the lock again, and only for this review (it could have been finished and restarted since)
