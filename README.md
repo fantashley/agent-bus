@@ -1619,7 +1619,7 @@ agreed on thread `t-4a3c70`), each with the tracked lockfile that says what is i
 - **Only when it matches the head:** by the lockfile's name. `package-lock.json` or
   `npm-shrinkwrap.json`: npm's own record of what it installed (`node_modules/.package-lock.json`, beside
   the lockfile) must list the head's packages at the same versions and integrity, but for those the
-  lockfile marks optional, and the packages there must be the ones it lists, each at that version by its own
+  lockfile marks optional and those bundled in the tarball of a package it lists, and the packages there must be the ones it lists, each at that version by its own
   `package.json`, or for a workspace package a link to it. `pnpm-lock.yaml`: pnpm's record (`node_modules/.pnpm/lock.yaml`) must be the head's
   lockfile; the packages themselves aren't compared, and the reviewer is told so. Any other (`yarn.lock`, another ecosystem's): the checkout's lockfile must be the
   head's, byte for byte, and the reviewer is told that what is installed was **not** checked against
