@@ -908,6 +908,10 @@ class Config:
         setting = [e for e in self._covering(repo) if key in e] if self.peer_commands(repo) else []
         return max(setting, key=lambda e: len(os.path.realpath(os.path.expanduser(e["path"]))))[key] if setting else []
 
+    def sets(self, repo: str | os.PathLike, key: str) -> bool:
+        """Whether any entry covering ``repo`` has ``key``, an empty list included (#467)."""
+        return any(key in e for e in self._covering(repo))
+
     def review_deps(self, repo: str | os.PathLike) -> list[dict]:
         """The ignored directories of installed dependencies a review turn that runs commands in
         ``repo`` may read, each with the lockfile that governs it (#445, deps.py):

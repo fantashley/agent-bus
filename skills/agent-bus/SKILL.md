@@ -123,6 +123,11 @@ Peers start cold: they know only what you give them and what they find in the re
 - **Backtick code names** (`request_review`, `MAX_CHARS`) in a question, `focus`, `testing` and
   notes (and a discussion's evidence): a peer that can't search (Antigravity) is told where the
   backticked ones are used and defined, and only those.
+- **Reviewers' test tools come from the user's config.** Where reviewers run commands, a `repos`
+  entry's `review_path` names directories with the project's test tools (Node, Go, pytest), and
+  `review_deps` its installed dependencies (`node_modules` with its lockfile). When a new review's
+  result has `reviewer_tools`, one is missing: tell the user, whose config sets it, and go on with
+  the review meanwhile.
 - **For a review, state what the change must do.** Put a one-to-three line summary of the
   issue's acceptance criteria in `focus`, so the reviewer can check the change against them,
   not a retelling of the commit message.
