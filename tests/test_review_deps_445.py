@@ -260,9 +260,9 @@ def test_directories_share_what_they_lead_to(tree, env, monorepo):
 def test_a_directory_over_the_cap_takes_only_its_own_packages_with_it(tree, env, monorepo, monkeypatch, over):
     if over == "root":  # the store lies in the directory that goes
         (tree[0] / "node_modules" / "big").symlink_to(".pnpm/big@1/node_modules/big")
-    monkeypatch.setattr(deps, "MAX_ENTRIES", 30)
+    monkeypatch.setattr(deps, "MAX_ENTRIES", 40)
     a, gone, last = got = publish(tree, monorepo["a"], monorepo[over], monorepo["b" if over == "root" else "root"])
-    assert a.path and gone.path is None and "cap of 30 files" in gone.reason
+    assert a.path and gone.path is None and "cap of 40 files" in gone.reason
     assert (last.path is None) == (over == "root")
     assert in_store(tree) == ["@s+deep@1", "bar@1", "foo@1", "near@1"] + ["root-dep@1"] * (over == "b")
     copy = copy_of(tree, env, got)
@@ -282,6 +282,83 @@ def test_a_store_package_that_changes_meanwhile_takes_only_those_that_lead_to_it
     a, b, root = publish(tree, monorepo["a"], monorepo["b"], monorepo["root"])
     assert a.path and root.path and b.reason == deps.CHANGED
     assert in_store(tree) == ["@s+deep@1", "bar@1", "foo@1", "near@1", "root-dep@1"]
+
+
+@pytest.mark.parametrize("refused", ["masked", "in the store", "another lockfile"])
+def test_a_refused_directory_takes_nothing_of_an_earlier_ones(tree, env, monorepo, refused):
+    """codex-1 on PR #474: also when it holds the store."""
+    masked, bad = [], monorepo["root"]
+    if refused == "masked":
+        masked = [str(write(tree[0] / "node_modules" / "private" / "x"))]
+    elif refused == "in the store":
+        bad = {"dir": f"{STORE}/foo@1/node_modules", **PNPM}
+    else:
+        for top in tree[:2]:
+            write(top / "yarn.lock", "y")
+        bad = {"dir": "node_modules", "lockfile": "yarn.lock"}
+    a, gone = got = publish(tree, monorepo["a"], bad, masked=masked)
+    assert a.path and gone.path is None and gone.reason
+    foo = copy_of(tree, env, got) / "packages" / "a" / "node_modules" / "foo"
+    assert (foo / "i.js").read_text() == "foo" and (foo / ".." / "bar" / "i.js").exists()
+    if refused == "another lockfile":  # and the other way round
+        snapshot._empty(tree[2].path)
+        root, a = publish(tree, bad, monorepo["a"])
+        assert root.path and "another lockfile" in a.reason and "foo@1" in in_store(tree)
+
+
+def test_a_store_package_gone_meanwhile_is_missed_by_all_that_lead_to_it(tree, monorepo, monkeypatch):
+    orig = deps._Copy.tree
+
+    def moving(self, d):
+        out = orig(self, d)
+        if d.dir == monorepo["a"]["dir"]:
+            (tree[0] / STORE / "bar@1").rename(tree[0] / STORE / "elsewhere")
+        return out
+    monkeypatch.setattr(deps._Copy, "tree", moving)
+    a, b, root = publish(tree, monorepo["a"], monorepo["b"], monorepo["root"])
+    assert a.reason == b.reason == deps.CHANGED and root.path and in_store(tree) == ["root-dep@1"]
+
+
+def test_a_link_that_leads_elsewhere_meanwhile_is_a_change(tree, monorepo, monkeypatch):
+    """codex-3 on PR #474: through an alias in neither the directory nor the package."""
+    link, alias = tree[0] / "packages" / "a" / "node_modules" / "foo", tree[0] / STORE / "node_modules" / "foo"
+    link.unlink()
+    link.symlink_to(alias)
+    orig = deps._Copy.tree
+
+    def turning(self, d):
+        out = orig(self, d)
+        alias.unlink()
+        alias.symlink_to(tree[0] / STORE / "big@1" / "node_modules" / "big")
+        return out
+    monkeypatch.setattr(deps._Copy, "tree", turning)
+    assert publish(tree, monorepo["a"])[0].reason == deps.CHANGED
+
+
+def test_every_entry_made_counts_towards_the_cap(tree, monorepo, monkeypatch):
+    [a] = publish(tree, monorepo["a"])
+    made = sum(len(dirs) + len(files) for _, dirs, files in os.walk(f"{tree[2].path}/d"))
+    snapshot._empty(tree[2].path)
+    monkeypatch.setattr(deps, "MAX_ENTRIES", made)
+    assert a.path and publish(tree, monorepo["a"])[0].path
+    assert os.path.isdir(f"{tree[2].path}/d/{STORE}/node_modules")
+    snapshot._empty(tree[2].path)
+    monkeypatch.setattr(deps, "MAX_ENTRIES", made - 1)  # no room for the hoisted links
+    assert publish(tree, monorepo["a"])[0].path and not os.path.exists(f"{tree[2].path}/d/{STORE}/node_modules")
+
+
+def test_what_a_shared_package_left_out_is_told_by_one_that_is_given(tree, monorepo, monkeypatch):
+    write(tree[0] / STORE / "bar@1" / "node_modules" / "bar" / ".env", "s3cret")
+    orig = deps._Copy.tree
+
+    def changing(self, d):
+        out = orig(self, d)
+        if d.dir == monorepo["a"]["dir"]:
+            write(tree[0] / "packages" / "a" / "node_modules" / "new")
+        return out
+    monkeypatch.setattr(deps._Copy, "tree", changing)
+    a, b = publish(tree, monorepo["a"], monorepo["b"])
+    assert a.path is None and b.path and b.left_out == 1
 
 
 def test_what_is_never_shown_isnt_in_pnpms_store_either(tree, env, monorepo):
