@@ -1102,8 +1102,7 @@ def listing(snap: Snapshot, limit: int = MAX_LISTING) -> str:
         used += len(p) + 1
     kept = set(shown)
     out = "\n".join([p for p in first if p in kept] + [p for p in rest if p in kept])
-    out += (f"\n[... {len(files) - len(shown)} more files not listed, from any of the directories below: "
-            "the list above may show only some of a directory's files ...]")
+    out += f"\n[... {len(files) - len(shown)} more files not listed; a directory shown above may hold more ...]"
     dir_text, used = [], 0
     for line in summary:
         if used + len(line) + 1 > limit - budget:
