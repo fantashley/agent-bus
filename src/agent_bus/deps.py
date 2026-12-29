@@ -134,7 +134,8 @@ def _packages(text: bytes, what: str) -> dict[str, dict]:
 def npm_mismatch(head: bytes, record: bytes, lockfile: str) -> str | None:
     """How what npm installed (``node_modules/.package-lock.json``) differs from the head's
     lockfile, or None.  A package the lockfile marks optional may be missing: npm skips one for
-    another platform."""
+    another platform.  One that came inside another's tarball (``inBundle``) may be in the record
+    alone: npm's lockfile often names only the package that brought it, whose integrity covers it (#471)."""
     want, have = _packages(head, f"the head's {lockfile}"), _packages(record, "npm's install record")
 
     def same(a: dict, b: dict) -> bool:
@@ -143,7 +144,19 @@ def npm_mismatch(head: bytes, record: bytes, lockfile: str) -> str | None:
         key = "integrity" if a.get("integrity") or b.get("integrity") else "resolved"
         return a.get(key) == b.get(key)
 
-    differs = sorted(k for k, v in have.items() if k not in want or not same(want[k], v))
+    def bundled(k: str) -> bool:
+        # Up to the package whose tarball it came in.  npm sets inBundle by who depends on it, also on
+        # one it had to fetch because the tarball lacked it: that one has a source of its own (codex-1
+        # on PR #473).
+        while (v := have.get(k, {})).get("inBundle"):
+            k, inside, _ = k.rpartition("/node_modules/")
+            if not inside or v.get("resolved") or v.get("integrity"):
+                return False
+        by = want.get(k, {})
+        return bool(k in have and by.get("bundleDependencies") and by.get("integrity") and same(by, have[k]))
+
+    differs = sorted(k for k, v in have.items()
+                     if not (same(want[k], v) if k in want else v.get("inBundle") and bundled(k)))
     missing = sorted(k for k, v in want.items() if k not in have and not v.get("optional"))
     if not (differs or missing):
         return None
