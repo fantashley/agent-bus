@@ -265,6 +265,8 @@ class _Copy:
     def tree(self, d: Deps) -> _Tree:
         """Copy ``d``'s directory, and what it leads to in pnpm's store.  If that fails, what it added
         is gone again, and the others have their room."""
+        if any(_within(d.dir, s) for s in self.stored):
+            raise Skip("it is in pnpm's own store: name the directory whose links lead there")
         before, stored = (self.entries, self.bytes), set(self.stored)
         try:
             own = self._tree(d, d.dir)
@@ -282,8 +284,8 @@ class _Copy:
                 todo += [self._in_store(d, rel) for rel in self.stored[there].links]
             return own
         except (Skip, OSError):
-            self.forget(d, set(self.stored) - stored)
             self.entries, self.bytes = before
+            self.forget(d, set(self.stored) - stored)
             raise
 
     def _in_store(self, d: Deps, rel: str) -> str | None:
@@ -305,13 +307,12 @@ class _Copy:
 
     def forget(self, d: Deps, stored: set[str]) -> None:
         """Remove what ``tree`` copied for ``d`` alone: its directory, and ``stored`` of the pnpm
-        stores.  Never the other packages of a store that lies in it (codex-1 on PR #474)."""
+        stores.  Never the other packages of a store that lies in it (codex-1 on PR #474).  The
+        directories above them stay, if empty: they may be another's (antigravity-2)."""
         for s in stored:
             self.stored.pop(s, None)
         for rel in [d.dir, *stored]:
             self._remove(rel)
-            while (rel := os.path.dirname(rel)) and not any(os.scandir(os.path.join(self.top, rel))):
-                os.rmdir(os.path.join(self.top, rel))
 
     def _remove(self, rel: str) -> None:
         """Remove ``rel`` from the copy, but for the packages in ``stored``."""
@@ -353,7 +354,7 @@ class _Copy:
             finally:
                 os.close(fd)
         size = len(made) + len({top, *(os.path.dirname(rel) for rel, _ in made)})
-        if not made or self.entries + size > MAX_ENTRIES:
+        if not made or self.entries + size > MAX_ENTRIES or os.path.lexists(os.path.join(self.top, top)):
             return
         self.entries += size
         for rel, target in made:

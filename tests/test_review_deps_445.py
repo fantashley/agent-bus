@@ -349,6 +349,57 @@ def test_every_entry_made_counts_towards_the_cap(tree, monorepo, monkeypatch):
     assert publish(tree, monorepo["a"])[0].path and not os.path.exists(f"{tree[2].path}/d/{STORE}/node_modules")
 
 
+def test_a_directory_over_the_cap_says_so_wherever_it_stops(tree, env, monorepo, monkeypatch):
+    """Wherever the copy stops (antigravity-1 on PR #474), and the next one has the room again."""
+    write(tree[0] / "packages" / "small" / "node_modules" / "x.js")
+    write(tree[1] / "packages" / "small" / "index.js")
+    small = {"dir": "packages/small/node_modules", **PNPM}
+    for cap in range(4, 60):
+        monkeypatch.setattr(deps, "MAX_ENTRIES", cap)
+        first, last = got = publish(tree, monorepo["root" if cap % 2 else "b"], small)
+        assert first.path or last.path and f"cap of {cap} files" in first.reason, cap
+        shutil.rmtree(copy_of(tree, env, got))
+        snapshot._empty(tree[2].path)
+
+
+@pytest.mark.parametrize("why", ["cap", "changed"])
+def test_a_given_root_without_packages_of_its_own_stays(tree, env, monorepo, monkeypatch, why):
+    """antigravity-2 on PR #474: it is empty but for the store, which another's failure empties."""
+    link = tree[0] / "node_modules" / "root-dep"
+    link.unlink()
+    link.symlink_to(tree[0] / "packages" / "b")
+    orig = deps._Copy.tree
+
+    def changing(self, d):
+        out = orig(self, d)
+        if d.dir == monorepo["a"]["dir"]:
+            write(tree[0] / STORE / "foo@1" / "node_modules" / "new")
+        return out
+    if why == "cap":
+        monkeypatch.setattr(deps, "MAX_ENTRIES", 12)
+    else:
+        monkeypatch.setattr(deps._Copy, "tree", changing)
+    root, a = got = publish(tree, monorepo["root"], monorepo["a"])
+    assert root.path and a.path is None and ("cap" if why == "cap" else deps.CHANGED) in a.reason
+    assert (copy_of(tree, env, got) / "node_modules" / "root-dep" / "index.js").read_text() == "b"
+
+
+@pytest.mark.parametrize("inside", ["node_modules", "foo@1/node_modules"])
+def test_a_directory_in_the_store_named_with_another_lockfile_harms_no_other(tree, env, monorepo, inside):
+    for top in tree[:2]:
+        write(top / "yarn.lock", "y")
+    odd = {"dir": f"{STORE}/{inside}", "lockfile": "yarn.lock"}
+    write(tree[1] / "node_modules" / ".pnpm" / "foo@1" / "keep")  # the head must have a directory for it
+    for order in ([odd, monorepo["a"]], [monorepo["a"], odd]):
+        got = {d.dir: d for d in publish(tree, *order)}
+        a = got[monorepo["a"]["dir"]]
+        assert a.path or "another lockfile" in a.reason
+        if a.path:
+            link = os.path.realpath(tree[2].path + "/d/packages/a/node_modules/foo/i.js")
+            assert open(link).read() == "foo" and os.path.exists(os.path.dirname(link) + "/../bar/i.js")
+        snapshot._empty(tree[2].path)
+
+
 def test_what_a_shared_package_left_out_is_told_by_one_that_is_given(tree, monorepo, monkeypatch):
     write(tree[0] / STORE / "bar@1" / "node_modules" / "bar" / ".env", "s3cret")
     orig = deps._Copy.tree
