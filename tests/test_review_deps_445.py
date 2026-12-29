@@ -124,6 +124,7 @@ def test_a_malformed_setting_is_refused_when_the_config_loads(env, value):
 
 
 def test_the_copy_has_the_packages_read_only_and_the_heads_own_workspace_code(tree, env):
+    write(tree[0] / "node_modules" / ".vite-temp" / "vite.config.ts.timestamp-1.mjs")
     [d] = publish(tree)
     assert d.checked == "npm" and d.path == f"{tree[2].path}/d/node_modules" and (d.left_out, d.links_out) == (0, 0)
     copy = copy_of(tree, env, [d])
@@ -135,6 +136,7 @@ def test_the_copy_has_the_packages_read_only_and_the_heads_own_workspace_code(tr
     # The workspace package is the head's, not the live checkout's.
     assert (nm / "@o" / "a" / "index.js").read_text() == "head\n"
     write(nm / ".cache" / "x")  # a tool's cache, in the writable copy only
+    write(nm / ".vite-temp" / "vite.config.ts.timestamp-2.mjs")  # though the checkout has one (#468)
     assert not os.path.exists(f"{d.path}/.cache") and not (tree[0] / "node_modules" / ".cache").exists()
     # A search of the copy doesn't go into them.
     # An installed package that requires the workspace's own isn't served one: the prompt says so.

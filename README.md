@@ -1641,8 +1641,8 @@ agreed on thread `t-4a3c70`), each with the tracked lockfile that says what is i
   leads to it, and the prompt says so.
 - **Left out:** files named like credentials (`.env`, `.env.*`, `.npmrc`, `.yarnrc`, `.yarnrc.yml`,
   `.netrc`, `.pypirc`, `.git-credentials`, SSH private keys, `*.p12`, `*.pfx`), a `.pem` or `.key` file
-  with a private key in it, agent tool configuration (as for read repos), `.cache`, `.vite` and `.turbo`,
-  sockets and devices, and links that lead anywhere else, such as one made by `npm link`. A directory
+  with a private key in it, agent tool configuration (as for read repos), `.cache`, `.vite`, `.vite-temp`
+  and `.turbo`, sockets and devices, and links that lead anywhere else, such as one made by `npm link`. A directory
   behind a symlink, in or holding a path commands can't read, or with files the head tracks isn't given.
 - **Before you turn it on:** this is code nobody reviewed, and a reviewer may run it. It runs in the same
   sandbox as the reviewed head's code does, with nothing opened for it, but it is more code to trust that
