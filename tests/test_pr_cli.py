@@ -105,6 +105,17 @@ def start(env, gh, capsys):
     return tid
 
 
+def test_opening_a_review_names_reviewers_missing_tools(env, gh, capsys, monkeypatch):
+    from agent_bus import reviewtools
+    monkeypatch.setattr(reviewtools, "files_at", lambda *a: ["go.mod"])
+    conf = env["tmp"] / "config" / "agent-bus" / "config.json"
+    data = json.loads(conf.read_text())
+    conf.write_text(json.dumps({**data, "repos": [{"path": str(env["tmp"]), "peer_commands": True}]}))
+    rc, out, err = run(capsys, "pr", "review", URL, "--checkout", str(gh["checkout"]), "--reviewers", "codex,antigravity")
+    assert rc == 0, err
+    assert "\nnote: Reviewers of this repo run commands" in out and "`review_path`" in out and "\nnext: " in out  # #467
+
+
 # ------------------------------------------------------------------ the lifecycle
 
 

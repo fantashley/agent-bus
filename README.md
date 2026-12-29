@@ -1600,7 +1600,8 @@ beforehand in whatever way suits the project (issue #307, agreed on thread t-d5a
   result), if its reviewers run commands, the head tracks a lockfile at its root or one directory
   down (`package-lock.json`, `pnpm-lock.yaml`, `go.mod`, `uv.lock`, `Cargo.lock` and the like) and no entry covering the
   repo sets `review_path`; the same for `review_deps` (next section) with npm's and pnpm's lockfiles.
-  `agent-bus doctor` lists every such repo. An empty list says it is left out on purpose, and quiets both (#467).
+  `agent-bus doctor` lists every such repo, but not a partial clone, whose files git might have to
+  fetch. An empty list says it is left out on purpose, and quiets both (#467).
 
 ### Installed dependencies for reviewers
 

@@ -11,6 +11,7 @@ from agent_bus.db import HUMAN
 from agent_bus.service import Service
 from agent_bus.worker import Worker
 
+from test_dead_worker_retry import die
 from test_peer_commands import opt_in
 from test_read_repos import set_repos
 from test_review_rounds import git_repo
@@ -66,6 +67,32 @@ def test_nothing_is_said_where_nothing_is_missing(env, no_spawn, entry, files, r
     assert "reviewer_tools" not in request(env, *files, reviewers=reviewers)[-1]
 
 
+def test_nothing_is_said_without_snapshots_which_commands_need(env, no_spawn):
+    opt_in(env)
+    conf = env["tmp"] / "config" / "agent-bus" / "config.json"
+    conf.write_text(json.dumps({**json.loads(conf.read_text()), "max_snapshot_bytes": 0}))
+    assert "reviewer_tools" not in request(env, "go.mod")[-1]
+
+
+def test_the_retry_of_a_dead_first_pass_says_nothing_again(env, no_spawn):
+    opt_in(env)
+    svc, base, head, _, res = request(env, "go.mod", reviewers=("codex", "claude"))
+    assert "reviewer_tools" in res
+    die(env["bus"], res["thread"]["id"])
+    again = svc.request_review(None, str(env["repo"]), base, head, reviewers=["codex", "claude"])
+    assert again["job"]["id"] != res["job"]["id"] and again["thread"]["round"] == 1 and "reviewer_tools" not in again
+
+
+def test_the_files_looked_at_are_the_roots_and_one_directory_down(env):
+    base, commit = git_repo(env["repo"])
+    track(env["repo"], "go.mod", "web/yarn.lock", "*/x", "a/b/go.mod", "tests/go.mod")
+    head = commit("one\n")
+    assert sorted(reviewtools.files_at(str(env["repo"]), head)) == ["*/x", "a.txt", "go.mod", "web/yarn.lock"]
+    assert reviewtools.files_at(str(env["repo"]), "f" * 40) == []
+    subprocess.run(["git", "config", "remote.o.promisor", "true"], cwd=env["repo"], check=True)
+    assert reviewtools.files_at(str(env["repo"]), head) == []  # git might fetch
+
+
 def test_missing_goes_by_the_covering_entries_and_the_projects_own_lockfiles(env):
     repo, parent = str(env["repo"]), {"path": str(env["tmp"]), "peer_commands": True}
     look = lambda *files: reviewtools.missing(cfg.Config.load(), repo, files)  # noqa: E731
@@ -92,10 +119,11 @@ def test_doctor_lists_the_repos_an_entry_or_its_parent_allows(env, capsys):
         subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "lock"], cwd=top / name,
                        check=True)
     (top / "plain").mkdir()
+    subprocess.run(["git", "clone", "-q", "--bare", str(top / "app"), str(top / "bare.git")], check=True)
     set_repos(env, [str(env["repo"]), {"path": str(top), "peer_commands": True},
                     {"path": str(top / "tool"), "review_path": []}, str(env["tmp"] / "gone")])
-    want = [{"repo": str(top / "app"), "missing": {"review_path": "package-lock.json",
-                                                   "review_deps": "package-lock.json"}}]
+    want = [{"repo": str(top / name), "missing": {"review_path": "package-lock.json",
+                                                  "review_deps": "package-lock.json"}} for name in ("app", "bare.git")]
     assert cli.main(["doctor", "--json", "--repo", str(env["repo"])]) == 0
     assert json.loads(capsys.readouterr().out)["reviewer_tools"] == want
     assert cli.main(["doctor", "--repo", str(env["repo"])]) == 0

@@ -1333,14 +1333,13 @@ class Service:
         """A ``reviewer_tools`` note on the request that starts a review whose reviewers run commands
         in a repo that tracks a lockfile, while the config gives them no test tools or dependencies
         (#467).  Never raises: it is only advice."""
-        if not created or t["round"] != 1:
+        if not created or len(self.bus.jobs(t["id"])) != 1:  # its first job: no follow-up, nor a retry
             return {}
         from . import reviewtools
         refs = t["refs"] or {}
         try:
             conf = cfg.Config.load()  # what the worker will read (as for ``_build_note``)
             if all(conf.sets(refs["repo"], k) for k in ("review_path", "review_deps")) \
-                    or not conf.peer_commands(refs["repo"]) \
                     or not any(self._runs_commands(conf, r, refs["repo"]) for r in reviewers):
                 return {}
             gaps = reviewtools.missing(conf, refs["repo"], reviewtools.files_at(refs["repo"], refs["head_commit_id"]))

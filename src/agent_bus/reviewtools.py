@@ -10,8 +10,10 @@ Only a lockfile tracked by the commit counts, by its name: nothing is read, run 
 from __future__ import annotations
 
 import os
+import subprocess
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 from . import config as cfg
 from . import deps, snapshot
@@ -24,8 +26,8 @@ DEPS_LOCKFILES = frozenset(deps.RECORDED)
 # A lockfile in one of these directories is test data or somebody else's project.
 _NOT_THE_PROJECTS = frozenset({"test", "tests", "testdata", "fixtures", "examples", "example", "vendor",
                                "third_party", "node_modules"})
-# How many repos doctor looks at under one allow-listed parent directory.
-MAX_CHILDREN = 200
+# How long one git command may take: this is only advice (codex-7 on PR #472).
+GIT_S = 10
 
 
 def _lockfiles(files: Iterable[str]) -> list[str]:
@@ -42,8 +44,9 @@ def _lockfiles(files: Iterable[str]) -> list[str]:
 def missing(config: cfg.Config, repo: str, files: Iterable[str]) -> dict[str, str]:
     """The settings no entry covering ``repo`` has, of those its tracked ``files`` call for, each
     with the lockfile that does: {"review_path": "go.mod"}.  Empty where its reviewers run no
-    commands (``peer_commands``).  An empty list in the config is a choice, and says nothing."""
-    if not config.peer_commands(repo):
+    commands (``peer_commands``, and only in a snapshot).  An empty list in the config is a choice,
+    and says nothing."""
+    if not config.peer_commands(repo) or config.max_snapshot_bytes <= 0:
         return {}
     found = _lockfiles(files)
     out = {}
@@ -55,13 +58,26 @@ def missing(config: cfg.Config, repo: str, files: Iterable[str]) -> dict[str, st
 
 
 def files_at(repo: str, commit: str) -> list[str]:
-    """The paths tracked by ``commit``; none if they can't be read."""
+    """The paths tracked by ``commit`` at its root and one directory down, all that ``_lockfiles``
+    looks at; none if they can't be read.  Nor in a partial clone: git might fetch a missing
+    directory, which a git older than 2.44 can't be told not to (codex-1 on PR #472)."""
     env = snapshot._git_env(repo)
-    if env is None:
+    if env is None or snapshot.partial_clone(repo, GIT_S):
         return []
-    out = snapshot._git(repo, {**env, "GIT_NO_LAZY_FETCH": "1"}, "ls-tree", "-r", "-z", "--name-only", "--full-tree",
-                        f"{commit}^{{tree}}")
-    return [os.fsdecode(p) for p in (out or b"").split(b"\0") if p]
+
+    def entries(*paths: str) -> list[tuple[str, str]]:  # (type, path)
+        out = subprocess.run(["git", "ls-tree", "-z", "--full-tree", f"{commit}^{{tree}}", "--", *paths], cwd=repo,
+                             env={**env, "GIT_NO_LAZY_FETCH": "1", "GIT_LITERAL_PATHSPECS": "1"},
+                             capture_output=True, timeout=GIT_S, check=True).stdout
+        recs = [r.partition(b"\t") for r in out.split(b"\0") if r]
+        return [(meta.split()[1].decode(), os.fsdecode(path)) for meta, _, path in recs]
+
+    try:
+        top = entries()
+        dirs = [f"{p}/" for kind, p in top if kind == "tree" and p.lower() not in _NOT_THE_PROJECTS]
+        return [p for kind, p in top + (entries(*dirs) if dirs else []) if kind == "blob"]
+    except (OSError, subprocess.SubprocessError):
+        return []
 
 
 def notice(gaps: dict[str, str]) -> str:
@@ -75,7 +91,7 @@ def notice(gaps: dict[str, str]) -> str:
 
 
 def _is_repo(path: str) -> bool:
-    return any(os.path.exists(os.path.join(path, d)) for d in (".git", ".jj"))
+    return any(os.path.exists(os.path.join(path, d)) for d in (".git", ".jj")) or cfg._is_bare_git(Path(path))
 
 
 def _repos(config: cfg.Config) -> list[str]:
@@ -90,7 +106,7 @@ def _repos(config: cfg.Config) -> list[str]:
             inside = sorted(e.path for e in os.scandir(top) if e.is_dir(follow_symlinks=False))
         except OSError:
             continue
-        out.update(dict.fromkeys([p for p in inside if _is_repo(p)][:MAX_CHILDREN]))
+        out.update(dict.fromkeys(p for p in inside if _is_repo(p)))
     return list(out)
 
 
@@ -101,8 +117,8 @@ def survey(config: cfg.Config) -> list[dict]:
              and not (config.sets(r, "review_path") and config.sets(r, "review_deps"))]
 
     def look(repo: str) -> dict[str, str]:
-        snap = snapshot.tracked(repo)
-        return missing(config, repo, snap.files) if snap else {}
+        state, ids = snapshot.resolve_rev(repo, None)
+        return missing(config, repo, files_at(repo, ids[0])) if state == "found" else {}
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         return [{"repo": r, "missing": gaps} for r, gaps in zip(repos, pool.map(look, repos)) if gaps]
