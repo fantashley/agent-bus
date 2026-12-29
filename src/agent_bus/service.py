@@ -1310,7 +1310,7 @@ class Service:
         return self._build_note({"thread": thread_summary(t), "job": job,
                                  "review": self.bus.review_standings(t["id"]),
                                  "next": f"Call wait(\"{t['id']}\") for the verdict, or check inbox later.",
-                                 **self._focus_result()}, t)
+                                 **self._focus_result(), **self._tools_note(t, [reviewer], created)}, t)
 
     def _stamp_change(self, tid: str, head: str, prov: dict | None) -> None:
         """Record on a review of several reviewers which change proposal its current head is
@@ -1328,6 +1328,34 @@ class Service:
     def _focus_result(self) -> dict:
         note = getattr(self, "_focus_note", None)
         return {"focus": note} if note else {}
+
+    def _tools_note(self, t: dict, reviewers: list[str], created: bool) -> dict:
+        """A ``reviewer_tools`` note on the request that starts a review whose reviewers run commands
+        in a repo that tracks a lockfile, while the config gives them no test tools or dependencies
+        (#467).  Never raises: it is only advice."""
+        if not created or t["round"] != 1:
+            return {}
+        from . import reviewtools
+        refs = t["refs"] or {}
+        try:
+            conf = cfg.Config.load()  # what the worker will read (as for ``_build_note``)
+            if all(conf.sets(refs["repo"], k) for k in ("review_path", "review_deps")) \
+                    or not conf.peer_commands(refs["repo"]) \
+                    or not any(self._runs_commands(conf, r, refs["repo"]) for r in reviewers):
+                return {}
+            gaps = reviewtools.missing(conf, refs["repo"], reviewtools.files_at(refs["repo"], refs["head_commit_id"]))
+        except Exception:  # noqa: BLE001 - the review itself is already on its way
+            return {}
+        return {"reviewer_tools": reviewtools.notice(gaps)} if gaps else {}
+
+    @staticmethod
+    def _runs_commands(conf: cfg.Config, reviewer: str, repo: str) -> bool:
+        """Whether ``reviewer``'s turns may run commands in a repo that lets them."""
+        from .peers import adapter
+        if cfg.is_remote(reviewer):
+            return False
+        ad = adapter(reviewer, conf, repo=repo)
+        return ad.runs_commands and not ad.commands_unavailable()
 
     def _build_note(self, res: dict, t: dict) -> dict:
         """``res`` with a ``build`` note, for a pass in a ``self_hosted_reviews`` repo (#188):
@@ -1811,7 +1839,7 @@ class Service:
                    "head to the next reviewer, and a request for changes waits for "
                    + ("the author's next head (or finish_review)." if t["refs"].get("review_only") else "your fix."))
         return self._build_note({"thread": thread_summary(t), "job": job, "review": st, "next": nxt,
-                                 **self._focus_result()}, t)
+                                 **self._focus_result(), **self._tools_note(t, order, created)}, t)
 
     def _fresh_reviews(self, order: list[str], repo_path: str, request: list, settings: dict,
                        focus: str | None, goal: str, change_id: str | None,

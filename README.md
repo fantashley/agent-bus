@@ -1596,6 +1596,11 @@ beforehand in whatever way suits the project (issue #307, agreed on thread t-d5a
   read-only, and their prompts don't mention it.
 - **Self-hosted reviews:** a config that sets `review_path` anywhere runs a review on the head's
   build only if its `self-host-info` names the `review_path` feature.
+- **When it isn't set:** whoever requests a review is told once, as it starts (`reviewer_tools` in the
+  result), if its reviewers run commands, the head tracks a lockfile at its root or one directory
+  down (`package-lock.json`, `pnpm-lock.yaml`, `go.mod`, `uv.lock`, `Cargo.lock` and the like) and no entry covering the
+  repo sets `review_path`; the same for `review_deps` (next section) with npm's and pnpm's lockfiles.
+  `agent-bus doctor` lists every such repo. An empty list says it is left out on purpose, and quiets both (#467).
 
 ### Installed dependencies for reviewers
 
@@ -2265,8 +2270,10 @@ agreed on agent-bus thread t-35d692 (issue #32). Stage 1 is in place:
 Stage 2A (agent-bus thread t-606fcd) is `agent-bus doctor`, a passive local check. It runs no
 agent turn, uses no account or quota, and contacts nothing: it doesn't run `codex mcp list` or
 `copilot mcp list`, and doesn't start the auto-resume sweep other commands run. Its only
-subprocess is a CLI's `--version`, when the cache `agents` and the turns share doesn't have it
-yet: run from `/` and not cached. For each agent it shows:
+subprocesses are a CLI's `--version`, when the cache `agents` and the turns share doesn't have it
+yet (run from `/` and not cached), and, without `--agent`, `git` and `jj` listing the tracked files of
+the allow-listed repos whose reviewers may lack test tools or dependencies, which it names at the end
+([Test tools for reviewers](#test-tools-for-reviewers)). For each agent it shows:
 
 - the executable a peer turn would launch (and what it resolves to), its version, and the
   adapter recipe, e.g. `codex/5`;
