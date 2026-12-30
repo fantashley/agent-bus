@@ -83,7 +83,8 @@ host in the URL):
    the allowlist and kept for reviews (for example `<allow-listed dir>/REPO-pr-review`, made with
    `git clone`). Not the user's working checkout: nothing about the review should touch their
    work. Ask the user which one if unsure.
-3. **Reviewers**: by default every available agent (`whoami` lists them), at least two. Use the
+3. **Reviewers**: by default every available agent (`whoami` lists them) but those in its
+   `only_when_named`, at least two. Use the
    ones the user named, if any.
 4. **Start it**:
    ```sh

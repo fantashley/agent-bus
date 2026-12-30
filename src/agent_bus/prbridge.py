@@ -1245,8 +1245,9 @@ def pr_evidence(repo: str, pr: int, info: dict) -> list[dict]:
 
 
 def default_reviewers(config: cfg.Config) -> list[str]:
-    """Every available agent, codex and antigravity first (the human isn't one of them)."""
-    avail = [a for a, v in config.availability().items() if v["available"]]
+    """Every available agent that doesn't wait to be named, codex and antigravity first (the human
+    isn't one of them)."""
+    avail = config.default_agents()
     return [a for a in ("codex", "antigravity") if a in avail] + [a for a in avail if a not in ("codex", "antigravity")]
 
 
@@ -1301,7 +1302,10 @@ def cmd_review(bus: Bus, url: str, checkout: str, reviewers: list[str] | None = 
         else:
             reviewers = reviewers or default_reviewers(config)
             if len(reviewers) < 2:
-                raise Fail(f"a pull request review needs at least two reviewers; available: {', '.join(reviewers) or 'none'}")
+                named = [a for a in config.available_agents()
+                         if a not in reviewers and config.participant(a).only_when_named]
+                raise Fail(f"a pull request review needs at least two reviewers; available: {', '.join(reviewers) or 'none'}"
+                           + (f" (and, only when named in --reviewers: {', '.join(named)})" if named else ""))
             head = info["headRefOid"]
             base = pin(co, store.pr, info["baseRefName"], head)
             # Labelled after the finished review it follows, so the request can't be taken for a
@@ -1684,7 +1688,8 @@ def add_parser(sub) -> None:
     c.add_argument("url", help="https://HOST/OWNER/NAME/pull/N")
     c.add_argument("--checkout", required=True,
                    help="an allow-listed clone of the repository kept for reviews (fetched into, never checked out)")
-    c.add_argument("--reviewers", help="comma-separated agents (default: every available agent, at least two)")
+    c.add_argument("--reviewers", help="comma-separated agents, at least two (default: every available agent but those "
+                                          "set to only_when_named)")
     c.add_argument("--adopt", metavar="THREAD", help="map an existing review-only thread instead of starting one")
     c.add_argument("--watch", action="store_true",
                    help="also re-review automatically after the author pushes, as `pr watch` does")

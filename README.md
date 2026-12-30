@@ -3465,6 +3465,12 @@ rules:
   with another model in `peer_settings`. Give that model a name, e.g.
   `fable = { harness = "claude"; model = "claude-fable-5-2"; effort = "high"; }`, and a Claude
   Code session can ask for `reviewers=["codex", "fable"]`.
+- **Only when named:** `only_when_named = true` keeps a participant out of what names no agents
+  (`start_discussion` without `peers`, `ask` without `--with`, `agent-bus pr review` without
+  `--reviewers`), so it takes part only where it is named. It stays available, and `whoami` and
+  `agent-bus agents` say so. Without it a second participant on a harness joins every such
+  discussion, on the same usage allowance. A self-hosted review runs on the head's build only if
+  that build knows the setting.
 - **Availability:** a participant is available when its CLI is found, or when it's listed in
   `agents` if that list is set.
 - **Interactive sessions** speak as their harness's own participant. To speak as another

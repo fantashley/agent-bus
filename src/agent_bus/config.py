@@ -45,7 +45,7 @@ RESERVED_NAMES = frozenset({"human", "system"})
 # What a participant entry may set.  Launch settings (everything but ``harness``) default
 # to the harness's own ``peers.<harness>`` entry.
 PARTICIPANT_KEYS = frozenset({"harness", "model", "effort", "command", "args", "web_search", "allow_mcp", "account",
-                              "codex_home", "env", "offline_commands", "isolation_waiver"})
+                              "codex_home", "env", "offline_commands", "isolation_waiver", "only_when_named"})
 # The account a participant's usage counts against, when it isn't the harness's default
 # one (a wrapper command or args that sign in elsewhere).  Scopes usage blocks (#26, #43).
 _ACCOUNT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@+-]{0,63}")
@@ -91,6 +91,8 @@ class Participant:
     # The ``hosts`` alias of the machine that runs it (#18): None for one of this machine's.  A
     # remote participant has no launch settings here: its own machine's config decides them.
     host: str | None = None
+    # Left out of every default roster (#479): it takes part only in what names it.
+    only_when_named: bool = False
 
     @property
     def default(self) -> bool:
@@ -522,14 +524,16 @@ class Config:
             raise ValueError(f"participant {name!r} is the {name} harness's own name, so its harness must be {name}")
         if "allow_mcp" in entry and harness != "antigravity":
             raise ValueError(f"{where}.allow_mcp applies only to the antigravity harness")
+        if not isinstance(entry.get("only_when_named", False), bool):
+            raise ValueError(f"{where}.only_when_named must be true or false")
         _check_launch(where, harness, entry, name)
         base = self.peers.get(harness) if isinstance(self.peers.get(harness), dict) else {}
-        own = {k: v for k, v in entry.items() if k != "harness"}
+        own = {k: v for k, v in entry.items() if k not in ("harness", "only_when_named")}
         merged = {**base, **own}
         if isinstance(base.get("env"), dict) or isinstance(own.get("env"), dict):
             # Variable by variable: a participant adds to (or overrides) its harness's env.
             merged["env"] = {**(base.get("env") or {}), **(own.get("env") or {})}
-        return Participant(name, harness, merged)
+        return Participant(name, harness, merged, only_when_named=entry.get("only_when_named", False))
 
     def _check_codex_homes(self, named: dict[str, Participant]) -> None:
         """Usage readings come from a participant's CODEX_HOME but are kept per harness and
@@ -757,6 +761,16 @@ class Config:
 
     def available_agents(self) -> list[str]:
         return [a for a, v in self.availability().items() if v["available"]]
+
+    def default_agents(self) -> list[str]:
+        """The available agents a request that names none gets: all but those that take part only
+        when named (``only_when_named``, #479)."""
+        named = self.participant_map()
+        return [a for a in self.available_agents() if not named[a].only_when_named]
+
+    def uses_only_when_named(self) -> bool:
+        """Whether any participant sets ``only_when_named``, which an older build can't load."""
+        return any("only_when_named" in e for e in (self.participants or {}).values())
 
     def require_available(self, agent: str, role: str = "agent") -> None:
         if is_remote(agent):
