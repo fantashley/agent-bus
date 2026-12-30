@@ -1656,9 +1656,12 @@ agreed on thread `t-4a3c70`), each with the tracked lockfile that says what is i
   exclusions go by name and can't prove that a directory holds no secret, and with web search on, Codex's
   commands can send what they read to a public host. Codex's commands can read your whole
   checkout anyway, ignored files included; for Antigravity and Claude this is new.
-- **Cost:** each pass copies the directories, up to 100,000 files and 1 GiB in all (in the order you list
-  them: one that would go over is left out, and the next is tried), under `~/.local/state/agent-bus-read`, and removes them at its end. A filesystem with reflinks
-  (btrfs, XFS) shares the bytes.
+- **Cost:** each pass copies the directories, up to 200,000 files and 1 GiB in all (in the order you list
+  them: one that would go over is left out, and the next is tried). `max_review_deps_files` and
+  `max_review_deps_bytes` in `config.json` (`local.agentBus.settings`) change those caps for every repo.
+  A pass waits for the copy: on an SSD, 72,000 files took 22 s when nothing was cached, and 102,000 took
+  2 s when they were. The copies lie under `~/.local/state/agent-bus-read` until the pass ends. A
+  filesystem with reflinks (btrfs, XFS) shares the bytes.
 - **Who:** the reviewers that run commands, on this machine. When the copy can't be made, they run their
   commands without it.
 - **Self-hosted reviews:** a config that sets `review_deps` anywhere runs a review on the head's

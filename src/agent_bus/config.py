@@ -322,6 +322,8 @@ DEFAULTS = {
     "max_messages": 60,
     "max_diff_bytes": 200_000,
     "max_snapshot_bytes": 256 * 1024 * 1024,
+    "max_review_deps_files": 200_000,
+    "max_review_deps_bytes": 1024 * 1024 * 1024,
     "review_followup_budget": 3,
     "self_hosted_reviews": [],
     "self_hosted_prompts": [],
@@ -385,6 +387,11 @@ class Config:
     # The most a review's read-only snapshot of its pinned head may hold (#111); over it, a
     # sparse one (the changed files' directories), else none.  0 turns snapshots off.
     max_snapshot_bytes: int = 256 * 1024 * 1024
+    # The most a review job copies of a repo's ``review_deps``, over all its directories (#445): files,
+    # links and directories, and bytes.  A React Native app's flat node_modules is 102,396 and
+    # 898 MiB (#478).
+    max_review_deps_files: int = 200_000
+    max_review_deps_bytes: int = 1024 * 1024 * 1024
     # Author follow-up requests on a review thread before agent-bus warns that the review is
     # running long (#71); a review still blocked after twice as many waits for the human.
     review_followup_budget: int = 3
@@ -436,6 +443,10 @@ class Config:
         m = conf.max_snapshot_bytes
         if isinstance(m, bool) or not isinstance(m, int) or m < 0:
             raise ValueError("max_snapshot_bytes must be a whole number of bytes, 0 or more (0 turns snapshots off)")
+        for key in ("max_review_deps_files", "max_review_deps_bytes"):
+            n = getattr(conf, key)
+            if isinstance(n, bool) or not isinstance(n, int) or n < 1:
+                raise ValueError(f"{key} must be a whole number, 1 or more")
         b = conf.review_followup_budget
         if isinstance(b, bool) or not isinstance(b, int) or b < 1:
             raise ValueError("review_followup_budget must be a whole number, 1 or more")

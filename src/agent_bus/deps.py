@@ -33,11 +33,13 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import config as cfg
 from . import snapshot
 
-# What one job copies at most, over all its directories: files, links and directories, and bytes.
-MAX_ENTRIES = 100_000
-MAX_BYTES = 1024 * 1024 * 1024
+# What one job copies at most, over all its directories, unless the config says otherwise: files,
+# links and directories, and bytes.
+MAX_ENTRIES = cfg.DEFAULTS["max_review_deps_files"]
+MAX_BYTES = cfg.DEFAULTS["max_review_deps_bytes"]
 MAX_LOCK_BYTES = 64 * 1024 * 1024
 # The slot's directory for them, beside r<i>/ (read repos) and u/ (upstream files).
 SLOT_NAME = "d"
@@ -253,8 +255,11 @@ class _Copy:
     a symlink (each is opened by ``_open``); the links themselves are noted, and made once every
     directory is there."""
 
-    def __init__(self, checkout: str, top: str, cancelled: Callable[[], bool]):
+    def __init__(self, checkout: str, top: str, cancelled: Callable[[], bool], max_entries: int | None = None,
+                 max_bytes: int | None = None):
         self.checkout, self.top, self.cancelled = checkout, top, cancelled
+        self.max_entries = MAX_ENTRIES if max_entries is None else max_entries
+        self.max_bytes = MAX_BYTES if max_bytes is None else max_bytes
         self.entries = self.bytes = 0
         self.seen: dict[str, tuple] = {}  # each directory copied, as it was when it was read
         self.stored: dict[str, _Tree] = {}  # each package's directory of a pnpm store copied
@@ -354,7 +359,7 @@ class _Copy:
             finally:
                 os.close(fd)
         size = len(made) + len({top, *(os.path.dirname(rel) for rel, _ in made)})
-        if not made or self.entries + size > MAX_ENTRIES or os.path.lexists(os.path.join(self.top, top)):
+        if not made or self.entries + size > self.max_entries or os.path.lexists(os.path.join(self.top, top)):
             return
         self.entries += size
         for rel, target in made:
@@ -423,9 +428,9 @@ class _Copy:
 
     def _count(self) -> None:
         self.entries += 1
-        if self.entries > MAX_ENTRIES:
-            raise Skip(f"the installed dependencies are over agent-bus's cap of {MAX_ENTRIES:,} files, with those "
-                       "named before it: name fewer directories")
+        if self.entries > self.max_entries:
+            raise Skip(f"the installed dependencies are over agent-bus's cap of {self.max_entries:,} files, with those "
+                       "named before it: the user can name fewer directories or raise max_review_deps_files")
         if self.entries % 500 == 0 and self.cancelled():
             raise Skip("the job was cancelled")
 
@@ -441,9 +446,9 @@ class _Copy:
                     return False
                 src.seek(0)
             self.bytes += st.st_size
-            if self.bytes > MAX_BYTES:
-                raise Skip(f"the installed dependencies are over agent-bus's cap of {MAX_BYTES >> 20:,} MiB, with those "
-                       "named before it: name fewer directories")
+            if self.bytes > self.max_bytes:
+                raise Skip(f"the installed dependencies are over agent-bus's cap of {self.max_bytes >> 20:,} MiB, with "
+                           "those named before it: the user can name fewer directories or raise max_review_deps_bytes")
             fd = os.open(os.path.join(self.top, rel), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
             with os.fdopen(fd, "wb") as dst:
                 _bytes(src, dst, st.st_size)
@@ -557,7 +562,8 @@ def _source(checkout: str, head: str, d: Deps, masked: list[str]) -> None:
 
 
 def publish(slot: snapshot.Slot, stage: Path, repo: str, head: str, wanted: list[dict], masked: list[str],
-            cancelled: Callable[[], bool] = lambda: False) -> list[Deps]:
+            cancelled: Callable[[], bool] = lambda: False, max_entries: int | None = None,
+            max_bytes: int | None = None) -> list[Deps]:
     """The dependencies ``wanted`` (``Config.review_deps``) of the checkout ``repo``, copied into
     ``slot`` for the head whose full snapshot is at ``head``: one ``Deps`` each, with the reason for
     one that isn't there.  A directory that can't be given doesn't keep the others out.  Everything is
@@ -565,7 +571,8 @@ def publish(slot: snapshot.Slot, stage: Path, repo: str, head: str, wanted: list
     OSError, not at all (codex-2 on PR #456)."""
     try:
         stage.mkdir(parents=True, mode=0o700)
-        out = _collect(str(stage), repo, head, wanted, masked, cancelled)
+        out = _collect(repo, head, wanted, masked, _Copy(os.path.realpath(repo), str(stage), cancelled, max_entries,
+                                                         max_bytes))
         given = [d for d in out if d.path]
         if given:
             dest = os.path.join(slot.path, SLOT_NAME)
@@ -583,12 +590,10 @@ def publish(slot: snapshot.Slot, stage: Path, repo: str, head: str, wanted: list
         snapshot.remove(stage)
 
 
-def _collect(top: str, repo: str, head: str, wanted: list[dict], masked: list[str],
-             cancelled: Callable[[], bool]) -> list[Deps]:
-    """``publish``'s copies, at ``top``."""
-    checkout, head = os.path.realpath(repo), os.path.realpath(head)
+def _collect(repo: str, head: str, wanted: list[dict], masked: list[str], copy: _Copy) -> list[Deps]:
+    """``publish``'s copies, made by ``copy`` at its ``top``."""
+    top, checkout, head = copy.top, os.path.realpath(repo), os.path.realpath(head)
     out = [Deps(dir=w["dir"], lockfile=w["lockfile"]) for w in wanted]
-    copy = _Copy(checkout, top, cancelled)
     records: dict[str, tuple[bytes, str, bytes]] = {}
     trees: dict[str, _Tree] = {}
 
