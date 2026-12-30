@@ -3458,6 +3458,10 @@ rules:
   `send(to=...)`, `start_discussion(peers=...)`, `request_review(reviewer=...)` and
   `reviewers=[...]`, `peer_settings` and `agents`. Each participant keeps its own
   conversation in a thread, and mail to it goes only to it.
+- **Your own agent on another model:** a session can't name itself as a reviewer or peer, even
+  with another model in `peer_settings`. Give that model a name, e.g.
+  `fable = { harness = "claude"; model = "claude-fable-5-2"; effort = "high"; }`, and a Claude
+  Code session can ask for `reviewers=["codex", "fable"]`.
 - **Availability:** a participant is available when its CLI is found, or when it's listed in
   `agents` if that list is set.
 - **Interactive sessions** speak as their harness's own participant. To speak as another

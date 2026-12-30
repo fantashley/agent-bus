@@ -222,6 +222,74 @@ def test_two_participants_on_one_harness_as_required_reviewers(env, no_spawn, mo
     assert [model_of(c["argv"]) for c in calls(env)] == [None, "m-mini"]
 
 
+FABLE = {"fable": {"harness": "claude", "model": "claude-fable-5-2", "effort": "high"}}
+
+
+def test_a_session_is_reviewed_by_its_own_harness_on_another_model(env, no_spawn, monkeypatch):
+    """#475: request, verdict, follow-up and debrief, with the session's mail kept apart."""
+    configure(env, participants=FABLE)
+    bus, repo, head2 = env["bus"], str(env["repo"]), "c" * 40
+    monkeypatch.setattr(Worker, "review_diff", FAKE_DIFF)
+    me = Service(bus, "claude", bus.register_session("claude", env={}))
+    fable = Service(bus, "fable", bus.register_session("fable", env={}, harness="claude"))
+
+    def mail(svc):
+        return [(m["from"], m["kind"]) for m in svc.inbox(thread=rid)["messages"] if m["from"] != "system"]
+
+    rid = me.request_review(None, repo, BASE, HEAD, reviewers=["fable", "codex"])["thread"]["id"]
+    run_job(bus, rid)  # nobody approves yet, so codex isn't reached
+    assert bus.review_standings(rid)["changes_requested"] == ["fable"]
+    assert mail(me) == [("fable", "review_verdict")]
+    session = bus.peer_session(rid, "fable")
+    assert session and not bus.peer_session(rid, "claude")
+
+    monkeypatch.setenv("FAKE_APPROVE", "claude,codex")  # the fake answers by harness
+    me.send("fable-1: fixed", thread=rid)
+    assert mail(me) == []  # its own note isn't mail for it
+    me.request_review(None, repo, BASE, head2, reviewers=["fable", "codex"], prev_head_commit_id=HEAD)
+    run_job(bus, rid)
+    standings = bus.review_standings(rid)
+    assert standings["complete"] and sorted(standings["approved"]) == ["codex", "fable"]
+    assert sorted(mail(me)) == [("codex", "review_verdict"), ("fable", "review_verdict")]
+    assert ("claude", "message") in mail(fable)
+
+    assert sorted(me.debrief(rid)["peers"]) == ["codex", "fable"]
+    run_job(bus, rid)
+    assert sorted(mail(me)) == [("codex", "debrief"), ("fable", "debrief")]
+
+    runs = [c["argv"] for c in calls(env) if c["agent"] == "claude"]
+    assert len(runs) == 3  # two passes and the debrief, all on fable's model
+    assert all(a[a.index("--model") + 1] == "claude-fable-5-2" for a in runs)
+    assert all(session in a for a in runs[1:])  # the follow-up and debrief resumed its conversation
+
+
+def test_naming_yourself_points_to_a_participant_on_your_harness(env, no_spawn):
+    bus, repo = env["bus"], str(env["repo"])
+    fable = {"claude": {"model": "claude-fable-5-2"}}
+
+    def errors(agent):
+        svc = Service(bus, agent, bus.register_session(agent, env={}))
+        for ask in (lambda: svc.request_review(agent, repo, BASE, HEAD),
+                    lambda: svc.request_review(None, repo, BASE, HEAD, reviewers=["codex", agent],
+                                               peer_settings=fable if agent == "claude" else None),
+                    lambda: svc.start_discussion("Q?", peers=[agent])):
+            with pytest.raises(ValueError) as e:
+                ask()
+            yield str(e.value)
+
+    for error in errors("claude"):
+        assert "claude is you" in error and '"claude-2": {"harness": "claude", "model": "..."}' in error
+    configure(env, participants={**FABLE, **MINI})
+    for error in errors("claude"):
+        assert error.endswith("use 'fable' (claude-fable-5-2)")  # not codex-mini, on another harness
+    for error in errors("fable"):
+        assert error.endswith("use 'claude' (default model)")
+    # Another refused name gets no such advice.
+    svc = Service(bus, "claude", bus.register_session("claude", env={}))
+    with pytest.raises(ValueError, match="one of the other agents$"):
+        svc.request_review("nobody", repo, BASE, HEAD)
+
+
 def test_unknown_participant_is_refused(env, no_spawn):
     bus = env["bus"]
     me = Service(bus, "claude", bus.register_session("claude", env={}))

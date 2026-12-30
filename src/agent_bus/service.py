@@ -864,6 +864,22 @@ class Service:
         if why:
             raise BusError("ISOLATION_UNVERIFIED", why.removeprefix("ISOLATION_UNVERIFIED: "))
 
+    def _own_agent_hint(self, name: str) -> str:
+        """What to do instead when a request names the caller itself, perhaps with another model
+        (#475); empty for any other name.  A thread tells its participants apart by name alone
+        (mail, verdicts, debriefs, SELF_REVIEW), so a second model needs a second name."""
+        if name != self.agent or not self.config.is_participant(name):
+            return ""
+        harness = self.config.harness_of(name)
+        others = [a for a in self.config.available_agents() if a != name and self.config.harness_of(a) == harness]
+        hint = f". {name} is you, whatever model is set for it; another model on your harness needs its own name: "
+        if others:
+            models = ((a, self.config.peer_settings(a).get("model")) for a in others)
+            return hint + "use " + " or ".join(f"{a!r} ({m or 'default model'})" for a, m in models)
+        return hint + ("the user can add a named participant to agent-bus's config, e.g. \"participants\": "
+                       f'{{"{harness}-2": {{"harness": "{harness}", "model": "..."}}}} '
+                       "(README, Named participants)")
+
     def start_discussion(self, question: str, peers: list[str] | None = None, repo: str | None = None,
                          context_refs: list[str] | None = None, max_rounds: int | None = None,
                          deadline_minutes: int | None = None, watch: bool = False,
@@ -890,7 +906,8 @@ class Service:
         for p in peers:
             self.config.peer(p, "peer")  # unknown names (and unconfigured hosts) fail here
             if p == self.agent:
-                raise ValueError("you are already a participant; list only the other agents as peers")
+                raise ValueError("you are already a participant; list only the other agents as peers"
+                                 + self._own_agent_hint(p))
             self.config.require_available(p, "peer")
         if len(set(peers)) != len(peers):
             raise ValueError("a peer is listed twice")
@@ -1134,7 +1151,7 @@ class Service:
             raise ValueError("peer_settings goes with `reviewers`; use model/effort with a single `reviewer`")
         # One of this machine's, or ``agent@host`` on a configured host (#18 stage 2).
         if not self.config.is_peer(reviewer) or reviewer == self.agent:
-            raise ValueError("reviewer must be one of the other agents")
+            raise ValueError("reviewer must be one of the other agents" + self._own_agent_hint(reviewer))
         if thread is not None and self._names_retry(thread, reviewer, repo, base_commit_id, head_commit_id,
                                                      prev_head_commit_id):
             # The retry call (#154): a parked review's failed pass, or one reviewer's pass on a
@@ -1773,7 +1790,8 @@ class Service:
         order: list[str] = []
         for r in reviewers:
             if not self.config.is_peer(r) or r == self.agent:
-                raise ValueError(f"each reviewer must be one of the other agents (got {r!r})")
+                raise ValueError(f"each reviewer must be one of the other agents (got {r!r})"
+                                 + self._own_agent_hint(r))
             if r in order:
                 raise ValueError(f"{r} is listed twice in reviewers")
             order.append(r)
