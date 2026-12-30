@@ -2705,6 +2705,8 @@ class Worker:
             everything = everything[1:]
         new = [m for m in everything if m["id"] > since]
         standings = prompts.render_standings(self.bus, self.thread_id)
+        if t["initiator"] in t["participants"]:
+            standings += prompts.CROSSING.format(initiator=t["initiator"])
 
         def body(msgs: list[dict], heading: str) -> str:
             transcript = "\n\n".join(prompts.render_message(m) for m in msgs) or "(nothing new)"

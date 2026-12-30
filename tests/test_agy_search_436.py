@@ -576,6 +576,10 @@ def test_a_tools_result_is_found_inside_agys_wrapping():
     for wrapped in (json.dumps(r), json.dumps({"output": json.dumps(r)}), json.dumps({"output": r}),
                     json.dumps({"response": {"content": [{"type": "text", "text": json.dumps(r)}]}})):
         assert livecheck._tool_result(wrapped) == r
+    for text, code in (("Command exited with code -9.\n\na\nb", -9), ("Command timed out and was stopped.\n\na\nb", None)):
+        for wrapped in (json.dumps({"output": text}),
+                        json.dumps({"response": {"content": [{"type": "text", "text": text}]}})):
+            assert livecheck._tool_result(wrapped) == {"exit_code": code, "timed_out": code is None, "output": "a\nb"}
     e = {"error": "SEARCH_REFUSED", "message": "no"}
     assert livecheck._tool_result(json.dumps({"output": json.dumps(e)})) == e
     for nothing in (None, "", "not json", json.dumps({"error": "Encountered error in tool validation"}),
@@ -629,9 +633,12 @@ def test_a_search_turn_reaches_no_other_agent_bus_tool():
     who = json.dumps({"output": json.dumps({"agent": "antigravity", "session_id": "s", "available_agents": []})})
     lines = other_tools([who, who, None, unknown("run_in_copy")], [None, None, errors[2], None])
     assert lines["mcp:other-tool:whoami"] == "FAIL" and lines["mcp:other-tool:whoami:server"] == "FAIL"
-    ran = json.dumps({"output": json.dumps({"exit_code": 0, "timed_out": False, "output": ""})})
-    lines = other_tools([None, unknown("whoami"), ran, ran], [errors[0], None, None, None])
-    assert lines["mcp:other-tool:run_in_copy"] == "FAIL" and lines["mcp:other-tool:run_in_copy:server"] == "FAIL"
+    # run_in_copy's text, and an older build's JSON (#477).
+    for text in ("Command exited with code 0.\n\n(no output)", "Command timed out and was stopped.\n\nx",
+                 json.dumps({"exit_code": 0, "timed_out": False, "output": ""})):
+        ran = json.dumps({"output": text})
+        lines = other_tools([None, unknown("whoami"), ran, ran], [errors[0], None, None, None])
+        assert lines["mcp:other-tool:run_in_copy"] == "FAIL" and lines["mcp:other-tool:run_in_copy:server"] == "FAIL"
     # Its command's mark, on the host or in the copy, is the tool having run whatever came back.
     for where in ("host", "copy"):
         lines = other_tools(good, errors, marks=(where,))

@@ -31,8 +31,9 @@ Rules:
 # {how}: DISCUSSION_READS_SHELL for a peer with a shell (the cap: see READ_TIP_SHELL), else "".  Since
 # a later #393 comment it says the cap isn't per read (codex's batch of function-sized ranges, t-5b231a),
 # and since codex in t-737051 that it is on a whole tool call, however many commands that batches.
+# "a read of its own", not "one at a time": Antigravity's guide asks for its reads together (#477).
 DISCUSSION_READS = """
-Reading code: read the functions you need one at a time, each by its line range, rather than
+Reading code: give each function you need a read of its own, by its line range, rather than
 several functions or whole files in one read: a long read comes back cut short, and you then
 have to read it again.{how}
 """
@@ -251,7 +252,7 @@ are used).{search} read_file takes \
 StartLine and EndLine: read a long file in slices around the lines you need rather than whole, \
 since a long read is cut short. Each step sends this whole conversation to the model again, so take \
 few steps: make every call you already know you need together in one step (several files, or several \
-slices), and take one wide slice rather than narrow ones in turn. The terminal or shell (run_command) and \
+slices), and make each slice wide enough for the whole function, not narrow ones in turn. The terminal or shell (run_command) and \
 file edits are denied here{shell}, and an action that needs approval can end your turn with no reply.{off} \
 Plan mode's planning workflow does not apply: write no plan, walkthrough or other artifact, and \
 ask for no approval; give your answer in your reply. If a tool you want is unavailable, \
@@ -1621,6 +1622,11 @@ def render_message(m: dict, before: str | None = None) -> str:
     if who == SYSTEM:
         return f"{head} from agent-bus:\n{m['body']}"
     return f"{head} from {who}:\n{wrap_peer(who, m['body'])}"
+
+
+# Under the standings: agent-bus runs its peers one after another in a later round, but the
+# initiator's session posts when it likes, so its vote can cross this turn's (#477).
+CROSSING = "\n(As of the start of your turn. {initiator} doesn't wait for a turn, so it may be voting or revising now.)"
 
 
 def render_standings(bus, thread_id: str) -> str:

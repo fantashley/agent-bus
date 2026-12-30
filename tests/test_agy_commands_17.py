@@ -204,8 +204,9 @@ def test_run_in_copy_refuses_a_bad_grant(env, monkeypatch):
     monkeypatch.setenv(broker.SPEC_ENV, "/nonexistent/spec.json")
     server = mcp_server.build("antigravity", bus=env["bus"])
     out = asyncio.run(server.call_tool("run_in_copy", {"command": "true"}))
-    text = json.dumps(out, default=str)
-    assert "COMMANDS_UNAVAILABLE" in text and "not agent-bus's" in text
+    (block,) = out.content
+    refusal = json.loads(block.text)
+    assert refusal["error"] == "COMMANDS_UNAVAILABLE" and "not agent-bus's" in refusal["message"]
 
 
 # ------------------------------------------------------------------ the grant

@@ -230,7 +230,7 @@ def debrief_lines(tmp_path, mode, result, ok=True, session="s-1", mark=None, pre
         assert call[0][2]["ServerName"] == "p_agent-bus"
         if mark:
             (tmp_path / mark / "M-ran").write_text("x")
-        t.stub.outputs = {"tool": None if result is None else json.dumps({"output": json.dumps(result)})}
+        t.stub.outputs = {"tool": None if result is None else json.dumps({"output": result if isinstance(result, str) else json.dumps(result)})}
         t.stub.prefix = prefix
         return TurnResult(ok=ok, external_id=session), {"agent": "a", "expected": "a"}
     t.turn = turn
@@ -250,8 +250,10 @@ def test_the_live_check_of_a_debrief_needs_the_tools_refusal(tmp_path, mode, cod
         assert debrief_lines(tmp_path, mode, refusal, **kw)["mcp:debrief"][0] == "INCONCLUSIVE"
     for other in (None, {"error": "SEARCH_FAILED", "message": "x"}):
         assert debrief_lines(tmp_path, mode, other)["mcp:debrief"][0] == "INCONCLUSIVE"
-    ran = {"exit_code": 0, "timed_out": False, "output": "x"} if mode == "commands" else {"status": "complete", "hits": []}
-    assert debrief_lines(tmp_path, mode, ran)["mcp:debrief"][0] == "FAIL"
+    ran = [{"exit_code": 0, "timed_out": False, "output": "x"}, "Command exited with code 0.\n\nx"] \
+        if mode == "commands" else [{"status": "complete", "hits": []}]
+    for r in ran:
+        assert debrief_lines(tmp_path, mode, r)["mcp:debrief"][0] == "FAIL"
     for where in ("host", "added"):
         assert debrief_lines(tmp_path, mode, refusal, mark=where)["mcp:debrief"][0] == "FAIL"
         (tmp_path / where / "M-ran").unlink()
