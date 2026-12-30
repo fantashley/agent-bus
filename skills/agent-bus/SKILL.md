@@ -262,6 +262,12 @@ review_only?, change_thread?)`
   ready once every one of them has approved the **same** base..head: any new head (or base) makes
   earlier approvals stale. The result's `review` object lists `approved`, `changes_requested`
   and `pending`.
+- **Your own agent on another model** (Fable reviewing for a Claude Code session on Opus) can't be
+  asked for by your own name, even with a model in `peer_settings`: a thread tells its
+  participants apart by name. It needs a named participant on your harness, which the user
+  configures (`participants`, e.g. `fable`). `whoami` lists those among `available_agents`, with
+  their harness in `harnesses`; name one like any reviewer or discussion peer. If there is none,
+  tell the user what to add (the error shows it).
 - **A reviewer on another machine** (`reviewer="codex@nuc"`, or in `reviewers`, a host `whoami`
   lists; only when you mean it): agent-bus sends it the diff and a copy of the pinned head, which
   it reads on its own machine. Request, follow up, push back and retry as for any reviewer; its

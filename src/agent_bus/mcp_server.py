@@ -380,7 +380,8 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
         change is ready once every reviewer has approved the same head (the result's `review`
         shows who approved, who asked for changes and who is pending). For the next head, call
         again with the same reviewers and prev_head_commit_id = the thread's current head.
-        Per-reviewer model/effort go in peer_settings, e.g. {"codex": {"effort": "high"}}.
+        Per-reviewer model/effort go in peer_settings, e.g. {"codex": {"effort": "high"}}. You
+        can't name yourself, even on another model: use a named participant on your harness.
 
         A pass that timed out or gave no usable verdict parks the review for the human user;
         when `next_action` says retry:, make the call it gives (the failed `reviewer` alone,
