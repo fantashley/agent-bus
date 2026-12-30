@@ -32,6 +32,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import signal
 import stat
@@ -860,6 +861,24 @@ def format_result(r: Result) -> str:
     else:
         status = f"exited with code {r.exit_code}"
     return f"Command {status}.\n\n{r.output or '(no output)'}"
+
+
+_RAN = re.compile(r"Command (?:exited with code (-?\d+)|timed out and was stopped)\.")
+
+
+def ran(text: str) -> bool:
+    """Whether ``text``, a call's recorded result in whatever wrapping, holds ``format_result``'s
+    status line: the command ran."""
+    return bool(_RAN.search(text))
+
+
+def parse_result(text: str) -> dict | None:
+    """``format_result``'s text read back, None when it isn't one."""
+    m = _RAN.match(text)
+    if not m:
+        return None
+    return {"exit_code": int(m[1]) if m[1] else None, "timed_out": m[1] is None,
+            "output": text[m.end():].removeprefix("\n\n")}
 
 
 # ---------------------------------------------------------------- the live probe's verdict

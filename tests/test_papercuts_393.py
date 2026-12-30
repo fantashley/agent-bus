@@ -147,7 +147,7 @@ def test_a_discussion_suggests_function_sized_reads(env, no_spawn):
         "Which API?", peers=["codex", "antigravity"], repo=str(repo), max_rounds=1)["thread"]["id"]
     run_job(bus, tid)
     by = {c["agent"]: flat(c["prompt"]) for c in calls(env)}
-    tip = ("Reading code: read the functions you need one at a time, each by its line range, rather than several "
+    tip = ("Reading code: give each function you need a read of its own, by its line range, rather than several "
            "functions or whole files in one read: a long read comes back cut short, and you then have to read it again.")
     for agent in ("codex", "antigravity"):
         assert by[agent].count(tip) == 1, agent

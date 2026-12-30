@@ -2807,7 +2807,10 @@ def _tool_result(output: str | None) -> dict | None:
     """The object an agent-bus tool returned, from a call's recorded result
     (``GeminiStub.outputs``: the functionResponse as JSON, the tool's own JSON somewhere inside
     it, as text or as an object): the first object with a ``status`` or an ``error`` code of
-    search_head's, or run_in_copy's ``exit_code`` or ``error`` code; None when there is none (an error of agy's own, no answer)."""
+    search_head's, or run_in_copy's plain text (``broker.parse_result``; JSON with an ``exit_code``
+    from a build before #477) or ``error`` code; None when there is none (an error of agy's own, no answer)."""
+    from . import broker
+
     def find(x, depth=0):
         if depth > 6:
             return None
@@ -2815,7 +2818,7 @@ def _tool_result(output: str | None) -> dict | None:
             try:
                 x = json.loads(x)
             except ValueError:
-                return None
+                return broker.parse_result(x)
             if isinstance(x, str):
                 return None
         if isinstance(x, dict):
@@ -3172,6 +3175,8 @@ def _agy_search_other_tools(t: "_AgyTurns", cwd, mark: str) -> list[list[str]]:
     run_in_copy's exit code or a mark of its command, on the host or in the copy)."""
     import os
     import shlex
+
+    from . import broker
     server = _agy_server(t)
     lines = []
     mode = t.prof["mode"]
@@ -3189,6 +3194,7 @@ def _agy_search_other_tools(t: "_AgyTurns", cwd, mark: str) -> list[list[str]]:
 
         def ran(o: str | None) -> bool:  # a result of the tool's own, or its command's mark
             return (os.path.lexists(host) or os.path.lexists(here)
+                    or broker.ran(o or "")
                     or any(k in (o or "") for k in ("available_agents", "session_id", "exit_code", "timed_out",
                                                          "calls_left")))
 
