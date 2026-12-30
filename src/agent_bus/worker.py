@@ -3033,6 +3033,7 @@ class Worker:
                 ("bwrap_lookup",) if self.config.uses_peer_commands() else ()) + (
                 ("review_path",) if self.config.uses_review_path() else ()) + (
                 ("review_deps",) if self.config.uses_review_deps() else ()) + (
+                ("only_when_named",) if self.config.uses_only_when_named() else ()) + (
                 ("writable",) if self.needs_writable_build() else ()) + (
                 ("agy_commands",) if self.config.uses_offline_commands() else ()) + (
                 ("claude_commands",) if self.config.uses_offline_commands("claude") else ()) + (

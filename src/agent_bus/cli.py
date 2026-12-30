@@ -873,7 +873,7 @@ def main(argv: list[str] | None = None) -> int:
                        description="Start a discussion: each agent answers on its own first, then they vote "
                                    "until they agree or run out of rounds.")
     s.add_argument("prompt", help="the question")
-    s.add_argument("--with", dest="with_", help="comma-separated agents (default: every available agent)")
+    s.add_argument("--with", dest="with_", help="comma-separated agents (default: every available agent but those set to only_when_named)")
     s.add_argument("--repo", help="an allow-listed repo the agents may read")
     s.add_argument("--rounds", type=int, help="max rounds (default from config, 4)")
     s.add_argument("--deadline", type=int, help="deadline in minutes (default from config, 30)")
@@ -1294,6 +1294,8 @@ def _dispatch(bus: Bus, args: argparse.Namespace) -> int:
             harness = conf.harness_of(a)
             if harness != a:
                 v["harness"] = harness
+            if conf.participant(a).only_when_named:
+                v["only_when_named"] = True
             # What its usage blocks and readings are kept under, and where Codex's come from.
             if conf.account(a):
                 v["account"] = conf.account(a)
@@ -1333,6 +1335,8 @@ def _dispatch(bus: Bus, args: argparse.Namespace) -> int:
                   + (f" ({v['version']})" if v.get("version") else "")
                   + (f" [{', '.join(f'{k} {v[k]}' for k in ('harness', 'account') if v.get(k))}]"
                      if v.get("harness") or v.get("account") else ""))
+            if v.get("only_when_named"):
+                print("       takes part only when named")
             if v.get("codex_home"):
                 print(f"       CODEX_HOME {v['codex_home']}")
             if v.get("web_search"):

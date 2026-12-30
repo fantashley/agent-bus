@@ -290,6 +290,40 @@ def test_naming_yourself_points_to_a_participant_on_your_harness(env, no_spawn):
         svc.request_review("nobody", repo, BASE, HEAD)
 
 
+def test_a_participant_can_take_part_only_when_named(env, no_spawn, capsys):
+    """#479: in no default roster, but available to whoever names it."""
+    from agent_bus import cli, headbuild, mcp_server, prbridge
+    configure(env, participants={"fable": {**FABLE["fable"], "only_when_named": True}, **MINI})
+    bus, conf = env["bus"], cfg.Config.load()
+    assert "fable" in conf.available_agents() and "fable" not in conf.default_agents()
+    assert "codex-mini" in conf.default_agents() and "fable" not in prbridge.default_reviewers(conf)
+    assert "only_when_named" not in conf.launch("fable")  # no launch setting: the gate's fingerprint stands
+    me = Service(bus, "claude", bus.register_session("claude", env={}))
+    roster = lambda **k: me.start_discussion("Q?", **k)["thread"]["participants"]  # noqa: E731
+    assert "fable" not in roster() and "codex-mini" in roster()
+    assert "fable" in roster(peers=["codex", "fable"])
+    assert me.request_review("fable", str(env["repo"]), BASE, HEAD)["thread"]["participants"] == ["claude", "fable"]
+    seen = whoami(mcp_server.build("claude", bus=bus))
+    assert seen["only_when_named"] == ["fable"] and "fable" in seen["available_agents"]
+    assert cli.main(["agents"]) == 0
+    text = capsys.readouterr().out
+    assert text.count("takes part only when named") == 1
+    # A head's build from before the setting can't load this config.
+    assert conf.uses_only_when_named() and "only_when_named" in headbuild.FEATURES
+    configure(env, participants=FABLE)
+    assert not cfg.Config.load().uses_only_when_named() and "fable" in cfg.Config.load().default_agents()
+    # The built-in names take it too; with nobody left, the refusal says why.
+    configure(env, participants={h: {"only_when_named": True} for h in cfg.AGENTS})
+    with pytest.raises(ValueError, match="no other agent is available on this machine without being named"):
+        Service(bus, "claude", bus.register_session("claude", env={})).start_discussion("Q?")
+
+
+def test_only_when_named_must_be_a_boolean(env):
+    configure(env, participants={"fable": {**FABLE["fable"], "only_when_named": "yes"}})
+    with pytest.raises(ValueError, match="participants.fable.only_when_named must be true or false"):
+        cfg.Config.load()
+
+
 def test_unknown_participant_is_refused(env, no_spawn):
     bus = env["bus"]
     me = Service(bus, "claude", bus.register_session("claude", env={}))

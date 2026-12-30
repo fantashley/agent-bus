@@ -158,7 +158,9 @@ Peers start cold: they know only what you give them and what they find in the re
 `start_discussion(question, peers?, repo?, context_refs?, evidence?, read_repos?, upstream_sources?, max_rounds?,
 deadline_minutes?, peer_settings?, watch?)`
 
-1. `peers` defaults to every other available agent (out-of-usage ones are left out and the
+1. `peers` defaults to every other available agent but those `whoami` lists in `only_when_named`,
+   which join only what names them: name one when the user or their instructions ask for it, not
+   by yourself (out-of-usage ones are left out too, and the
    result says so; naming one fails with `USAGE_EXHAUSTED`). `peer_settings` sets a peer's model
    or effort for this thread, e.g. `{"codex": {"effort": "high"}}`.
 2. **Round 1 is blind.** Right after starting, post your own view with

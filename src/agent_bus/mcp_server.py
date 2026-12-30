@@ -134,6 +134,8 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
     def whoami() -> dict[str, Any]:
         """Your agent-bus identity (participant name, harness and session id), and which other
         agents are available on this machine to message, discuss with or ask for a review.
+        Those in `only_when_named` join only what names them: name one when the user or
+        their instructions ask for it, not by yourself.
         `hosts` lists other machines the user configured: an agent there can be a discussion
         peer or a reviewer, named "agent@host" (see start_discussion and request_review)."""
         def me() -> dict[str, Any]:
@@ -144,6 +146,8 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
             limits = quota.by_participant(conf, bus.usage_limits())
             out = {"agent": agent, "harness": harness, "session_id": session_id, "cwd": cwd,
                    "available_agents": others,
+                   # Those of them no default roster has: they take part only when named (#479).
+                   "only_when_named": [a for a in others if conf.participant(a).only_when_named],
                    # Other machines whose agents can be named as peers of a discussion, as
                    # ``agent@host`` (#18).  From the config alone: no host is asked here.
                    "hosts": list(conf.host_map()),
@@ -294,7 +298,8 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
                          upstream_sources: list[str] | None = None) -> dict[str, Any]:
         """Start a discussion with other agents that ends in agreement or documented dissent.
 
-        peers: participant names to include (default: every other available agent on this machine). An
+        peers: participant names to include (default: every other available agent on this machine,
+        but those `whoami` lists in `only_when_named`). An
         agent on another machine is named "agent@host" (a host `whoami` lists), only when you mean
         it: such a discussion takes no repo, read_repos or upstream_sources
         (REMOTE_REPO_UNSUPPORTED), and each host is asked first, so it can fail up front

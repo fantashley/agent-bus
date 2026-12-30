@@ -255,6 +255,14 @@ in
             default = null;
             description = "Reasoning effort for its headless turns (null: as for model).";
           };
+          only_when_named = lib.mkOption {
+            type = lib.types.nullOr lib.types.bool;
+            default = null;
+            description = ''
+              Keep it out of discussions and pull request reviews that name no agents, so it takes
+              part only when it is named (null: false).
+            '';
+          };
           web_search = lib.mkOption {
             type = lib.types.nullOr lib.types.bool;
             default = null;

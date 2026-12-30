@@ -902,7 +902,7 @@ class Service:
         if defaulted:
             # This machine's agents only: one on another machine joins when it is named (#18), so
             # a laptop that is asleep never stalls a discussion.
-            peers = [a for a in self.config.available_agents() if a != self.agent]
+            peers = [a for a in self.config.default_agents() if a != self.agent]
         for p in peers:
             self.config.peer(p, "peer")  # unknown names (and unconfigured hosts) fail here
             if p == self.agent:
@@ -937,7 +937,9 @@ class Service:
                                + " ".join(quota.message(p, "peer", b, self.config) for p, b in skipped.items()))
             if defaulted:
                 which = "no agent" if self.agent == HUMAN else "no other agent"
-                raise ValueError(f"a discussion needs at least one peer ({which} is available on this machine)")
+                raise ValueError(f"a discussion needs at least one peer ({which} is available on this machine"
+                                 + (" without being named" if set(self.config.available_agents()) - {self.agent} else "")
+                                 + ")")
             raise ValueError("a discussion needs at least one peer")
         repo_path = self._allowed_repo(repo) if repo else None
         read = self._read_repos(read_repos, repo_path)

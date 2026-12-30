@@ -1245,8 +1245,9 @@ def pr_evidence(repo: str, pr: int, info: dict) -> list[dict]:
 
 
 def default_reviewers(config: cfg.Config) -> list[str]:
-    """Every available agent, codex and antigravity first (the human isn't one of them)."""
-    avail = [a for a, v in config.availability().items() if v["available"]]
+    """Every available agent that doesn't wait to be named, codex and antigravity first (the human
+    isn't one of them)."""
+    avail = config.default_agents()
     return [a for a in ("codex", "antigravity") if a in avail] + [a for a in avail if a not in ("codex", "antigravity")]
 
 
