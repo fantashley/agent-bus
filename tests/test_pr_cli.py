@@ -565,6 +565,16 @@ def test_review_only_threads_never_self_host(env, monkeypatch):
     assert w.head_prompts({"repo": "/r", "review_only": True, "head_commit_id": "a" * 40}, None) is None
 
 
+def test_too_few_reviewers_names_those_that_wait_to_be_named(env, gh, capsys):
+    from agent_bus import config as cfg
+    path = env["tmp"] / "config" / "agent-bus" / "config.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "participants": {
+        a: {"only_when_named": True} for a in cfg.AGENTS if a != "codex"}}))
+    rc, _, err = run(capsys, "pr", "review", URL, "--checkout", str(gh["checkout"]))
+    waiting = ", ".join(a for a in cfg.Config.load().available_agents() if a != "codex")
+    assert rc and f"available: codex (and, only when named in --reviewers: {waiting})" in err
+
+
 def test_default_reviewers_are_every_available_agent_codex_and_antigravity_first(env):
     from agent_bus import config as cfg
     assert prbridge.default_reviewers(cfg.Config.load())[:2] == BOTH
