@@ -397,7 +397,8 @@ in
         Extra keys for config.json: max_rounds, deadline_minutes,
         turn_timeout_s, initiator_grace_s, quota_cooldown_s, max_messages, max_diff_bytes,
         review_followup_budget, max_snapshot_bytes (the cap on a review's read-only copy of
-        its pinned head; 0 turns those copies off), self_hosted_reviews (repo paths whose
+        its pinned head; 0 turns those copies off), max_review_deps_files and
+        max_review_deps_bytes (the caps on the installed dependencies a review job copies), self_hosted_reviews (repo paths whose
         review jobs run the head's own build), self_hosted_prompts (repo paths whose reviews
         only take their prompt text from the head), self_hosted_build_timeout_s (how long building a head may take; 0
         turns the builds off), auto_restart_mcp (false keeps each

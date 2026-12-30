@@ -432,8 +432,9 @@ loaded ({reason}), so this review uses agent-bus {build}'s installed prompts.)""
 # job, so the format above is the head's (in place of FORMAT_LABEL)...
 FORMAT_LABEL_HEAD = """\
 (Verdict format v{version}, as the agent-bus worker running this review parses it: head {head}'s \
-own build (agent-bus {build}), since this repository opts in to self-hosted reviews. Its prompts, \
-tools and verdict parsing are the head's.)"""
+own build (agent-bus {build}), since this repository opts in to self-hosted reviews. Its prompts \
+and verdict parsing are the head's. Antigravity's agent-bus tools (run_in_copy, search_head, open_page) \
+are not: agy starts the installed build's server.)"""
 # ...or, after FORMAT_LABEL and before the prompts line, why the installed build runs it.
 BUILD_INSTALLED = """
 (Build: this repository opts in to self-hosted reviews, but head {head}'s own build isn't running \

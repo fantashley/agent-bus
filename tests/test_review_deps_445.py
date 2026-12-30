@@ -569,6 +569,26 @@ def test_a_directory_that_cant_be_shown_doesnt_keep_the_others_out(tree, env):
     assert os.listdir(f"{tree[2].path}/d") == ["node_modules"]
 
 
+def test_the_config_sets_the_caps(env, tree):
+    """#478: an ordinary npm install could be just over a cap nothing could raise."""
+    conf = cfg.Config.load()
+    assert (conf.max_review_deps_files, conf.max_review_deps_bytes) == (deps.MAX_ENTRIES, deps.MAX_BYTES) == (
+        200_000, 1 << 30)
+    repo, head, slot = tree
+    (over,) = deps.publish(slot, stage(), str(repo), str(head), [NODE], [], max_entries=3)
+    assert "cap of 3 files" in over.reason and "raise max_review_deps_files" in over.reason
+    (over,) = deps.publish(slot, stage(), str(repo), str(head), [NODE], [], max_bytes=1)
+    assert "cap of 0 MiB" in over.reason and "raise max_review_deps_bytes" in over.reason
+    path = env["tmp"] / "config" / "agent-bus" / "config.json"
+    for key in ("max_review_deps_files", "max_review_deps_bytes"):
+        for bad in (0, -1, True, "9", 1.5):
+            path.write_text(json.dumps({**json.loads(path.read_text()), key: bad}))
+            with pytest.raises(ValueError, match=f"{key} must be a whole number"):
+                cfg.Config.load()
+        path.write_text(json.dumps({**json.loads(path.read_text()), key: 7}))
+        assert getattr(cfg.Config.load(), key) == 7
+
+
 def test_the_caps_and_a_change_during_the_copy(tree, monkeypatch):
     repo, head, _ = tree
     write(repo / "yarn.lock", "b\n")
@@ -786,6 +806,27 @@ def test_a_read_only_reviewer_isnt_told_of_them(env, no_spawn, monkeypatch, turn
     opt_in(env, review_deps=[NODE])
     _, by = run_review(env, monkeypatch)
     assert "Dependencies" in by["codex"]["prompt"] and "Dependencies" not in by["claude"]["prompt"]
+
+
+def test_a_reviews_copy_is_held_to_the_configs_caps(env, no_spawn, monkeypatch):
+    seen = []
+    orig = deps.publish
+
+    def publish(*a, **k):
+        seen.append(orig(*a, **k))
+        return seen[-1]
+    monkeypatch.setattr(deps, "publish", publish)
+    bus, repo = env["bus"], env["repo"]
+    _, commit = git_repo(repo)
+    checkout(repo)
+    base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True).stdout.strip()
+    opt_in(env, review_deps=[NODE])
+    path = env["tmp"] / "config" / "agent-bus" / "config.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "max_review_deps_files": 3}))
+    tid = Service(bus, HUMAN).request_review("codex", str(repo), base, commit("one\n"))["thread"]["id"]
+    Worker(bus, bus.jobs(tid)[-1]["id"]).run()
+    ((d,),) = seen
+    assert d.path is None and "cap of 3 files" in d.reason
 
 
 def test_the_prompts_keep_the_rule_against_running_the_suite():

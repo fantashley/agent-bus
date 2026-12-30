@@ -729,7 +729,8 @@ class Worker:
                         # alone, and a dead worker's goes with that directory.
                         stage = snapshot.root() / self.thread_id / f".deps-{uuid.uuid4().hex}"
                         got = deps.publish(self._slot, stage, t["repo"], snap.path, wanted,
-                                           broker.masked_paths(self.config), self.cancelled)
+                                           broker.masked_paths(self.config), self.cancelled,
+                                           self.config.max_review_deps_files, self.config.max_review_deps_bytes)
                     except (OSError, ValueError) as e:
                         why = f"they could not be copied ({_escaped(str(e))})"
                 self._deps = got or [deps.Deps(**w, reason=why or "") for w in wanted]
