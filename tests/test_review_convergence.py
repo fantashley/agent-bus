@@ -135,7 +135,7 @@ def test_follow_up_budget_warns_then_waits_for_the_human(env, no_spawn):
     assert codex2["prompt"].index("Before your verdict:") < codex2["prompt"].index("This review has run long")
     t = bus.thread(tid)
     assert t["status"] == "needs_human" and thread_summary(t)["waiting_for_human"]
-    assert "waits for the human user" in claude.inbox(thread=tid)["messages"][-1]["body"]
+    assert f'call resume("{tid}")' in claude.inbox(thread=tid)["messages"][-1]["body"]
 
     h4 = commit("four\n")
     with pytest.raises(BusError) as e:

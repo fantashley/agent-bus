@@ -249,7 +249,7 @@ def test_missing_previous_head_on_followup_needs_human(env, no_spawn, unchecked_
     # #183: the interdiff's previous head is checked before this pass makes a snapshot.
     assert len([e for e in bus.events(tid) if e["kind"] in setup]) == seen
     # A follow-up's refs already moved to head2, so only `resume` retries this pass.
-    assert "ask the human user to run `agent-bus resume" in body and "request this review again" not in body
+    assert "(the human user: `agent-bus resume" in body and "request this review again" not in body
     assert "without prev_head_commit_id" in body
 
 

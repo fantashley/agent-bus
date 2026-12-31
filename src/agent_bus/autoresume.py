@@ -10,8 +10,8 @@ sweeps (the waiter process, MCP calls, CLI commands) can't resume it twice.
 Sweeps run from a detached waiter (`agent-bus auto-resume --wait`, started when a thread is
 parked) and, lazily, on every agent-bus MCP call and CLI command, which also covers a
 waiter lost to a reboot.  ``auto_resume_after_quota`` (default on) turns it off, and
-``auto_resume_max`` (default 3) bounds automatic resumes per thread until the human resumes
-it themselves.
+``auto_resume_max`` (default 3) bounds automatic resumes per thread until someone resumes
+it by hand.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ from pathlib import Path
 
 from . import config as cfg
 from . import procinfo, quota
-from .db import SYSTEM, Bus, BusError
+from .db import SYSTEM, Bus, BusError, resume_call
 
 # A waiter sweeps at least this often, in case a block was cleared early.
 RECHECK_S = 600
@@ -77,7 +77,7 @@ def notice(plan: dict, config: cfg.Config) -> str:
 
 
 def forget(bus: Bus, thread_id: str) -> None:
-    """Drop a planned automatic resume (the human resumed or cancelled the thread)."""
+    """Drop a planned automatic resume (the thread was resumed by hand, or cancelled)."""
     bus.conn.execute("DELETE FROM auto_resumes WHERE thread_id=?", (thread_id,))
 
 
@@ -117,8 +117,8 @@ def give_up(bus: Bus, thread_id: str, park_id: str, why: str) -> None:
         gone = bus._all("DELETE FROM auto_resumes WHERE thread_id=? AND park_id=? RETURNING thread_id",
                         thread_id, park_id)
         if gone:
-            bus.post(thread_id, SYSTEM, f"Could not resume this automatically: {why}. Run "
-                     f"`agent-bus resume {thread_id}` to retry.", kind="status")
+            bus.post(thread_id, SYSTEM, f"Could not resume this automatically: {why}. To retry, "
+                     f"{resume_call(thread_id, bus.thread(thread_id)['initiator'])}.", kind="status")
 
 
 def launch(bus: Bus, thread_id: str, job: dict) -> None:

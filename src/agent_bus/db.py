@@ -851,7 +851,7 @@ class Bus:
         t["participants"] = json.loads(t["participants"])
         t["refs"] = _loads(t["refs"])
         # Derived, not stored: a stored flag could be rolled back with an enclosing
-        # transaction.  The human's `resume` lifts it by raising max_messages.
+        # transaction.  A `resume` lifts it by raising max_messages.
         t["agent_messages"] = self.agent_messages(tid)
         t["limit_reached"] = int(t["agent_messages"] >= t["max_messages"])
         if t["initiator"] == HUMAN:
@@ -1240,7 +1240,7 @@ class Bus:
                 if t["limit_reached"] and kind not in UNCOUNTED:
                     raise BusError("THREAD_LIMIT_REACHED",
                                    f"thread {thread_id} reached {t['max_messages']} agent messages; "
-                                   "waiting for a human `agent-bus resume`")
+                                   f"to go on, its initiator can {resume_call(thread_id, t['initiator'])}")
                 if kind == "final":
                     raise BusError("BAD_KIND", "only the bus posts `final` messages")
             if kind in ("proposal", "vote"):
@@ -1728,8 +1728,8 @@ class Bus:
         thread that its worker never started."""
         key, tid = r["dedupe_key"] or "", r["thread_id"]
         if key.startswith((f"{tid}:resume:auto:", f"{tid}:retry:auto:")):
-            self.post(tid, SYSTEM, f"The automatic resume's worker never started{detail}. Run "
-                      f"`agent-bus resume {tid}` to retry.", kind="status")
+            self.post(tid, SYSTEM, f"The automatic resume's worker never started{detail}. To retry, "
+                      f"{resume_call(tid, self.thread(tid)['initiator'])}.", kind="status")
 
     def stalled_jobs(self) -> list[dict]:
         """Queued jobs with launch attempts left whose latest launch never claimed them."""
@@ -2385,13 +2385,20 @@ def past_deadline(t: dict) -> bool:
             and t["deadline"] <= _now())
 
 
+def resume_call(thread: str, who: str | None = None) -> str:
+    """How ``who`` (a notice's thread's initiator, or an error's caller) resumes a parked thread:
+    an agent with its tool, the human user and `agent-bus pr` with the command."""
+    cmd = f"`agent-bus resume {thread}`"
+    return f"run {cmd}" if who in (HUMAN, *PR_ACTORS) else f'call resume("{thread}") (the human user: {cmd})'
+
+
 def deadline_message(t: dict, parked: bool, refused: str = "takes no more proposals or votes") -> str:
     """Why an overdue discussion refused a move (DEADLINE_REACHED), and what moves it on."""
     when = time.strftime("%H:%M:%S", time.localtime(t["deadline"]))
     state = ("it is needs_human now" if parked or t["status"] == "needs_human"
              else "its worker is wrapping up and will park it as needs_human")
     return (f"the deadline of discussion {t['id']} passed at {when}, so it {refused}; "
-            f"{state}. The human user can run `agent-bus resume {t['id']}` to reopen it with a new deadline.")
+            f"{state}. Its initiator can {resume_call(t['id'], t['initiator'])} to reopen it with a new deadline.")
 
 
 def majority(d: dict, participants: list[str]) -> str:

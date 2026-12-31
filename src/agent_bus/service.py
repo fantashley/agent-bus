@@ -19,7 +19,7 @@ from . import autoresume, changes, evidence as ev, headbuild, keep, provenance, 
 from . import rex, unvotable, upstream, worker
 from .peers import ADAPTERS
 from .db import (HUMAN, PR_ACTORS, PR_AGENT, PR_RELAY, SYSTEM, Bus, BusError, deadline_message, head_build_attempt, is_quiet,
-                 over_followup_limit, overdue, past_deadline, review_progress, wrap_peer)
+                 over_followup_limit, overdue, past_deadline, resume_call, review_progress, wrap_peer)
 
 # A pinned commit id: the full 40 hex digits, or a prefix of at least 7 that request_review
 # resolves to one commit in the repo (#73).  Upper case is accepted and lowered.
@@ -205,11 +205,13 @@ def review_next_action(t: dict, st: dict, job: dict | None, last_failed: bool = 
     if offer:
         # A pass that gave no usable verdict, with its one initiator retry still unused (#154).
         return (f"retry: {offer['reviewer']}'s pass at head {head} gave no usable verdict (see the latest system "
-                f"notice). {worker.retry_call(t, offer['reviewer'])}; or tell the human user, who can run "
-                f"`agent-bus resume {tid}`")
+                f"notice). {worker.retry_call(t, offer['reviewer'])}; or {resume_call(tid, t.get('initiator'))}")
     if t["status"] == "needs_human":
-        return ("stop: the thread waits for the human user; read the latest system notice and tell them "
-                "what it says (agent-bus resume is theirs to run)")
+        if follower:
+            return ("stop: the thread waits for the human user; read the latest system notice and tell them "
+                    "what it says (" + ("they" if by_human else f"{owner} or they") + " can resume it)")
+        return ("stop: the thread is parked; read the latest system notice. If what stopped it is settled or fixed, "
+                f"{resume_call(tid, t.get('initiator'))} to go on; otherwise tell the human user what the notice says")
     if st["complete"]:
         several = len(st["reviewers"]) > 1
         return f"done: {'every required reviewer' if several else next(iter(st['reviewers']))} approved head {head}"
@@ -218,16 +220,19 @@ def review_next_action(t: dict, st: dict, job: dict | None, last_failed: bool = 
     unreviewed = [r for r, v in st["reviewers"].items() if v["state"] in ("reviewing", "pending", "stale")]
     # A review-only pass that failed before every reviewer gave a verdict (#148) is resumable too.
     if last_failed and (pushback_pending or not st["changes_requested"] or (review_only and unreviewed)):
-        return (f"stop: the last review pass failed and nothing is running; tell the human user, who can run "
-                f"`agent-bus resume {tid}` to retry it")
+        how = (f"tell the human user, who can run `agent-bus resume {tid}`" if follower else
+               resume_call(tid, t.get('initiator')))
+        return f"stop: the last review pass failed and nothing is running; {how} to retry it"
     # A request for changes on the current head ends the pass, even while its worker is
     # still closing the job: nobody else reviews this head until there is a fix.  Past the
     # follow-up limit the worker parks the thread (or died before it could): a new request
     # would fail with REVIEW_LIMIT_REACHED.
     if st["changes_requested"] and over_followup_limit(st):
         return ("stop: the review still asks for changes after its follow-up limit (REVIEW_LIMIT_REACHED); "
-                "tell the human user" + (f", or finish_review(\"{tid}\", reason) to end it"
-                                         if review_only and not follower else ""))
+                + ("tell the human user" if follower else
+                   f"tell the human user, or {resume_call(tid, t.get('initiator'))} to allow more follow-ups")
+                + (f", or finish_review(\"{tid}\", reason) to end it"
+                   if review_only and not follower else ""))
     if st["changes_requested"] and review_only and job is not None and unreviewed:
         # Every reviewer gives a verdict on each head of a review-only review (#148).
         return (f"wait: {', '.join(st['changes_requested'])} asked for changes on head {head}; "
@@ -1015,7 +1020,8 @@ class Service:
             raise BusError("THREAD_CLOSED", f"thread is {t['status']}")
         if t["round"] >= t["max_rounds"]:
             raise BusError("THREAD_LIMIT_REACHED",
-                           f"all {t['max_rounds']} rounds are used; run `agent-bus resume {thread}`")
+                           f"all {t['max_rounds']} rounds are used; {resume_call(thread, self.agent)} "
+                           "to allow more")
         for p in t["participants"]:
             if p != t["initiator"]:
                 self.config.require_available(p, "peer")
@@ -1024,7 +1030,7 @@ class Service:
         s = unvotable.assess(self.bus, self.config, t)
         if s.stalemate:
             raise BusError(unvotable.code(s.stuck), "no consensus is possible until these peers can vote again: "
-                           + unvotable.explain(s.stuck, thread, self.config))
+                           + unvotable.explain(s.stuck, thread, self.config, self.agent))
         if s.everyone:
             # No headless peer can move, so a round would only be spent (issue #39); the
             # initiator can still settle it by voting on the proposal they all back.
@@ -1032,7 +1038,7 @@ class Service:
                    f"vote on it with send(thread=\"{thread}\", kind=\"vote\", on=\"{s.backs}\", "
                    "stance=\"agree\"|\"object\")")
             raise BusError(unvotable.code(s.stuck), "no peer can take another round: "
-                           + unvotable.explain(s.stuck, thread, self.config)
+                           + unvotable.explain(s.stuck, thread, self.config, self.agent)
                            + f" Every peer backs {s.backs}: {how}, or retry once they can vote again.")
         # The machines of the peers that would take the round (#18), asked before it is queued.
         self._admit_remote([p for p in t["participants"] if p != t["initiator"] and p not in s.stuck],
@@ -1265,8 +1271,8 @@ class Service:
                     job_row, created = same, False
                 elif same:
                     raise BusError("REVIEW_FAILED", f"the pass for this request on {t['id']} {same['status']} "
-                                   f"({same.get('error') or 'see the thread'}); ask the human user to run "
-                                   f"`agent-bus resume {t['id']}` to retry it")
+                                   f"({same.get('error') or 'see the thread'}); "
+                                   f"{resume_call(t['id'], self.agent)} to retry it")
                 elif active:
                     raise BusError("REVIEW_BUSY", f"{reviewer} is still on a previous pass ({t['id']}); "
                                    "wait for that verdict, then request this head again")
@@ -1558,12 +1564,12 @@ class Service:
                 # A resume reruns that pushback at the same limit; it doesn't raise it (#87).
                 raise BusError("REVIEW_LIMIT_REACHED", f"{t['id']} is at its limit of {p['followup_limit']} "
                                "follow-up requests and its pushback pass is still due its verdict: wait for "
-                               f"that verdict (if the pass stopped, ask the human user to run `agent-bus resume "
-                               f"{t['id']}` to rerun it). If it still asks for changes, the review waits for the "
+                               f"that verdict (if the pass stopped, {resume_call(t['id'], self.agent)} "
+                               "to rerun it). If it still asks for changes, the review waits for the "
                                "human user before another revision")
             raise BusError("REVIEW_LIMIT_REACHED", f"{t['id']} still had changes requested after "
-                           f"{p['follow_ups']} follow-up requests, so it waits for the human user: ask them to "
-                           f"settle the open findings or run `agent-bus resume {t['id']}` to allow more "
+                           f"{p['follow_ups']} follow-up requests, so it is parked: settle the "
+                           f"open findings with the human user, or {resume_call(t['id'], self.agent)} to allow more "
                            "follow-ups, then request review again")
 
     @staticmethod
@@ -1950,8 +1956,8 @@ class Service:
             return self._finish_complete(t, head), False  # every approval is in; it only needs resolving
         if same:
             raise BusError("REVIEW_FAILED", f"the pass for this request on {t['id']} {same['status']} "
-                           f"({same.get('error') or 'see the thread'}); ask the human user to run "
-                           f"`agent-bus resume {t['id']}` to retry it")
+                           f"({same.get('error') or 'see the thread'}); "
+                           f"{resume_call(t['id'], self.agent)} to retry it")
         if active:
             raise BusError("REVIEW_BUSY", f"{old.get('reviewer')} is still reviewing ({t['id']}); "
                            "wait for that verdict, then request this head again")
@@ -1989,6 +1995,7 @@ class Service:
         # Who asked for this pass, when not the initiator (#151): the human, PR_AGENT or PR_WATCH
         # continuing a pull request's review someone else started.  Its reviewers are told.
         refs.pop("requested_by", None)
+        refs.pop("resumed_by", None)
         if self.agent != t["initiator"]:
             refs["requested_by"] = self.agent
         refs.pop("peer_settings", None)
@@ -2076,7 +2083,7 @@ class Service:
                 raise BusError("REVIEW_FAILED", f"{t['id']} has no retry to offer for this request: the retry "
                                "call is the one its next_action gives (the same base and head, and "
                                "prev_head_commit_id = head), and only while it offers one. "
-                               + ("Ask the human user to run `agent-bus resume " + t["id"] + "`."
+                               + (f"To rerun the pass, {resume_call(t['id'], self.agent)}."
                                   if t["status"] == "needs_human" else "Check its next_action."))
             job_row, created = retry
         if created:
@@ -2162,8 +2169,8 @@ class Service:
         if why:
             raise BusError("REVIEW_FAILED", f"the pass for this request on {t['id']} "
                            f"{latest['status'] if latest else 'did not run'} "
-                           f"({(latest or {}).get('error') or 'see the thread'}) and {why}; ask the human user "
-                           f"to run `agent-bus resume {t['id']}` to retry it")
+                           f"({(latest or {}).get('error') or 'see the thread'}) and {why}; "
+                           f"{resume_call(t['id'], self.agent)} to retry it")
         self._quota_check(reviewer, "reviewer", (old.get("peer_settings") or {}).get(reviewer))
         autoresume.forget(self.bus, t["id"])  # this retry replaces any planned one
         refs = {k: v for k, v in old.items() if k != "retryable"}
@@ -2174,8 +2181,8 @@ class Service:
 
     def _no_same_head_rerun(self, t: dict, base: str, head: str) -> None:
         """Refuse any request that would rerun a parked review's current base..head (#154): a
-        plain follow-up, a repeat or a pushback.  Only its offered retry (checked first) or the
-        human user's resume reruns it, so the retry cap and the human-only parks (out of usage,
+        plain follow-up, a repeat or a pushback.  Only its offered retry (checked first) or a
+        resume reruns it, so the retry cap and the human-only parks (out of usage,
         format drift) hold.  An approved review only needs resolving, which the usual path does."""
         old = t["refs"] or {}
         if t["status"] != "needs_human" or (base, head) != (old.get("base_commit_id"), old.get("head_commit_id")) \
@@ -2184,7 +2191,7 @@ class Service:
         offer = worker.retry_offer(t)
         raise BusError("REVIEW_FAILED", f"{t['id']} waits for the human user at head {head[:12]}"
                        + (f"; {worker.retry_call(t, offer['reviewer'])}" if offer else
-                          f" (see its latest system notice): ask the human user to run `agent-bus resume {t['id']}`"))
+                          f" (see its latest system notice): {resume_call(t['id'], self.agent)} to rerun it"))
 
     def _finish_complete(self, t: dict, head: str) -> None:
         """Resolve a review whose approvals are all in (a worker died before it could), with
@@ -2413,8 +2420,8 @@ class Service:
         discussion can be closed, with nothing queued or running on it.  It becomes ``resolved``
         with no ``final_proposal`` (that stays for unanimous agreement) and a ``finished`` record
         (who, why, when, the round and who backed what), so it leaves the human's "needs you"
-        list but stays in ``threads --all`` and ``history``, and can be debriefed.  Resume and
-        cancel stay the human's (settled with codex in t-48b39e)."""
+        list but stays in ``threads --all`` and ``history``, and can be debriefed.  Cancel
+        stays the human's (settled with codex in t-48b39e)."""
         if not isinstance(reason, str) or not reason.strip():
             raise ValueError("reason is required: say how the question was settled, or why it was dropped")
         if len(reason) > MAX_TESTING_NOTE:
@@ -2513,7 +2520,7 @@ class Service:
         """Ask a finished review's or discussion's headless peers for feedback, each in its own
         resumed session on the thread, with the same hardening and usage accounting as any turn
         (#91).  Their answers come back as ``debrief`` messages; the thread's status and
-        verdicts never change.  One per peer per thread until the human user resumes it."""
+        verdicts never change.  One per peer per thread until it is resumed."""
         self.bus.expire_discussion(thread)  # an overdue discussion is finished (#74)
         t = self.bus.thread(thread)
         if t["kind"] not in ("review", "discussion"):
@@ -2557,7 +2564,7 @@ class Service:
                 why = None
                 if p in done:
                     why = ("DEBRIEF_USED", f"{p} has already given its debrief on {thread} (one per peer, until the "
-                           "human user resumes the thread)")
+                           "thread is resumed)")
                 elif self.bus.peer_session(thread, p) is None:
                     why = ("NO_SESSION", f"{p} has no stored session on {thread} to resume, and a fresh session "
                            "would not remember the thread")
@@ -2628,19 +2635,23 @@ class Service:
                 "or passes its deadline (needs_human): wait for that, or ask the human user to cancel it")
 
     def _debriefed(self, t: dict) -> set[str]:
-        """Peers whose debrief on ``t`` already counts: an answer since the human user last
-        resumed the thread.  A debrief that got no answer can be asked for again."""
+        """Peers whose debrief on ``t`` already counts: an answer since the thread was
+        last resumed by hand.  A debrief that got no answer can be asked for again."""
         after = int((t["refs"] or {}).get("debrief_after") or 0)
         return {r["sender"] for r in self.bus._all("SELECT DISTINCT sender FROM messages WHERE thread_id=?"
                                                    " AND kind='debrief' AND id>?", t["id"], after)}
 
+    @joins
     def resume(self, thread: str, extra_rounds: int = 2) -> dict:
-        """Human only: lift the turn cap and give a stalled discussion more rounds."""
-        if self.agent != HUMAN:
-            raise BusError("HUMAN_ONLY", "only the human user can resume a thread")
+        """Lift the turn cap, give a stalled discussion more rounds, or retry a review's failed
+        pass: for the thread's initiator, the human user, or `agent-bus pr` on a review it maps.
+        A thread the human cancelled is theirs alone to reopen."""
+        if self.agent != HUMAN and not 1 <= extra_rounds <= 10:
+            raise ValueError("rounds must be from 1 to 10")
         # A discussion with peers on other machines (#18): each machine is asked first, outside
         # the transaction, so a host that is still away fails the resume instead of the round.
         before = self.bus.thread(thread)
+        self._may_resume(before)
         if before["kind"] == "discussion" and before["status"] != "resolved":
             self._admit_remote([p for p in before["participants"] if p != before["initiator"]],
                                (before["refs"] or {}).get("peer_settings"))
@@ -2655,17 +2666,39 @@ class Service:
         try:
             with self.bus.tx():
                 res = self._resume(thread, extra_rounds)
-                self.bus.record_human_action(thread, detail={"rounds": extra_rounds})  # #108
+                if self.agent in (HUMAN, *PR_ACTORS):  # #108
+                    who = {} if self.agent == HUMAN else {"actor": self.agent}
+                    self.bus.record_human_action(thread, detail={"rounds": extra_rounds, **who})
             launches = self._launch_later
         finally:
             self._launch_later = None
         for job in launches:
             if job["created"]:
                 worker.launch(self.bus, job["id"])
+        if res.get("job"):
+            res["next"] = f"Call wait(\"{thread}\") for what comes of it."
+        elif self.bus.active_job(thread):  # a pass that was already on its way
+            res["next"] = f"A pass is already on its way: call wait(\"{thread}\") for its verdict."
+        elif res["thread"]["kind"] == "review" and res["thread"]["status"] == "open":
+            res["next"] = "No pass was started: request_review again with the next head to continue."
         return res
+
+    def _may_resume(self, t: dict) -> None:
+        """Whether this caller may resume ``t`` (decided again inside the transaction)."""
+        if self.agent == HUMAN:
+            return
+        if self.agent != t["initiator"] and not self._mapped_pr(t):
+            raise BusError("NOT_INITIATOR", "only the thread's initiator (or the human user) can resume it"
+                           + ("; `agent-bus resume` run from an agent's shell acts as pr:agent, for the reviews run "
+                              "with `agent-bus pr`. Agents: resume your own threads with the resume MCP tool. "
+                              "Humans: run it from your own terminal" if self.agent == PR_AGENT else ""))
+        if t["status"] == "cancelled":
+            raise BusError("THREAD_CANCELLED", f"{t['id']} was cancelled; only the human user can reopen it "
+                                               f"(`agent-bus resume {t['id']}`)")
 
     def _resume(self, thread: str, extra_rounds: int) -> dict:
         t = self.bus.thread(thread)
+        self._may_resume(t)
         self._no_change_reopen(t)
         if t["status"] in ("resolved",):
             raise BusError("THREAD_CLOSED", "thread is already resolved")
@@ -2694,23 +2727,60 @@ class Service:
         overrides = (t["refs"] or {}).get("peer_settings") or {}
         peers = self._resume_peers(t)
         # The human is retrying now: forget cached out-of-usage blocks for these peers, so
-        # a stale or wrong one doesn't stop the retry.  A real limit is found again.
+        # a stale or wrong one doesn't stop the retry.  A real limit is found again.  Other
+        # threads share those blocks, so an agent's resume leaves them (``_resume_blocked``).
         cleared = [p for p in peers if quota.clear_for(self.bus, self.config, p, quota.effective_model(
-            self.config, p, self.config.peer_settings(p, overrides.get(p))))]
-        # And the format drift that kept peers out of this discussion's rounds: the human
-        # resumes once the adapter handles the new format, and a real drift is found again.
+            self.config, p, self.config.peer_settings(p, overrides.get(p))))] if self.agent == HUMAN else []
+        # And the format drift that kept peers out of this discussion's rounds: a resume
+        # comes once the adapter handles the new format, and a real drift is found again.
         away = sorted(p for p, d in self.bus.peer_drift(thread).items() if d["version"] == unvotable.REMOTE_MARK)
         drifted = [p for p in self.bus.clear_peer_drift(thread) if p not in away]
+        if self.agent != HUMAN:
+            self._resume_blocked(t, peers, job)
+        if t["kind"] == "review":
+            # Its reviewers are told when an agent, not whoever asked for the pass, restarted it.
+            t["refs"].pop("resumed_by", None)
+            if self.agent not in (HUMAN, t["refs"].get("requested_by") or t["initiator"]):
+                t["refs"]["resumed_by"] = self.agent
         # This resume replaces any automatic one, and restarts the count of those.
         autoresume.forget(self.bus, thread)
-        note = ((f"Resumed by the human user with {extra_rounds} more round(s)."
-                 if t["kind"] == "discussion" else "Resumed by the human user.")
+        by = "the human user" if self.agent == HUMAN else self.agent
+        note = ((f"Resumed by {by} with {extra_rounds} more round(s)."
+                 if t["kind"] == "discussion" else f"Resumed by {by}.")
                 + (f" It allows {self.config.review_followup_budget} more follow-up request(s); request review "
                    "again to continue." if self._over_budget(t, resuming=True) else "")
                 + (f" Cleared out-of-usage state for {', '.join(cleared)}." if cleared else "")
                 + (f" Cleared format-drift state for {', '.join(drifted)}." if drifted else "")
                 + (f" {', '.join(away)} can be reached again." if away else ""))
         return self._reopen(t, extra_rounds, note, auto_resumes=0, key=f"{time.time():.0f}")
+
+    def _resume_blocked(self, t: dict, peers: list[str], job: dict | None) -> None:
+        """Refuse an agent's resume that a recorded usage limit would only park again.  Called in
+        the resume's transaction, so a refusal also keeps the planned automatic resume."""
+        if t["kind"] == "discussion":
+            s = unvotable.assess(self.bus, self.config, {**t, "status": "open"})
+            if not s.stalemate:  # else the rest may settle it, or the initiator by its vote
+                return
+            code, why = unvotable.code(s.stuck), unvotable.explain(s.stuck, t["id"], self.config, self.agent)
+        else:
+            if not peers or job or self._over_budget(t, resuming=True) or self._review_settled(t):
+                return  # no reviewer runs
+            p = self._resume_reviewer(t) if (t["refs"] or {}).get("reviewers") else peers[0]
+            block = quota.thread_block(self.bus, self.config, t, p) if p else None
+            if not block:
+                return
+            code, why = quota.code(block), quota.message(p, "reviewer", block, self.config)
+        raise BusError(code, f"{why} An agent's resume leaves that record in place; the human user's "
+                             f"`agent-bus resume {t['id']}`, from their own terminal, clears it and retries now.")
+
+    def _resume_reviewer(self, t: dict) -> str | None:
+        """The reviewer a resumed several-reviewer review runs first, as Worker.run_review_rounds
+        picks it, or None when it runs none (its next head is awaited, say)."""
+        reviewer = t["refs"]["reviewer"]
+        state = self.bus.review_standings(t["id"])["reviewers"][reviewer]["state"]
+        if state not in ("approved", "changes_requested") or self._pushback_pending(t):
+            return reviewer
+        return worker.handoff(self.bus, t["id"], reviewer, state, bool(t["refs"].get("review_only")))
 
     def auto_resume(self, thread: str, park_id: str, agents: list[str], extra_rounds: int = 2) -> dict:
         """Resume a thread parked only because ``agents`` ran out of usage, now that their

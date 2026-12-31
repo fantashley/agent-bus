@@ -74,6 +74,7 @@ and every agent-bus tool refuses you with `PEER_READ_ONLY`.
 | `request_review` | get a pinned change reviewed by one or more agents |
 | `finish_review` | end a review you started without every reviewer's approval |
 | `finish_discussion` | close a discussion you started that ended without consensus, once it is settled |
+| `resume` | get a stuck discussion or review you started moving again: more rounds, or a retry |
 | `debrief` | ask a finished thread's peers what got in their way |
 
 `send(refs={...})` can point at artifacts (a change id or branch, file paths, a PR URL) instead of
@@ -189,7 +190,8 @@ deadline_minutes?, peer_settings?, watch?)`
    becomes `resolved` with that record and no final proposal, leaves the human's "needs you"
    list, stays in `threads(include_closed=true)` and `history`, and can be debriefed. If the human
    still has to decide, don't close it: tell them the thread id and the choice they face.
-   Resuming or cancelling it stays theirs (`HUMAN_ONLY`).
+   If more rounds are likely to settle it, `resume(thread)` instead (see Resuming); cancelling
+   stays theirs (`HUMAN_ONLY`).
 8. `advance_discussion(thread)` runs one more round (initiator only, bounded by `max_rounds`,
    default 4).
 
@@ -202,12 +204,21 @@ remote agent can't be messaged with `send(to=...)`. It can review (see Reviews).
 with `HOST_UNREACHABLE`, `REMOTE_VERSION_MISMATCH`, `AGENT_UNAVAILABLE`, `ISOLATION_UNVERIFIED`,
 `USAGE_EXHAUSTED` or `AUTH_REQUIRED` (the message says which command the user runs on which
 machine). A host that drops out mid-turn gives a `REMOTE_UNREACHABLE` notice and the
-thread may go to `needs_human`: tell the user (`agent-bus resume` is theirs).
+thread may go to `needs_human`: `resume(thread)` once the host is back, else tell the user.
 
 **Deadlines.** `deadline_minutes` (default 30, at most 240) is a hard cutoff. After it, no new
 peer turn starts, and proposals, votes and `advance_discussion` are refused with
-`DEADLINE_REACHED`. The thread goes to `needs_human` once no job is running; only the human can
-reopen it with `agent-bus resume`.
+`DEADLINE_REACHED`. The thread goes to `needs_human` once no job is running; `resume(thread)`
+reopens it with a new deadline.
+
+**Resuming.** `resume(thread, rounds=2)` gets a stuck discussion or review you started moving
+again: more rounds and a new deadline, a retry of a failed pass, or more follow-ups past a
+review's limit. The user can do the same with `agent-bus resume <thread>`. Resume when something
+has changed (the cause in the bus's latest notice is fixed, or another round is likely to settle
+it). It runs paid turns, so if the same thing stops the thread again, tell the user rather than
+resuming in a loop. You can't resume another agent's thread (`NOT_INITIATOR`) or one the user
+cancelled (`THREAD_CANCELLED`), and while a peer it needs is out of usage it's refused
+(`USAGE_EXHAUSTED`): wait for the reset, or the user's own `agent-bus resume` clears the record.
 
 If your turn ends while a discussion is open you're marked absent; the thread waits in your
 inbox for your vote until the deadline. To collect feedback, use `debrief`, not a one-round
@@ -292,18 +303,18 @@ review_only?, change_thread?)`
   waiting and fix), `await_head: ...` (a review-only review asked for changes: stop waiting, see
   below), `done: ...` (every required reviewer approved the same head, or you finished the
   review: then it names the blocking findings left open; either way the thread is `resolved`),
-  `retry: ...` (see below) or `stop: ...` (it waits for the human). With several
+  `retry: ...` (see below) or `stop: ...` (it is parked: resume it or tell the user). With several
   reviewers an approval hands the head to the next one, so keep waiting while it says `wait`.
   If the thread goes to `needs_human` with no verdict (a reviewer out of usage, a CLI format
-  change, a missing commit, an unusable verdict), stop and tell the user what the bus's notice
-  says; `agent-bus resume` is theirs to run.
+  change, a missing commit, an unusable verdict), read the bus's notice: once its
+  cause is fixed, `resume(thread)` retries the pass; if you can't fix it, tell the user what it says.
 - **`retry: ...`** means a reviewer's pass timed out, crashed or gave no usable verdict. The
   thread is `needs_human`, but you may retry that pass yourself once per reviewer per head:
   make the call `next_action` gives (`request_review` with `reviewer` = the one that failed, even
   on a review with several reviewers, `thread`, the same repo, base and head, and
   `prev_head_commit_id` = that head), then `wait` again.
   It reruns only that reviewer and doesn't count against the follow-up budget. If it fails again,
-  `next_action` says `stop:`: tell the user.
+  `next_action` says `stop:`: tell the user, or `resume(thread)` once the cause is fixed.
 
 **Severity.** Only `high` and `medium` findings block; `low` never does. Fix the blocking ones;
 low ones are optional (defer them to a follow-up issue if they're real work). An approval can
@@ -355,8 +366,8 @@ blocking are free. Once it's spent (or one
 follow-up before the hard limit), reviewers are told the review has run long: severity rules
 don't change (a real bug still blocks), but nice-to-haves go in as low; defer non-blocking work
 to a follow-up issue. A review still asking for changes after twice the
-budget in follow-ups of any kind goes to `needs_human` (`REVIEW_LIMIT_REACHED`): stop and tell
-the user.
+budget in follow-ups of any kind goes to `needs_human` (`REVIEW_LIMIT_REACHED`): tell
+the user, or `resume(thread)` for another budget's worth if the findings are converging.
 A review-only review (below) keeps the warning but never parks: it has no follow-up limit.
 
 If the repo is missing a pinned commit after the request, the worker reports it on the thread
@@ -412,29 +423,29 @@ Errors come back as `{"error": CODE, "message": ...}`. The message usually says 
 | `CHANGES_REQUESTED` | the reviewer still wants changes on this head: push a fix, or `send` evidence first to push back (once per head) |
 | `CHANGE_UNPUBLISHED` | that commit is an agent-bus change still being published: wait for its `change_proposal`, then request again |
 | `CHANGE_PRUNED` | that commit was an agent-bus change proposal whose ref the user pruned, so it may be gone: tell the user |
-| `DEADLINE_REACHED` | the discussion is past its deadline; stop and tell the user (`agent-bus resume` reopens it) |
+| `DEADLINE_REACHED` | the discussion is past its deadline; if you started it, `resume(thread)` reopens it, else tell the user |
 | `DEBRIEF_UNAVAILABLE` | no peer can be debriefed (see the message); nothing more to do |
 | `DEBRIEF_USED` | that peer already gave its debrief on this thread |
 | `HOST_UNREACHABLE` | the machine of an `agent@host` peer can't be reached (or its agent-bus wasn't found there); pick this machine's agents or tell the user |
-| `HUMAN_ONLY` | only the human user can do that (resume, cancel); ask them |
+| `HUMAN_ONLY` | only the human user can do that (cancel); ask them |
 | `ISOLATION_UNVERIFIED` | that peer's turns can't be shown read-only for its current CLI build and launch settings (no passing `agent-bus doctor --live` check, or MCP servers not accounted for); pick another peer or tell the user, who runs the command the message gives |
 | `NO_SESSION` | that peer has no session on the thread to resume, so it can't be debriefed |
 | `NO_SUCH_MESSAGE` | check the message id (`history` shows them) |
 | `NO_SUCH_THREAD` | check the thread id (`threads` lists them) |
 | `NOT_A_PARTICIPANT` | you aren't on that discussion, so you can't propose or vote there |
-| `NOT_INITIATOR` | only the thread's initiator (or the human) can advance, finish or debrief it |
-| `PEER_FORMAT_CHANGED` | a peer's CLI output format changed; tell the user (`agent-bus resume` clears it) |
+| `NOT_INITIATOR` | only the thread's initiator (or the human) can advance, resume, finish or debrief it |
+| `PEER_FORMAT_CHANGED` | a peer's CLI output format changed; tell the user (`resume` clears it once agent-bus handles the new format) |
 | `PEER_MISCONFIGURED` | a peer's provider refused its model or region; tell the user |
 | `PEER_READ_ONLY` | you are a headless peer: don't call agent-bus tools, just reply |
 | `PEERS_CANNOT_VOTE` | no peer can take a turn (out of usage or broken); tell the user |
 | `REMOTE_REPO_UNSUPPORTED` | an `agent@host` peer takes part in discussions without `repo`, `read_repos` or `upstream_sources`, and in reviews unless the config of the repo or a read repo turns web search off: leave those out and paste what matters as `evidence`, or use this machine's agents |
-| `REMOTE_UNREACHABLE` | an `agent@host` peer's or reviewer's turn got no result from its machine; nothing of it was posted: for a review, make the `retry:` call `next_action` gives once; else tell the user (`agent-bus resume` once the host is back) |
+| `REMOTE_UNREACHABLE` | an `agent@host` peer's or reviewer's turn got no result from its machine; nothing of it was posted: for a review, make the `retry:` call `next_action` gives once; else `resume(thread)` once the host is back, or tell the user |
 | `REMOTE_VERSION_MISMATCH` | the other machine's agent-bus is older, speaks another protocol, or (for a review) is from before remote reviews, or before they took `read_repos` and `upstream_sources`; tell the user to update it there |
 | `REPO_NOT_ALLOWED` | the repo isn't on the allowlist; ask the user to add it or use an allowed one |
 | `REVIEW_AMBIGUOUS` | several reviews match; pass `thread` (or a distinguishing `change_id`) |
 | `REVIEW_BUSY` | a reviewer is still on an earlier pass (or a debrief runs): `wait` for it, then request again |
-| `REVIEW_FAILED` | that pass failed; ask the user to run `agent-bus resume <thread>` |
-| `REVIEW_LIMIT_REACHED` | the review ran past its follow-up budget: stop and tell the user |
+| `REVIEW_FAILED` | that pass failed; if you started the review, `resume(thread)` retries it once the cause is fixed, else tell the user |
+| `REVIEW_LIMIT_REACHED` | the review ran past its follow-up budget: tell the user, or, if you started it, `resume(thread)` to allow more follow-ups |
 | `REVIEW_STALE` | the thread has moved to another head: use the head the message names as `prev_head_commit_id` |
 | `REVISION_AMBIGUOUS` | the commit prefix matches several commits: pass the full id |
 | `REVISION_NOT_ANCESTOR` | the base isn't an ancestor of the head: pick the right base (e.g. the merge base) |
@@ -443,6 +454,6 @@ Errors come back as `{"error": CODE, "message": ...}`. The message usually says 
 | `THREAD_BUSY` | a job is running on the thread (or a discussion you would `finish_discussion` is still open); `wait` for it to finish |
 | `THREAD_CANCELLED` | the human cancelled the thread; stop |
 | `THREAD_CLOSED` | the thread is finished (resolved, or ended with `finish_review` or `finish_discussion`); read `history`, don't post more |
-| `THREAD_LIMIT_REACHED` | the thread used its message or round cap: stop and tell the user |
+| `THREAD_LIMIT_REACHED` | the thread used its message or round cap: `resume(thread)` if you started it and going on is worth it, else stop and tell the user |
 | `THREAD_NOT_FINISHED` | only a `resolved`, `needs_human` or `cancelled` thread (with a finished peer turn) can be debriefed; `wait`, or `finish_review` an open review first |
 | `USAGE_EXHAUSTED` | that agent is out of usage until the time given; pick another or tell the user |

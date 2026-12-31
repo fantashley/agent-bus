@@ -1,5 +1,5 @@
 """#409: the initiator (or the human) closes a discussion that ended without consensus, once the
-question is settled some other way, so it stops waiting for the human; resume and cancel stay
+question is settled some other way, so it stops waiting for the human; cancel stays
 the human's."""
 import asyncio
 import json
@@ -71,11 +71,9 @@ def test_refusals(env, no_spawn, monkeypatch):
     with pytest.raises(BusError) as e:  # another agent isn't the initiator
         Service(bus, "codex").finish_discussion(tid, "done")
     assert e.value.code == "NOT_INITIATOR"
-    # Resume and cancel stay the human's.
-    for fn in (svc.resume, svc.cancel):
-        with pytest.raises(BusError) as e:
-            fn(tid)
-        assert e.value.code == "HUMAN_ONLY"
+    with pytest.raises(BusError) as e:  # cancel stays the human's
+        svc.cancel(tid)
+    assert e.value.code == "HUMAN_ONLY"
     # Not while a job is queued or running on it (a debrief here).
     svc.debrief(tid)
     with pytest.raises(BusError) as e:

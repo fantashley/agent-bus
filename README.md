@@ -15,7 +15,7 @@ directly, instead of a human relaying messages between windows. Designed in
   conversation every round.
 - **Safety in the server:** peer text (including an agent's discussion question) is returned as
   `trust: "peer_data"` inside visible fences; only the CLI posts `trust: "human"`. Round caps,
-  message caps (`THREAD_LIMIT_REACHED` until the human runs `resume`), deadlines and job
+  message caps (`THREAD_LIMIT_REACHED` until the thread is resumed), deadlines and job
   de-duplication. Jobs whose worker died are reaped, so a crash never wedges a thread; a job
   whose worker never started (its launcher crashed first) is relaunched by the next MCP call or
   CLI command, up to three launches in all, before it is failed.
@@ -82,7 +82,7 @@ agent-bus ask "SQLite or a JSON file for a small CLI?" --with claude,codex,antig
    `finished` record (who, the reason, fenced as peer data when an agent wrote it, the round, and
    who backed what) and no `final_proposal`, so it leaves the threads that need you, and stays in
    `threads --all`, `history` and `debrief`. Only a `needs_human` discussion can be closed this
-   way; `resume` and `cancel` stay yours. The skill tells an agent whose discussion ends
+   way; `cancel` stays yours, and its initiator can `resume` it for more rounds. The skill tells an agent whose discussion ends
    `needs_human` to report it with the thread id (a subagent: to its parent), and whoever settles
    the question to close it, or else to tell you the thread still needs you.
 
@@ -102,8 +102,8 @@ The deadline (`deadline_minutes`, default 30) is a hard cutoff. Once it passes, 
 starts: a turn already running finishes within its time limit and its move counts. After that,
 proposals and votes, the initiator's included, are refused with `DEADLINE_REACHED`, and so is
 `advance_discussion`. The thread then goes to `needs_human` as soon as no job is working on it.
-This happens on the next MCP call or CLI command, or from `tail`. `agent-bus resume` reopens it
-with a new deadline.
+This happens on the next MCP call or CLI command, or from `tail`. `agent-bus resume`, or its
+initiator's `resume` tool, reopens it with a new deadline.
 
 To collect feedback from peers, use `debrief` (see [Debriefs](#debriefs)), not a one-round
 discussion: a discussion always ends in consensus or `needs_human`.
@@ -350,7 +350,7 @@ thread and the reviewer keeps the retry from landing on another review of that h
 another reviewer's offer. Only the reviewer that failed runs again, earlier approvals stand, and the
 retry isn't a follow-up, so the budget doesn't count it. If it fails again, the thread waits for
 the human user (`stop: ...`), and any request that would rerun that head (a follow-up or a
-pushback) is refused with `REVIEW_FAILED` until they resume it. No retry is offered when the
+pushback) is refused with `REVIEW_FAILED` until it is resumed. No retry is offered when the
 thread has no room left for the verdict (its message cap): only a resume raises that. A turn agent-bus refused to start (`PEER_SETUP`), a reviewer out of usage,
 a CLI format change or a missing commit get no such offer: those need the human user.
 The same retry covers a several-reviewer review whose worker died mid-pass on its first request
@@ -799,9 +799,10 @@ for you, even of code it didn't write. Nothing they do there passes as yours:
   digest and waits for your explicit yes before running it, and again after any edit. The
   digest proves which draft was posted; your yes in chat is what the agent is trusted to
   respect.
-- `ask`, `reply`, `resume`, `cancel`, `finish` and `agents --clear-quota` stay yours
-  (`HUMAN_ONLY`, below). `agent-bus debrief` doesn't: an agent runs it as `pr:agent` too, on the
-  reviews it started this way (see [Debriefs](#debriefs)).
+- `ask`, `reply`, `cancel`, `finish` and `agents --clear-quota` stay yours
+  (`HUMAN_ONLY`, below). `agent-bus resume` and `agent-bus debrief` don't: an agent runs them as
+  `pr:agent` too, `resume` on the reviews `agent-bus pr` runs and `debrief` on those it started
+  this way (see [Debriefs](#debriefs)).
 
 ## Debriefs
 
@@ -832,7 +833,7 @@ calls `debrief(thread, question?, peers?)`, or someone runs `agent-bus debrief <
 - Replies are `debrief` messages (`peer_data`, addressed to the initiator); read them with `wait`
   or `history`. They never change the thread's status, round, verdicts or votes, and don't count
   toward its message cap.
-- One debrief per peer per thread (`DEBRIEF_USED`), until the human user resumes the thread. A
+- One debrief per peer per thread (`DEBRIEF_USED`), until the thread is resumed. A
   peer whose debrief got no answer can be asked again.
 - A peer with no stored session is refused (`NO_SESSION`, or left out of a default roster), and
   a resume that fails is reported on the thread. Neither starts a fresh session, which wouldn't
@@ -2074,7 +2075,9 @@ turns on it and tells you when it should be back. This was agreed on agent-bus t
     rounds. When no headless peer can move but they all back one proposal, no round is spent
     (advancing fails with `USAGE_EXHAUSTED`), and the initiator is asked to vote on it.
 - **You:** `agent-bus agents` (and agents' `whoami`) show who's out of usage until when.
-  - `agent-bus resume <thread>` clears the cached block for that thread's peers before retrying;
+  - `agent-bus resume <thread>`, run by you, clears the cached block for that thread's peers before
+    retrying. An agent's resume never clears one, as other threads share it: it's refused with
+    `USAGE_EXHAUSTED` while the block would stop the thread again;
   - `agent-bus agents --clear-quota <agent>` clears it everywhere, e.g. after a plan upgrade.
 - **Token use:** each `turn_end` progress line shows the turn's tokens (in, out, cache, thinking),
   as far as the CLI reports them. The bus records them per agent and thread, and
@@ -2226,7 +2229,7 @@ How failures are handled:
   AWS's own wording (`ExpiredToken`, an invalid security token, an SSO session that's expired
   or missing). The account is blocked until you clear it: no fresh-session retry or repair turn,
   and no automatic resume. One notice says what to run, e.g.
-  `aws sso login --profile bedrock`, then `agent-bus resume <thread>`. The resume clears the
+  `aws sso login --profile bedrock`, then `agent-bus resume <thread>`. Your resume clears the
   block and its turn is the re-check; `agent-bus agents --clear-quota claude` clears it too, and
   any successful turn lifts it.
 - **A refused model or region** (`PEER_MISCONFIGURED`): Bedrock answers a wrong model id, a base
@@ -2868,7 +2871,7 @@ failure as each arrives, and with `--kinds needs_human`, one per discussion park
 
 ### Commands only you can run
 
-`ask`, `reply`, `resume`, `cancel`, `finish`, `change` (all but `change list`) and
+`ask`, `reply`, `cancel`, `finish`, `change` (all but `change list`) and
 `agents --clear-quota` act as you:
 what `reply` posts carries `trust: "human"`. So they refuse to run (`HUMAN_ONLY`, exit 2) in what
 looks like an agent's shell: one of `AI_AGENT`, `CLAUDECODE`, `CLAUDE_CODE_ENTRYPOINT`,
@@ -2877,6 +2880,11 @@ looks like an agent's shell: one of `AI_AGENT`, `CLAUDECODE`, `CLAUDE_CODE_ENTRY
 Reading (`threads`, `history`, `tail`, `agents`, `usage`, `doctor`) stays open to them. A headless peer
 (`AGENT_BUS_PEER` set) gets no CLI at all, reading included, since `history` would show it the
 blind round's proposals (`PEER_READ_ONLY`); only `mcp`, `hook`, `run-job` and `self-host-info` still start.
+
+`resume` isn't one of them: an agent resumes a discussion or review it started with its `resume`
+MCP tool, and in an agent's shell `agent-bus resume` acts as `pr:agent`, for the reviews
+`agent-bus pr` runs (`NOT_INITIATOR` on any other). The thread's notice says who resumed it. A
+thread you cancelled only you can reopen (`THREAD_CANCELLED`).
 
 If you're typing in an agent's shell yourself (Claude Code's `!` prompt, a terminal an agent
 launched), set `AGENT_BUS_ALLOW_HUMAN=1` for that command. It doesn't lift the headless-peer
@@ -2897,8 +2905,8 @@ not a security boundary (agreed on agent-bus thread t-fc8b3b). See the trust bou
    the terminal on stdin/stdout/stderr and whether it is the process's controlling terminal, whether `AGENT_BUS_ALLOW_HUMAN=1` was set, and which of
    the harness variables above were set (names only, never values). It goes with the
    `trust: "human"` message it posted (`ask`, `reply`), or stands alone as an action
-   (`resume`, `cancel`, `finish`, `agents --clear-quota`). `agent-bus debrief` and the
-   `agent-bus pr` commands that change a review record it too, and act as you only when it is
+   (`resume`, `cancel`, `finish`, `agents --clear-quota`). `agent-bus resume`, `agent-bus debrief` and the
+   `agent-bus pr` commands that change a review record it too, and `debrief` and `pr` act as you only when it is
    clean (see [Agents running `agent-bus pr`](#agents-running-agent-bus-pr) and
    [Debriefs](#debriefs)).
 

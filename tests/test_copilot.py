@@ -439,7 +439,7 @@ def test_a_hook_refusal_reads_as_one_sentence_on_the_thread(env, no_spawn):
     tid = codex.request_review("copilot", str(repo), base, head)["thread"]["id"]
     Worker(bus, bus.jobs(tid)[-1]["id"]).run()
     notice = [m["body"] for m in bus.history(tid)["messages"] if "PEER_SETUP" in m["body"]]
-    assert notice and "start.json" in notice[0] and "the local file wins). Run" in notice[0]
+    assert notice and "start.json" in notice[0] and "the local file wins). To retry" in notice[0]
     assert ".." not in notice[0].replace("...", "")
 
 
