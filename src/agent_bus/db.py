@@ -183,6 +183,14 @@ CREATE TABLE IF NOT EXISTS usage_limits (  -- how full each usage-limit window w
     observed_at REAL NOT NULL,
     PRIMARY KEY (agent, window)
 );
+CREATE TABLE IF NOT EXISTS account_windows (  -- which usage_limits readings cover the whole account (#485)
+    agent TEXT NOT NULL,
+    window TEXT NOT NULL,
+    used REAL NOT NULL,                 -- the reading's own values: one an older build wrote over it differs
+    resets_at REAL,
+    observed_at REAL NOT NULL,
+    PRIMARY KEY (agent, window)
+);
 CREATE TABLE IF NOT EXISTS auto_resumes (  -- a thread parked by a usage limit, to resume after it (#26)
     thread_id TEXT PRIMARY KEY,
     agents TEXT NOT NULL,               -- JSON list: the peers or reviewers it waits on
@@ -2039,16 +2047,28 @@ class Bus:
 
     def set_usage_limits(self, agent: str, windows: list[dict]) -> None:
         """Record the usage-limit windows a turn of ``agent`` reported.  The reading taken
-        last (``observed_at``, else now) wins, whichever turn records it first."""
+        last (``observed_at``, else now) wins, whichever turn records it first.  One marked
+        ``account`` is known to cover the whole account, not one model (account_limits)."""
         now = _now()
         with self.tx():
             for w in windows:
+                seen = min(w.get("observed_at") or now, now)
                 self.conn.execute(
                     "INSERT INTO usage_limits VALUES (?,?,?,?,?,?) ON CONFLICT(agent, window) DO UPDATE SET"
                     " used=excluded.used, minutes=excluded.minutes, resets_at=excluded.resets_at,"
                     " observed_at=excluded.observed_at WHERE excluded.observed_at>=usage_limits.observed_at",
-                    (agent, w["window"], w["used"], w.get("minutes"), w.get("resets_at"),
-                     min(w.get("observed_at") or now, now)))
+                    (agent, w["window"], w["used"], w.get("minutes"), w.get("resets_at"), seen))
+                if w.get("account"):
+                    # A table of its own: an older build's INSERT names no columns, so one more
+                    # column in usage_limits would break it.
+                    try:
+                        self.conn.execute(
+                            "INSERT INTO account_windows VALUES (?,?,?,?,?) ON CONFLICT(agent, window) DO UPDATE SET"
+                            " used=excluded.used, resets_at=excluded.resets_at, observed_at=excluded.observed_at"
+                            " WHERE excluded.observed_at>=account_windows.observed_at",
+                            (agent, w["window"], w["used"], w.get("resets_at"), seen))
+                    except sqlite3.DatabaseError:
+                        pass  # no account_windows this Bus may use (see usage_rows): the reading is kept
 
     def usage_limits(self, agent: str | None = None) -> list[dict]:
         """Current readings: a window that has reset since (or, with no reset time, a reading
@@ -2058,6 +2078,16 @@ class Bus:
                          " (resets_at>? OR (resets_at IS NULL AND observed_at>?)) ORDER BY agent, window",
                          agent, agent, now, now - self.LIMIT_FRESH_S)
         return [dict(r) for r in rows]
+
+    def account_limits(self, agent: str) -> list[dict]:
+        """The current readings of ``agent`` known to cover its whole account (#485)."""
+        same = ("window", "used", "resets_at", "observed_at")
+        try:
+            known = {tuple(r[k] for k in same)
+                     for r in self._all("SELECT * FROM account_windows WHERE agent=?", agent)}
+        except sqlite3.DatabaseError:
+            return []  # no account_windows this Bus may use (see usage_rows): none is known to
+        return [w for w in self.usage_limits(agent) if tuple(w[k] for k in same) in known]
 
     def set_peer_drift(self, thread_id: str, agent: str, version: str, reason: str) -> dict:
         """Record that ``agent``'s output in this discussion no longer matches what

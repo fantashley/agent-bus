@@ -311,8 +311,9 @@ if (listed("FAKE_EXHAUSTED") or (listed("FAKE_EXHAUSTED_LATER") and "round 1, wh
         out({"type": "result", "sessionId": sid, "exitCode": 1, "usage": {"premiumRequests": 0}})
     elif agent == "codex":
         out({"type": "thread.started", "thread_id": sid})
-        out({"type": "error", "message": "You've hit your usage limit. Upgrade to Pro or try again in 2 hours 5 minutes."})
-        out({"type": "turn.failed", "error": {"message": "You've hit your usage limit. Upgrade to Pro or try again in 2 hours 5 minutes."}})
+        # codex-cli 0.180.0's curly apostrophe (#485).
+        out({"type": "error", "message": "You\u2019ve hit your usage limit. Upgrade to Pro or try again in 2 hours 5 minutes."})
+        out({"type": "turn.failed", "error": {"message": "You\u2019ve hit your usage limit. Upgrade to Pro or try again in 2 hours 5 minutes."}})
     else:
         out({"event": "init", "conversation_id": sid})
         # Verbatim from agy 1.5.13 (2026-11-22).

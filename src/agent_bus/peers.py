@@ -1268,9 +1268,17 @@ def _iso_time(v: object) -> float | None:
         return None
 
 
+def _codex_account_wide(rl: dict) -> bool:
+    """Whether a Codex rate_limits snapshot is the account's own, not one model's or another
+    separate allowance's (#485): those have a limit_id or limit_name other than "codex"
+    (codex-rs protocol, RateLimitSnapshot).  Older versions wrote neither."""
+    return all(str(rl.get(k) or "").strip().lower() in ("", "codex") for k in ("limit_id", "limit_name"))
+
+
 def codex_rate_limits(path: Path, offset: int = 0) -> tuple[dict, float] | None:
-    """(rate_limits, when) of the last token_count event in a Codex rollout file, among
-    the records written after byte ``offset`` (the file's size before this turn ran)."""
+    """(rate_limits, when) of the last token_count event about the whole account in a Codex
+    rollout file, among the records written after byte ``offset`` (the file's size before this
+    turn ran)."""
     found = None
     with open(path, "rb") as f:
         f.seek(offset)
@@ -1285,7 +1293,8 @@ def codex_rate_limits(path: Path, offset: int = 0) -> tuple[dict, float] | None:
             rl = payload.get("rate_limits") if isinstance(payload, dict) else None
             # One with no window at all says nothing: keep an earlier reading of this turn.
             if isinstance(payload, dict) and payload.get("type") == "token_count" and isinstance(rl, dict) \
-                    and any(isinstance(rl.get(k), dict) for k in ("primary", "secondary")):
+                    and any(isinstance(rl.get(k), dict) for k in ("primary", "secondary")) \
+                    and _codex_account_wide(rl):
                 t = _iso_time(obj.get("timestamp"))
                 found = (payload["rate_limits"], t if t is not None else time.time())
     return found
@@ -2728,7 +2737,9 @@ class CodexAdapter(Adapter):
             st.usage = codex_usage(obj.get("usage"))
         elif typ in ("turn.failed", "error"):
             err = obj.get("error") or obj.get("message") or obj
-            st.error = _short(json.dumps(err) if not isinstance(err, str) else err, 800)
+            if isinstance(err, dict) and isinstance(err.get("message"), str) and err["message"].strip():
+                err = err["message"]  # turn.failed's own wording, not its JSON (#485)
+            st.error = _short(err if isinstance(err, str) else json.dumps(err, ensure_ascii=False), 800)
 
     def usage_limits(self, st):
         # `codex exec --json` streams no rate-limit info, but the session's rollout file has
@@ -2757,7 +2768,7 @@ class CodexAdapter(Adapter):
                 used = w.get("used_percent")
                 out.append(_limit(name, used / 100 if isinstance(used, (int, float)) and not isinstance(used, bool)
                                   else None, w.get("window_minutes"), w.get("resets_at")))
-        return [{**w, "observed_at": seen} for w in out if w] or None
+        return [{**w, "observed_at": seen, "account": True} for w in out if w] or None
 
     def command_args(self) -> list[str]:
         """The permission profile of a turn that runs commands (#17), checked with `codex sandbox`
@@ -2961,9 +2972,17 @@ class CodexAdapter(Adapter):
         if path:
             st.rollout = (path, path.stat().st_size)
 
-    # Codex's own usage-limit and quota errors (codex-rs protocol error.rs).
-    quota_patterns = (r"you've hit your usage limit", r"usage_limit_(?:reached|exceeded)", r"insufficient_quota",
+    # Codex's own usage-limit and quota errors (codex-rs protocol error.rs).  Not "you've", whose
+    # apostrophe is a curly one since codex 0.180.0 (#485).
+    quota_patterns = (r"hit your usage limit", r"usage_limit_(?:reached|exceeded)", r"insufficient_quota",
                       r"quota exceeded\. check your plan")
+
+    def classify(self, st, error):
+        found = super().classify(st, error)
+        # "... for <limit name>. Switch to another model now": one model's own limit.
+        if found and re.search(r"hit your usage limit for .{1,200}?\. switch to another model", error, re.IGNORECASE):
+            found["scope"] = "model"
+        return found
 
 
 # Where agy looks for a workspace's own customizations (agy 1.5.13's customization guide): a

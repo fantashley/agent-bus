@@ -48,7 +48,8 @@ def test_codex_windows_from_a_real_rollout_file(env, tmp_path):
     assert seen == 1795409363.004  # the last token_count's own timestamp, 2026-11-23T04:49:23.004Z
     ad = adapter("codex", cfg.Config.load())
     assert ad.usage_limits(StreamState(external_id=sid)) == [
-        {"window": "primary", "used": 0.5, "minutes": 10080, "resets_at": 4102444800.0, "observed_at": seen}]
+        {"window": "primary", "used": 0.5, "minutes": 10080, "resets_at": 4102444800.0, "observed_at": seen,
+         "account": True}]
     # A resumed turn that wrote no reading (it failed first) gets none: what's in the file
     # is earlier turns'.
     st = StreamState(external_id=sid, resumed=True)
@@ -83,6 +84,21 @@ def test_a_later_record_with_no_windows_keeps_the_reading(tmp_path):
     empty = {"type": "event_msg", "payload": {"type": "token_count", "rate_limits": {"primary": None, "secondary": None}}}
     f.write_text(real + json.dumps(empty) + "\n")
     assert codex_rate_limits(f, 0)[0]["primary"]["used_percent"] == 50.0
+
+
+@pytest.mark.parametrize("other", [{"limit_id": "codex_other", "limit_name": "GPT-5.3-Codex-Spark"},
+                                   {"limit_id": "codex", "limit_name": "GPT-5.3-Codex-Spark"},
+                                   {"limit_id": "premium", "limit_name": None}])
+def test_another_allowances_reading_is_not_the_accounts(tmp_path, other):
+    """#485: codex-rs keeps a snapshot per limit_id; one model's says nothing about the account."""
+    f = tmp_path / "r.jsonl"
+    real = (DATA / "rollouts" / "codex-token-count.jsonl").read_text()
+    spark = {"type": "event_msg", "payload": {"type": "token_count", "rate_limits": {
+        **other, "primary": {"used_percent": 100.0, "window_minutes": 300, "resets_at": 4102444800}, "secondary": None}}}
+    f.write_text(real + json.dumps(spark) + "\n")
+    assert codex_rate_limits(f)[0]["primary"]["used_percent"] == 50.0
+    f.write_text(json.dumps(spark) + "\n")
+    assert codex_rate_limits(f) is None
 
 
 def test_claude_readings_are_stamped_when_they_arrive(env):

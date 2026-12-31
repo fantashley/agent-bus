@@ -119,8 +119,8 @@ def scope_for(config: cfg.Config, agent: str, model: str | None, source: str = "
     """Claude and Codex limits are account-wide; an Antigravity quota may be per model, and
     a Bedrock throttle or quota is per model and region.  Copilot runs many vendors' models
     and has both kinds (#2): its adapter says ``per_model`` for "the rate limit for this
-    model", and its session, weekly and plan limits stay account-wide.  Credentials are
-    account-wide."""
+    model", and its session, weekly and plan limits stay account-wide.  So does Codex's for a
+    limit it names one model for (#485).  Credentials are account-wide."""
     if source == "auth":
         return ""
     if per_model or config.harness_of(agent) == "antigravity" or config.bedrock(agent):
@@ -140,14 +140,32 @@ def clear_for(bus, config: cfg.Config, agent: str, model: str | None) -> int:
     return bus.clear_quota(subj, model_scope(config, agent, model), waiting=sharing(config, subj))
 
 
+# How full a usage window must read to be the limit a turn just hit: a reading can be a step behind.
+SPENT = 0.99
+
+
+def spent_until(bus, config: cfg.Config, agent: str) -> float | None:
+    """When ``agent``'s account has usage again by its CLI's latest readings of account-wide
+    windows: the last reset of the spent ones, or None.  For a CLI whose error gives no usable
+    time (Codex's "try again at 8:22 AM" has no date or zone)."""
+    windows = [w for w in bus.account_limits(subject(config, agent)) if w["resets_at"]]
+    # A window that reads full is the limit; one just short of it, only when none does.
+    spent = [w for w in windows if w["used"] >= 1] or [w for w in windows if w["used"] >= SPENT]
+    return max((w["resets_at"] for w in spent), default=None)
+
+
 def record(bus, config: cfg.Config, agent: str, model: str | None, found: dict) -> dict:
     """Remember that ``agent``'s CLI said it was out of usage (``found``: a TurnResult's
     ``quota``), and return the block.  ``found["resets_at"]`` becomes when the block ends: the
-    CLI's own reset time when it gave one in the future, else an estimate.  The caller holds
-    whatever lets it write the shared cache (a worker: its lease)."""
+    CLI's own reset time when it gave one in the future, else, for a limit on the whole account,
+    that of the usage window its last reading shows as spent (#485), else an estimate.  The
+    caller holds whatever lets it write the shared cache (a worker: its lease)."""
     now = time.time()
     reset = found.get("resets_at")
     source = found.get("source") if found.get("source") in REASONS else "heuristic"
+    scope = scope_for(config, agent, model, source, per_model=found.get("scope") == "model")
+    if reset is None and not scope and source not in ("auth", "throttle"):
+        reset = spent_until(bus, config, agent)
     estimated = not (isinstance(reset, (int, float)) and not isinstance(reset, bool) and reset > now)
     if source == "auth":
         # Credentials don't come back by themselves: until the human clears it (#36).
@@ -158,9 +176,7 @@ def record(bus, config: cfg.Config, agent: str, model: str | None, found: dict) 
         until = min(max(reset, now + 60), now + 7 * 86400)
     subj = subject(config, agent)  # shared by every participant on it
     block = bus.set_quota_block(subj, until, source, reason(agent if cfg.is_remote(agent) else subj, source),
-                                scope=scope_for(config, agent, model, source,
-                                                per_model=found.get("scope") == "model"),
-                                estimated=estimated)
+                                scope=scope, estimated=estimated)
     found.update(resets_at=until)
     return block
 
