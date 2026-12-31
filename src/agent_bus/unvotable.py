@@ -27,6 +27,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from . import config as cfg
+from .db import resume_call
 from . import quota
 
 CODES = {"quota": "USAGE_EXHAUSTED", "auth": "AUTH_REQUIRED", "format": "PEER_FORMAT_CHANGED",
@@ -97,20 +98,22 @@ def code(stuck: dict[str, dict]) -> str:
     return CODES[whys.pop()] if len(whys) == 1 else "PEERS_CANNOT_VOTE"
 
 
-def describe(peer: str, reason: dict, thread: str, config: cfg.Config | None = None) -> str:
-    """Fixed wording, plus the CLI version the drift notice also names."""
+def describe(peer: str, reason: dict, thread: str, config: cfg.Config | None = None, who: str | None = None) -> str:
+    """Fixed wording, plus the CLI version the drift notice also names.  ``who`` reads it (see
+    db.resume_call)."""
+    how = resume_call(thread, who)
     if reason["why"] in ("quota", "auth"):
         return quota.message(peer, "peer", reason["block"], config)
     if reason["why"] == "config":
-        return (f"peer {peer}'s model provider refused its model or region. Fix its configuration, then run "
-                f"`agent-bus resume {thread}`; a model set for this thread only stays with it, so for that cancel "
+        return (f"peer {peer}'s model provider refused its model or region. Fix its configuration, then "
+                f"{how}; a model set for this thread only stays with it, so for that cancel "
                 "the thread and start a new one with a corrected model.")
     if reason["why"] == "remote":
-        return (f"peer {peer}'s machine gave no result for its turn (REMOTE_UNREACHABLE). Run `agent-bus resume "
-                f"{thread}` once it can be reached.")
+        return (f"peer {peer}'s machine gave no result for its turn (REMOTE_UNREACHABLE). Once it can be "
+                f"reached, {how}.")
     return (f"peer {peer} ({reason['version']}) exited normally {reason['reason']}, so its output format has "
-            f"probably changed. Run `agent-bus resume {thread}` once it's fixed.")
+            f"probably changed. Once it's fixed, {how}.")
 
 
-def explain(stuck: dict[str, dict], thread: str, config: cfg.Config | None = None) -> str:
-    return " ".join(describe(p, r, thread, config) for p, r in stuck.items())
+def explain(stuck: dict[str, dict], thread: str, config: cfg.Config | None = None, who: str | None = None) -> str:
+    return " ".join(describe(p, r, thread, config, who) for p, r in stuck.items())

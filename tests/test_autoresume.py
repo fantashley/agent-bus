@@ -357,7 +357,7 @@ def test_a_known_launch_failure_is_retried_then_fails_the_job(env, monkeypatch):
     assert job["status"] == "failed" and job["launches"] == bus.MAX_LAUNCHES
     assert bus.history(tid)["messages"][-1]["body"] == (
         "The automatic resume's worker never started (could not start its worker: no such file). "
-        f"Run `agent-bus resume {tid}` to retry.")
+        f'To retry, call resume("{tid}") (the human user: `agent-bus resume {tid}`).')
     monkeypatch.setattr(worker, "spawn", lambda jid: 0)
     assert Service(bus, HUMAN).resume(tid).get("job")  # the retry the notice suggests works now
 
@@ -395,7 +395,8 @@ def test_a_resume_whose_worker_never_started_says_so_when_reaped(env, monkeypatc
     bus.reap()
     bus.reap()
     notes = [m["body"] for m in bus.history(tid)["messages"] if "worker never started" in m["body"]]
-    assert notes == [f"The automatic resume's worker never started. Run `agent-bus resume {tid}` to retry."]
+    assert notes == [f"The automatic resume's worker never started. To retry, call resume(\"{tid}\") "
+                     f"(the human user: `agent-bus resume {tid}`)."]
 
 
 def test_no_launch_failure_notice_for_a_cancelled_job(env, monkeypatch):

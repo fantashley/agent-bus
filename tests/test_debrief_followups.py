@@ -424,7 +424,7 @@ def test_next_action_for_the_other_states():
     t = {"status": "open"}
     assert review_next_action(t, st, None) == "wait: codex still to review head h"
     assert review_next_action(t, st, {"kind": "review"}) == "wait: codex is reviewing head h"
-    assert review_next_action({"status": "needs_human"}, st, None).startswith("stop: the thread waits for the human")
+    assert review_next_action({"status": "needs_human"}, st, None).startswith("stop: the thread is parked")
     assert review_next_action({"status": "cancelled"}, st, None) == "stop: the review was cancelled"
     assert review_next_action({"status": "resolved"}, {**st, "complete": True}, {"kind": "debrief"}) == \
         "wait: debrief replies are on their way"
@@ -443,8 +443,8 @@ def test_next_action_for_the_other_states():
     assert review_next_action({"status": "open", "id": "t-1"}, cr, None, last_failed=True).startswith("fix:")
     # A failed pass with nothing running: stop and tell the human, rather than wait forever.
     assert review_next_action({"status": "open", "id": "t-1"}, st, None, last_failed=True) == (
-        "stop: the last review pass failed and nothing is running; tell the human user, who can run "
-        "`agent-bus resume t-1` to retry it")
+        "stop: the last review pass failed and nothing is running; call resume(\"t-1\") "
+        "(the human user: `agent-bus resume t-1`) to retry it")
 
 
 def test_a_dead_reviewers_wait_says_stop(env, no_spawn):

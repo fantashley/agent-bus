@@ -42,7 +42,7 @@ from . import remote
 from . import remotetree
 from .headprompts import view as prompts  # the head's review prompt text, when opted in (#138)
 from .db import (HUMAN, PR_ACTORS, PR_RELAY, SYSTEM, Bus, BusError, format_dissent, majority, no_consensus,
-                 over_followup_limit, review_progress)
+                 over_followup_limit, resume_call, review_progress)
 from .peers import (ADAPTERS, NO_GRANT, Adapter, CheckIns, TurnResult, adapter, cli_version, credential_paths,
                     extract_reply, fenced_body, format_cost, format_usage, participant_envs)
 
@@ -472,7 +472,11 @@ class Worker:
         resume` would reopen the finished thread instead."""
         if self.debriefing:
             return f"request the debrief of {self.thread_id} again"
-        return f"run `agent-bus resume {self.thread_id}`"
+        return self.resume_how()
+
+    def resume_how(self) -> str:
+        """How this thread's initiator resumes it."""
+        return resume_call(self.thread_id, self.bus.thread(self.thread_id)["initiator"])
 
     def event(self, kind: str, text: str = "", agent: str | None = None, purpose: str | None = None) -> None:
         self.bus.add_event(self.thread_id, kind, text, agent=agent, job_id=self.job["id"], purpose=purpose)
@@ -594,7 +598,7 @@ class Worker:
         what = {"review": "Review", "discussion": "Discussion turn", "debrief": "Debrief"}.get(self.job["kind"], "Job")
         why = f"{gone[0]} is no longer in the agent-bus repo allowlist ({cfg.config_path()})"
         retry = (f"Add it back, then {self.retry_hint()}" if self.debriefing else
-                 f"Add it back, then run `agent-bus resume {self.thread_id}`; or `agent-bus cancel {self.thread_id}`")
+                 f"Add it back, then {self.resume_how()}; or `agent-bus cancel {self.thread_id}`")
         with self.fenced():
             if self.debriefing or self.bus.transition(self.thread_id, "needs_human"):
                 self.bus_post(SYSTEM, f"{what} not started: {why}. No peer was run. {retry}.",
@@ -2363,7 +2367,7 @@ class Worker:
             self.system(problem + "Fix the participant's model or env, then " + self.retry_hint() + ".")
             return
         self.system(problem + "Fix the participant's model or "
-                    f"env, then run `agent-bus resume {self.thread_id}`. A model set for this thread only stays "
+                    f"env, then {self.resume_how()}. A model set for this thread only stays "
                     f"with it: for that, `agent-bus cancel {self.thread_id}` and make a new request with a "
                     "corrected model (without this thread's id or a previous head).")
 
@@ -2394,7 +2398,7 @@ class Worker:
             self.quota_noticed.add(("format", agent))
         self.system(f"PEER_FORMAT_CHANGED: {agent} ({version}) exited normally {reason}, so its output "
                     "format has probably changed. The progress events have the details; `agent-bus agents` "
-                    f"shows the installed version. {self.retry_hint()[0].upper()}{self.retry_hint()[1:]} once it's fixed.")
+                    f"shows the installed version. Once it's fixed, {self.retry_hint()}.")
 
     def unvotable_notice(self, agent: str, reason: dict) -> None:
         """The notice for a peer that can't vote again (see unvotable.peers)."""
@@ -2415,8 +2419,11 @@ class Worker:
                 return
             self.quota_noticed.add(agent)
         if quota.is_auth(block):
+            # Only the human's resume clears this record, which doesn't expire soon by itself.
+            how = self.retry_hint() if self.debriefing or self.thread()["initiator"] == HUMAN else \
+                f"the human user can run `agent-bus resume {self.thread_id}` from their own terminal"
             self.system(f"AUTH_REQUIRED: {quota.describe(agent, block)}. To fix it, "
-                        f"{quota.auth_hint(self.config, agent)}, then {self.retry_hint()}.")
+                        f"{quota.auth_hint(self.config, agent)}, then {how}.")
             return
         self.system(f"{quota.describe(agent, block)}. After that, {self.retry_hint()} to retry.")
 
@@ -3229,9 +3236,8 @@ class Worker:
                 if offer:
                     self.bus.set_thread(self.thread_id, refs=json.dumps(
                         {**refs, "retryable": {"reviewer": reviewer, "key": key, "round": t["round"]}}))
-                how = (retry_call(t, reviewer) + "; or ask the human user to run `agent-bus resume "
-                       f"{self.thread_id}`" if offer else
-                       "Run `agent-bus resume` to retry" + (" (the requester's one retry at this head is used)"
+                how = (retry_call(t, reviewer) + f"; or {self.resume_how()}" if offer else
+                       f"To retry, {self.resume_how()}" + (" (the requester's one retry at this head is used)"
                                                            if used else ""))
                 self.bus_post(SYSTEM, f"{reviewer} {why}. {how}.", kind="status",
                               recipient=t["initiator"])
@@ -3257,8 +3263,8 @@ class Worker:
                 self.bus.set_thread(self.thread_id, refs=json.dumps({**refs, "budget_parked": True}))
                 self.bus_post(SYSTEM,
                               f"{what}\nThis review still asks for changes after {p['follow_ups']} follow-up "
-                              "requests, so it now waits for the human user: they can settle the open findings, "
-                              f"or run `agent-bus resume {self.thread_id}` to allow more follow-ups.",
+                              "requests, so it is parked: settle the open findings with the human user, "
+                              f"or {self.resume_how()} to allow more follow-ups.",
                               kind="status", recipient=to)
         return True
 
@@ -3773,11 +3779,11 @@ class Worker:
         # retry of the reviewer due is used, or there is no room left for its verdict.
         followup = followup or bool(refs.get("reviewers") and dead_pass_retry(self.bus, self.thread())[1])
         what = "; ".join(f"the {label} commit {sha}" for label, sha in e.missing)
-        retry = (f"then ask the human user to run `agent-bus resume {t['id']}` to retry this pass. "
+        retry = (f"then {self.resume_how()} to retry this pass. "
                  "If a commit id is wrong, start a fresh review with the right ids and without "
                  "prev_head_commit_id (this thread stays pinned to the ids above)"
                  if followup else
-                 f"then request this review again, or run `agent-bus resume {t['id']}`. If a commit "
+                 f"then request this review again, or {self.resume_how()}. If a commit "
                  "id is wrong, request a new review with the right one")
         with self.fenced():
             if self.bus.transition(self.thread_id, "needs_human"):
@@ -6370,12 +6376,16 @@ def confirm_lead(reviewer: str, prev: str, prior: dict[str, dict], notes: list[d
 def requested_note(t: dict, refs: dict) -> str:
     """Who asked for this pass, when not the review's initiator (#151): an agent or the watcher
     running `agent-bus pr` on a review the human user started, say, or the human on one
-    `pr:agent` started; or what `pr:agent` is, on a review it started.  Empty otherwise."""
+    `pr:agent` started; or what `pr:agent` is, on a review it started.  Then who resumed it
+    since, when an agent other than that one did.  Empty otherwise."""
     by = refs.get("requested_by") or t["initiator"]
-    if by == t["initiator"]:
-        return prompts.STARTED_BY.format(who=prompts.REQUESTERS[by]) if by in PR_ACTORS else ""
     name = lambda a: "the human user" if a == HUMAN else str(a)  # noqa: E731
-    return prompts.REQUESTED_BY.format(who=prompts.REQUESTERS.get(by, name(by)), initiator=name(t["initiator"]))
+    again = refs.get("resumed_by")
+    resumed = prompts.RESUMED_BY.format(who=prompts.REQUESTERS.get(again, name(again)),
+                                        asker=name(by)) if again else ""
+    if by == t["initiator"]:
+        return (prompts.STARTED_BY.format(who=prompts.REQUESTERS[by]) if by in PR_ACTORS else "") + resumed
+    return prompts.REQUESTED_BY.format(who=prompts.REQUESTERS.get(by, name(by)), initiator=name(t["initiator"])) + resumed
 
 
 def render_replies(msgs: list[dict], labels: dict[int, str], splits: dict[int, NoteSplit] | None = None) -> str:

@@ -1295,6 +1295,8 @@ REQUESTED_BY = """
 This pass was requested by {who}, not by {initiator}, who started this review."""
 STARTED_BY = """
 This review was requested by {who}."""
+RESUMED_BY = """
+The review was then resumed by {who}, not by {asker}."""
 REQUESTERS = {
     HUMAN: "the human user (`agent-bus pr` from their own terminal)",
     "pr:agent": "pr:agent (an agent, or a shell agent-bus couldn't verify as the human user's, running "

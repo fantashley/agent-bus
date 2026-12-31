@@ -201,7 +201,7 @@ def test_no_offer_without_room_for_the_verdict(env, no_spawn, monkeypatch):
     run_job(bus, tid)
     t = bus.thread(tid)
     assert t["status"] == "needs_human" and "retryable" not in t["refs"]
-    assert "Run `agent-bus resume` to retry" in notices(bus, tid)[-1]
+    assert f"To retry, call resume(\"{tid}\")" in notices(bus, tid)[-1]
 
 
 def test_an_offer_the_thread_has_no_room_for_is_withdrawn(env, no_spawn, monkeypatch):

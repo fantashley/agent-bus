@@ -65,12 +65,14 @@ def test_thread_limit(env, no_spawn):
     claude.send("4", thread=tid)
 
 
-def test_agents_cannot_resume_or_post_final(env, no_spawn):
+def test_only_the_initiator_resumes_and_agents_cannot_post_final(env, no_spawn):
     bus = env["bus"]
     claude = Service(bus, "claude", bus.register_session("claude"))
     tid = claude.send("1", to="codex")["thread"]["id"]
-    with pytest.raises(BusError):
-        claude.resume(tid)
+    with pytest.raises(BusError) as e:
+        Service(bus, "codex", bus.register_session("codex")).resume(tid)
+    assert e.value.code == "NOT_INITIATOR"
+    assert claude.resume(tid)["thread"]["status"] == "open"
     with pytest.raises(BusError):
         bus.post(tid, "claude", "done", kind="final")
 

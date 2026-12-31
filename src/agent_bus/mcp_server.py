@@ -47,8 +47,10 @@ discussion, request a review or debrief a thread.
 - To ask a finished review's or discussion's peers for feedback, call debrief(thread): each answers
   in its own resumed session, and the thread's status and verdicts don't change.
 - Don't ping-pong: reply only when you have something new. Threads have hard message and round caps.
-- On THREAD_LIMIT_REACHED, REVIEW_LIMIT_REACHED or DEADLINE_REACHED, stop and tell the user rather
-  than starting over; a needs_human thread waits for them.
+- When a thread you started hits THREAD_LIMIT_REACHED, REVIEW_LIMIT_REACHED or DEADLINE_REACHED, or goes
+  to needs_human, don't start over: call resume(thread) if going on is worth it (what stopped it is
+  fixed, or more rounds are likely to settle it), else stop and tell the user. Only its initiator or the
+  user can resume a thread.
 - A discussion of yours that ends needs_human (no consensus): report it with its thread id. Once the
   question is settled some other way (or dropped), call finish_discussion(thread, reason) saying how,
   so it stops waiting for the human; if it still needs them, tell them the thread id.
@@ -57,7 +59,7 @@ discussion, request a review or debrief a thread.
 
 # Service methods behind tools that change threads (see call()).
 ACTING_TOOLS = frozenset({"send", "reply", "request_review", "start_discussion", "advance_discussion", "debrief",
-                          "finish_review", "finish_discussion"})
+                          "finish_review", "finish_discussion", "resume"})
 
 
 def build(agent: str, role: str | None = None, bus: Bus | None = None, participant: str | None = None,
@@ -496,10 +498,29 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
         backed what), with no final proposal, so it stops waiting for the human user; it stays in
         threads(include_closed=true) and history, and can be debriefed. Only a needs_human
         discussion can be closed (an open one: wait for it to end), and not while a job runs on
-        it (THREAD_BUSY). Resume and cancel stay the human user's. If the question still needs the
+        it (THREAD_BUSY). To give it more rounds instead, call
+        resume; cancel stays the human user's. If the question still needs the
         human, don't close it: tell them the thread id and what they must decide.
         """
         return flag_stale(call(svc.finish_discussion, thread=thread, reason=reason))
+
+    @mcp.tool()
+    def resume(thread: str, rounds: int = 2) -> dict[str, Any]:
+        """Get a stuck thread you started moving again, as `agent-bus resume` does for the human user.
+
+        A discussion that ran out of rounds or time gets `rounds` more (1 to 10) and a new
+        deadline; a review retries the pass that failed, or, past its follow-up limit, may take
+        more follow-ups (then call request_review with the next head). It also raises the message
+        cap. Recorded usage limits stay: while one would stop the thread again, this is refused
+        (USAGE_EXHAUSTED or AUTH_REQUIRED) and any planned automatic resume is kept.
+
+        Use it when something has changed: the cause in the latest system notice is fixed, or
+        another round is likely to settle the question. Each resume runs paid turns, so if the same
+        thing stops the thread again, tell the user instead of resuming in a loop. Refused on a
+        resolved thread (THREAD_CLOSED), one the user cancelled (THREAD_CANCELLED) and one whose
+        worker is still finishing (THREAD_BUSY). Then wait(thread).
+        """
+        return flag_stale(call(svc.resume, thread=thread, extra_rounds=rounds))
 
     @mcp.tool()
     def debrief(thread: str, question: str | None = None, peers: list[str] | None = None) -> dict[str, Any]:
@@ -512,7 +533,7 @@ def build(agent: str, role: str | None = None, bus: Bus | None = None, participa
         The default question asks about friction with prompts, tool access, the sandbox, diffs and
         the verdict or vote format; `question` replaces it. Replies arrive as `debrief` messages
         (read them with wait or history) and never change the thread's status or verdicts. One
-        debrief per peer per thread. A peer with no stored session is refused (NO_SESSION), never
+        debrief per peer per thread, until it is resumed. A peer with no stored session is refused (NO_SESSION), never
         given a fresh session that wouldn't remember the thread.
         """
         return flag_stale(call(svc.debrief, thread=thread, question=question, peers=peers))

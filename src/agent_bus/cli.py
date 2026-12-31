@@ -16,7 +16,7 @@ import time
 from . import config as cfg
 from . import evidence as ev
 from . import hooks, provenance, rex
-from .db import (HUMAN, SYSTEM, Bus, BusError, format_progress, head_build_attempt, is_quiet, majority,
+from .db import (HUMAN, PR_AGENT, SYSTEM, Bus, BusError, format_progress, head_build_attempt, is_quiet, majority,
                  review_progress, wrap_peer)
 from .service import Service, finished_line, present, thread_summary, thread_times
 from .worker import format_review
@@ -794,8 +794,8 @@ left out of this list: see "Wiring up clients" in the README.
 INTERNAL = ("mcp", "hook", "run-job", "self-host-info")
 # Commands that act as the human user: posting with trust "human", or changing a thread
 # or an agent's state on their behalf (also `agents --clear-quota`, see human_only).  Not
-# `debrief`: it changes no status or verdict, so an agent may run it, as `pr:agent` (#261).
-HUMAN_ONLY = ("ask", "reply", "resume", "cancel", "finish")
+# `debrief` (#261) or `resume`: an agent may run those, as `pr:agent`.
+HUMAN_ONLY = ("ask", "reply", "cancel", "finish")
 # `agent-bus change` (#17 stage 2): starting, revising, importing and pruning a change are the
 # human's; `change list` only reads.
 CHANGE_HUMAN_ONLY = ("start", "revise", "import", "prune")
@@ -805,10 +805,11 @@ HARNESS_ENV = provenance.HARNESS_ENV
 
 def acts_as_human(args: argparse.Namespace) -> bool:
     """Whether the command records where it came from (#108): the human's commands, and the
-    ones that pick their actor from it (prbridge.actor): `debrief` (#261) and the `agent-bus pr`
+    ones an agent may run as `pr:agent`: `resume` (by the guard's own test, see _dispatch), and,
+    picking their actor from the record (prbridge.actor), `debrief` (#261) and the `agent-bus pr`
     commands that change a review (#151)."""
     from .prbridge import PROVENANCE_COMMANDS
-    return (human_only(args) or args.cmd == "debrief"
+    return (human_only(args) or args.cmd in ("debrief", "resume")
             or (args.cmd == "pr" and args.pr_cmd in PROVENANCE_COMMANDS))
 
 
@@ -1486,7 +1487,10 @@ def _dispatch(bus: Bus, args: argparse.Namespace) -> int:
               f"follow it with `agent-bus tail {args.thread}`")
         return 0
     if args.cmd == "resume":
-        res = svc.resume(args.thread, extra_rounds=args.rounds)
+        # As the human wherever the guard would let them through (their terminal, or its override
+        # in an agent's shell), else as PR_AGENT: an agent resumes its own threads by MCP.
+        human = os.environ.get("AGENT_BUS_ALLOW_HUMAN") == "1" or agent_shell() is None
+        res = Service(bus, HUMAN if human else PR_AGENT).resume(args.thread, extra_rounds=args.rounds)
         t = res["thread"]
         limit = (f"follow-ups {t['follow_ups']}, limit {t['followup_limit'] or 'none (review-only)'}"
                  if t["kind"] == "review"

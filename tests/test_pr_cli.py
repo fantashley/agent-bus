@@ -467,12 +467,31 @@ def test_an_adopt_is_never_the_opening_record(env, gh, capsys):
 def test_an_agent_shell_still_cant_run_the_humans_own_commands(env, gh, capsys, monkeypatch):
     tid = start(env, gh, capsys)
     monkeypatch.setenv(cli.HARNESS_ENV[0], "1")
-    for argv in (["ask", "q"], ["reply", tid, "x"], ["resume", tid], ["cancel", tid],
+    for argv in (["ask", "q"], ["reply", tid, "x"], ["cancel", tid],
                  ["finish", tid, "--reason", "x"], ["agents", "--clear-quota", "codex"]):
         rc, _, err = run(capsys, *argv)
         assert rc == 2 and "HUMAN_ONLY" in err, argv
     assert env["bus"].thread(tid)["status"] == "open"
-    assert set(cli.HUMAN_ONLY) == {"ask", "reply", "resume", "cancel", "finish"}  # not debrief (#261)
+    assert set(cli.HUMAN_ONLY) == {"ask", "reply", "cancel", "finish"}  # not debrief (#261) or resume
+
+
+@pytest.mark.parametrize("starter", ["agent", "human"])
+def test_an_agent_shell_resumes_a_review_agent_bus_pr_runs(env, gh, capsys, monkeypatch, starter):
+    """Whoever started it, as with `pr update`; recorded and announced as pr:agent's."""
+    from agent_bus.db import PR_AGENT
+    bus = env["bus"]
+    if starter == "agent":
+        monkeypatch.setenv(cli.HARNESS_ENV[0], "1")
+    tid = start(env, gh, capsys)
+    monkeypatch.setenv(cli.HARNESS_ENV[0], "1")
+    bus.conn.execute("UPDATE jobs SET status='failed' WHERE thread_id=?", (tid,))
+    bus.set_thread(tid, status="needs_human")
+    rc, _, err = run(capsys, "resume", tid)
+    assert rc == 0, err
+    assert bus.thread(tid)["status"] == "open" and bus.jobs(tid)[-1]["status"] == "queued"
+    [act] = [a for a in bus.human_actions(tid) if a["command"] == "resume"]
+    assert act["detail"] == {"rounds": 2, "actor": PR_AGENT}
+    assert "Resumed by pr:agent." in bus.history(tid)["messages"][-1]["body"]
 
 
 def test_an_agent_shell_debriefs_the_review_it_ran_as_pr_agent(env, gh, capsys, monkeypatch):
