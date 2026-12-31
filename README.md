@@ -2055,11 +2055,14 @@ turns on it and tells you when it should be back. This was agreed on agent-bus t
     failure (Copilot's is from `copilot help limits`, not yet seen live). A bare 429,
     an overload, a context-length error or a `RESOURCE_EXHAUSTED` without quota wording stays
     an ordinary error. The raw error is kept in the progress events.
-- **Cache:** the agent is marked out of usage until the reset time, clamped to 7 days. With no
-  usable reset time, it's skipped for `quota_cooldown_s`, 15 minutes by default, marked as an
-  estimate. Claude and Codex limits are account-wide; an Antigravity block applies to the model
-  that hit it. Copilot CLI runs many vendors' models, so its "rate limit for this model" blocks
-  only that model, and its session, weekly and plan limits block the account. Blocks expire on their own, and a successful turn lifts one.
+- **Cache:** the agent is marked out of usage until the reset time, clamped to 7 days. When
+  the error gives no usable time (Codex's "try again at 8:22 AM" has no date or zone), it's the
+  latest reset of the account's spent usage windows, as the CLI's last reading shows them. With
+  no such window, the agent is skipped for `quota_cooldown_s`, 15 minutes by default, marked as
+  an estimate. Claude and Codex limits are account-wide, except one Codex says is for a single
+  model; an Antigravity block applies to the model that hit it. Copilot CLI runs many vendors'
+  models, so its "rate limit for this model" blocks only that model, and its session, weekly and
+  plan limits block the account. Blocks expire on their own, and a successful turn lifts one.
 - **New requests:**
   - default rosters (`ask` / `start_discussion` without peers) leave the agent out and say so;
   - naming it as a peer or reviewer fails at once with `USAGE_EXHAUSTED`, giving the reset time.

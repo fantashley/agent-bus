@@ -6,7 +6,7 @@ import time
 import pytest
 
 from agent_bus import config as cfg
-from agent_bus.db import HUMAN, SYSTEM, BusError
+from agent_bus.db import HUMAN, SYSTEM, Bus, BusError
 from agent_bus.peers import StreamState, adapter
 from agent_bus.service import Service
 from agent_bus.worker import Worker
@@ -532,3 +532,121 @@ def test_stalemate_cleared_before_closing_leaves_the_discussion_open(env, no_spa
     monkeypatch.setattr(unvotable, "stalemate", lambda *a: next(quick, None) or real(*a))
     assert w.close_on_stalemate() is False
     assert bus.thread(tid)["status"] == "open"
+
+
+CODEX_LIMIT = ("You\u2019ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit "
+               "https://chatgpt.com/settings/usage to purchase more credits or try again at 8:22 AM.")
+
+
+@pytest.mark.parametrize("event", [{"type": "turn.failed", "error": {"message": CODEX_LIMIT}},
+                                   {"type": "error", "message": CODEX_LIMIT}])
+def test_codexs_curly_apostrophe_is_still_its_usage_limit(env, event):
+    """#485: codex-cli 0.180.0's wording, as its stream gives it."""
+    ad, st = adapter("codex", cfg.Config.load()), StreamState()
+    ad.parse_line(event, st, lambda k, t: None)
+    assert st.error == CODEX_LIMIT  # readable, not JSON
+    assert ad.classify(st, st.error) == {"resets_at": None, "source": "heuristic"}
+    # An error object with no message is still shown whole.
+    ad.parse_line({"type": "turn.failed", "error": {"code": "\u00e9"}}, st, lambda k, t: None)
+    assert st.error == '{"code": "\u00e9"}' and ad.classify(st, st.error) is None
+
+
+def test_codexs_limit_for_one_model_leaves_the_others_usable(env):
+    """codex-rs protocol error.rs, UsageLimitReachedError with a limit_name."""
+    from agent_bus import quota
+    bus, conf, now = env["bus"], cfg.Config.load(), time.time()
+    ad, st = adapter("codex", conf), StreamState()
+    ad.parse_line({"type": "turn.failed", "error": {"message":
+                   "You\u2019ve hit your usage limit for GPT-5.3-Codex-Spark. Switch to another model now, or try again "
+                   "at 8:22 AM."}}, st, lambda k, t: None)
+    found = ad.classify(st, st.error)
+    assert found == {"resets_at": None, "source": "heuristic", "scope": "model"}
+    bus.set_usage_limits("codex", [spent_window("primary", 1.0, now + 7200)])
+    block = quota.record(bus, conf, "codex", "spark", found)
+    assert block["scope"] == "spark" and block["estimated"]  # not the account's window
+    assert quota.block_for(bus, conf, "codex", {"model": "spark"})
+    assert quota.block_for(bus, conf, "codex", {"model": "gpt-6.2-sol"}) is None
+
+
+def spent_window(name, used, resets_at, **kw):
+    return {"window": name, "used": used, "minutes": 300, "resets_at": resets_at, "account": True, **kw}
+
+
+def test_a_limit_with_no_reset_time_takes_the_spent_windows(env):
+    from agent_bus import quota
+    bus, conf, now = env["bus"], cfg.Config.load(), time.time()
+    found = lambda **kw: {"resets_at": None, "source": "heuristic", **kw}  # noqa: E731
+
+    def until(*windows):
+        bus.set_usage_limits("codex", list(windows))
+        block = quota.record(bus, conf, "codex", None, found())
+        return None if block["estimated"] else block["until"]
+
+    hour, days = now + 3600, now + 2 * 86400
+    # Nothing spent: the estimate, as before.
+    assert until(spent_window("primary", 0.6, hour), spent_window("secondary", 0.83, days)) is None
+    assert until(spent_window("primary", 1.0, hour)) == hour
+    # Both spent: usage is back only after the later one, however far over the other reads.
+    assert until(spent_window("primary", 1.1, hour), spent_window("secondary", 1.0, days)) == days
+    # One a step short of full counts only when none is full.
+    assert until(spent_window("primary", 1.0, hour), spent_window("secondary", 0.99, days)) == hour
+    assert until(spent_window("primary", 0.99, hour), spent_window("secondary", 0.9, days)) == hour
+    # The CLI's own time wins; credentials, throttles and one model's limit aren't the window's.
+    assert quota.record(bus, conf, "codex", None, found(resets_at=now + 600))["until"] == now + 600
+    for other in ({"source": "auth"}, {"source": "throttle"}, {"scope": "model"}):
+        assert quota.record(bus, conf, "codex", None, found(**other))["estimated"]
+
+
+def test_only_a_reading_known_to_be_the_accounts_dates_a_limit(env):
+    from agent_bus import quota
+    bus, conf, now = env["bus"], cfg.Config.load(), time.time()
+    seen = now - 60
+    bus.set_usage_limits("codex", [spent_window("primary", 1.0, now + 7200, observed_at=seen)])
+    assert quota.spent_until(bus, conf, "codex") == now + 7200
+    # An older build's write (no marker, maybe one model's window) replaces the reading: not trusted.
+    with bus.tx():
+        bus.conn.execute("INSERT INTO usage_limits VALUES (?,?,?,?,?,?) ON CONFLICT(agent, window) DO UPDATE SET"
+                         " used=excluded.used, observed_at=excluded.observed_at",
+                         ("codex", "primary", 1.0, 300, now + 7200, now - 30))
+    assert bus.usage_limits("codex")[0]["used"] == 1.0 and quota.spent_until(bus, conf, "codex") is None
+    # Nor one it wrote with the very same timestamp.
+    bus.set_usage_limits("codex", [spent_window("primary", 0.5, now + 7200, observed_at=now - 20)])
+    with bus.tx():
+        bus.conn.execute("UPDATE usage_limits SET used=1.0")
+    assert quota.spent_until(bus, conf, "codex") is None
+    # An older reading recorded late changes neither.
+    bus.set_usage_limits("codex", [spent_window("primary", 0.2, now + 7200, observed_at=seen)])
+    assert bus.usage_limits("codex")[0]["used"] == 1.0 and quota.spent_until(bus, conf, "codex") is None
+    bus.set_usage_limits("codex", [spent_window("primary", 1.0, now + 7200)])
+    assert quota.spent_until(bus, conf, "codex") == now + 7200
+
+
+@pytest.mark.parametrize("made_since", [False, True])
+def test_a_head_builds_worker_without_the_new_table_keeps_the_reading_and_estimates(env, made_since):
+    """A head build's worker may neither create a table nor use one made since it opened (#217)."""
+    from agent_bus import quota
+    bus, conf, now = env["bus"], cfg.Config.load(), time.time()
+    sql = bus._one("SELECT sql FROM sqlite_master WHERE name='account_windows'")["sql"]
+    bus.conn.execute("DROP TABLE account_windows")
+    head = Bus(bus.path, migrate=False)
+    if made_since:
+        bus.conn.execute(sql)
+    head.set_usage_limits("codex", [spent_window("primary", 1.0, now + 7200)])
+    assert [w["used"] for w in head.usage_limits("codex")] == [1.0]
+    block = quota.record(head, conf, "codex", None, {"resets_at": None, "source": "heuristic"})
+    assert block["estimated"] and quota.block_for(head, conf, "codex", {})
+    head.close()
+
+
+@pytest.mark.parametrize("agent,peer", [("antigravity", {}), ("claude", {"env": {
+    "CLAUDE_CODE_USE_BEDROCK": "1", "AWS_PROFILE": "bedrock", "AWS_REGION": "us-east-2"}})])
+def test_a_harness_limited_per_model_never_takes_an_account_window(env, agent, peer):
+    from agent_bus import quota
+    path = cfg.config_path()
+    data = json.loads(path.read_text())
+    data["peers"][agent].update(peer)
+    path.write_text(json.dumps(data))
+    bus, conf, now = env["bus"], cfg.Config.load(), time.time()
+    bus.set_usage_limits(agent, [spent_window("seven_day", 1.0, now + 2 * 86400)])
+    block = quota.record(bus, conf, agent, "m1", {"resets_at": None, "source": "heuristic"})
+    assert block["scope"].startswith("m1") and block["estimated"]

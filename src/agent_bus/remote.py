@@ -600,6 +600,11 @@ class _Runner:
             res, discard = _recheck(bus, ad, g, res, sessions)
             if not discard:
                 sessions.settle(res.external_id if res.launched else None)
+            if res.limits:  # first: a limit with no reset time takes it from these
+                try:
+                    bus.set_usage_limits(quota.subject(conf, agent), res.limits)
+                except Exception:  # noqa: BLE001
+                    pass
             quota_out = None
             if res.quota:
                 quota_out = {"resets_in_s": None, "source": res.quota.get("source")
@@ -617,11 +622,6 @@ class _Runner:
             elif res.ok:
                 try:
                     quota.clear_for(bus, conf, agent, model)
-                except Exception:  # noqa: BLE001
-                    pass
-            if res.limits:
-                try:
-                    bus.set_usage_limits(quota.subject(conf, agent), res.limits)
                 except Exception:  # noqa: BLE001
                     pass
             return self.result(turn_id, res, code="ISOLATION_UNVERIFIED" if discard else None, discard=discard,
