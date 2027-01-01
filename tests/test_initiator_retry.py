@@ -5,6 +5,7 @@ import pytest
 
 from agent_bus import worker
 from agent_bus.db import HUMAN, SYSTEM, BusError
+from agent_bus.peers import TurnResult
 from agent_bus.service import Service
 
 from conftest import pass_isolation
@@ -363,4 +364,18 @@ def test_a_retry_whose_resumed_turn_ran_is_spent(env, no_spawn, gated, monkeypat
     claude.request_review("codex", str(repo), base, head, prev_head_commit_id=head, thread=tid)
     run_job(bus, tid)
     assert runs == [(True, False), (False, True)]
+    assert claude.thread_state(tid)["next_action"].startswith("stop:")
+
+
+def test_a_pass_whose_discarded_search_run_was_launched_ran(env, no_spawn, gated, monkeypatch):
+    """codex-4 of t-2da6c2: a search run launched, then lost its binding at a check-in, so its
+    result is dropped for a plainer profile, which the gate refuses."""
+    bus, claude, tid, retry = parked_on_a_failure(env, monkeypatch)
+
+    def turn(self, *a, **kw):
+        self.ran(TurnResult(ok=False, error="PEER_SETUP: gone", refused=True, launched=True, search_unbound=True))
+        return self.ran(TurnResult(ok=False, error="ISOLATION_UNVERIFIED: no check", refused=True, launched=False))
+    monkeypatch.setattr(worker.Worker, "turn", turn)
+    retry()
+    run_job(bus, tid)
     assert claude.thread_state(tid)["next_action"].startswith("stop:")

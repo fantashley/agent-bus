@@ -191,7 +191,7 @@ def test_the_kept_run_leaves_the_adapter_clear(env, monkeypatch):
     name = ad.peer_agent_name()
     ad.search = None
     said = []
-    fake = SimpleNamespace(debriefing=True, last_profile=lambda *a: {"mode": "search", "agent": name}, broker_why=lambda a: None,
+    fake = SimpleNamespace(debriefing=True, ran=lambda res: res, last_profile=lambda *a: {"mode": "search", "agent": name}, broker_why=lambda a: None,
                            isolation_gate=lambda *a: (None, {}), event=lambda *a: said.append(a))
 
     def changed(*a, **k):  # found at the launch itself

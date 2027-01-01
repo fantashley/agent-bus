@@ -288,7 +288,7 @@ def test_a_wrap_up_keeps_a_pages_launch_without_its_grant(env, monkeypatch):
     ran = []
     fake = SimpleNamespace(debriefing=False, last_profile=lambda *a: {"mode": "pages", "agent": name, "pages": True},
                            broker_why=lambda a: None, isolation_gate=lambda *a: (None, {}),
-                           note_profile=lambda *a: None, recheck_sign_in=lambda ad_, g, res, **kw: res)
+                           note_profile=lambda *a: None, ran=lambda res: res, recheck_sign_in=lambda ad_, g, res, **kw: res)
     ad.run = lambda *a, **k: ran.append((ad.grantless, ad.bus_tools)) or TurnResult(ok=True)
     assert Worker.run_kept(fake, ad, "P", "/", 90, lambda *a: None, resume_id="s").ok
     assert ran == [(True, ["open_page"])] and ad.pages is None

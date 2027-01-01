@@ -332,6 +332,7 @@ class Worker:
         # The last message each peer's prompt shows it (0: none, in a blind round), while that isn't
         # what ``Bus.delivered`` says: its open_page may open only addresses it was shown (#462).
         self.given_upto: dict[str, int] = {}
+        self.turn_ran = False  # whether any CLI run of the review pass was launched (ran)
         self._search_refused: set[str] = set()  # the search and pages launches refused, told once a job
         # A change job's workspace while its turn runs (#17 stage 2, changes.run): the turn's working
         # directory, written in a contained run (``run_writable``); and the scopes of its runs that
@@ -1206,6 +1207,13 @@ class Worker:
             self.event("error", f"the page grant of {name}'s turn could not be removed; the next sweep tries again",
                        name)
 
+    def ran(self, res: TurnResult) -> TurnResult:
+        """``res``, a CLI run's own result, noted in ``turn_ran`` if the CLI was launched: what runs
+        after it in the same turn (a fresh session after a failed resume, a plainer profile) can
+        replace it, and the pass ran all the same (#483)."""
+        self.turn_ran = self.turn_ran or res.launched
+        return res
+
     def run_searching(self, ad, plan: tuple[str, str] | None, prompt: str, cwd: str, timeout: float, emit,
                       **kw) -> TurnResult | None:
         """One run of a read-only turn with agent-bus's own tools: a review's on its search profile
@@ -1264,7 +1272,7 @@ class Worker:
                 pages = self.grant_pages(ad, timeout, server, **kw)
                 if pages is None and plan is None:
                     return None
-            res = ad.run(prompt, cwd, timeout, emit, **kw)
+            res = self.ran(ad.run(prompt, cwd, timeout, emit, **kw))
             if res.search_unbound:
                 # The launch itself found the binding gone (the config or the executable changed
                 # since the check): no turn ran on it, and this one runs without its tools.
@@ -1365,7 +1373,7 @@ class Worker:
                     if x:
                         x["server"] = server
             if why is None:
-                res = ad.run(prompt, cwd, timeout, emit, **kw)
+                res = self.ran(ad.run(prompt, cwd, timeout, emit, **kw))
                 if res.launched or not res.refused:
                     self.note_profile(ad, mode, res)
                     return self.recheck_sign_in(ad, g, res, **kw)
@@ -1406,7 +1414,7 @@ class Worker:
             refused, g = self.isolation_gate(ad, False, cwd)
             if refused:
                 return refused
-            res = ad.run(prompt, cwd, timeout, emit, **kw)
+            res = self.ran(ad.run(prompt, cwd, timeout, emit, **kw))
             self.note_profile(ad, "read-only", res)
             return self.recheck_sign_in(ad, g, res, **kw)
         try:
@@ -1475,7 +1483,7 @@ class Worker:
                 ad.commands["work"] = broker.work_top()
             if ad.pages:
                 pages = self.grant_pages(ad, timeout, **kw)
-            res = ad.run(prompt.replace(snap.path, copy), copy, timeout, emit, **kw)
+            res = self.ran(ad.run(prompt.replace(snap.path, copy), copy, timeout, emit, **kw))
             self.note_profile(ad, "commands", res)
             res = self.recheck_sign_in(ad, g, res, **kw)
             seen = told and res.ok
@@ -1854,7 +1862,6 @@ class Worker:
                 return self.blocked(agent, block)
             # The failed attempt's own tokens and cost, as turn_end shows only the fresh one's (#82).
             self.event("error", f"resume failed ({res.error}); starting a fresh session" + tokens(res), agent)
-            self.turn_ran = res.launched
             row = self.begin_usage(ad, model, None)
             left = self.deadline_left()  # again just before the hand-off (#74)
             if left > 0:
@@ -2045,9 +2052,10 @@ class Worker:
                 return refused
             budget = max(30.0, min(limit, left))
             self.event("turn_limit", f"{round(budget)} s", agent)
-            return remote.run(self.config, agent, turn_id=f"{self.job['id']}.{secrets.token_hex(6)}.{attempt}",
-                              prompt=text, scope=scope, timeout_s=budget, resume_id=session, settings=settings,
-                              emit=emit, cancelled=self.cancelled, on_start=on_start, tree=tree, reads=reads)
+            return self.ran(remote.run(
+                self.config, agent, turn_id=f"{self.job['id']}.{secrets.token_hex(6)}.{attempt}", prompt=text,
+                scope=scope, timeout_s=budget, resume_id=session, settings=settings, emit=emit,
+                cancelled=self.cancelled, on_start=on_start, tree=tree, reads=reads))
 
         res = go(prompt, resume_id, 1)
         if res is None:
@@ -2062,7 +2070,6 @@ class Worker:
             # An ordinary resume failure, as for a local turn: once more in a fresh session, with
             # the self-contained prompt.  Never after a disconnect, a usage limit or format drift.
             self.event("error", f"resume failed ({res.error}); starting a fresh session" + tokens(res), agent)
-            self.turn_ran = res.launched
             again = go(fresh_prompt or prompt, None, 2)
             if again is not None:
                 res, fresh = again, True
@@ -3615,7 +3622,7 @@ class Worker:
         self.given_upto[reviewer] = upto
         res = self.turn(reviewer, prompt, resume=resume, fresh_prompt=fresh, snap=snap,
                         purpose="retry" if mode == "retry" else "pass")
-        # Not if an attempt before it ran: a resume that failed, then a fresh session refused.
+        # Not if any attempt of it ran, one this result replaced included (``ran``).
         unstarted = (res.refused and not (res.launched or self.turn_ran)
                      and (res.error or "").startswith("ISOLATION_UNVERIFIED"))
         if res.quota or res.format_changed or res.config_error:
