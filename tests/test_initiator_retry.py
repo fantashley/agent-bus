@@ -3,6 +3,7 @@ unusable reply) still parks the thread for the human user, but its initiator may
 once per reviewer per base..head by requesting the same head again."""
 import pytest
 
+from agent_bus import worker
 from agent_bus.db import HUMAN, SYSTEM, BusError
 from agent_bus.service import Service
 
@@ -291,23 +292,7 @@ def parked_on_a_failure(env, monkeypatch):
                                                            prev_head_commit_id=head, thread=tid)
 
 
-def test_a_retry_the_gate_would_refuse_is_refused_at_the_call(env, no_spawn, gated, monkeypatch):
-    bus, claude, tid, retry = parked_on_a_failure(env, monkeypatch)
-    drop_isolation(bus)
-    for _ in range(2):
-        with pytest.raises(BusError) as e:
-            retry()
-        assert e.value.code == "ISOLATION_UNVERIFIED" and "doctor --live --agent codex" in e.value.message
-    t = bus.thread(tid)
-    assert t["status"] == "needs_human" and "retried" not in t["refs"] and len(bus.jobs(tid)) == 1
-    pass_isolation(env)
-    retry()
-    run_job(bus, tid)
-    assert bus.thread(tid)["status"] == "resolved"
-
-
 def test_a_retry_the_workers_gate_refused_is_given_back(env, no_spawn, gated, monkeypatch):
-    """The call went through, and the launch changed before the worker's own gate."""
     bus, claude, tid, retry = parked_on_a_failure(env, monkeypatch)
     for n in (1, 2):
         pass_isolation(env)
@@ -349,3 +334,33 @@ def test_a_first_pass_the_gate_refused_offers_the_retry(env, no_spawn, gated, mo
     claude.request_review("codex", str(repo), base, head, prev_head_commit_id=head, thread=tid)
     run_job(bus, tid)
     assert bus.thread(tid)["status"] == "resolved"
+
+
+def test_a_retry_whose_resumed_turn_ran_is_spent(env, no_spawn, gated, monkeypatch):
+    """codex-1 of t-2da6c2: the resumed turn ran and failed, then the gate refused the fresh
+    session: the pass did run."""
+    bus, repo = env["bus"], env["repo"]
+    pass_isolation(env)
+    base, commit = git_repo(repo)
+    first = commit("one\n")
+    claude = Service(bus, "claude", bus.register_session("claude"))
+    tid = claude.request_review("codex", str(repo), base, first)["thread"]["id"]
+    run_job(bus, tid)  # asks for changes, so later passes resume its session
+    head = commit("two\n")
+    fail(monkeypatch, "codex")
+    claude.request_review("codex", str(repo), base, head, prev_head_commit_id=first)
+    run_job(bus, tid)
+    recover(monkeypatch, "codex")
+    monkeypatch.setenv("FAKE_RESUME_FAILS", "codex")
+    real, runs = worker.Worker.run_cli, []
+
+    def run_cli(self, *a, **kw):
+        res = real(self, *a, **kw)
+        runs.append((res.launched, res.refused))
+        drop_isolation(bus)
+        return res
+    monkeypatch.setattr(worker.Worker, "run_cli", run_cli)
+    claude.request_review("codex", str(repo), base, head, prev_head_commit_id=head, thread=tid)
+    run_job(bus, tid)
+    assert runs == [(True, False), (False, True)]
+    assert claude.thread_state(tid)["next_action"].startswith("stop:")

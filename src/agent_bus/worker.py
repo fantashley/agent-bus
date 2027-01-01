@@ -1854,6 +1854,7 @@ class Worker:
                 return self.blocked(agent, block)
             # The failed attempt's own tokens and cost, as turn_end shows only the fresh one's (#82).
             self.event("error", f"resume failed ({res.error}); starting a fresh session" + tokens(res), agent)
+            self.turn_ran = res.launched
             row = self.begin_usage(ad, model, None)
             left = self.deadline_left()  # again just before the hand-off (#74)
             if left > 0:
@@ -2061,6 +2062,7 @@ class Worker:
             # An ordinary resume failure, as for a local turn: once more in a fresh session, with
             # the self-contained prompt.  Never after a disconnect, a usage limit or format drift.
             self.event("error", f"resume failed ({res.error}); starting a fresh session" + tokens(res), agent)
+            self.turn_ran = res.launched
             again = go(fresh_prompt or prompt, None, 2)
             if again is not None:
                 res, fresh = again, True
@@ -3236,11 +3238,11 @@ class Worker:
                 key = f"{reviewer}@{revision_key(refs)}"
                 if unstarted and key in (refs.get("retried") or []) \
                         and self.job["dedupe_key"] == retry_key(t, reviewer):
-                    # Counted, so the next retry's job gets a key of its own.
-                    refs = {**refs, "retried": [k for k in refs["retried"] if k != key],
-                            "retries_returned": [*(refs.get("retries_returned") or []), key]}
+                    refs = {**refs, "retried": [k for k in refs["retried"] if k != key]}
                     self.bus.set_thread(self.thread_id, refs=json.dumps(refs))
                     t = self.bus.thread(self.thread_id)
+                    # The next retry has the same key, also from a service of another build.
+                    self.bus.release_dedupe(self.job["id"])
                 used = key in (refs.get("retried") or [])
                 # Room for the retry's verdict, or only a resume (which raises the cap) helps.
                 offer = retryable and not used and not t.get("limit_reached")
@@ -3609,11 +3611,13 @@ class Worker:
         self.system(f"Review {what}{'(retry) ' if mode == 'retry' else ''}"
                     f"requested from {reviewer} at head {refs['head_commit_id'][:12]}.{fallback}{merge_notice}",
                     quiet=True)
-        self.turn_fresh = None
+        self.turn_fresh, self.turn_ran = None, False
         self.given_upto[reviewer] = upto
         res = self.turn(reviewer, prompt, resume=resume, fresh_prompt=fresh, snap=snap,
                         purpose="retry" if mode == "retry" else "pass")
-        unstarted = res.refused and not res.launched and (res.error or "").startswith("ISOLATION_UNVERIFIED")
+        # Not if an attempt before it ran: a resume that failed, then a fresh session refused.
+        unstarted = (res.refused and not (res.launched or self.turn_ran)
+                     and (res.error or "").startswith("ISOLATION_UNVERIFIED"))
         if res.quota or res.format_changed or res.config_error:
             # Head, reviewer and session stay pinned for `agent-bus resume` after the reset
             # (or once the adapter handles the new format).  A reset can resume it by itself.
@@ -6922,12 +6926,8 @@ def dead_pass_retry(bus, t: dict) -> tuple[str, str | None]:
 
 
 def retry_key(t: dict, reviewer: str | None) -> str:
-    """The job key of ``reviewer``'s one retry at the thread's current base..head (#154), a new
-    one after each retry the launch gate refused and gave back (#483)."""
-    refs = t.get("refs") or {}
-    key = f"{reviewer}@{revision_key(refs)}"
-    returned = (refs.get("retries_returned") or []).count(key)
-    return f"review:{t['id']}:retry:{key}" + (f"#{returned + 1}" if returned else "")
+    """The job key of ``reviewer``'s one retry at the thread's current base..head (#154)."""
+    return f"review:{t['id']}:retry:{reviewer}@{revision_key(t.get('refs') or {})}"
 
 
 def retry_call(t: dict, reviewer: str) -> str:
