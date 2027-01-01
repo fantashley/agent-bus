@@ -453,7 +453,8 @@ same things in parallel:
   interdiff, a run of over 150 added lines in a changed data file likewise shows its first 12
   and the rest's line range in the copy, removed lines kept; and a long one-line change, one
   line of 256 bytes or more replaced by one, is cut to the change, its unchanged start and end
-  replaced by a count, with its line in the copy; a changed lockfile or generated project file
+  replaced by a count, with its line in the copy; a changed lockfile, generated project file or
+  source file marked near its top as generated (`Code generated ... DO NOT EDIT`, `@generated`)
   (`*.lock`, `package-lock.json`, `pnpm-lock.yaml`, `go.sum` and the like, `*.pbxproj`,
   `*.xcscheme`) with over 150 changed lines or 24,000 bytes of diff shows its removed lines, with
   its added and unchanged ones as line ranges, and a new one is cut as a data file is; those files and every summarized
