@@ -313,7 +313,9 @@ review_only?, change_thread?)`
   make the call `next_action` gives (`request_review` with `reviewer` = the one that failed, even
   on a review with several reviewers, `thread`, the same repo, base and head, and
   `prev_head_commit_id` = that head), then `wait` again.
-  It reruns only that reviewer and doesn't count against the follow-up budget. If it fails again,
+  It reruns only that reviewer and doesn't count against the follow-up budget. A pass refused with
+  `ISOLATION_UNVERIFIED` before it started uses up nothing: make the same call once the live check
+  the message names passes. If it fails again,
   `next_action` says `stop:`: tell the user, or `resume(thread)` once the cause is fixed.
 
 **Severity.** Only `high` and `medium` findings block; `low` never does. Fix the blocking ones;

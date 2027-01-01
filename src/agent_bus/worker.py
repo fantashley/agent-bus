@@ -3217,12 +3217,16 @@ class Worker:
                     f"head_commit_id): {who.split(', ')[0]} reconsiders, and approvals stand."
                     + NEW_BASE_HINT + budget_warning(t), recipient=to)
 
-    def park_failed_pass(self, reviewer: str, why: str, retryable: bool = True) -> None:
+    def park_failed_pass(self, reviewer: str, why: str, retryable: bool = True, unstarted: bool = False) -> None:
         """Park a pass that gave no usable verdict (a timeout, a crash, an unusable reply) for
         the human user, as before, but offer the initiator one retry of it per reviewer per
         base..head (#154): ``retryable`` in the refs, read by review_next_action and
         request_review.  The park, the offer, the job's end and the notice commit together, so
-        a ``wait`` woken by the notice sees no job running and the offer in place."""
+        a ``wait`` woken by the notice sees no job running and the offer in place.
+
+        ``unstarted``: the launch gate refused the pass, so its CLI never ran and a live check may
+        let the same call through (#483).  If this job was the initiator's retry, that retry is
+        given back: it reran nothing."""
         try:
             with self.fenced():
                 if not self.bus.transition(self.thread_id, "needs_human"):
@@ -3230,6 +3234,13 @@ class Worker:
                 t = self.bus.thread(self.thread_id)
                 refs = t["refs"] or {}
                 key = f"{reviewer}@{revision_key(refs)}"
+                if unstarted and key in (refs.get("retried") or []) \
+                        and self.job["dedupe_key"] == retry_key(t, reviewer):
+                    # Counted, so the next retry's job gets a key of its own.
+                    refs = {**refs, "retried": [k for k in refs["retried"] if k != key],
+                            "retries_returned": [*(refs.get("retries_returned") or []), key]}
+                    self.bus.set_thread(self.thread_id, refs=json.dumps(refs))
+                    t = self.bus.thread(self.thread_id)
                 used = key in (refs.get("retried") or [])
                 # Room for the retry's verdict, or only a resume (which raises the cap) helps.
                 offer = retryable and not used and not t.get("limit_reached")
@@ -3602,6 +3613,7 @@ class Worker:
         self.given_upto[reviewer] = upto
         res = self.turn(reviewer, prompt, resume=resume, fresh_prompt=fresh, snap=snap,
                         purpose="retry" if mode == "retry" else "pass")
+        unstarted = res.refused and not res.launched and (res.error or "").startswith("ISOLATION_UNVERIFIED")
         if res.quota or res.format_changed or res.config_error:
             # Head, reviewer and session stay pinned for `agent-bus resume` after the reset
             # (or once the adapter handles the new format).  A reset can resume it by itself.
@@ -3677,8 +3689,10 @@ class Worker:
                    f"did not return a usable verdict: {clause(gave.error or 'no valid JSON verdict')}")
             if wrapped:
                 why += " (its pass timed out, and this was the wrap-up turn that asked for its verdict)"
-            # A refusal to run it at all (PEER_SETUP, #100) would only be refused again.
-            self.park_failed_pass(reviewer, why, retryable=not gave.refused or getattr(gave, "retryable", False))
+            # A refusal to run it at all (PEER_SETUP, #100) would only be refused again, but one by
+            # the launch gate lasts only until its live check passes (#483).
+            self.park_failed_pass(reviewer, why, unstarted=unstarted,
+                                  retryable=not gave.refused or getattr(gave, "retryable", False) or unstarted)
             return None
         # A blocking finding with no earlier id of this reviewer's is new (#140): the follow-up
         # that drew it counts against the soft budget; one that only confirmed fixes doesn't.
@@ -6908,8 +6922,12 @@ def dead_pass_retry(bus, t: dict) -> tuple[str, str | None]:
 
 
 def retry_key(t: dict, reviewer: str | None) -> str:
-    """The job key of ``reviewer``'s one retry at the thread's current base..head (#154)."""
-    return f"review:{t['id']}:retry:{reviewer}@{revision_key(t.get('refs') or {})}"
+    """The job key of ``reviewer``'s one retry at the thread's current base..head (#154), a new
+    one after each retry the launch gate refused and gave back (#483)."""
+    refs = t.get("refs") or {}
+    key = f"{reviewer}@{revision_key(refs)}"
+    returned = (refs.get("retries_returned") or []).count(key)
+    return f"review:{t['id']}:retry:{key}" + (f"#{returned + 1}" if returned else "")
 
 
 def retry_call(t: dict, reviewer: str) -> str:

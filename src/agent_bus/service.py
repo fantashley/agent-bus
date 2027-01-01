@@ -1311,7 +1311,8 @@ class Service:
                         refs["evidence"] = amended
                     if kept or override:
                         refs["peer_settings"] = {reviewer: {**kept, **override}}
-                    for k in ("auto_resumes", "debrief_after", "retried"):  # these still count for this thread
+                    for k in ("auto_resumes", "debrief_after", "retried", "retries_returned"):
+                        # These still count for this thread.
                         if old.get(k):
                             refs[k] = old[k]
                     autoresume.forget(self.bus, t["id"])  # this pass replaces the parked one
@@ -2056,6 +2057,12 @@ class Service:
         if cfg.is_remote(reviewer):
             self._remote_review_search([reviewer], repo_path)
             probed = self._admit_review([reviewer])
+        elif self.bus._one("SELECT id FROM threads WHERE id=?", thread):
+            # A pass the launch gate would refuse spends nothing: it is refused here, and the
+            # same call works once the live check passes (#483).
+            parked = self.bus.thread(thread)
+            if parked["initiator"] == self.agent and (worker.retry_offer(parked) or {}).get("reviewer") == reviewer:
+                self._isolation_check(reviewer, repo_path, (parked["refs"] or {}).get("read_repos"), "review")
         self.bus.reap()
         with self.bus.tx():
             row = self.bus._one("SELECT id FROM threads WHERE id=?", thread)

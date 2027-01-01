@@ -348,7 +348,9 @@ base..head: `next_action` says `retry: ...` with the exact call, which is `reque
 too), `thread`, the same repo, base and head, and `prev_head_commit_id` = that head. Naming the
 thread and the reviewer keeps the retry from landing on another review of that head or spending
 another reviewer's offer. Only the reviewer that failed runs again, earlier approvals stand, and the
-retry isn't a follow-up, so the budget doesn't count it. If it fails again, the thread waits for
+retry isn't a follow-up, so the budget doesn't count it. A retry the isolation gate refuses
+(`ISOLATION_UNVERIFIED`) never started, so it isn't used up either (#483): the same call works once
+`agent-bus doctor --live` passes. If it fails again, the thread waits for
 the human user (`stop: ...`), and any request that would rerun that head (a follow-up or a
 pushback) is refused with `REVIEW_FAILED` until it is resumed. No retry is offered when the
 thread has no room left for the verdict (its message cap): only a resume raises that. A turn agent-bus refused to start (`PEER_SETUP`), a reviewer out of usage,

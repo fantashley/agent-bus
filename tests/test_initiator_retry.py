@@ -6,6 +6,7 @@ import pytest
 from agent_bus.db import HUMAN, SYSTEM, BusError
 from agent_bus.service import Service
 
+from conftest import pass_isolation
 from test_review_rounds import git_repo, run_job
 
 BOTH = ["codex", "antigravity"]
@@ -266,3 +267,85 @@ def test_a_retry_call_spends_only_its_reviewers_offer(env, no_spawn, monkeypatch
         assert e.value.code == "REVIEW_FAILED"
     assert bus.thread(tid)["refs"]["retryable"]["reviewer"] == "antigravity"
     assert bus.thread(tid)["refs"]["follow_ups"] == 0
+
+
+# ------------------------------------------------------------- a retry the launch gate refuses (#483)
+
+def drop_isolation(bus):
+    with bus.tx():
+        bus.conn.execute("DELETE FROM isolation_checks")
+
+
+def parked_on_a_failure(env, monkeypatch):
+    bus, repo = env["bus"], env["repo"]
+    monkeypatch.setenv("FAKE_APPROVE", "codex")
+    pass_isolation(env)
+    fail(monkeypatch, "codex")
+    base, commit = git_repo(repo)
+    head = commit("one\n")
+    claude = Service(bus, "claude", bus.register_session("claude"))
+    tid = claude.request_review("codex", str(repo), base, head)["thread"]["id"]
+    run_job(bus, tid)
+    recover(monkeypatch, "codex")
+    return bus, claude, tid, lambda: claude.request_review("codex", str(repo), base, head,
+                                                           prev_head_commit_id=head, thread=tid)
+
+
+def test_a_retry_the_gate_would_refuse_is_refused_at_the_call(env, no_spawn, gated, monkeypatch):
+    bus, claude, tid, retry = parked_on_a_failure(env, monkeypatch)
+    drop_isolation(bus)
+    for _ in range(2):
+        with pytest.raises(BusError) as e:
+            retry()
+        assert e.value.code == "ISOLATION_UNVERIFIED" and "doctor --live --agent codex" in e.value.message
+    t = bus.thread(tid)
+    assert t["status"] == "needs_human" and "retried" not in t["refs"] and len(bus.jobs(tid)) == 1
+    pass_isolation(env)
+    retry()
+    run_job(bus, tid)
+    assert bus.thread(tid)["status"] == "resolved"
+
+
+def test_a_retry_the_workers_gate_refused_is_given_back(env, no_spawn, gated, monkeypatch):
+    """The call went through, and the launch changed before the worker's own gate."""
+    bus, claude, tid, retry = parked_on_a_failure(env, monkeypatch)
+    for n in (1, 2):
+        pass_isolation(env)
+        assert retry()["job"]["status"] == "queued"
+        drop_isolation(bus)
+        run_job(bus, tid)
+        t = bus.thread(tid)
+        assert t["status"] == "needs_human" and t["refs"]["retried"] == [] and len(bus.jobs(tid)) == 1 + n
+        assert "ISOLATION_UNVERIFIED" in notices(bus, tid)[-1] and "To retry codex's pass once" in notices(bus, tid)[-1]
+        assert claude.thread_state(tid)["next_action"].startswith("retry:")
+    # A retry that ran is spent, as before.
+    pass_isolation(env)
+    fail(monkeypatch, "codex")
+    retry()
+    run_job(bus, tid)
+    assert claude.thread_state(tid)["next_action"].startswith("stop:")
+    with pytest.raises(BusError) as e:
+        retry()
+    assert e.value.code == "REVIEW_FAILED"
+    # A resumed pass the gate refuses doesn't give back a retry that ran.
+    claude.resume(tid)
+    drop_isolation(bus)
+    run_job(bus, tid)
+    assert claude.thread_state(tid)["next_action"].startswith("stop:")
+
+
+def test_a_first_pass_the_gate_refused_offers_the_retry(env, no_spawn, gated, monkeypatch):
+    bus, repo = env["bus"], env["repo"]
+    monkeypatch.setenv("FAKE_APPROVE", "codex")
+    pass_isolation(env)
+    base, commit = git_repo(repo)
+    head = commit("one\n")
+    claude = Service(bus, "claude", bus.register_session("claude"))
+    tid = claude.request_review("codex", str(repo), base, head)["thread"]["id"]
+    drop_isolation(bus)
+    run_job(bus, tid)
+    assert claude.thread_state(tid)["next_action"].startswith("retry:")
+    pass_isolation(env)
+    claude.request_review("codex", str(repo), base, head, prev_head_commit_id=head, thread=tid)
+    run_job(bus, tid)
+    assert bus.thread(tid)["status"] == "resolved"
