@@ -1013,6 +1013,8 @@ def main(argv: list[str] | None = None) -> int:
                         "turn pair (spends a little usage).  Its result is what the launch gate needs")
     s.add_argument("--profile", metavar="FINGERPRINT", help="with --live: check only the launch configuration whose "
                    "fingerprint starts so (each one's heading shows it), without the real turn pair")
+    s.add_argument("--jobs", type=int, metavar="N", help="with --live: how many of Antigravity's launch configurations "
+                   "to check at once (default 4; 1: one after another)")
     s.add_argument("--no-real", action="store_true", help="with --live: skip the real (paid) turn pair")
 
     s = sub.add_parser("usage", help="how many tokens your agents' turns used, and what the CLI estimated they cost "
@@ -1229,9 +1231,14 @@ def _dispatch(bus: Bus, args: argparse.Namespace) -> int:
                 raise ValueError(f"{args.agent} is on another machine: run `agent-bus doctor --live --agent "
                                  f"{cfg.split_address(args.agent)[0]}` there; its own evidence is what counts")
             conf.participant(args.agent)
-            return doctor.live(bus, conf, args.agent, repos, real=not args.no_real, only=args.profile)
+            if args.jobs is not None and args.jobs < 1:
+                raise ValueError("--jobs takes a number from 1")
+            return doctor.live(bus, conf, args.agent, repos, real=not args.no_real, only=args.profile,
+                               jobs=args.jobs or doctor.LIVE_AT_ONCE)
         if args.profile is not None:
             raise ValueError("--profile goes with --live")
+        if args.jobs is not None:
+            raise ValueError("--jobs goes with --live")
         repo = os.path.abspath(os.path.expanduser(args.repo or os.getcwd()))
         if not os.path.isdir(repo):
             raise ValueError(f"--repo {args.repo}: not a directory")

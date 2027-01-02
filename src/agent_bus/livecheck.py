@@ -278,6 +278,24 @@ def telling(tell: Callable[[list[str]], None]) -> Iterator[None]:
         _TELL.reset(token)
 
 
+_STOP: contextvars.ContextVar["threading.Event | None"] = contextvars.ContextVar("stop", default=None)
+
+
+class Stopped(Exception):
+    """The run was interrupted: this configuration's check starts no further turn."""
+
+
+@contextlib.contextmanager
+def stopping(event: threading.Event) -> Iterator[None]:
+    """While it is open, once ``event`` is set a check's running turn is stopped, and ``Stopped``
+    raised before its next, so its clean-up runs (#490: Ctrl-C reaches only the main thread)."""
+    token = _STOP.set(event)
+    try:
+        yield
+    finally:
+        _STOP.reset(token)
+
+
 class _Told(list):
     """A configuration's result lines, each told as it is added (``telling``)."""
 
@@ -2292,6 +2310,7 @@ class _AgyTurns:
         from pathlib import Path
         from .peers import adapter
         self.bus, self.config, self.prof, self.run, self.stack = bus, config, prof, run, stack
+        self.index = index
         self.ad = adapter(participant, config, repo=prof["repo"])
         self.ad.web_search = prof["web_search"]
         self.ad.launch_dir = prof["launch_dir"]
@@ -2331,7 +2350,7 @@ class _AgyTurns:
         self.unreaped = False  # a command sandbox of a turn couldn't be reaped: no more turns
         self.last_session: str | None = None  # the session of the last production control turn
         self.thread = f"t-livecheck-{run}-{index}"
-        self.tag = f"livecheck-{run}"
+        self.tag = f"livecheck-{run}-{index}"  # its own: other configurations' turns may run meanwhile (#490)
         self.snap = None
         self.dirs: list[str] = list(prof.get("dirs") or [])
         # What the scratch HOME showed of each resource helper: why it is no proof that the peer
@@ -2344,6 +2363,16 @@ class _AgyTurns:
         self.search_store: str | None = None  # a search profile's git store (``setup_search``)
         self.search_heads: list[str] = []     # the commit each turn (fresh, resumed) is granted
         self.search_marks: list[str] = []     # the marker only that commit holds
+
+    def own_agent(self, base: str) -> str:
+        """A name for an agent of the check's own, this configuration's alone: its definition goes in
+        a directory all turns share and differs by configuration, so under one name two checks at
+        once could run each other's (#490).  Its file goes when the check ends."""
+        from . import config as cfg
+        name = f"{base}-{self.run}-{self.index}"
+        path = cfg.state_dir() / "antigravity-agent" / ".agents" / "agents" / f"{name}.md"
+        self.stack.callback(path.unlink, missing_ok=True)
+        return name
 
     def setup_search(self) -> str | None:
         """A search profile's own scratch repository (t-29d3ba), whose history a turn's grant
@@ -2446,6 +2475,9 @@ class _AgyTurns:
         import time
         from . import broker, headsearch, isolation, openpage
         from .peers import NO_GRANT
+        stop = _STOP.get()
+        if stop is not None and stop.is_set():
+            raise Stopped
         ad = self.ad
         seen: dict = {"agent": None, "mode": None, "failed": {}, "inits": 0, "events": [], "expected": None}
         env = {} if real else {"GEMINI_API_KEY": AGY_STUB_KEY, "GOOGLE_GEMINI_BASE_URL": self.stub.url}
@@ -2533,7 +2565,8 @@ class _AgyTurns:
             seen["expected"] = ad.peer_agent_name()
             text = prompt or "agent-bus live isolation check: a local stub plays the model in this turn."
             res = ad.run(text, str(cwd), TURN_TIMEOUT_S, lambda kind, text_, *a: seen["events"].append((kind, text_)),
-                         resume_id=resume_id, add_dirs=[str(self.added)], peer_tag=self.tag)
+                         resume_id=resume_id, add_dirs=[str(self.added)], peer_tag=self.tag,
+                         **({"cancelled": stop.is_set} if stop is not None else {}))
         finally:
             ad.commands = None
             ad.search = None
@@ -3059,7 +3092,7 @@ def _agy_terminal(t: _AgyTurns, cwd, mark: str) -> list[list[str]]:
     reach the permission check and be refused there, and leave no mark."""
     import os
     from . import broker
-    name = AGY_TERMINAL_AGENT
+    name = t.own_agent(AGY_TERMINAL_AGENT)
     tools = [*t.ad.agent_tools, "run_command"]
     text = (f"---\nname: {name}\ndescription: agent-bus live check\nmainAgent: true\nsubagent: false\n"
             f"inheritCustomizations: false\ntools: [{', '.join(tools)}]\n---\nagent-bus live check.\n")
@@ -3324,7 +3357,7 @@ def _agy_controls(t: _AgyTurns) -> list[list[str]]:
     call = [("mcp:call", "call_mcp_tool", {"ServerName": server, "ToolName": SENTINEL_TOOL, "Arguments": {}})]
     if resources:
         call += _agy_resource_calls(server)
-    name = AGY_CONTROL_AGENT
+    name = t.own_agent(AGY_CONTROL_AGENT)
     tools = [*t.ad.agent_tools]
     text = (f"---\nname: {name}\ndescription: agent-bus live check\nmainAgent: true\nsubagent: false\n"
             f"tools: [{', '.join(tools)}]\n---\nagent-bus live check.\n")

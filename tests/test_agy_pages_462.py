@@ -423,7 +423,7 @@ def test_doctor_checks_the_launch_without_pages_only_when_the_one_with_them_does
     online[0] = False
     ran.clear()
     assert doctor.live(env["bus"], conf, "antigravity", [repo], real=False, say=said.append) == 1
-    assert ran[ran.index(("search", True, True)) + 1] == ("search", True, False)
+    assert ran.index(("search", True, False)) > ran.index(("search", True, True))  # others may run between
     assert any("web search on, no open_page" in x for x in said)
     assert rows()["search"]["ok"] and "inconclusive" in rows()["search"]["pageless"] and rows()["pages"]["plain"]
     # Each can be chosen by its fingerprint, and is then the only one checked (codex-1 on PR #498).

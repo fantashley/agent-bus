@@ -2426,10 +2426,11 @@ agent-bus doctor --live --agent codex --profile 3f9a  # one configuration, by th
 
 A refused turn's message gives the command with the `--repo` it was launched from, so that other
 repos' configurations aren't checked too. Each line is printed as soon as it is known, and each
-configuration ends with its verdict and the time it took. They run one after another: agy's real turns
-share the sign-in's state in your home directory, and they are most of the time (22 of 28 seconds for
-one Antigravity commands configuration,
-[#490](https://github.com/fantashley/agent-bus/issues/490)).
+configuration ends with its verdict and the time it took. Antigravity has the most configurations, so
+up to four of its run at once, and each of their lines starts with the configuration's number (`--jobs N`
+changes how many, `--jobs 1` runs them one after another). Each has its own stub, scratch state and
+sentinel; your sign-in and agy's own state in the home directory are shared, as they are between any
+two Antigravity turns ([#490](https://github.com/fantashley/agent-bus/issues/490)).
 
 For each configuration (read-only with web search on and off, found from `/` and from each
 allow-listed repo's checkout, which differ only for a checkout-relative CLI; for each allow-listed
