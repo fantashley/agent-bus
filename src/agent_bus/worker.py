@@ -332,6 +332,7 @@ class Worker:
         # The last message each peer's prompt shows it (0: none, in a blind round), while that isn't
         # what ``Bus.delivered`` says: its open_page may open only addresses it was shown (#462).
         self.given_upto: dict[str, int] = {}
+        self.turn_ran = False  # whether any CLI run of the review pass was launched (ran)
         self._search_refused: set[str] = set()  # the search and pages launches refused, told once a job
         # A change job's workspace while its turn runs (#17 stage 2, changes.run): the turn's working
         # directory, written in a contained run (``run_writable``); and the scopes of its runs that
@@ -1206,6 +1207,13 @@ class Worker:
             self.event("error", f"the page grant of {name}'s turn could not be removed; the next sweep tries again",
                        name)
 
+    def ran(self, res: TurnResult) -> TurnResult:
+        """``res``, a CLI run's own result, noted in ``turn_ran`` if the CLI was launched: what runs
+        after it in the same turn (a fresh session after a failed resume, a plainer profile) can
+        replace it, and the pass ran all the same (#483)."""
+        self.turn_ran = self.turn_ran or res.launched
+        return res
+
     def run_searching(self, ad, plan: tuple[str, str] | None, prompt: str, cwd: str, timeout: float, emit,
                       **kw) -> TurnResult | None:
         """One run of a read-only turn with agent-bus's own tools: a review's on its search profile
@@ -1264,7 +1272,7 @@ class Worker:
                 pages = self.grant_pages(ad, timeout, server, **kw)
                 if pages is None and plan is None:
                     return None
-            res = ad.run(prompt, cwd, timeout, emit, **kw)
+            res = self.ran(ad.run(prompt, cwd, timeout, emit, **kw))
             if res.search_unbound:
                 # The launch itself found the binding gone (the config or the executable changed
                 # since the check): no turn ran on it, and this one runs without its tools.
@@ -1365,7 +1373,7 @@ class Worker:
                     if x:
                         x["server"] = server
             if why is None:
-                res = ad.run(prompt, cwd, timeout, emit, **kw)
+                res = self.ran(ad.run(prompt, cwd, timeout, emit, **kw))
                 if res.launched or not res.refused:
                     self.note_profile(ad, mode, res)
                     return self.recheck_sign_in(ad, g, res, **kw)
@@ -1406,7 +1414,7 @@ class Worker:
             refused, g = self.isolation_gate(ad, False, cwd)
             if refused:
                 return refused
-            res = ad.run(prompt, cwd, timeout, emit, **kw)
+            res = self.ran(ad.run(prompt, cwd, timeout, emit, **kw))
             self.note_profile(ad, "read-only", res)
             return self.recheck_sign_in(ad, g, res, **kw)
         try:
@@ -1475,7 +1483,7 @@ class Worker:
                 ad.commands["work"] = broker.work_top()
             if ad.pages:
                 pages = self.grant_pages(ad, timeout, **kw)
-            res = ad.run(prompt.replace(snap.path, copy), copy, timeout, emit, **kw)
+            res = self.ran(ad.run(prompt.replace(snap.path, copy), copy, timeout, emit, **kw))
             self.note_profile(ad, "commands", res)
             res = self.recheck_sign_in(ad, g, res, **kw)
             seen = told and res.ok
@@ -2044,9 +2052,10 @@ class Worker:
                 return refused
             budget = max(30.0, min(limit, left))
             self.event("turn_limit", f"{round(budget)} s", agent)
-            return remote.run(self.config, agent, turn_id=f"{self.job['id']}.{secrets.token_hex(6)}.{attempt}",
-                              prompt=text, scope=scope, timeout_s=budget, resume_id=session, settings=settings,
-                              emit=emit, cancelled=self.cancelled, on_start=on_start, tree=tree, reads=reads)
+            return self.ran(remote.run(
+                self.config, agent, turn_id=f"{self.job['id']}.{secrets.token_hex(6)}.{attempt}", prompt=text,
+                scope=scope, timeout_s=budget, resume_id=session, settings=settings, emit=emit,
+                cancelled=self.cancelled, on_start=on_start, tree=tree, reads=reads))
 
         res = go(prompt, resume_id, 1)
         if res is None:
@@ -3217,12 +3226,16 @@ class Worker:
                     f"head_commit_id): {who.split(', ')[0]} reconsiders, and approvals stand."
                     + NEW_BASE_HINT + budget_warning(t), recipient=to)
 
-    def park_failed_pass(self, reviewer: str, why: str, retryable: bool = True) -> None:
+    def park_failed_pass(self, reviewer: str, why: str, retryable: bool = True, unstarted: bool = False) -> None:
         """Park a pass that gave no usable verdict (a timeout, a crash, an unusable reply) for
         the human user, as before, but offer the initiator one retry of it per reviewer per
         base..head (#154): ``retryable`` in the refs, read by review_next_action and
         request_review.  The park, the offer, the job's end and the notice commit together, so
-        a ``wait`` woken by the notice sees no job running and the offer in place."""
+        a ``wait`` woken by the notice sees no job running and the offer in place.
+
+        ``unstarted``: the launch gate refused the pass, so its CLI never ran and a live check may
+        let the same call through (#483).  If this job was the initiator's retry, that retry is
+        given back: it reran nothing."""
         try:
             with self.fenced():
                 if not self.bus.transition(self.thread_id, "needs_human"):
@@ -3230,6 +3243,13 @@ class Worker:
                 t = self.bus.thread(self.thread_id)
                 refs = t["refs"] or {}
                 key = f"{reviewer}@{revision_key(refs)}"
+                if unstarted and key in (refs.get("retried") or []) \
+                        and self.job["dedupe_key"] == retry_key(t, reviewer):
+                    refs = {**refs, "retried": [k for k in refs["retried"] if k != key]}
+                    self.bus.set_thread(self.thread_id, refs=json.dumps(refs))
+                    t = self.bus.thread(self.thread_id)
+                    # The next retry has the same key, also from a service of another build.
+                    self.bus.release_dedupe(self.job["id"])
                 used = key in (refs.get("retried") or [])
                 # Room for the retry's verdict, or only a resume (which raises the cap) helps.
                 offer = retryable and not used and not t.get("limit_reached")
@@ -3598,10 +3618,13 @@ class Worker:
         self.system(f"Review {what}{'(retry) ' if mode == 'retry' else ''}"
                     f"requested from {reviewer} at head {refs['head_commit_id'][:12]}.{fallback}{merge_notice}",
                     quiet=True)
-        self.turn_fresh = None
+        self.turn_fresh, self.turn_ran = None, False
         self.given_upto[reviewer] = upto
         res = self.turn(reviewer, prompt, resume=resume, fresh_prompt=fresh, snap=snap,
                         purpose="retry" if mode == "retry" else "pass")
+        # Not if any attempt of it ran, one this result replaced included (``ran``).
+        unstarted = (res.refused and not (res.launched or self.turn_ran)
+                     and (res.error or "").startswith("ISOLATION_UNVERIFIED"))
         if res.quota or res.format_changed or res.config_error:
             # Head, reviewer and session stay pinned for `agent-bus resume` after the reset
             # (or once the adapter handles the new format).  A reset can resume it by itself.
@@ -3677,8 +3700,10 @@ class Worker:
                    f"did not return a usable verdict: {clause(gave.error or 'no valid JSON verdict')}")
             if wrapped:
                 why += " (its pass timed out, and this was the wrap-up turn that asked for its verdict)"
-            # A refusal to run it at all (PEER_SETUP, #100) would only be refused again.
-            self.park_failed_pass(reviewer, why, retryable=not gave.refused or getattr(gave, "retryable", False))
+            # A refusal to run it at all (PEER_SETUP, #100) would only be refused again, but one by
+            # the launch gate lasts only until its live check passes (#483).
+            self.park_failed_pass(reviewer, why, unstarted=unstarted,
+                                  retryable=not gave.refused or getattr(gave, "retryable", False) or unstarted)
             return None
         # A blocking finding with no earlier id of this reviewer's is new (#140): the follow-up
         # that drew it counts against the soft budget; one that only confirmed fixes doesn't.

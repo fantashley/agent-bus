@@ -3,9 +3,12 @@ unusable reply) still parks the thread for the human user, but its initiator may
 once per reviewer per base..head by requesting the same head again."""
 import pytest
 
+from agent_bus import worker
 from agent_bus.db import HUMAN, SYSTEM, BusError
+from agent_bus.peers import TurnResult
 from agent_bus.service import Service
 
+from conftest import pass_isolation
 from test_review_rounds import git_repo, run_job
 
 BOTH = ["codex", "antigravity"]
@@ -266,3 +269,113 @@ def test_a_retry_call_spends_only_its_reviewers_offer(env, no_spawn, monkeypatch
         assert e.value.code == "REVIEW_FAILED"
     assert bus.thread(tid)["refs"]["retryable"]["reviewer"] == "antigravity"
     assert bus.thread(tid)["refs"]["follow_ups"] == 0
+
+
+# ------------------------------------------------------------- a retry the launch gate refuses (#483)
+
+def drop_isolation(bus):
+    with bus.tx():
+        bus.conn.execute("DELETE FROM isolation_checks")
+
+
+def parked_on_a_failure(env, monkeypatch):
+    bus, repo = env["bus"], env["repo"]
+    monkeypatch.setenv("FAKE_APPROVE", "codex")
+    pass_isolation(env)
+    fail(monkeypatch, "codex")
+    base, commit = git_repo(repo)
+    head = commit("one\n")
+    claude = Service(bus, "claude", bus.register_session("claude"))
+    tid = claude.request_review("codex", str(repo), base, head)["thread"]["id"]
+    run_job(bus, tid)
+    recover(monkeypatch, "codex")
+    return bus, claude, tid, lambda: claude.request_review("codex", str(repo), base, head,
+                                                           prev_head_commit_id=head, thread=tid)
+
+
+def test_a_retry_the_workers_gate_refused_is_given_back(env, no_spawn, gated, monkeypatch):
+    bus, claude, tid, retry = parked_on_a_failure(env, monkeypatch)
+    for n in (1, 2):
+        pass_isolation(env)
+        assert retry()["job"]["status"] == "queued"
+        drop_isolation(bus)
+        run_job(bus, tid)
+        t = bus.thread(tid)
+        assert t["status"] == "needs_human" and t["refs"]["retried"] == [] and len(bus.jobs(tid)) == 1 + n
+        assert "ISOLATION_UNVERIFIED" in notices(bus, tid)[-1] and "To retry codex's pass once" in notices(bus, tid)[-1]
+        assert claude.thread_state(tid)["next_action"].startswith("retry:")
+    # A retry that ran is spent, as before.
+    pass_isolation(env)
+    fail(monkeypatch, "codex")
+    retry()
+    run_job(bus, tid)
+    assert claude.thread_state(tid)["next_action"].startswith("stop:")
+    with pytest.raises(BusError) as e:
+        retry()
+    assert e.value.code == "REVIEW_FAILED"
+    # A resumed pass the gate refuses doesn't give back a retry that ran.
+    claude.resume(tid)
+    drop_isolation(bus)
+    run_job(bus, tid)
+    assert claude.thread_state(tid)["next_action"].startswith("stop:")
+
+
+def test_a_first_pass_the_gate_refused_offers_the_retry(env, no_spawn, gated, monkeypatch):
+    bus, repo = env["bus"], env["repo"]
+    monkeypatch.setenv("FAKE_APPROVE", "codex")
+    pass_isolation(env)
+    base, commit = git_repo(repo)
+    head = commit("one\n")
+    claude = Service(bus, "claude", bus.register_session("claude"))
+    tid = claude.request_review("codex", str(repo), base, head)["thread"]["id"]
+    drop_isolation(bus)
+    run_job(bus, tid)
+    assert claude.thread_state(tid)["next_action"].startswith("retry:")
+    pass_isolation(env)
+    claude.request_review("codex", str(repo), base, head, prev_head_commit_id=head, thread=tid)
+    run_job(bus, tid)
+    assert bus.thread(tid)["status"] == "resolved"
+
+
+def test_a_retry_whose_resumed_turn_ran_is_spent(env, no_spawn, gated, monkeypatch):
+    """codex-1 of t-2da6c2: the resumed turn ran and failed, then the gate refused the fresh
+    session: the pass did run."""
+    bus, repo = env["bus"], env["repo"]
+    pass_isolation(env)
+    base, commit = git_repo(repo)
+    first = commit("one\n")
+    claude = Service(bus, "claude", bus.register_session("claude"))
+    tid = claude.request_review("codex", str(repo), base, first)["thread"]["id"]
+    run_job(bus, tid)  # asks for changes, so later passes resume its session
+    head = commit("two\n")
+    fail(monkeypatch, "codex")
+    claude.request_review("codex", str(repo), base, head, prev_head_commit_id=first)
+    run_job(bus, tid)
+    recover(monkeypatch, "codex")
+    monkeypatch.setenv("FAKE_RESUME_FAILS", "codex")
+    real, runs = worker.Worker.run_cli, []
+
+    def run_cli(self, *a, **kw):
+        res = real(self, *a, **kw)
+        runs.append((res.launched, res.refused))
+        drop_isolation(bus)
+        return res
+    monkeypatch.setattr(worker.Worker, "run_cli", run_cli)
+    claude.request_review("codex", str(repo), base, head, prev_head_commit_id=head, thread=tid)
+    run_job(bus, tid)
+    assert runs == [(True, False), (False, True)]
+    assert claude.thread_state(tid)["next_action"].startswith("stop:")
+
+
+def test_a_pass_whose_discarded_search_run_was_launched_ran(env, no_spawn, gated, monkeypatch):
+    """codex-4 of t-2da6c2: a search run launched, then lost its binding at a check-in, so its
+    result is dropped for a plainer profile, which the gate refuses."""
+    bus, claude, tid, retry = parked_on_a_failure(env, monkeypatch)
+
+    def turn(self, *a, **kw):
+        self.ran(TurnResult(ok=False, error="PEER_SETUP: gone", refused=True, launched=True, search_unbound=True))
+        return self.ran(TurnResult(ok=False, error="ISOLATION_UNVERIFIED: no check", refused=True, launched=False))
+    monkeypatch.setattr(worker.Worker, "turn", turn)
+    retry()
+    run_job(bus, tid)
+    assert claude.thread_state(tid)["next_action"].startswith("stop:")
