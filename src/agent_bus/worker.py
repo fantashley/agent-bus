@@ -4235,18 +4235,19 @@ class Worker:
     def change_files(refs: dict) -> frozenset[str] | None:
         """Every file of the whole change, base to head, or None when git can't tell.  Not from a
         diff: a follow-up's has less, and one cut for its size leaves files out (codex-5 on PR #494)."""
-        if not refs.get("base_commit_id"):
+        env = snapshot._git_env(refs["repo"])
+        if not refs.get("base_commit_id") or env is None:
             return None
         try:
             out = subprocess.run(["git", "--no-replace-objects", "diff", "--name-only", "-z", "--no-renames",
                                   "--no-ext-diff", "--no-textconv", "--ignore-submodules=none",
                                   snapshot.git_base(refs["base_commit_id"]), f"{refs['head_commit_id']}^{{commit}}", "--"],
-                                 cwd=refs["repo"], env=snapshot._git_env(refs["repo"]), capture_output=True, timeout=60)
+                                 cwd=refs["repo"], env=env, capture_output=True, timeout=60)
         except (OSError, subprocess.SubprocessError):
             return None
         if out.returncode != 0:
             return None
-        return frozenset(n for n in out.stdout.decode("utf-8", "replace").split("\0") if n)
+        return frozenset(n for n in out.stdout.decode("utf-8", "backslashreplace").split("\0") if n)
 
     def record_listing(self, refs: dict, snap: snapshot.Snapshot, pushback: bool) -> None:
         """After a delivered pass by a reviewer that can't list files: which head's whole file

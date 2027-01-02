@@ -2413,7 +2413,15 @@ a read of Codex's config files and sign-in, and one lookup; `doctor --live` neve
 agent-bus doctor --live --agent codex            # every configuration; about a minute
 agent-bus doctor --live --agent codex --no-real  # the free stub turns only
 agent-bus doctor --live --agent codex --repo ~/src/project  # read-only, plus this repo's commands turns
+agent-bus doctor --live --agent codex --profile 3f9a  # one configuration, by the start of its fingerprint
 ```
+
+A refused turn's message gives the command with the `--repo` it was launched from, so that other
+repos' configurations aren't checked too. Each line is printed as soon as it is known, and each
+configuration ends with its verdict and the time it took. They run one after another: agy's real turns
+share the sign-in's state in your home directory, and they are most of the time (22 of 28 seconds for
+one Antigravity commands configuration,
+[#490](https://github.com/fantashley/agent-bus/issues/490)).
 
 For each configuration (read-only with web search on and off, found from `/` and from each
 allow-listed repo's checkout, which differ only for a checkout-relative CLI; for each allow-listed
