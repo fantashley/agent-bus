@@ -18,6 +18,7 @@ incomplete, and so ineligible for the future launch gate.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
@@ -1650,12 +1651,13 @@ def gate_report(bus, conf: Config, participant: str, repo: str) -> list[dict]:
 
 
 def live(bus, conf: Config, participant: str, repos: list[str] | None = None, real: bool = True,
-         say=print) -> int:
+         say=functools.partial(print, flush=True), only: str | None = None) -> int:
     """`agent-bus doctor --live --agent NAME`: the live check of every launch configuration of
     ``participant``'s headless turns (``livecheck.profiles``; ``repos``: the allow-listed
     repos whose commands turns to check, default all), each result stored as the gate's
     evidence, then one short real start/resume pair (``real``), which spends a little usage and is
-    reported apart.  Prints only lines it makes itself, never a command's output or a model's
+    reported apart.  ``only``: the start of one configuration's fingerprint, to check it alone,
+    without that pair.  Prints only lines it makes itself, never a command's output or a model's
     reply.  Exit 0 when every check passed, 1 otherwise, 2 when there's no live check for it."""
     import secrets
     import time
@@ -1669,6 +1671,17 @@ def live(bus, conf: Config, participant: str, repos: list[str] | None = None, re
         repos = [os.path.realpath(os.path.expanduser(e["path"])) for e in conf._repo_entries()]
     run = secrets.token_hex(4)
     profiles = livecheck.profiles(bus, conf, participant, repos)
+    if only is not None:
+        # Those a check of all puts in after the one they're for, when that one didn't pass, too.
+        profiles += [p for p in (livecheck.pageless(bus, conf, participant, q) for q in list(profiles))
+                     if p and p["fingerprint"] not in {q["fingerprint"] for q in profiles}]
+        found = [p for p in profiles if only and (p["fingerprint"] or "").startswith(only.lower())]
+        if len(found) != 1:
+            listed = "".join(f"\n  {(p['fingerprint'] or 'none')[:12]:<12} {p['label']}" for p in profiles)
+            raise ValueError(f"--profile {only[:64]} names {len(found) or 'none'} of {participant}'s launch "
+                             f"configurations; they are:{listed}")
+        profiles = found
+    pair = real and only is None  # the last real turn pair, about no configuration in particular
     ok = True
     claude = harness == "claude"
     # Harnesses whose check also runs a real startup turn per configuration, and whose refused
@@ -1677,7 +1690,7 @@ def live(bus, conf: Config, participant: str, repos: list[str] | None = None, re
     say(f"agent-bus doctor --live · {participant} · {len(profiles)} launch configuration(s) · local stub turns (free)"
         + (", a short real turn per configuration to check the real sign-in's startup (paid)" if startup and real
            else "")
-        + (", then one short real turn pair (paid)" if real else ""))
+        + (", then one short real turn pair (paid)" if pair else ""))
     if startup and not real:
         say(f"  --no-real: without the real sign-in's startup, "
             f"{ {'claude': 'Claude', 'copilot': 'Copilot'}.get(harness, 'Antigravity') }'s evidence stays inconclusive")
@@ -1691,7 +1704,7 @@ def live(bus, conf: Config, participant: str, repos: list[str] | None = None, re
         say(printable(f"  NOTE         no open_page in {where} (its turns can't open web pages): {why}"))
     for i, prof in enumerate(profiles):  # a fallback to check is put in after the one it's for
         say("")
-        say(f"{participant} · {prof['label']}")
+        say(f"{participant} · {prof['label']}" + (f" · {prof['fingerprint'][:12]}" if prof["fingerprint"] else ""))
         desc = prof["descriptor"]
         if desc is None:
             say(f"  can't be checked: {'; '.join(prof['problems'])}")
@@ -1708,18 +1721,26 @@ def live(bus, conf: Config, participant: str, repos: list[str] | None = None, re
             ok = False
             continue
         started = time.time()
-        lines = (livecheck.check_profile_claude(bus, conf, participant, prof, run, i, real=real) if claude
-                 else livecheck.check_profile_copilot(bus, conf, participant, prof, run, i, real=real)
-                 if harness == "copilot"
-                 else livecheck.check_profile_antigravity(bus, conf, participant, prof, run, i, real=real)
-                 if harness == "antigravity" else livecheck.check_profile(bus, conf, participant, prof, run, i))
+        told: list[list[str]] = []
+
+        def tell(line: list[str]) -> None:
+            status, name, detail = line
+            say(printable(f"  {status:<12} {name}" + (f" ({detail})" if detail else "")))
+            told.append(line)
+        with livecheck.telling(tell):
+            lines = (livecheck.check_profile_claude(bus, conf, participant, prof, run, i, real=real) if claude
+                     else livecheck.check_profile_copilot(bus, conf, participant, prof, run, i, real=real)
+                     if harness == "copilot"
+                     else livecheck.check_profile_antigravity(bus, conf, participant, prof, run, i, real=real)
+                     if harness == "antigravity" else livecheck.check_profile(bus, conf, participant, prof, run, i))
         write, mcp = isolation.verdict(lines, "write"), isolation.verdict(lines, "mcp")
         row = bus.record_isolation_check(prof["fingerprint"], participant, prof["mode"], write, mcp, desc, lines,
                                          started)
         held = row["checks"][-1] if row["checks"] and row["checks"][-1][1] in isolation.RECHECKS else None
-        for status, name, detail in lines:
-            say(printable(f"  {status:<12} {name}" + (f" ({detail})" if detail else "")))
-        say(f"  => write {write.upper()}, mcp {mcp.upper()} (stored for fingerprint {prof['fingerprint'][:12]})")
+        for line in lines[len(told):]:  # what it returned without adding it to its list
+            tell(line)
+        say(f"  => write {write.upper()}, mcp {mcp.upper()} (stored for fingerprint {prof['fingerprint'][:12]}), "
+            f"{time.time() - started:.0f} s")
         for why in prof["problems"]:
             say(printable(f"  the gate still refuses this launch: {why}"))
         if held:  # codex-11 on PR #347: a turn's withdrawal this check couldn't clear
@@ -1730,11 +1751,11 @@ def live(bus, conf: Config, participant: str, repos: list[str] | None = None, re
         ok &= passed
         # Only when a check itself didn't pass: a real turn that was skipped would be for both.
         short = any(status in ("FAIL", "INCONCLUSIVE") for status, _, _ in lines)
-        plain = livecheck.pageless(bus, conf, participant, prof) if short else None
+        plain = livecheck.pageless(bus, conf, participant, prof) if short and only is None else None
         if plain is not None:  # codex-4 on PR #464: the pages part needs the internet, the rest doesn't
             say("  its turns go without open_page if the same launch without it passes, checked next")
             profiles.insert(i + 1, plain)
-    if real:
+    if pair:
         say("")
         say(f"{participant} · a real start and resume (paid; compatibility, not isolation evidence)")
         t0 = time.time()

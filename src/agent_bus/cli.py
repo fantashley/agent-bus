@@ -1011,6 +1011,8 @@ def main(argv: list[str] | None = None) -> int:
                    help="run the live isolation check of --agent's headless turns (#32): local turns with a stub "
                         "model that try to write outside their bounds and call an MCP server, then one short real "
                         "turn pair (spends a little usage).  Its result is what the launch gate needs")
+    s.add_argument("--profile", metavar="FINGERPRINT", help="with --live: check only the launch configuration whose "
+                   "fingerprint starts so (each one's heading shows it), without the real turn pair")
     s.add_argument("--no-real", action="store_true", help="with --live: skip the real (paid) turn pair")
 
     s = sub.add_parser("usage", help="how many tokens your agents' turns used, and what the CLI estimated they cost "
@@ -1227,7 +1229,9 @@ def _dispatch(bus: Bus, args: argparse.Namespace) -> int:
                 raise ValueError(f"{args.agent} is on another machine: run `agent-bus doctor --live --agent "
                                  f"{cfg.split_address(args.agent)[0]}` there; its own evidence is what counts")
             conf.participant(args.agent)
-            return doctor.live(bus, conf, args.agent, repos, real=not args.no_real)
+            return doctor.live(bus, conf, args.agent, repos, real=not args.no_real, only=args.profile)
+        if args.profile:
+            raise ValueError("--profile goes with --live")
         repo = os.path.abspath(os.path.expanduser(args.repo or os.getcwd()))
         if not os.path.isdir(repo):
             raise ValueError(f"--repo {args.repo}: not a directory")

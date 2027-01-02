@@ -2061,13 +2061,14 @@ def render(u: Usages, limit: int = MAX_CHARS, per_symbol: int = PER_SYMBOL,
         out += shown
     if incidental:
         found = "no hits found" if any(n in lower for n in incidental) else "none"
-        line = f"Over {GENERIC_HITS} hits each, {found} in the changed files: "
+        line = head = f"Over {GENERIC_HITS} hits each, {found} in the changed files: "
         for n, text in incidental.items():
             if len(line) + len(text) + 2 > LEFT_CHARS:
                 left.append(n)  # named below
             else:
                 line += text + ", "
-        out.append(line[:-2])
+        if line != head:
+            out.append(line[:-2])
     if left:
         out.append(f"[... {_plural(len(left), 'more name')} not shown: {', '.join(left)}]")
     out += _render_defs(defs or {}, mark, defs_cut, defs_title)

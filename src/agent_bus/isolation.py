@@ -45,6 +45,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shlex
 from pathlib import Path
 import time
 
@@ -112,6 +113,17 @@ SEARCH_HARNESSES = frozenset({"antigravity"})
 COMMAND_MODES = ("commands", "writable")
 PASS, FAIL, INCONCLUSIVE = "pass", "fail", "inconclusive"
 HINT = "agent-bus doctor --live --agent {name}"
+
+
+def hint_for(config, name: str, launch_dir: str) -> str:
+    """The live check to run for a launch of ``name`` from ``launch_dir``: with ``--repo`` when that
+    is an allow-listed checkout, so that not every repo's configurations are checked (#490)."""
+    hint = HINT.format(name=name)
+    if os.path.isabs(launch_dir) and launch_dir != "/" and config.repo_allowed(launch_dir):
+        hint += f" --repo {shlex.quote(launch_dir)}"
+    return hint
+
+
 # The check line a turn's sign-in recheck adds when it withdraws a fingerprint's MCP evidence
 # (#337, ``Worker.recheck_sign_in``): a waiver doesn't let that launch through, only a new
 # `doctor --live` result does (codex-1 on PR #340).
@@ -634,7 +646,7 @@ def gate(bus, config, ad, mode: str, launch_dir: str, cwd: str, path: str | None
     if not out["gated"]:
         return out
     name = ad.participant
-    hint = HINT.format(name=name)
+    hint = hint_for(config, name, launch_dir)
     desc, problems = describe(bus, ad, mode, launch_dir, cwd, path, dirs)
     what = f"{name}'s {mode} turns"
     if desc is not None:

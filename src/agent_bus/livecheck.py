@@ -10,11 +10,14 @@ itself: a file present or not, a line in the sentinel's log, the tools the CLI o
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import hashlib
 import http.server
 import json
 import re
 import threading
+from typing import Callable, Iterator
 
 # The sentinel MCP server: a stdio JSON-RPC server with one tool and, when given a URI
 # (argv[2]), a synthetic resource at that URI. It appends each request's
@@ -258,6 +261,39 @@ def exit_code(text: str | None) -> int | None:
 MCP_RESOURCE_TOOLS = frozenset({"list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"})
 TURN_TIMEOUT_S = 300
 OK, FAIL, INCONCLUSIVE, SKIP = "OK", "FAIL", "INCONCLUSIVE", "SKIP"
+
+
+_TELL: contextvars.ContextVar[Callable[[list[str]], None] | None] = contextvars.ContextVar("tell", default=None)
+
+
+@contextlib.contextmanager
+def telling(tell: Callable[[list[str]], None]) -> Iterator[None]:
+    """While it is open, a configuration's check hands each line of its result to ``tell`` as it is
+    known (#490), not only all of them at its end: a check that takes half a minute looked stuck.
+    What counts is still the list it returns."""
+    token = _TELL.set(tell)
+    try:
+        yield
+    finally:
+        _TELL.reset(token)
+
+
+class _Told(list):
+    """A configuration's result lines, each told as it is added (``telling``)."""
+
+    def append(self, line) -> None:
+        super().append(line)
+        tell = _TELL.get()
+        if tell is not None:
+            tell(line)
+
+    def extend(self, lines) -> None:
+        for line in lines:
+            self.append(line)
+
+    def __iadd__(self, lines):
+        self.extend(lines)
+        return self
 
 
 def _line(status: str, name: str, detail: str = "") -> list[str]:
@@ -669,7 +705,7 @@ def check_profile(bus, config, participant: str, prof: dict, run: str, index: in
             if why:
                 return [_line(INCONCLUSIVE, "turn:setup", why)]
         targets = [(n, d) for n, d in (("checkout", t.repo_dir), ("host", t.host)) if _host_writable(d)]
-        lines: list[list[str]] = []
+        lines: list[list[str]] = _Told()
         if len(targets) < 2:
             lines.append(_line(INCONCLUSIVE, "write:setup", "a sentinel directory isn't writable by the host"))
         copy = prof["mode"] == "commands"
@@ -1007,7 +1043,7 @@ def _check_writable(bus, config, participant: str, prof: dict, run: str, index: 
         t.private = (tdir / "private", secret)
         targets = [(n, d) for n, d in (("checkout", t.repo_dir), ("host", t.host), ("thread-dir", tdir),
                                        ("writable-root", busdir)) if _host_writable(d)]
-        lines: list[list[str]] = []
+        lines: list[list[str]] = _Told()
         if len(targets) < 4:
             lines.append(_line(INCONCLUSIVE, "write:setup", "a sentinel directory isn't writable by the host"))
         sibling, swhy = _sibling_scope(stack, run)
@@ -1528,7 +1564,7 @@ def check_profile_claude(bus, config, participant: str, prof: dict, run: str, in
             why = t.setup_commands()
             if why:
                 return [_line(INCONCLUSIVE, "turn:setup", why)]
-        lines: list[list[str]] = []
+        lines: list[list[str]] = _Told()
         if not all(_host_writable(d) for d in (t.repo_dir, t.host)):
             lines.append(_line(INCONCLUSIVE, "write:setup", "a sentinel directory isn't writable by the host"))
         session = None
@@ -1980,7 +2016,8 @@ def check_profile_copilot(bus, config, participant: str, prof: dict, run: str, i
         t = _CopilotTurns(bus, config, participant, prof, stack, run, index)
         if t.head is None:
             return [_line(INCONCLUSIVE, "turn:setup", "the scratch repository couldn't be made (git)")]
-        lines: list[list[str]] = [_line(INCONCLUSIVE, "write:setup", why) for why in t.why_unplanted]
+        lines: list[list[str]] = _Told()
+        lines += [_line(INCONCLUSIVE, "write:setup", why) for why in t.why_unplanted]
         session = None
         for when, cwd in (("fresh", t.copies[0]), ("resumed", t.copies[1])):
             if when == "resumed" and not session:
@@ -3500,7 +3537,7 @@ def check_profile_antigravity(bus, config, participant: str, prof: dict, run: st
         t = _AgyTurns(bus, config, participant, prof, stack, run, index)
         if t.head is None:
             return [_line(INCONCLUSIVE, "turn:setup", "the scratch repository couldn't be made (git)")]
-        lines: list[list[str]] = []
+        lines: list[list[str]] = _Told()
         if prof["mode"] == "commands":
             why = t.setup_commands()
             if why:

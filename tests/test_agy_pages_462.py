@@ -356,6 +356,15 @@ def test_doctor_checks_the_launch_without_pages_only_when_the_one_with_them_does
     assert ran[ran.index(("search", True, True)) + 1] == ("search", True, False)
     assert any("web search on, no open_page" in x for x in said)
     assert rows()["search"]["ok"] and "inconclusive" in rows()["search"]["pageless"] and rows()["pages"]["plain"]
+    # Each can be chosen by its fingerprint, and is then the only one checked (codex-1 on PR #498).
+    with_pages = next(p for p in livecheck.profiles(env["bus"], conf, "antigravity", [repo])
+                      if p["mode"] == "search" and p["web_search"])
+    without = livecheck.pageless(env["bus"], conf, "antigravity", with_pages)
+    for prof, paged, code in ((with_pages, True, 1), (without, False, 0)):
+        ran.clear()
+        assert doctor.live(env["bus"], conf, "antigravity", [repo], real=False, say=said.append,
+                           only=prof["fingerprint"][:16]) == code
+        assert ran == [("search", True, paged)]
     from agent_bus import cli
     cli.main(["doctor", "--agent", "antigravity", "--repo", repo])
 
