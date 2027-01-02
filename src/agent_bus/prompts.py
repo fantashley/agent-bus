@@ -862,6 +862,8 @@ DEPS_RECORD = """
 DEPS_UNCHECKED = """
   - {dir}, at {path}: the checkout's {lockfile} is the head's, but what is installed was NOT checked
     against it: confirm a version that matters in the package's own metadata.{left_out}"""
+DEPS_MISSING = """ {n} of the packages it lists are NOT installed ({names}): code that imports one
+    can't run here, which says nothing about the change."""
 DEPS_WORKSPACE = """ {n} of the workspace's own packages link to the head's code in your copy; an
     installed package that itself requires one can't load it."""
 DEPS_NOT_LINKED = """

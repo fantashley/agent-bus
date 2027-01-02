@@ -742,7 +742,8 @@ class Worker:
                 for d in self._deps:
                     self.event("review_deps", f"{d.dir}: " + (
                         f"{d.files} files for the reviewers, at {d.path}; {d.left_out} left out, {d.links_out} links "
-                        "dropped" if d.path else f"not given: {_escaped(d.reason)}"))
+                        "dropped" + (f"; {len(d.missing)} of its packages aren't installed" if d.missing else "")
+                        if d.path else f"not given: {_escaped(d.reason)}"))
             return self._deps
 
     def _runs_commands(self, agent: str | None) -> bool:
@@ -4032,7 +4033,9 @@ class Worker:
             lines += {"npm": prompts.DEPS_CHECKED, "pnpm": prompts.DEPS_RECORD}.get(
                 d.checked, prompts.DEPS_UNCHECKED).format(
                 dir=d.dir, lockfile=d.lockfile, path=d.path,
-                left_out=(prompts.DEPS_WORKSPACE.format(n=len(d.workspace)) if d.workspace else "")
+                left_out=(prompts.DEPS_MISSING.format(n=len(d.missing), names=", ".join(map(deps._name, d.missing)))
+                          if d.missing else "")
+                + (prompts.DEPS_WORKSPACE.format(n=len(d.workspace)) if d.workspace else "")
                 + (f" Left out: {'; '.join(left)}." if left else ""))
         if not any(d.path for d in found):
             return prompts.COMMANDS_DEPS_NONE + lines if lines else ""

@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -435,7 +436,6 @@ def test_what_is_never_shown_isnt_in_pnpms_store_either(tree, env, monorepo):
 @pytest.mark.parametrize("change, reason", [
     ({"node_modules/foo": {**FOO, "version": "0.9.0"}}, "1 packages differ and 0 are missing, e.g. node_modules/foo"),
     ({"node_modules/foo": {**FOO, "integrity": "sha512-z"}}, "1 packages differ"),
-    ({"node_modules/foo": None}, "0 packages differ and 1 are missing, e.g. node_modules/foo"),
     ({"node_modules/extra": FOO}, "e.g. node_modules/extra"),
     ({"packages/a/node_modules/foo": FOO}, "e.g. packages/a/node_modules/foo"),  # a nested install counts
     ({"node_modules/foo": {k: v for k, v in FOO.items() if k != "integrity"}}, "1 packages differ"),
@@ -500,7 +500,42 @@ def test_nothing_in_the_slot_is_writable(tree):
 
 def test_a_dev_dependency_that_is_optional_elsewhere_must_be_installed(tree):
     write(tree[1] / "package-lock.json", lock({**LOCK, "node_modules/z": {"version": "1.0.0", "devOptional": True}}))
-    assert "1 are missing, e.g. node_modules/z" in publish(tree)[0].reason
+    assert publish(tree)[0].missing == ("node_modules/z",)
+
+
+def test_a_few_missing_packages_dont_keep_the_rest_out(tree):
+    """#493: an older head lists a package the checkout has dropped since."""
+    def given(**more):
+        write(tree[1] / "package-lock.json", lock({**LOCK, **more}))
+        snapshot._empty(tree[2].path)
+        return publish(tree)[0]
+    z = {"version": "1.0.0", "integrity": "sha512-z"}
+    d = given(**{"node_modules/z": z, "node_modules/foo/node_modules/@s/y": z})
+    assert d.path and d.checked == "npm" and not d.reason
+    assert d.missing == ("node_modules/foo/node_modules/@s/y", "node_modules/z")
+    assert os.path.exists(f"{d.path}/foo/package.json")
+    assert given().missing == ()
+    # A missing one whose importers would get another version from further up is no small gap.
+    for k in ("node_modules/@x/y/node_modules/foo", "packages/a/node_modules/foo"):
+        d = given(**{k: {**FOO, "version": "2.0.0"}})
+        assert d.path is None and "0 packages differ and 1 are missing" in d.reason
+    # One that differs leaves it all out, as before, and so do many missing ones.
+    assert "1 packages differ and 1 are missing" in given(**{"node_modules/z": z, "node_modules/foo": {**FOO, "version": "9"}}).reason
+    many = {f"node_modules/m{i}": z for i in range(deps.MAX_MISSING + 1)}
+    assert f"{len(many)} are missing" in given(**many).reason
+    many.popitem()
+    assert len(given(**many).missing) == deps.MAX_MISSING
+
+
+def test_the_prompt_names_what_isnt_installed(tree):
+    d = deps.Deps(dir="node_modules", lockfile="package-lock.json", path="/slot/d/node_modules", checked="npm",
+                  missing=("node_modules/z", "node_modules/@s/y"))
+    worker = SimpleNamespace(installed_deps=lambda snap: [d])
+    for brief in (False, True):
+        text = " ".join(Worker.commands_deps(worker, None, brief).split())
+        assert "2 of the packages it lists are NOT installed (node_modules/z, node_modules/@s/y): code that imports" in text
+    d.missing = ()
+    assert "NOT installed" not in Worker.commands_deps(worker, None)
 
 
 @pytest.mark.parametrize("change", [
@@ -767,7 +802,7 @@ def test_an_antigravity_turn_may_read_their_copy(env, no_spawn, monkeypatch, tur
     opt_in(env, review_deps=[NODE])
     offline(env)
     monkeypatch.setattr(peers.AntigravityAdapter, "commands_unavailable", lambda self: None)
-    monkeypatch.setattr(deps, "_installed", lambda *a: ("pnpm", b""))
+    monkeypatch.setattr(deps, "_installed", lambda *a: ("pnpm", b"", ()))
     monkeypatch.setattr(deps, "_read", lambda *a: b"")
     install(env["repo"])
     _, by = run_agy(env, monkeypatch)
