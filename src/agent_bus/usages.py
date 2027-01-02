@@ -331,7 +331,7 @@ _SQL_IN = (".go", ".js", ".jsx", ".mjs", ".ts", ".tsx", ".py", ".rs", ".java", "
 _SQL_LINE = re.compile(rf"\b(?:{'|'.join(w.upper() for w in sorted(_SQL_WORDS))})\s+"
                        rf"(?:{'|'.join(w.upper() for w in sorted(_SQL_WORDS))})\b"
                        r"|\b(?:SELECT|FROM|WHERE|AND|OR|JOIN|INTO|UPDATE|SET|BY|ON|HAVING|RETURNING|WITH)\s+[a-z_*]"
-                       r"|[\w)](?<!\breturn)\s+(?:AS|IN)\s+\("
+                       r"|\w(?<!\breturn)\s+(?:AS|IN)\s+\("
                        r"|(?<![\w$])\$\d")
 
 
@@ -432,20 +432,23 @@ _SCAN_DASH, _SCAN_NIX = _scanner(rf"{_BLOCK}|--.*"), _scanner(rf"{_BLOCK}|#.*", 
 _SCAN_HASH, _SCAN_WORD = _scanner("#.*"), _scanner(r"(?<![^\s;&|()])#.*")
 
 
+def _scan_for(path: str) -> re.Pattern:
+    """The scanner of ``path``'s language: each match a comment (``c``), a string (``q``) or a path."""
+    if path.endswith(_HASH_COMMENTS):
+        return _SCAN_NIX if path.endswith(".nix") else _SCAN_WORD if path.endswith(_WORD_START) else _SCAN_HASH
+    return _SCAN_DASH if path.endswith(_DASHED) else _SCAN_RS if path.endswith(".rs") else _SCAN_SLASH
+
+
 def _uncomment(text: str, path: str) -> str:
     """One line of ``path`` without its comments (#499), its strings and columns kept: in "a nil
     *T in the interface would not be nil", after a Go line's code, ``would`` is no definition.
     "" for a comment line, a doc block's ``* ...`` included (#175)."""
-    if path.endswith(_HASH_COMMENTS):
-        scan = _SCAN_NIX if path.endswith(".nix") else _SCAN_WORD if path.endswith(_WORD_START) else _SCAN_HASH
-        if scan is _SCAN_NIX and _NIX_DOC.match(text):  # not its ``//`` merge (codex-9 on PR #500)
-            return ""
-    elif _COMMENT.match(text):
+    # In Nix only the doc block's: its ``//`` merges (codex-9 on PR #500).
+    if (_NIX_DOC if path.endswith(".nix") else _COMMENT).match(text) and (
+            path.endswith(".nix") or not path.endswith(_HASH_COMMENTS)):
         return ""
-    else:
-        scan = _SCAN_DASH if path.endswith(_DASHED) else _SCAN_RS if path.endswith(".rs") else _SCAN_SLASH
-    return scan.sub(lambda m: m.group() if m.group("c") is None else
-                    " " * len(m.group()) if m.group().startswith("/*") else "", text)
+    return _scan_for(path).sub(lambda m: m.group() if m.group("c") is None else
+                               " " * len(m.group()) if m.group().startswith("/*") else "", text)
 
 
 def _defs(text: str, path: str) -> list[str]:
@@ -1221,17 +1224,61 @@ def _code(text: str, path: str) -> str:
     return _mask(_uncomment(text, path), path)
 
 
-# What a string literal interpolates (codex-11 on PR #500): an f-string's ``{...}``, and the
-# ``${...}`` or ``#{...}`` of other languages.
-_F_STRING = re.compile(r"""(?<![A-Za-z0-9_])(?:[fF][rR]?|[rR][fF])["']""")
-_F_PART, _PART = re.compile(r"(?<!\{)\{([^{}]+)\}"), re.compile(r"[$#]\{([^{}]+)\}")
+# The strings that run code (codex-11 and codex-12 on PR #500), by file: the quotes, what must come
+# just before them, and what opens an expression in one.
+_F_PREFIX = re.compile(r"(?<![A-Za-z0-9_])(?:[fF][rR]?|[rR][fF])$")
+_ANY = re.compile("")
+_INTERPOLATED = {
+    **dict.fromkeys(_PY, ("\"'", _F_PREFIX, "{")),
+    **dict.fromkeys(_JS, ("`", _ANY, "${")),
+    ".nix": ('"', _ANY, "${"), ".kt": ('"', _ANY, "${"), ".rb": ('"`', _ANY, "#{"),
+    ".cs": ('"', re.compile(r"\$@?$|@\$$"), "{"),
+}
 
 
-def _runs(text: str, path: str) -> str:
-    """_code, and after it the code that the line's strings interpolate."""
-    bare = _uncomment(text, path)
-    part = (_F_PART if _F_STRING.search(bare) else None) if path.endswith(_PY) else _PART
-    return " ; ".join([_mask(bare, path), *(_mask(m.group(1), path) for m in (part.finditer(bare) if part else ()))])
+def _expression(text: str, at: int) -> int:
+    """Where the expression at ``at``, just after its opening brace, ends: its own closing brace, past
+    nested braces and strings, or the line's end."""
+    depth = 1
+    while at < len(text):
+        c = text[at]
+        if c in "\"'`":
+            at += 1
+            while at < len(text) and text[at] != c:
+                at += 1 + (text[at] == "\\")
+        elif c in "{}":
+            depth += 1 if c == "{" else -1
+            if not depth:
+                return at
+        at += 1
+    return len(text)
+
+
+def _runs(text: str, path: str, deep: int = 2) -> str:
+    """_code, and after it the code that the line's strings run, ``deep`` strings down."""
+    out = [_code(text, path)]
+    quotes, prefix, opener = _INTERPOLATED.get(os.path.splitext(path)[1], ("", _ANY, ""))
+    if opener not in text or not opener or not deep or not out[0]:
+        return out[0]
+    scan, at = _scan_for(path), 0
+    while m := scan.search(text, at):
+        at, q = m.end(), m.group("q")
+        if not q or q[0] not in quotes or not prefix.search(text[max(0, m.start() - 3):m.start()]):
+            continue
+        at = m.end("q")
+        while at < len(text) and not text.startswith(q, at):
+            if text.startswith(opener, at):
+                if opener == "{" and text.startswith("{{", at):  # an escaped brace
+                    at += 2
+                    continue
+                end = _expression(text, at + len(opener))
+                out.append(_runs(text[at + len(opener):end], path, deep - 1))
+                at = end
+            elif text[at] == "\\" and not (opener == "{" and text.startswith("{", at + 1)):
+                at += 1
+            at += 1
+        at += len(q)
+    return " ; ".join(out)
 
 
 def _calls(diff: str, side: str, scopes: dict[tuple[str, str], PyScopes] | None = None

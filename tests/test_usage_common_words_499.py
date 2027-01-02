@@ -65,6 +65,8 @@ def test_a_long_line_is_read_once(line):
     start = time.monotonic()
     for path in ("a.ts", "a.go", "a.sql", "a.nix", "a.sh"):
         usages._keywords(usages._code(line, path), path)
+    for run in (line, 'f"' + "{" * 200_000, 'f"' + "{a}" * 60_000, 'f"{' * 60_000):
+        usages._runs(run, "a.py")
     assert time.monotonic() - start < 4
 
 
@@ -105,6 +107,7 @@ def test_a_word_that_is_also_a_name_is_kept_where_it_is_one(tmp_path):  # codex-
     ("a.go", "AND NOT EXISTS (", []),
     ("a.go", "), live AS (", []),
     ("a.ts", "return IN (x)", ["IN"]),
+    ("a.ts", "if (flag) IN (x)", ["IN"]),  # codex-13
     ("a.go", "VALUES ($1, count_up($2))", ["count_up"]),
 ])
 def test_each_word_is_judged_where_it_is(path, line, called):  # codex-4 again
@@ -264,6 +267,27 @@ def test_a_full_path_and_an_interpolated_call_are_uses(tmp_path, use, lead):
                            "src/b.py": "x = '{usages.note()}'\ny = f\"{{note()}} {d['usages.note']}\"\n", "src/c.py": use + "\n"},
                 {"pkg/usages.py": "def note():\n    return 2\n"})
     assert line.endswith(f"written {lead}: 1 hit in 1 file at src/c.py:1")
+
+
+@pytest.mark.parametrize("path, line, runs", [
+    ("a.py", "f\"{u.note({'x': 1})}\"", True),  # codex-11: nested braces
+    ("a.py", "f\"{name}\" + \"{u.note()}\"", False),  # codex-12: each string by its own kind
+    ("a.py", "\"{u.note()}\" + f'{name}'", False),
+    ("a.py", "rf'''{x!r:>{w}} {u.note()}'''", True),
+    ("a.py", 'f"{d["k"]} {u.note()}"', True),  # Python 3.12's nested quotes
+    ("a.py", "f\"{{u.note()}} {'u.note()'}\"", False),
+    ("a.py", "f\"{f'{u.note()}'}\"", True),
+    ("a.py", 'x = 1  # f"{u.note()}"', False),
+    ("a.ts", "`a ${u.note({ b: '}' })}`", True),
+    ("a.ts", "'${u.note()}'", False),
+    ("a.ts", "`\\${u.note()}`", False),
+    ("a.go", '"${u.note()}"', False),
+    ("a.nix", '"${u.note()}"', True),
+    ("a.rb", '"#{u.note()}"', True),
+    ("a.rb", "'#{u.note()}'", False),
+])
+def test_only_a_string_that_runs_code_has_code(path, line, runs):
+    assert ("u.note()" in usages._runs(line, path) or "u.note({" in usages._runs(line, path)) is runs
 
 
 def test_a_comment_or_string_that_names_it_is_no_caller(tmp_path):  # codex-8
