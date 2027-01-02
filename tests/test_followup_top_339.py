@@ -106,7 +106,7 @@ def test_with_no_copy_a_reviewer_without_a_shell_is_given_no_method_it_lacks(env
     """codex-1 of t-9c5e65: Antigravity can't read the head by its ids; its note says the diff."""
     no_copy(env)
     _, c, _, _ = two_passes(env, monkeypatch, agent="antigravity")
-    p = c["argv"][-1]
+    p = c["prompt"]
     top, tail = split(p[p.index("The change you reviewed earlier"):])
     assert prompts.FOLLOWUP_COPY_NONE in top and "pinned ids" not in top
     assert prompts.READ_HEAD_FILES in tail
@@ -136,7 +136,7 @@ def test_antigravity_keeps_its_run_in_copy_line_and_its_file_list(env, no_spawn,
     offline(env)
     monkeypatch.setattr(peers.AntigravityAdapter, "commands_unavailable", lambda self: None)
     _, c, _, _ = two_passes(env, monkeypatch, agent="antigravity")
-    p = c["argv"][-1]
+    p = c["prompt"]
     top, tail = split(p[p.index("The change you reviewed earlier"):])
     assert "- How: agent-bus's run_in_copy tool" in top and "- PATH:" in top
     assert "Files in the copy: the ones listed in your earlier pass" in tail

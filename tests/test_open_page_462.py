@@ -155,16 +155,30 @@ def test_a_fetch_ends_in_time_though_its_server_was_killed(env, tmp_path):
 
 
 def test_pages_and_calls_are_counted_on_disk(web, monkeypatch):
-    monkeypatch.setattr(openpage, "MAX_FETCHES", 2)
-    monkeypatch.setattr(openpage, "MAX_CALLS", 5)
+    monkeypatch.setattr(openpage, "MAX_CALLS", 4)
     web.serve(**{DOC: page("X", links=["https://x.example.com/1", "https://x.example.com/2"])})
-    assert web.open(DOC)["calls_left"] == 4
+    assert web.open(DOC)["calls_left"] == 3
     assert web.open("https://x.example.com/1")["error"] == "PAGE_FAILED"  # a failure counts
-    assert web.open("https://x.example.com/2")["error"] == "PAGE_BUDGET"
     assert web.open(DOC)["calls_left"] == 1  # read again from what is kept
     web.open("https://made.up.example.com/")
-    r = web.open(DOC)
+    r = web.open("https://x.example.com/2")
     assert r["error"] == "PAGE_BUDGET" and "calls" in r["message"] and len(web.fetched()) == 2
+
+
+def test_every_call_may_open_a_new_page(web):
+    """#488: a walk through a package's listings used up 10 pages with calls to spare."""
+    level = [DOC, *(f"https://x.example.com/pkg/{'d/' * i}" for i in range(1, openpage.MAX_CALLS + 1))]
+    web.serve(**{a: page("X", links=[b]) for a, b in zip(level, level[1:])})
+    assert [web.open(a)["calls_left"] for a in level[:-1]] == list(range(openpage.MAX_CALLS - 1, -1, -1))
+    assert web.open(level[-1])["error"] == "PAGE_BUDGET" and len(web.fetched()) == openpage.MAX_CALLS == 20
+
+
+def test_a_path_under_an_opened_listing_is_still_refused_unless_shown(web):
+    web.serve(**{DOC: page("X", links=["https://x.example.com/pkg/"]),
+                 "https://x.example.com/pkg/": page("X", links=["https://x.example.com/pkg/src/"])})
+    web.open(DOC), web.open("https://x.example.com/pkg/")
+    assert web.open("https://x.example.com/pkg/src/deep/File.swift")["error"] == "PAGE_REFUSED"
+    assert len(web.fetched()) == 2
 
 
 def test_a_slow_page_is_stopped_with_its_process(web, monkeypatch):

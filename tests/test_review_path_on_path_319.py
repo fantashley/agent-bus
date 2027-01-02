@@ -231,7 +231,7 @@ def test_an_agy_prompt_names_only_the_directories_the_broker_binds(env, no_spawn
     offline(env)
     monkeypatch.setattr(peers.AntigravityAdapter, "commands_unavailable", lambda self: None)
     _, by = run_agy(env, monkeypatch, reviewers=("antigravity",))
-    p = by["antigravity"]["argv"][-1]
+    p = by["antigravity"]["prompt"]
     assert prompts.COMMANDS_TOOLS.format(example="<test runner> <one test file>") in p and " PATH=" not in p
 
 

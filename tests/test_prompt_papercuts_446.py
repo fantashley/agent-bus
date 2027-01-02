@@ -5,14 +5,16 @@ import asyncio
 import json
 import os
 import re
-import subprocess
 import sys
+
+from types import SimpleNamespace
 
 import pytest
 
-from agent_bus import broker, headsearch, mcp_server, peers, prompts, worker
+from agent_bus import broker, headsearch, livecheck, mcp_server, peers, prompts, worker
 from agent_bus import config as cfg
 from agent_bus.peers import adapter
+from conftest import agy_prompt
 
 from test_agy_commands_17 import grant, live, offline, spec_env
 from test_agy_search_436 import ad_of, installed_read_only, server  # noqa: F401
@@ -43,14 +45,15 @@ def test_an_agy_turn_is_told_its_tools_server_and_arguments(env, mode, web):
         ad.commands = {"copy": str(env["repo"]), "spec": "/x/spec.json"}
     ad.web_search = web
     for resume in (None, "conv-1"):
-        argv = ad.invocation("P", resume, str(env["repo"]), []).argv
-        name, tool, args = called(argv[-1])
+        inv = ad.invocation("P", resume, str(env["repo"]), [])
+        argv, said = inv.argv, agy_prompt(inv)
+        name, tool, args = called(said)
         # The very server the launch's one allow rule names, and the tool's own schema.
         assert json.loads(argv[argv.index("--settings") + 1])["permissions"]["allow"] == [f"mcp({name}/{tool})"]
-        assert name == f"{ad.peer_plugin()[0]}_agent-bus" and argv[-1].endswith("P")
+        assert name == f"{ad.peer_plugin()[0]}_agent-bus" and said.endswith("P")
         real = schema(mcp_server.commands_server(ad.config) if mode == "commands" else mcp_server.search_server())
         assert tool == real["name"] and set(args) <= set(real["properties"]) and set(real["required"]) <= set(args)
-        named = set(re.findall(r'"(\w+)" is (?:optional|by)|so is "(\w+)"', argv[-1])[0]) - {""}
+        named = set(re.findall(r'"(\w+)" is (?:optional|by)|so is "(\w+)"', said)[0]) - {""}
         assert named <= set(real["properties"])
 
 
@@ -63,8 +66,8 @@ def test_the_limits_named_are_the_tools_own():
 
 def test_a_turn_with_no_agent_bus_tool_is_told_of_no_call(env):
     server(env)
-    argv = ad_of(False).invocation("P", None, str(env["repo"]), []).argv
-    assert argv[-1] == prompts.AGY_HEADLESS + "P" and "call_mcp_tool" not in argv[-1]
+    said = agy_prompt(ad_of(False).invocation("P", None, str(env["repo"]), []))
+    assert said == prompts.AGY_HEADLESS + "P" and "call_mcp_tool" not in said
 
 
 # ---------------------------------------------------------------- #442: the parts
@@ -73,7 +76,7 @@ def spill(env, prompt, name="scratch"):
     d = env["tmp"] / name
     d.mkdir(parents=True)
     ad = adapter("antigravity", cfg.Config.load())
-    inline = ad.invocation(prompt, None, str(env["repo"]), [str(d)]).argv[-1]
+    inline = agy_prompt(ad.invocation(prompt, None, str(env["repo"]), [str(d)]))
     return inline, sorted(d.glob("prompt-*.md"), key=lambda p: int(p.name.split("-part")[1].split("-")[0]))
 
 
@@ -89,14 +92,14 @@ def test_part_1_lists_every_part(env):
     intro = inline.split("[part 1 of ")[0]
     assert len(written) > 3 and all(f"- part {i}: {p}\n" in intro for i, p in enumerate(written, 2))
     assert "together in one step" in intro and "each part ends with the path" not in intro
-    assert len(inline.encode()) <= peers.MAX_ARG and whole(inline, written) == text
+    assert len(inline.encode()) <= peers.AGY_PART1_MAX and whole(inline, written) == text
 
 
 @pytest.mark.parametrize("unit", ["x" * 49 + "\n", "é字🙂" * 5 + "\n"])
 def test_a_small_overflow_goes_whole_so_no_part_is_tiny(env, unit):
     """#488: a second part of 11 lines cost its reader a step of its own."""
     room = peers.AGY_WHOLE_MAX - len(prompts.AGY_HEADLESS.encode())
-    for over in (peers.MAX_ARG + 1 - peers.AGY_WHOLE_MAX, 0, 1):  # just over MAX_ARG, the most, one more
+    for over in (peers.AGY_PART1_MAX + 1 - peers.AGY_WHOLE_MAX, 0, 1):  # just over MAX_ARG, the most, one more
         size = room + over
         k, pad = divmod(size - len("THE END"), len(unit.encode()))
         text = unit * k + "p" * pad + "THE END"
@@ -105,24 +108,96 @@ def test_a_small_overflow_goes_whole_so_no_part_is_tiny(env, unit):
             assert inline == prompts.AGY_HEADLESS + text and not written
             assert len(inline.encode()) == peers.AGY_WHOLE_MAX + over
         else:
-            assert len(inline.encode()) <= peers.MAX_ARG and whole(inline, written) == text
-            assert sum(p.stat().st_size for p in written) > peers.AGY_WHOLE_MAX - peers.MAX_ARG
+            assert len(inline.encode()) <= peers.AGY_PART1_MAX and whole(inline, written) == text
+            assert sum(p.stat().st_size for p in written) > peers.AGY_WHOLE_MAX - peers.AGY_PART1_MAX
 
 
-def test_a_byte_that_isnt_utf_8_doesnt_stop_the_prompt(env):
-    # A diff of a file in another encoding (#440): its raw bytes count as one each.
+@pytest.mark.parametrize("bad", [1, 50_000])
+def test_a_byte_that_isnt_utf_8_counts_as_what_agy_makes_of_it(env, bad):
+    # A diff of a file in another encoding (#440): each such byte reaches agy as U+FFFD, 3 bytes.
     room = peers.AGY_WHOLE_MAX - len(prompts.AGY_HEADLESS.encode())
-    fits = "\udc80" + "x" * (room - 1)
-    assert spill(env, fits, "fits") == (prompts.AGY_HEADLESS + fits, [])
+    fits = "\udc80" * bad + "x" * (room - 3 * bad)
+    seen = fits.replace("\udc80", "\ufffd")
+    assert spill(env, fits, "fits") == (prompts.AGY_HEADLESS + seen, [])
     inline, written = spill(env, fits + "x", "over")
-    assert written and "\udc80" in inline
+    assert written and len(inline.encode()) <= peers.AGY_PART1_MAX and whole(inline, written) == seen + "x"
 
 
-def test_a_whole_prompt_fits_in_one_argument_here():
-    # The kernel's own limit for one argument, on whatever system runs this.
-    out = subprocess.run([sys.executable, "-c", "import sys; print(len(sys.argv[1]))", "x" * peers.AGY_WHOLE_MAX],
-                         capture_output=True, text=True, check=True)
-    assert int(out.stdout) == peers.AGY_WHOLE_MAX
+@pytest.mark.parametrize("line", [0, 60])
+def test_bytes_that_arent_utf_8_keep_the_part_files_readable_whole(env, line):
+    """codex-1 of t-41d5b4: counted as one byte each, they made files read_file cuts short."""
+    bad = ("\udc80" * line + "\n") * 3_000 if line else "\udc80" * 180_000
+    inline, written = spill(env, "intro\n" + bad + "THE END!")
+    assert whole(inline, written) == "intro\n" + bad.replace("\udc80", "\ufffd") + "THE END!"
+    for p in written:
+        text = p.read_bytes().decode()  # valid UTF-8, so its size is the one read_file counts
+        assert peers.agy_read_size(text) <= peers.AGY_READ_CAP and len(text.splitlines()) <= peers.AGY_READ_LINES
+
+
+def test_the_prompt_goes_to_agy_as_one_message_on_stdin(env):
+    """#488: no argument holds it, whatever is in it, on a fresh turn or a resumed one."""
+    ad = adapter("antigravity", cfg.Config.load())
+    said = 'a "quote", a \\ and a\nline\u2028break, \u00e9\u5b57\U0001f642 \x00 \udcff\n/plan'
+    for resume in (None, "conv-1"):
+        inv = ad.invocation(said, resume, str(env["repo"]), [])
+        assert agy_prompt(inv) == prompts.AGY_HEADLESS + said.replace("\udcff", "\ufffd") and inv.stdin.isascii()
+        assert not any("quote" in a for a in inv.argv)
+    assert {"--print", "--input-format"} <= set(ad.widening_flags)  # still refused in configured args
+
+
+# ---------------------------------------------------------------- #488: agy cuts a long message
+
+def _limit(said, ok=True, sessions=("conv-1", "conv-1"), unreaped=False):
+    """The live check's ``turn:prompt-limit`` with a stub that is ``said(message, turn)``."""
+    turns = []
+
+    def turn(label, calls, cwd, resume_id=None, fill=False, prompt=None):
+        assert fill and prompt
+        sent = livecheck._agy_filler(peers.AGY_WHOLE_MAX - len(prompt)) + prompt
+        turns.append(resume_id)
+        t.stub.said, t.unreaped = said(sent, len(turns)), unreaped
+        return peers.TurnResult(ok=ok, external_id=sessions[len(turns) - 1], error=None if ok else "it broke"), {"sent": sent}
+    t = SimpleNamespace(stub=SimpleNamespace(said=[]), turn=turn, unreaped=False)
+    (line,) = livecheck._agy_prompt_limit(t, "/")
+    assert line[1] == "turn:prompt-limit"
+    return line[0], line[2], turns
+
+
+def test_the_live_check_finds_a_cut_prompt():
+    def cut(sent, turn):
+        return ["<context>\n" + sent[:150_000] + "\n<truncated 30000 bytes>"]
+    assert _limit(lambda s, n: ["<context>\n" + s + "\n"])[::2] == ("OK", [None, "conv-1"])
+    status, why, turns = _limit(cut)
+    assert status == "FAIL" and "cut" in why and "fresh" in why and turns == [None]
+    # An earlier turn's text in the resumed conversation is no proof of this one's.
+    first = []
+    status, why, _ = _limit(lambda s, n: first.append(s) or ([s] if n == 1 else [first[0], *cut(s, n)]))
+    assert status == "FAIL" and "resumed" in why
+    # One cut in another way, with no note of it.
+    assert _limit(lambda s, n: [s[:-20]])[0] == "FAIL"
+    assert _limit(lambda s, n: [])[0] == "INCONCLUSIVE"
+    assert _limit(lambda s, n: [s], ok=False)[0] == "INCONCLUSIVE"
+    # Resumed as another conversation, it shows nothing of a resumed one (codex-2 of t-41d5b4).
+    assert _limit(lambda s, n: [s], sessions=("conv-1", "conv-2"))[0] == "INCONCLUSIVE"
+    # A command sandbox left running: no further turn (codex-3).
+    status, why, turns = _limit(lambda s, n: [s], unreaped=True)
+    assert status == "INCONCLUSIVE" and "couldn't be stopped" in why and turns == [None]
+
+
+def test_the_live_checks_filler_is_as_long_as_asked():
+    for size in (0, 1, 79, 80, 81, 5_000):
+        assert len(livecheck._agy_filler(size).encode()) == size
+
+
+def test_the_stub_keeps_what_the_user_said():
+    stub = livecheck.GeminiStub()
+    try:
+        stub.answer({"tools": [{"functionDeclarations": [{"name": "x"}]}], "contents": [
+            {"role": "user", "parts": [{"text": "one"}]}, {"role": "model", "parts": [{"text": "two"}]},
+            {"role": "user", "parts": [{"functionResponse": {}}, {"text": "three"}]}]})
+        assert stub.said == ["one", "three"]
+    finally:
+        stub.close()
 
 
 def test_the_list_is_cut_short_when_the_paths_would_crowd_out_the_prompt(env, monkeypatch):
@@ -135,16 +210,16 @@ def test_the_list_is_cut_short_when_the_paths_would_crowd_out_the_prompt(env, mo
     assert f"- parts {listed[-1] + 1} to {len(written) + 1}: each part ends with the path of the next\n" in intro
     # Every part is still reached, and nothing is lost.
     assert all(str(b) in a.read_text().splitlines()[-1] for a, b in zip(written, written[1:]))
-    assert len(inline.encode()) <= peers.MAX_ARG and whole(inline, written) == text
+    assert len(inline.encode()) <= peers.AGY_PART1_MAX and whole(inline, written) == text
 
 
 def test_many_parts_still_fit(env):
     # ~20 MB: some 500 parts, whose paths alone would take most of part 1.
     text = "".join(f"{i:07d} {'y' * 190}\n" for i in range(100_000))
     inline, written = spill(env, text, "s" * 150)
-    assert len(written) > 400 and len(inline.encode()) <= peers.MAX_ARG and whole(inline, written) == text
+    assert len(written) > 400 and len(inline.encode()) <= peers.AGY_PART1_MAX and whole(inline, written) == text
     first = inline.split(f"[part 1 of {len(written) + 1}]\n", 1)[1]
-    assert len(first) > peers.MAX_ARG - peers.AGY_PATHS_MAX - 6_000
+    assert len(first) > peers.AGY_PART1_MAX - peers.AGY_PATHS_MAX - 6_000
 
 
 def test_no_length_loses_the_end_of_the_prompt(env):
@@ -158,12 +233,12 @@ def test_no_length_loses_the_end_of_the_prompt(env):
     assert d != env["tmp"]
     d.mkdir(parents=True)
     line = "+x\n"
-    for size in (100_502, 101_000, 140_000, 400_000):
+    for size in (150_502, 151_000, 190_000, 400_000):
         for text in (line * (size // 3) + "THE END", "z" * size + "THE END"):
             inline = peers._agy_spill("guide\n\n", text, str(d))
             tag = re.search(r"prompt-(.*?)-part2", inline)[1]
             written = sorted(d.glob(f"prompt-{tag}-*"), key=lambda p: int(p.name.split("-part")[1].split("-")[0]))
-            assert len(inline.encode()) <= peers.MAX_ARG and whole(inline, written) == text
+            assert len(inline.encode()) <= peers.AGY_PART1_MAX and whole(inline, written) == text
             assert "the whole prompt has been read" in written[-1].read_text().splitlines()[-1]
 
 

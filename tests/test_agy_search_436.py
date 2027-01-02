@@ -17,6 +17,7 @@ from agent_bus.db import HUMAN
 from agent_bus.peers import PeerSetupError, TurnResult, adapter
 from agent_bus.service import Service
 from agent_bus.worker import Worker
+from conftest import agy_prompt
 
 from test_antigravity_gate_32 import HOOK, agy_gated, plugin  # noqa: F401
 from test_read_repos import calls
@@ -95,26 +96,28 @@ def test_a_search_turn_names_the_plugin_and_allows_search_head_alone(env):
     # The plugin is the one a commands turn names: the configured server and nothing else.
     assert sorted(p.name for p in pdir.iterdir()) == ["mcp_config.json", "plugin.json"]
     # Only this profile's guidance says there is a search.
-    assert argv[-1].startswith(prompts.AGY_HEADLESS_SEARCH) and "search_head" in prompts.AGY_HEADLESS_SEARCH
+    assert agy_prompt(inv).startswith(prompts.AGY_HEADLESS_SEARCH) and "search_head" in prompts.AGY_HEADLESS_SEARCH
     ad.web_search = False
-    assert ad.invocation("P", None, str(env["repo"]), []).argv[-1].startswith(prompts.AGY_HEADLESS_SEARCH_NO_WEB)
+    assert agy_prompt(ad.invocation("P", None, str(env["repo"]), [])).startswith(prompts.AGY_HEADLESS_SEARCH_NO_WEB)
     assert ad.peer_agent_name() == f"agent-bus-peer-noweb-search-{digest}"
     for guide in (prompts.AGY_HEADLESS, prompts.AGY_HEADLESS_NO_WEB, prompts.AGY_HEADLESS_COMMANDS,
                   prompts.AGY_HEADLESS_COMMANDS_NO_WEB):
         assert "search_head" not in guide
     assert "can't run commands or search" in prompts.AGY_HEADLESS or " or search" in prompts.AGY_HEADLESS
     # The plugin-free turn is what it was: no plugin, no allow rule.
-    argv = plain.invocation("P", None, str(env["repo"]), []).argv
+    inv = plain.invocation("P", None, str(env["repo"]), [])
+    argv = inv.argv
     assert argv[argv.index("--agent") + 1] == "agent-bus-peer-web" and "allow" not in settings_of(argv)["permissions"]
     assert "plugins:" not in plain.peer_agent_text()[1] and plain.allow_rules() == []
-    assert argv[-1].startswith(prompts.AGY_HEADLESS)
+    assert agy_prompt(inv).startswith(prompts.AGY_HEADLESS)
     # A commands turn keeps run_in_copy and its own agent, whatever else is set on the adapter.
     ad = ad_of()
     ad.commands = {"copy": str(env["repo"]), "spec": "/x/spec.json"}
-    argv = ad.invocation("P", None, str(env["repo"]), []).argv
+    inv = ad.invocation("P", None, str(env["repo"]), [])
+    argv = inv.argv
     assert argv[argv.index("--agent") + 1] == f"agent-bus-peer-web-commands-{digest}"
     assert settings_of(argv)["permissions"]["allow"] == [f"mcp({pname}_agent-bus/run_in_copy)"] == ad.allow_rules()
-    assert argv[-1].startswith(prompts.AGY_HEADLESS_COMMANDS)
+    assert agy_prompt(inv).startswith(prompts.AGY_HEADLESS_COMMANDS)
 
 
 def test_a_search_turn_without_a_plugin_or_with_a_changed_one_is_refused(env):
@@ -162,7 +165,7 @@ def test_the_search_launch_is_a_configuration_of_its_own(agy_gated):  # noqa: F8
     plain, problems = describe(agy_gated, "read-only")
     assert not problems and "agy_mcp_server" not in plain
     desc, problems = describe(agy_gated, "search")
-    assert not problems and desc["mode"] == "search" and desc["recipe"] == "antigravity/27" and desc["check"] == "9"
+    assert not problems and desc["mode"] == "search" and desc["recipe"] == "antigravity/28" and desc["check"] == "10"
     ad = ad_of()
     name, text = ad.peer_agent_text()
     assert desc["agy_agent"] == {"name": name, "sha256": hashlib.sha256(text.encode()).hexdigest()}
@@ -286,7 +289,7 @@ def test_an_agy_review_turn_searches_its_head_and_the_grant_ends_with_it(env, no
     assert str(d.parent) == os.path.realpath(snapshot.work_root() / tid) and d.name.startswith("search-")
     assert call["env"][headsearch.WORK_ENV] == headsearch.work_top() and call["env"][broker.SPEC_ENV] is None
     argv = call["argv"]
-    assert "-search-" in argv[argv.index("--agent") + 1] and argv[-1].startswith(prompts.AGY_HEADLESS_SEARCH)
+    assert "-search-" in argv[argv.index("--agent") + 1] and call["prompt"].startswith(prompts.AGY_HEADLESS_SEARCH)
     assert settings_of(argv)["permissions"]["allow"][-1].endswith("_agent-bus/search_head)")
     # The search ran against the pinned head, while the turn ran...
     assert found[0]["status"] == "complete" and found[0]["hits"] == [{"path": "a.txt", "line": 1, "text": "one HEAD-TEXT"}]
@@ -308,7 +311,7 @@ def test_the_other_harnesses_and_other_turns_get_no_search(env, no_spawn, monkey
     did = svc.start_discussion("Q?", peers=["antigravity"])["thread"]["id"]
     Worker(bus, bus.jobs(did)[-1]["id"]).run()
     turn = [c for c in calls(env) if c["agent"] == "antigravity"][-1]
-    assert turn["env"][headsearch.SPEC_ENV] is None and turn["argv"][-1].startswith(prompts.AGY_HEADLESS)
+    assert turn["env"][headsearch.SPEC_ENV] is None and turn["prompt"].startswith(prompts.AGY_HEADLESS)
     assert turn["argv"][turn["argv"].index("--agent") + 1] == "agent-bus-peer-web"
 
 
@@ -321,7 +324,7 @@ def test_a_review_where_search_isnt_available_stays_on_the_plain_profile(env, no
         monkeypatch.setattr(snapshot, "partial_clone", lambda repo: True)
     tid, head, made, found = review(env, monkeypatch)
     call = [c for c in made if c["agent"] == "antigravity"][0]
-    assert call["env"][headsearch.SPEC_ENV] is None and call["argv"][-1].startswith(prompts.AGY_HEADLESS)
+    assert call["env"][headsearch.SPEC_ENV] is None and call["prompt"].startswith(prompts.AGY_HEADLESS)
     assert call["argv"][call["argv"].index("--agent") + 1] == "agent-bus-peer-web"
     assert settings_of(call["argv"])["permissions"]["allow"] == [f"read_file({snapshot.root() / tid / head})"]
     assert found[0]["error"] == "SEARCH_UNAVAILABLE"
@@ -337,7 +340,7 @@ def test_an_unchecked_search_launch_falls_back_to_the_checked_read_only_one(agy_
     check(agy_gated, "read-only")
     tid, head, made, found = review(agy_gated, monkeypatch)
     call = [c for c in made if c["agent"] == "antigravity"][0]
-    assert call["env"][headsearch.SPEC_ENV] is None and call["argv"][-1].startswith(prompts.AGY_HEADLESS)
+    assert call["env"][headsearch.SPEC_ENV] is None and call["prompt"].startswith(prompts.AGY_HEADLESS)
     assert call["argv"][call["argv"].index("--agent") + 1] == "agent-bus-peer-web"
     said = events(agy_gated, tid)
     assert len(said) == 1 and "antigravity has no search_head on this turn" in said[0] and "doctor --live" in said[0]
@@ -817,7 +820,7 @@ def test_an_executable_changed_after_the_gate_gets_no_grant(agy_gated, monkeypat
     call = [c for c in made if c["agent"] == "antigravity"][0]
     assert not written and call["env"][headsearch.SPEC_ENV] is None
     assert call["argv"][call["argv"].index("--agent") + 1] == "agent-bus-peer-web"
-    assert call["argv"][-1].startswith(prompts.AGY_HEADLESS) and found[0]["error"] == "SEARCH_UNAVAILABLE"
+    assert call["prompt"].startswith(prompts.AGY_HEADLESS) and found[0]["error"] == "SEARCH_UNAVAILABLE"
     said = events(agy_gated, tid)
     assert len(said) == 1 and "antigravity has no search_head on this turn" in said[0]
     assert agy_gated["bus"].review_standings(tid)["complete"]  # the review went on, without search
@@ -933,7 +936,7 @@ def test_a_binding_lost_at_the_launch_falls_back_to_the_plain_profile(env, no_sp
     mine = [c for c in made if c["agent"] == "antigravity"]
     assert len(mine) == 1  # the search launch never started; the plain one ran
     call = mine[0]
-    assert call["env"][headsearch.SPEC_ENV] is None and call["argv"][-1].startswith(prompts.AGY_HEADLESS)
+    assert call["env"][headsearch.SPEC_ENV] is None and call["prompt"].startswith(prompts.AGY_HEADLESS)
     assert call["argv"][call["argv"].index("--agent") + 1] == "agent-bus-peer-web"
     assert settings_of(call["argv"])["permissions"]["allow"] == [f"read_file({snapshot.root() / tid / head})"]
     said = events(env, tid)

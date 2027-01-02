@@ -8,6 +8,7 @@ from agent_bus import cli
 from agent_bus import config as cfg
 from agent_bus.peers import StreamState, adapter
 from agent_bus.prompts import AGY_HEADLESS, AGY_HEADLESS_NO_WEB
+from conftest import agy_prompt
 
 
 def set_peers(env, **settings):
@@ -20,6 +21,10 @@ def set_peers(env, **settings):
 
 def argv(env, agent, resume_id=None):
     return adapter(agent, cfg.Config.load()).invocation("PROMPT", resume_id, str(env["repo"]), []).argv
+
+
+def agy_said(env, resume_id=None):
+    return agy_prompt(adapter("antigravity", cfg.Config.load()).invocation("PROMPT", resume_id, str(env["repo"]), []))
 
 
 def configs(args):
@@ -121,11 +126,11 @@ def test_agy_denies_commands_and_writes_and_guides_by_switch(env):
     a = argv(env, "antigravity")
     settings = json.loads(a[a.index("--settings") + 1])
     assert settings == {"permissions": {"deny": ["command(*)", "write_file(*)", "execute_url(*)"]}}
-    assert a[-1] == AGY_HEADLESS + "PROMPT" and "search_web" in AGY_HEADLESS
+    assert agy_said(env) == AGY_HEADLESS + "PROMPT" and "search_web" in AGY_HEADLESS
     set_peers(env, antigravity={"web_search": False, "args": ["--settings", "{}", "--settings={}", "--x"]})
     a = argv(env, "antigravity", "conv-1")
     assert a.count("--settings") == 1 and "{}" not in a and "--settings={}" not in a and "--x" in a
-    assert a[-1] == AGY_HEADLESS_NO_WEB + "PROMPT" and "do not use search_web" in AGY_HEADLESS_NO_WEB
+    assert agy_said(env, "conv-1") == AGY_HEADLESS_NO_WEB + "PROMPT" and "do not use search_web" in AGY_HEADLESS_NO_WEB
 
 
 def test_agy_runs_as_an_agent_whose_tools_are_the_whole_inventory(env):

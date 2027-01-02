@@ -15,9 +15,11 @@ Codex have of their own:
 - **The request** is made by ``webfetch.py`` in a process of its own, with nothing inherited but
   where the CA certificates are: https to public addresses only, no cookies, credentials or proxy.
   It is killed at ``TIMEOUT_S``, or when the grant is revoked.
-- **Caps:** ``MAX_FETCHES`` pages and ``MAX_CALLS`` calls a turn, counted on disk beside the
+- **Caps:** ``MAX_CALLS`` calls a turn, each a new page or a part of one, counted on disk beside the
   grant, so a server that is started again keeps the count.  A page comes in parts; a
-  further one is read from the text already fetched.
+  further one is read from the text already fetched.  (A cap of 10 pages within them ran out on
+  a walk through a package's directory listings, #488, t-1344e1: each call is a step and at most one
+  part either way.)
 - **The grant** is headsearch's (``publish``, ``read_spec``, ``revoke``): one per turn, naming the
   addresses given, the turn's tag, owner, deadline and the MCP executable that was checked.
 """
@@ -49,14 +51,13 @@ TOOL = "open_page"
 FEATURE = "agy_pages"
 
 TIMEOUT_S = webfetch.TIMEOUT_S
-MAX_FETCHES = 10
 MAX_CALLS = 20
 MAX_GIVEN = 500    # addresses from the thread
 MAX_SHOWN = 2000   # links shown in a turn
 MAX_ANSWER = 4 * 1024 * 1024  # bytes of webfetch.py's answer
-# Beside the grant: a byte for each call and each fetch, the links shown, and a file for each page
+# Beside the grant: a byte for each call, the links shown, and a file for each page
 # opened.  The last two are each put in place whole, so a server that is stopped leaves no part of one.
-CALLS_NAME, FETCHES_NAME, SHOWN_NAME, LOCK_NAME, PAGE_PREFIX = "calls", "fetches", "shown.json", "lock", "page-"
+CALLS_NAME, SHOWN_NAME, LOCK_NAME, PAGE_PREFIX = "calls", "shown.json", "lock", "page-"
 # What the fetch may take from the environment: where the CA certificates are, for a Python whose
 # own default isn't this system's.
 CA_ENV = ("SSL_CERT_FILE", "SSL_CERT_DIR", "NIX_SSL_CERT_FILE")
@@ -279,9 +280,6 @@ def open_page(grant: Grant, url: object, part: object = 1) -> dict:
                       "not the page's own address or one in the summary's text")
     page = _kept(grant, asked)
     if page is None:
-        if _count(grant, FETCHES_NAME) > MAX_FETCHES:
-            raise Failed("PAGE_BUDGET", f"this turn's {MAX_FETCHES} pages are used up; further parts of a page "
-                                        "already opened can still be read")
         page = {"asked": asked, **fetch(grant, asked)}
         _put(grant.dir, f"{PAGE_PREFIX}{time.time_ns():020}-{secrets.token_hex(4)}.json", page)
     parts = page["parts"]

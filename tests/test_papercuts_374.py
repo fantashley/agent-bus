@@ -206,5 +206,5 @@ def test_the_example_runs_as_written(tmp_path):
 def test_a_read_only_turn_has_no_ad_hoc_example(env, no_spawn, monkeypatch):
     from test_claude_commands_17 import run_review
     _, by = run_review(env, monkeypatch, reviewers=("codex",))
-    p = by["codex"].get("prompt") or by["codex"]["argv"][-1]
+    p = by["codex"]["prompt"]
     assert "Ad hoc check" not in p and "TMPDIR" not in p

@@ -26,7 +26,7 @@ OLD_RULES = ("This is a follow-up pass", prompts.SEVERITY_BRIEF, prompts.VERDICT
 
 
 def text(c: dict) -> str:
-    p = c.get("prompt") or c["argv"][-1]
+    p = c["prompt"]
     return p[p.index("The change you reviewed earlier"):] if "The change you reviewed earlier" in p else p
 
 

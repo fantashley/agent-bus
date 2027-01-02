@@ -17,6 +17,7 @@ import test_debrief_cache_442 as kept
 from test_agy_search_436 import agy_gated, installed_read_only, server  # noqa: F401
 from test_read_repos import calls
 from test_web_search import set_peers
+from conftest import agy_prompt
 
 FEATURES = [*search.FEATURES, "agy_pages"]
 DOC = "https://docs.example.com/guide"
@@ -43,15 +44,17 @@ def test_the_launch_offers_open_page_and_only_with_web_search_on(env):
             ({"search": "/s"}, ["search_head", "open_page"], "search", prompts.AGY_HEADLESS_SEARCH_PAGES),
             ({"commands": "/s"}, ["run_in_copy", "open_page"], "commands", prompts.AGY_HEADLESS_COMMANDS_PAGES)):
         ad = ad_of(pages="/p", **kw)
-        argv = ad.invocation("P", None, str(env["repo"]), []).argv
+        inv = ad.invocation("P", None, str(env["repo"]), [])
+        argv, said = inv.argv, agy_prompt(inv)
         srv = ad.plugin_server(ad.peer_plugin())
         assert rules(argv) == [f"mcp({srv}/{t})" for t in tools] == ad.allow_rules()
-        assert f"-web-{name}-" in argv[argv.index("--agent") + 1] and argv[-1].startswith(guide)
-        assert f'ServerName "{srv}", ToolName "open_page"' in argv[-1] and '"execute_url(*)"' in argv[argv.index("--settings") + 1]
+        assert f"-web-{name}-" in argv[argv.index("--agent") + 1] and said.startswith(guide)
+        assert f'ServerName "{srv}", ToolName "open_page"' in said and '"execute_url(*)"' in argv[argv.index("--settings") + 1]
         # Web search off: as before, whatever the adapter was given.
         ad.web_search = False
-        argv = ad.invocation("P", None, str(env["repo"]), []).argv
-        assert rules(argv) == [f"mcp({srv}/{t})" for t in tools[:-1]] and "open_page" not in argv[-1]
+        inv = ad.invocation("P", None, str(env["repo"]), [])
+        argv, said = inv.argv, agy_prompt(inv)
+        assert rules(argv) == [f"mcp({srv}/{t})" for t in tools[:-1]] and "open_page" not in said
         assert not ad.pages_offered() and "web search is off" in ad.pages_unavailable()
     for guide in (prompts.AGY_HEADLESS, prompts.AGY_HEADLESS_NO_WEB, prompts.AGY_HEADLESS_SEARCH,
                   prompts.AGY_HEADLESS_SEARCH_NO_WEB, prompts.AGY_HEADLESS_COMMANDS):
@@ -139,7 +142,7 @@ def test_a_discussions_turn_opens_a_given_page_and_the_thread_records_it(env, no
     server(env, FEATURES)
     tid = discuss(env)
     turn = kept.turns(env)[-1]
-    assert "-web-pages-" in kept.agent(turn) and turn["argv"][-1].startswith(prompts.AGY_HEADLESS_PAGES)
+    assert "-web-pages-" in kept.agent(turn) and turn["prompt"].startswith(prompts.AGY_HEADLESS_PAGES)
     good, bad = opens()[:2]
     assert "PAGE" in good["text"] and bad["error"] == "PAGE_REFUSED" and good["spec"] == bad["spec"]
     assert not Path(good["spec"]).parent.exists()  # ended with the turn
@@ -217,7 +220,7 @@ def test_a_search_turn_keeps_search_head_when_only_the_launch_with_pages_is_unpr
     tid, *_ = search.review(env, monkeypatch)
     turn, last = kept.debrief(env, tid)
     assert [r.rsplit("/", 1)[1] for r in kept.mcp_rules(last)] == ["search_head)"]
-    assert "open_page" not in last["argv"][-1]
+    assert "open_page" not in last["prompt"]
     assert opens()[0]["error"] == "PAGE_UNAVAILABLE" and opens()[0]["spec"] is None
     (said,) = search.events(env, tid)
     assert "can't open web pages on this turn" in said and "inconclusive" in said
@@ -237,7 +240,7 @@ def test_a_commands_turn_keeps_run_in_copy_without_pages(env, no_spawn, monkeypa
     monkeypatch.setattr(isolation, "gate", unproven)
     tid = kept.commands_review(env, monkeypatch)
     last = kept.turns(env)[-1]
-    assert [r.rsplit("/", 1)[1] for r in kept.mcp_rules(last)] == ["run_in_copy)"] and "open_page" not in last["argv"][-1]
+    assert [r.rsplit("/", 1)[1] for r in kept.mcp_rules(last)] == ["run_in_copy)"] and "open_page" not in last["prompt"]
     assert any("can't open web pages on this turn: no pages check" in x for x in search.events(env, tid))
 
 
@@ -245,10 +248,10 @@ def test_a_review_has_both_tools_and_its_debrief_neither(env, no_spawn, monkeypa
     server(env, FEATURES)
     tid, *_ = search.review(env, monkeypatch)
     turn, last = kept.debrief(env, tid)
-    assert "-web-search-" in kept.agent(last) and last["argv"][-1].startswith(prompts.AGY_HEADLESS_SEARCH_PAGES)
+    assert "-web-search-" in kept.agent(last) and last["prompt"].startswith(prompts.AGY_HEADLESS_SEARCH_PAGES)
     assert [r.rsplit("/", 1)[1] for r in kept.mcp_rules(last)] == ["search_head)", "open_page)"]
     assert kept.agent(turn) == kept.agent(last) and kept.mcp_rules(turn) == kept.mcp_rules(last)
-    assert turn["argv"][-1].startswith(prompts.AGY_HEADLESS
+    assert turn["prompt"].startswith(prompts.AGY_HEADLESS
                                        + prompts.AGY_NO_GRANT.format(tools="search_head and open_page"))
     assert opens()[-1]["spec"] == NO_GRANT and opens()[-1]["error"] == "PAGE_UNAVAILABLE"
     assert not search.events(env, tid, "cache")
@@ -258,7 +261,7 @@ def test_a_commands_pass_has_open_page_and_its_debrief_keeps_the_launch(env, no_
     server(env, FEATURES)
     tid = kept.commands_review(env, monkeypatch)
     turn, last = kept.debrief(env, tid)
-    assert "-commands-" in kept.agent(last) and last["argv"][-1].startswith(prompts.AGY_HEADLESS_COMMANDS_PAGES)
+    assert "-commands-" in kept.agent(last) and last["prompt"].startswith(prompts.AGY_HEADLESS_COMMANDS_PAGES)
     assert [r.rsplit("/", 1)[1] for r in kept.mcp_rules(last)] == ["run_in_copy)", "open_page)"]
     assert kept.mcp_rules(turn) == kept.mcp_rules(last) and opens()[-1]["error"] == "PAGE_UNAVAILABLE"
     assert opens()[0]["spec"].startswith(headsearch.work_top()) and not Path(opens()[0]["spec"]).parent.exists()
@@ -353,7 +356,7 @@ def test_a_grant_that_cant_be_written(env, no_spawn, monkeypatch, opens):
     assert any("its grant could not be written" in x for x in search.events(env, tid))
     search.review(env, monkeypatch)  # with a search the launch stays the checked one, its open_page refusing
     assert "-search-" in kept.agent(kept.turns(env)[-1]) and opens()[-1]["spec"] == NO_GRANT
-    assert kept.turns(env)[-1]["argv"][-1].startswith(prompts.AGY_HEADLESS_SEARCH_PAGES)  # it can still search
+    assert kept.turns(env)[-1]["prompt"].startswith(prompts.AGY_HEADLESS_SEARCH_PAGES)  # it can still search
 
 
 # ------------------------------------------------------------------ doctor
