@@ -82,7 +82,8 @@ class Deps:
     store: str = ""        # pnpm's store beside the lockfile, by its path in the checkout
     reach: set[str] = field(default_factory=set)  # the directories of it that this one's links lead to
     workspace: list[tuple[str, str]] = field(default_factory=list)  # (link in dir, path in the head)
-    # The packages the head's lockfile lists that aren't installed (#493), by their path in it.
+    # The packages the head's lockfile lists that aren't installed (#493), by their path in the
+    # checkout: all of them, those outside ``dir`` too.
     missing: tuple[str, ...] = ()
     reason: str = ""
 
@@ -145,8 +146,7 @@ MAX_MISSING = 20
 def npm_mismatch(head: bytes, record: bytes, lockfile: str) -> tuple[str | None, tuple[str, ...]]:
     """(How what npm installed (``node_modules/.package-lock.json``) differs from the head's
     lockfile, or None; the packages that are missing when that is all, at most MAX_MISSING, #493:
-    the rest can be used.)  Not when code would silently get another one in a missing one's place:
-    of the same name, from a node_modules further up.  A package the lockfile marks optional may be missing: npm skips one for
+    the rest can be used, unless ``stand_in`` finds another in a missing one's place.)  A package the lockfile marks optional may be missing: npm skips one for
     another platform.  One that came inside another's tarball (``inBundle``) may be in the record
     alone: npm's lockfile often names only the package that brought it, whose integrity covers it (#471)."""
     want, have = _packages(head, f"the head's {lockfile}"), _packages(record, "npm's install record")
@@ -172,20 +172,25 @@ def npm_mismatch(head: bytes, record: bytes, lockfile: str) -> tuple[str | None,
                      if not (same(want[k], v) if k in want else v.get("inBundle") and bundled(k)))
     missing = sorted(k for k, v in want.items() if k not in have and not v.get("optional"))
 
-    def stand_in(k: str) -> bool:
-        above, _, name = k.rpartition("node_modules/")
-        while above:
-            above = above[:-1].rpartition("/")[0]  # the directory above, which may have one
-            above = above + "/" if above else ""
-            if f"{above}node_modules/{name}" in have:
-                return True
-        return False
-
-    if not differs and len(missing) <= MAX_MISSING and not any(stand_in(k) for k in missing):
+    if not differs and len(missing) <= MAX_MISSING:
         return None, tuple(missing)
     first = (differs or missing)[0]
     return (f"what is installed isn't what the head's {lockfile} says: {len(differs)} packages differ and "
             f"{len(missing)} are missing, e.g. {_name(first)}"), ()
+
+
+def stand_in(missing: tuple[str, ...], there: Callable[[str], bool]) -> tuple[str, str] | None:
+    """(A package of ``missing``, the one code would silently get in its place), or None: Node takes
+    one of the same name from any node_modules further up.  ``there``: whether a reviewer's copy of
+    the head will have that path, from whichever directory or lockfile (codex-2 on PR #497)."""
+    for path in missing:
+        parts = path.split("/")
+        at = len(parts) - 1 - parts[::-1].index("node_modules")  # a scope's name may contain it
+        for n in range(at - 1, -1, -1):
+            other = "/".join([*parts[:n], *parts[at:]])
+            if there(other):
+                return path, other
+    return None
 
 
 def npm_tree(top: str, d: Deps, record: bytes, checkout: str, links: list[str]) -> None:
@@ -622,8 +627,7 @@ def _collect(repo: str, head: str, wanted: list[dict], masked: list[str], copy: 
                 lock = _read(head, d.lockfile, f"the head's {d.lockfile}")
                 records[d.lockfile] = (lock, *_installed(d.lockfile, lock, checkout))
             d.checked = records[d.lockfile][1]
-            where = os.path.dirname(d.lockfile)
-            d.missing = tuple(p for k in records[d.lockfile][3] if _within(p := os.path.join(where, k), d.dir))
+            d.missing = tuple(os.path.join(os.path.dirname(d.lockfile), k) for k in records[d.lockfile][3])
             trees[d.dir] = copy.tree(d)
             d.path = os.path.join(top, d.dir)
         except Skip as e:  # nothing of it is there: ``tree`` leaves nothing when it fails
@@ -638,6 +642,11 @@ def _collect(repo: str, head: str, wanted: list[dict], masked: list[str], copy: 
                 copy.unchanged(d, trees[d.dir])
                 if d.checked == "npm":
                     npm_tree(top, d, records[d.lockfile][2], checkout, trees[d.dir].links)
+                other = stand_in(d.missing, lambda rel: os.path.lexists(os.path.join(head, rel)) or any(
+                    o.path and (os.path.lexists(os.path.join(top, rel)) or rel in trees[o.dir].links) for o in out))
+                if other:
+                    raise Skip(f"{_name(other[0])}, which the head's {d.lockfile} lists, isn't installed, and code would "
+                               f"get {_name(other[1])} in its place")
             except Skip as e:
                 d.reason, d.path = str(e), None
                 copy.forget(d, d.reach - {s for o in out if o.path for s in o.reach})

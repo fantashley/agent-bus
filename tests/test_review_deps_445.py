@@ -518,13 +518,47 @@ def test_a_few_missing_packages_dont_keep_the_rest_out(tree):
     # A missing one whose importers would get another version from further up is no small gap.
     for k in ("node_modules/@x/y/node_modules/foo", "packages/a/node_modules/foo"):
         d = given(**{k: {**FOO, "version": "2.0.0"}})
-        assert d.path is None and "0 packages differ and 1 are missing" in d.reason
+        assert d.path is None and d.reason.endswith("isn't installed, and code would get node_modules/foo in its place")
+        assert k in d.reason and os.listdir(tree[2].path) == []
+    # Nothing is lost of one missing elsewhere under the same lockfile: the reviewer is told of it.
+    assert given(**{"packages/a/node_modules/z": z}).missing == ("packages/a/node_modules/z",)
     # One that differs leaves it all out, as before, and so do many missing ones.
     assert "1 packages differ and 1 are missing" in given(**{"node_modules/z": z, "node_modules/foo": {**FOO, "version": "9"}}).reason
     many = {f"node_modules/m{i}": z for i in range(deps.MAX_MISSING + 1)}
     assert f"{len(many)} are missing" in given(**many).reason
     many.popitem()
     assert len(given(**many).missing) == deps.MAX_MISSING
+
+
+@pytest.mark.parametrize("missing, other", [
+    ("node_modules/bar/node_modules/@my-node_modules/foo", "node_modules/@my-node_modules/foo"),
+    ("node_modules/a/node_modules/b/node_modules/c", "node_modules/a/node_modules/c"),
+    ("app/web/node_modules/@s/x", "node_modules/@s/x"),
+    ("node_modules/x", None), ("node_modules/a/node_modules/x", None)])
+def test_what_node_would_load_in_a_missing_packages_place(missing, other):
+    near = {"node_modules/foo", "node_modules/a/x", "x", "a/node_modules/x"}
+    assert deps.stand_in((missing,), lambda p: p in near | {other}) == ((missing, other) if other else None)
+
+
+def test_a_missing_package_isnt_stood_in_for_by_another_lockfiles(tree, monkeypatch):
+    """codex-2 on PR #497: the app's own install lacks foo 2, and the root's has foo 1 above it."""
+    repo, head, slot = tree
+    app = {"dir": "app/node_modules", "lockfile": "app/package-lock.json"}
+    z = {"version": "1.0.0", "integrity": "sha512-z"}
+    listed = {"": {"name": "app"}, "node_modules/z": z}
+    write(repo / "app" / "node_modules" / ".package-lock.json", installed(listed))
+    write(repo / "app" / "node_modules" / "z" / "package.json", '{"version": "1.0.0"}')
+    write(head / "app" / "package-lock.json", lock({**listed, "node_modules/foo": {**FOO, "version": "2.0.0"}}))
+    root, own = publish(tree, NODE, app)
+    assert root.path and own.path is None and "app/node_modules/foo" in own.reason
+    assert not os.path.exists(os.path.join(os.path.dirname(root.path), "app", "node_modules", "z"))
+    snapshot._empty(slot.path)
+    [own] = publish(tree, app)  # without the root's nothing stands in for it
+    assert own.path and own.missing == ("app/node_modules/foo",)
+    snapshot._empty(slot.path)
+    write(head / "node_modules" / "foo" / "index.js", "tracked")  # the head has one of its own
+    [own] = publish(tree, app)
+    assert own.path is None and "would get node_modules/foo in its place" in own.reason
 
 
 def test_the_prompt_names_what_isnt_installed(tree):
