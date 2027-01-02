@@ -42,17 +42,28 @@ def test_trailing_comments_do_not_introduce_symbols():
     ("a.sh", 'echo "${x#y}" ${x#y} $# # c', 'echo "${x#y}" ${x#y} $# '),
     ("a.py", "x = a // b#c", "x = a // b"),
     ("a.sql", "SELECT '--' -- c", "SELECT '--' "),
+    # A quote or a URL in a comment hides nothing after it (codex-1).
+    ("a.go", "/* see https://e.com*/ type Row struct {}", " " * 22 + " type Row struct {}"),
+    ("a.ts", "/* don't */ run_it()", "            run_it()"),
+    # Each language's own (codex-2, codex-3).
+    ("a.nix", "x = /* type Ghost */ pkgs.a; # c", "x =                  pkgs.a; "),
+    ("a.nix", "// { x = lib.myHelper; }", "// { x = lib.myHelper; }"),
+    ("a.rb", "x=1# c foo.bar()", "x=1"),
+    ("a.sh", 'echo "ok"#literal; name=value', 'echo "ok"#literal; name=value'),
+    ("a.sh", "run_it;# c", "run_it;"),
+    ("a.go", " * see cfg.hidden_name for more", ""),
 ])
 def test_only_comments_are_cut(path, line, kept):
     assert usages._uncomment(line, path) == kept
 
 
-@pytest.mark.parametrize("line", ["/*" * 200_000, '"' * 300_000, "a //b " * 100_000, "# " * 200_000, "-- " * 100_000])
+@pytest.mark.parametrize("line", ["/*" * 200_000, '"' * 300_000, "a //b " * 100_000, "# " * 200_000, "-- " * 100_000,
+                                  "async(()" * 50_000, "for " * 100_000, "SELECT " * 60_000, "a://" * 100_000])
 def test_a_long_line_is_read_once(line):
     start = time.monotonic()
-    for path in ("a.go", "a.py", "a.sql", "a.nix"):
-        usages._uncomment(line, path)
-    assert time.monotonic() - start < 2
+    for path in ("a.ts", "a.go", "a.sql", "a.nix", "a.sh"):
+        usages._keywords(usages._code(line, path), path)
+    assert time.monotonic() - start < 4
 
 
 def test_a_string_key_before_a_comment_is_still_read():
@@ -70,6 +81,21 @@ def test_language_keywords_do_not_consume_callee_slots():
     assert usages.callees(diff("a.ts", "const f = async (x) => load_all(x); switch (x) {")) == ["load_all"]
     # Another language's own names: a function called so, and a C macro in capitals.
     assert usages.callees(diff("a.c", "where(x); CHECK(x); func(x);")) == ["where", "CHECK", "func"]
+
+
+def test_a_word_that_is_also_a_name_is_kept_where_it_is_one(tmp_path):  # codex-4
+    repo, head, d = change(tmp_path, {"a.py": "x = 1\n"}, {"a.py": "x = 1\nCHECK(x)\nCOUNT (x)\n"})
+    assert usages.callees(d, usages.pinned_python(repo, head, d)) == ["CHECK", "COUNT"]
+    assert usages.callees(diff("a.ts", "async(x); of(y); CHECK(z)", "for (const a of (b)) go_on(a)")) == [
+        "async", "of", "CHECK", "go_on"]
+    assert usages.callees(diff("a.ts", "const f = async (x: A): B => 1")) == []
+    assert usages.callees(diff("a.c", "new(x); catch(x); switch (x)")) == ["new", "catch"]
+
+
+def test_a_nix_merge_and_a_doc_block_are_told_apart():  # codex-3
+    d = diff("a.nix", "// { x = lib.myHelper; }")
+    assert "myHelper" in usages._added(d) and "myHelper" in names(d, "read")
+    assert "hidden_name" not in names(diff("a.go", " * see cfg.hidden_name for more"), "read")
 
 
 def test_gos_standard_packages_are_not_the_projects():
@@ -96,6 +122,26 @@ def test_removed_plain_words_come_last_but_are_kept():  # #299
     d = diff("a.go", "x", removed=["\treport(whoever, like, would, view, guestKey)"])
     gone = [n for n, bound, _ in usages.removed_names(d)]
     assert gone[0] == "guestKey" and {"whoever", "view"} <= set(gone) and "would" not in gone
+
+
+def test_a_parsed_files_plain_reference_is_kept(tmp_path):  # codex-5
+    repo, head, d = change(tmp_path, {"a.py": "from b import *\n\n\ndef f():\n    return before\n"},
+                           {"a.py": "from b import *\n\n\ndef f():\n    return None\n"})
+    assert ("before", False, False) in usages.removed_names(d, usages.pinned_python(repo, head, d))
+
+
+def test_the_definition_lookup_takes_identifiers_first(tmp_path):  # codex-6
+    defs = lambda ns: "".join(f"function {n}() {{}}\n" for n in ns)
+    words = [f"word{chr(97 + i)}" for i in range(20)]
+    calls = [f"call_{i}" for i in range(19)]
+    _, head, _ = change(tmp_path, {"lib.ts": defs([*words, *calls, "target_helper", "owner", "important_reader"])}, {})
+    repo = str(tmp_path / "r")
+    d = diff("a.ts", *(f"{w}()" for w in words), "target_helper()")
+    assert usages.callees(d)[-1] == "target_helper"  # in call order, as before
+    assert "target_helper: lib.ts:40" in usages.note(repo, head, d)[0]
+    d = diff("a.ts", *(f"{c}()" for c in calls), "x = y.owner")
+    text = usages.note(repo, head, d, None, ["important_reader"])[0]
+    assert "important_reader: lib.ts:42" in text and "owner: lib.ts:41" not in text
 
 
 # ------------------------------------------------------------- the display (rule 4)
@@ -148,6 +194,30 @@ def test_a_common_definition_nothing_calls_keeps_its_line(tmp_path, monkeypatch)
     monkeypatch.setattr(usages, "_run_grep", lambda *a, **k: None)
     usages.narrow(path, head, u, d)
     assert not u.near and "most in src/w.py" in usages.render(u)
+
+
+def near(tmp_path, before, after, name="note"):
+    repo, head, d = change(tmp_path, {"src/w.py": "# a note here\n" * 150, **before}, after)
+    text = usages.note(repo, head, d)[0]
+    return next(l for l in text.splitlines() if l.startswith(f"{name} (")).split("; of all")[0]
+
+
+def test_the_module_is_the_one_whose_definition_changes(tmp_path):  # codex-7
+    f = "def note():\n    return 1\n\n\ndef other():\n    return 1\n"
+    before = {"src/a.py": f, "src/z.py": f, "src/use.py": "import a, z\na.note()\nz.note()\n"}
+    line = near(tmp_path, before, {"src/a.py": f.replace("other():\n    return 1", "other():\n    return 2"),
+                                   "src/z.py": f.replace("note():\n    return 1", "note():\n    return 2")})
+    assert line.endswith("written z.note: 1 hit in 1 file at src/use.py:3")
+    line = near(tmp_path / "both", before, {p: f.replace("return 1", "return 2") for p in ("src/a.py", "src/z.py")})
+    assert line.endswith("written a.note or z.note: 2 hits in 1 file at src/use.py:2,3")
+
+
+def test_a_comment_or_string_that_names_it_is_no_caller(tmp_path):  # codex-8
+    line = near(tmp_path, {"src/usages.py": "def note():\n    return 1\n",
+                           "src/b.py": "x = 1  # usages.note is documented here\ny = 'usages.note'\n",
+                           "src/c.py": "from usages import note\nnote()\n"},
+                {"src/usages.py": "def note():\n    return 2\n"})
+    assert line.endswith("written note(): 1 hit in 1 file at src/c.py:2")
 
 
 # ------------------------------------------------------------- discussions (rule 6)
