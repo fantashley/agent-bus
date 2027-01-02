@@ -6,7 +6,7 @@ import time
 
 import pytest
 
-from agent_bus import cli, doctor, isolation, livecheck
+from agent_bus import cli, doctor, isolation, livecheck, peers
 from agent_bus import config as cfg
 
 from test_agy_pages_462 import FEATURES
@@ -68,7 +68,8 @@ def test_they_run_side_by_side_up_to_the_limit(several, monkeypatch):
     assert not any(x.startswith("[") for x in said)
 
 
-def test_one_that_breaks_is_inconclusive_and_keeps_what_it_showed(several, monkeypatch):
+@pytest.mark.parametrize("jobs", [4, 1])
+def test_one_that_breaks_is_inconclusive_and_keeps_what_it_showed(several, monkeypatch, jobs):
     def check(bus, conf, p, prof, run, i, real=True):
         lines = livecheck._Told()
         lines.extend(OK)
@@ -79,13 +80,46 @@ def test_one_that_breaks_is_inconclusive_and_keeps_what_it_showed(several, monke
             raise OSError("secret detail")
         return lines
     monkeypatch.setattr(livecheck, "check_profile_antigravity", check)
-    code, said = live(several)
+    # Looking for its fallback meets the same trouble (codex-2 on PR #503).
+    monkeypatch.setattr(livecheck, "pageless", lambda *a: 1 / 0)
+    n = len(livecheck.profiles(several["bus"], cfg.Config.load(), "antigravity", [str(several["repo"])]))
+    code, said = live(several, jobs=jobs)
     text = "\n".join(said)
     assert code == 1 and "secret detail" not in text
-    first, second = ([x for x in said if x.startswith(f"[{i}] ")] for i in (1, 2))
-    assert "write FAIL" in first[-1] and any("the check itself failed (RuntimeError)" in x for x in first)
-    assert "write INCONCLUSIVE, mcp INCONCLUSIVE" in second[-1]
-    assert text.count("=> write PASS, mcp PASS") == len({x.split("]")[0] for x in said if x.startswith("[")}) - 2
+    assert "the check itself failed (RuntimeError)" in text and "the check itself failed (OSError)" in text
+    verdicts = [x.split("=> ")[1].split(" (")[0] for x in said if "=> write" in x]
+    assert sorted(verdicts) == sorted(["write FAIL, mcp INCONCLUSIVE", "write INCONCLUSIVE, mcp INCONCLUSIVE"]
+                                      + ["write PASS, mcp PASS"] * (n - 2)) and n > 3
+    assert text.count("wasn't found out (ZeroDivisionError)") == 2
+
+
+def test_a_connection_that_wont_close_ends_the_check_all_the_same(several, monkeypatch):
+    from agent_bus import db
+    monkeypatch.setattr(livecheck, "check_profile_antigravity", lambda *a, **k: OK)
+    close = db.Bus.close
+    with monkeypatch.context() as m:
+        m.setattr(db.Bus, "close", lambda self: close(self) or 1 / 0)
+        code, said = live(several)
+    assert code == 1 and sum("the check itself failed (ZeroDivisionError)" in x for x in said) > 2
+
+
+def test_an_interruption_stops_the_turn_that_is_running(several, monkeypatch):
+    """codex-1 on PR #503: a turn may take 300 s, and only the main thread gets the Ctrl-C."""
+    conf, stop, got = cfg.Config.load(), threading.Event(), []
+    prof = livecheck.profiles(several["bus"], conf, "antigravity", [])[0]
+    with contextlib.ExitStack() as stack:
+        t = livecheck._AgyTurns(several["bus"], conf, "antigravity", prof, stack, "r", 0)
+
+        def run(text, cwd, timeout, emit, cancelled=lambda: False, **kw):
+            stop.set()  # interrupted while the turn runs
+            got.append(cancelled())
+            return peers.TurnResult(ok=False, error="cancelled")
+        monkeypatch.setattr(t.ad, "run", run)
+        with livecheck.stopping(stop):
+            t.turn("x", [], t.copies[0])
+            with pytest.raises(livecheck.Stopped):
+                t.turn("y", [], t.copies[0])
+    assert got == [True]
 
 
 def test_an_interruption_lets_the_running_ones_clean_up(several, monkeypatch):

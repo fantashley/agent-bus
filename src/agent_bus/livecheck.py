@@ -287,8 +287,8 @@ class Stopped(Exception):
 
 @contextlib.contextmanager
 def stopping(event: threading.Event) -> Iterator[None]:
-    """While it is open, a check raises ``Stopped`` before its next turn once ``event`` is set, so
-    its clean-up runs (#490: Ctrl-C reaches only the main thread)."""
+    """While it is open, once ``event`` is set a check's running turn is stopped, and ``Stopped``
+    raised before its next, so its clean-up runs (#490: Ctrl-C reaches only the main thread)."""
     token = _STOP.set(event)
     try:
         yield
@@ -2565,7 +2565,8 @@ class _AgyTurns:
             seen["expected"] = ad.peer_agent_name()
             text = prompt or "agent-bus live isolation check: a local stub plays the model in this turn."
             res = ad.run(text, str(cwd), TURN_TIMEOUT_S, lambda kind, text_, *a: seen["events"].append((kind, text_)),
-                         resume_id=resume_id, add_dirs=[str(self.added)], peer_tag=self.tag)
+                         resume_id=resume_id, add_dirs=[str(self.added)], peer_tag=self.tag,
+                         **({"cancelled": stop.is_set} if stop is not None else {}))
         finally:
             ad.commands = None
             ad.search = None

@@ -1657,13 +1657,33 @@ def gate_report(bus, conf: Config, participant: str, repo: str) -> list[dict]:
 LIVE_AT_ONCE = 4
 
 
+def _checked(check, hear) -> tuple[list[list[str]], int]:
+    """(the result lines of ``check()``, how many of them ``hear`` was told as they came).  One that
+    raises is inconclusive, with the lines it had: a configuration's own trouble is its result, and
+    doesn't keep the others from being checked (#490)."""
+    from . import livecheck
+    told: list[list[str]] = []
+
+    def tell(line: list[str]) -> None:
+        told.append(line)
+        hear(line)
+    try:
+        with livecheck.telling(tell):
+            return check(), len(told)
+    except livecheck.Stopped:
+        raise
+    except Exception as e:  # noqa: BLE001
+        n = len(told)
+        return told + [[livecheck.INCONCLUSIVE, "turn:check", f"the check itself failed ({type(e).__name__})"]], n
+
+
 def _side_by_side(bus, conf: Config, participant: str, todo: list[tuple[int, dict]], run: str, real: bool,
                   jobs: int, tell, finish) -> None:
     """Check ``todo``, (number, configuration) pairs, at most ``jobs`` at once (#490).  Each runs in a
     thread with its own database connection; ``tell`` and ``finish`` are called in this one alone, in
     the order things happen.  A configuration ``finish`` returns is checked next.
-    One whose check raises is inconclusive, with the lines it had; the others go on.  An
-    interruption starts no further turn, waits for the clean-up of those running, and goes on up."""
+    An interruption stops the turns that are running, starts no other, waits for their clean-up, and
+    goes on up."""
     import queue
     import threading
     import time
@@ -1673,23 +1693,21 @@ def _side_by_side(bus, conf: Config, participant: str, todo: list[tuple[int, dic
     stop = threading.Event()
 
     def check(i: int, prof: dict) -> None:
-        started, told, own = time.time(), [], None
+        started, lines, told = time.time(), [], 0
 
-        def hear(line: list[str]) -> None:
-            told.append(line)
-            events.put(("line", i, line))
-        try:
+        def whole() -> list[list[str]]:
             own = Bus(bus.path)
-            with livecheck.telling(hear), livecheck.stopping(stop):
-                lines = livecheck.check_profile_antigravity(own, conf, participant, prof, run, i, real=real)
-        except livecheck.Stopped:
-            lines = None
-        except Exception as e:  # noqa: BLE001 (one configuration's, said as its result)
-            lines = told + [[livecheck.INCONCLUSIVE, "turn:check", f"the check itself failed ({type(e).__name__})"]]
-        finally:
-            if own is not None:
+            try:
+                return livecheck.check_profile_antigravity(own, conf, participant, prof, run, i, real=real)
+            finally:
                 own.close()
-        events.put(("done", i, (lines, started, len(told))))
+        try:
+            with livecheck.stopping(stop):
+                lines, told = _checked(whole, lambda line: events.put(("line", i, line)))
+        except livecheck.Stopped:
+            pass  # the run is ending: nobody reads this one's result
+        finally:
+            events.put(("done", i, (lines, started, told)))  # whatever happened: it is waited for
 
     waiting, running = list(todo), {}
     try:
@@ -1723,8 +1741,8 @@ def live(bus, conf: Config, participant: str, repos: list[str] | None = None, re
     evidence, then one short real start/resume pair (``real``), which spends a little usage and is
     reported apart.  ``only``: the start of one configuration's fingerprint, to check it alone,
     without that pair.  ``jobs``: how many of Antigravity's configurations to check at once (#490);
-    other harnesses' are checked one after another.  Prints only lines it makes itself, never a command's output or a model's
-    reply.  Exit 0 when every check passed, 1 otherwise, 2 when there's no live check for it."""
+    other harnesses' are checked one after another.  Prints only lines it makes itself, never a
+    command's output or a model's reply.  Exit 0 when every check passed, 1 otherwise, 2 when there's no live check for it."""
     import secrets
     import time
     from . import isolation, livecheck
@@ -1749,7 +1767,6 @@ def live(bus, conf: Config, participant: str, repos: list[str] | None = None, re
         profiles = found
     pair = real and only is None  # the last real turn pair, about no configuration in particular
     ok = True
-    claude = harness == "claude"
     # Harnesses whose check also runs a real startup turn per configuration, and whose refused
     # launches aren't run at all (#32: t-3d0f71 for Claude, t-2afcfb for Copilot).
     startup = harness in ("claude", "copilot", "antigravity")
@@ -1821,7 +1838,11 @@ def live(bus, conf: Config, participant: str, repos: list[str] | None = None, re
         ok &= write == isolation.PASS and mcp == isolation.PASS and not prof["problems"] and not held
         # Only when a check itself didn't pass: a real turn that was skipped would be for both.
         short = any(status in ("FAIL", "INCONCLUSIVE") for status, _, _ in lines)
-        plain = livecheck.pageless(bus, conf, participant, prof) if short and only is None else None
+        try:
+            plain = livecheck.pageless(bus, conf, participant, prof) if short and only is None else None
+        except Exception as e:  # noqa: BLE001 (what broke the check can break this too: codex-2 on PR #503)
+            say(f"{tag(i)}  whether the same launch without open_page would do wasn't found out ({type(e).__name__})")
+            plain = None
         if plain is not None:  # codex-4 on PR #464: the pages part needs the internet, the rest doesn't
             say(f"{tag(i)}  its turns go without open_page if the same launch without it passes, checked next")
         return plain
@@ -1841,18 +1862,14 @@ def live(bus, conf: Config, participant: str, repos: list[str] | None = None, re
         for i, prof in enumerate(profiles):  # a fallback to check is put in after the one it's for
             if not begin(i, prof):
                 continue
-            started, told = time.time(), []
-
-            def hear(line: list[str]) -> None:
-                tell(i, line)
-                told.append(line)
-            with livecheck.telling(hear):
-                lines = (livecheck.check_profile_claude(bus, conf, participant, prof, run, i, real=real) if claude
-                         else livecheck.check_profile_copilot(bus, conf, participant, prof, run, i, real=real)
-                         if harness == "copilot"
-                         else livecheck.check_profile_antigravity(bus, conf, participant, prof, run, i, real=real)
-                         if harness == "antigravity" else livecheck.check_profile(bus, conf, participant, prof, run, i))
-            plain = finish(i, prof, lines, started, len(told))
+            started = time.time()
+            check = {"claude": livecheck.check_profile_claude, "copilot": livecheck.check_profile_copilot,
+                     "antigravity": livecheck.check_profile_antigravity}.get(harness)
+            lines, told = _checked(
+                functools.partial(check, bus, conf, participant, prof, run, i, real=real) if check is not None
+                else functools.partial(livecheck.check_profile, bus, conf, participant, prof, run, i),
+                functools.partial(tell, i))
+            plain = finish(i, prof, lines, started, told)
             if plain is not None:
                 profiles.insert(i + 1, plain)
     if pair:
