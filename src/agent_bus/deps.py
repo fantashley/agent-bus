@@ -146,7 +146,7 @@ MAX_MISSING = 20
 def npm_mismatch(head: bytes, record: bytes, lockfile: str) -> tuple[str | None, tuple[str, ...]]:
     """(How what npm installed (``node_modules/.package-lock.json``) differs from the head's
     lockfile, or None; the packages that are missing when that is all, at most MAX_MISSING, #493:
-    the rest can be used, unless ``stand_in`` finds another in a missing one's place.)  A package the lockfile marks optional may be missing: npm skips one for
+    the rest can be used, where ``stand_in`` finds no other in a missing one's place.)  A package the lockfile marks optional may be missing: npm skips one for
     another platform.  One that came inside another's tarball (``inBundle``) may be in the record
     alone: npm's lockfile often names only the package that brought it, whose integrity covers it (#471)."""
     want, have = _packages(head, f"the head's {lockfile}"), _packages(record, "npm's install record")
@@ -172,24 +172,43 @@ def npm_mismatch(head: bytes, record: bytes, lockfile: str) -> tuple[str | None,
                      if not (same(want[k], v) if k in want else v.get("inBundle") and bundled(k)))
     missing = sorted(k for k, v in want.items() if k not in have and not v.get("optional"))
 
-    if not differs and len(missing) <= MAX_MISSING:
+    if not differs and len(missing) <= MAX_MISSING and all(
+            _plain(k) and "node_modules" in k.split("/")[:-1] for k in missing):
         return None, tuple(missing)
     first = (differs or missing)[0]
     return (f"what is installed isn't what the head's {lockfile} says: {len(differs)} packages differ and "
             f"{len(missing)} are missing, e.g. {_name(first)}"), ()
 
 
-def stand_in(missing: tuple[str, ...], there: Callable[[str], bool]) -> tuple[str, str] | None:
-    """(A package of ``missing``, the one code would silently get in its place), or None: Node takes
-    one of the same name from any node_modules further up.  ``there``: whether a reviewer's copy of
-    the head will have that path, from whichever directory or lockfile (codex-2 on PR #497)."""
-    for path in missing:
-        parts = path.split("/")
-        at = len(parts) - 2 - parts[-2::-1].index("node_modules")  # the last one before the package's name
-        for n in range(at - 1, -1, -1):
-            other = "/".join([*parts[:n], *parts[at:]])
-            if there(other):
-                return path, other
+def _plain(path: str) -> bool:
+    """Whether a package's path in a lockfile is one below the lockfile: no "..", empty or absolute part."""
+    return all(part not in ("", ".", "..") for part in path.split("/")) and "\0" not in path
+
+
+def _there(root: str, rel: str) -> bool:
+    """Whether ``root`` has ``rel``, looked up only inside it: a directory of the head may be a link
+    out of it, and the path comes from the head's lockfile (codex-4 on PR #497)."""
+    parent = os.path.realpath(os.path.join(root, os.path.dirname(rel)))
+    return _plain(rel) and _within(parent, os.path.realpath(root)) and os.path.lexists(os.path.join(root, rel))
+
+
+def _place(path: str) -> tuple[str, str]:
+    """(what has the ``node_modules`` a package's ``path`` is in, or ""; ``node_modules/<name>``)."""
+    parts = path.split("/")
+    at = len(parts) - 2 - parts[-2::-1].index("node_modules")  # the last one before the package's name
+    return "/".join(parts[:at]), "/".join(parts[at:])
+
+
+def stand_in(path: str, there: Callable[[str], bool]) -> str | None:
+    """The package code would silently get in the place of the missing one at ``path``, or None: Node
+    takes one of the same name from any node_modules further up.  ``there``: whether a reviewer's copy
+    of the head will have that path, from whichever directory or lockfile (codex-2 on PR #497)."""
+    above, name = _place(path)
+    while above:
+        above = above.rpartition("/")[0]
+        other = f"{above}/{name}" if above else name
+        if there(other):
+            return other
     return None
 
 
@@ -651,25 +670,38 @@ def _collect(repo: str, head: str, wanted: list[dict], masked: list[str], copy: 
                 refuse(d, str(e))
 
     def has(o: Deps, rel: str) -> bool:
-        return bool(o.path) and _within(rel, o.dir) and (
-            os.path.lexists(os.path.join(top, rel)) or rel in trees[o.dir].links)
+        return bool(o.path) and _within(rel, o.dir) and (_there(top, rel) or rel in trees[o.dir].links)
 
-    def in_head(rel: str) -> bool:
-        return os.path.lexists(os.path.join(head, rel))
+    def holder(rel: str) -> Deps | None:
+        return next((o for o in out if has(o, rel)), None)
 
-    # What is given is settled first, then what a directory or the head has itself, then what others
-    # have, from the top down: one that isn't given keeps no other out, whatever their order
-    # (antigravity-1 on PR #497).
-    for own in (True, False):
-        for d in sorted(out, key=lambda d: d.dir.count("/")):
-            # Nobody is there to load one that belonged to a package that is missing itself.
-            lost = tuple(p for p in d.missing if "node_modules" not in (by := p.rpartition("/node_modules/")[0]).split("/")
-                         or in_head(by) or any(has(o, by) for o in out)) if d.path else ()
-            other = stand_in(lost, lambda rel: in_head(rel) or has(d, rel) if own
-                             else any(has(o, rel) for o in out if o is not d))
-            if other:
-                refuse(d, f"{_name(other[0])}, which the head's {d.lockfile} lists, isn't installed, and code would "
-                          f"get {_name(other[1])} in its place")
+    def stood_in() -> list[tuple[Deps, str, str, str]]:
+        """(The directory to leave out, the missing package, what stands in for it, the lockfile) for
+        each missing package that something in a reviewer's copy would load another one for."""
+        found = []
+        for d in out:
+            for path in d.missing if d.path else ():
+                by = _place(path)[0]
+                user = holder(by) if "node_modules" in by.split("/") else None
+                if "node_modules" in by.split("/") and user is None and not _there(head, by):
+                    continue  # it belonged to a package that is missing itself: nobody loads it
+                other = stand_in(path, lambda rel: _there(head, rel) or holder(rel) is not None)
+                if other is None:
+                    continue
+                had = holder(other)
+                # The one with the package that would load it; for the head's own code, the one it would
+                # get it from, if that is this install's, else the one that lacks it.
+                found.append((user or (had if had and had.lockfile == d.lockfile else None)
+                              or next((o for o in out if o.path and _within(path, o.dir)), d), path, other, d.lockfile))
+        return found
+
+    # Only once it is settled what else isn't given, and one at a time from the top down, as what
+    # stands in is always further up: a directory that isn't given keeps no other out, whatever
+    # their order (antigravity-1 and codex-5 on PR #497).
+    while found := stood_in():
+        d, path, other, lockfile = min(found, key=lambda f: (f[0].dir.count("/"), f[0].dir, f[1]))
+        refuse(d, f"{_name(path)}, which the head's {lockfile} lists, isn't installed, and code would get "
+                  f"{_name(other)} in its place")
     given = [d for d in out if d.path]
     told: set[str] = set()
     for d in given:  # what a package shared by several holds is told with the first that is given

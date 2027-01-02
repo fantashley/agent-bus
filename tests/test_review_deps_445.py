@@ -539,7 +539,7 @@ def test_a_few_missing_packages_dont_keep_the_rest_out(tree):
     ("node_modules/x", None), ("node_modules/a/node_modules/x", None)])
 def test_what_node_would_load_in_a_missing_packages_place(missing, other):
     near = {"node_modules", "node_modules/foo", "node_modules/a/x", "x", "a/node_modules/x"}
-    assert deps.stand_in((missing,), lambda p: p in near | {other}) == ((missing, other) if other else None)
+    assert deps.stand_in(missing, lambda p: p in near | {other}) == other
 
 
 def test_a_missing_package_isnt_stood_in_for_by_another_lockfiles(tree, monkeypatch):
@@ -588,6 +588,47 @@ def test_one_lockfiles_directories_are_judged_apart(tree, root_first):
     write(head / "package-lock.json", lock({**have, "packages/a/node_modules/x/node_modules/w": {**FOO, "version": "2.0.0"}}))
     given = {d.dir: d for d in publish(tree, *([NODE, nested] if root_first else [nested, NODE]))}
     assert given["packages/a/node_modules"].path is None and given["node_modules"].path
+
+
+def test_a_directory_isnt_refused_for_a_package_only_another_one_would_load(tree):
+    """codex-5 on PR #497: bar, in packages/a's own, is all that would load packages/node_modules' foo."""
+    repo, head, _ = tree
+    nested = {"dir": "packages/a/node_modules", "lockfile": "package-lock.json"}
+    third = {"dir": "packages/node_modules", "lockfile": "packages/package-lock.json"}
+    have = {**{k: v for k, v in LOCK.items() if k != "node_modules/foo"}, "packages/a/node_modules/bar": FOO}
+    shutil.rmtree(repo / "node_modules" / "foo")
+    (repo / "node_modules" / ".bin" / "foo").unlink()
+    write(repo / "node_modules" / ".package-lock.json", installed(have))
+    write(repo / "packages" / "a" / "node_modules" / "bar" / "package.json", '{"version": "1.0.0"}')
+    write(head / "package-lock.json", lock({**have, "packages/a/node_modules/bar/node_modules/foo": {**FOO, "version": "2.0.0"}}))
+    write(repo / "packages" / "node_modules" / ".package-lock.json", installed({"node_modules/foo": FOO}))
+    write(repo / "packages" / "node_modules" / "foo" / "package.json", '{"version": "1.0.0"}')
+    write(head / "packages" / "package-lock.json", lock({"node_modules/foo": FOO}))
+    for order in ([NODE, nested, third], [third, nested, NODE], [nested, NODE, third]):
+        snapshot._empty(tree[2].path)
+        given = {d.dir: d for d in publish(tree, *order)}
+        assert given["node_modules"].path and given["packages/node_modules"].path
+        assert "packages/node_modules/foo in its place" in given["packages/a/node_modules"].reason
+
+
+@pytest.mark.parametrize("key", ["node_modules/../../canary", "node_modules//canary", "/node_modules/canary",
+                                 "x/../../node_modules/canary", "node_modules/./canary", "node_modules", "x/node_modules"])
+def test_a_lockfile_path_that_leads_elsewhere_is_never_looked_up(tree, monkeypatch, key):
+    """codex-4 on PR #497: the head's lockfile is the change's own, so nobody reviewed it yet."""
+    write(tree[1] / "package-lock.json", lock({**LOCK, key: {"version": "1.0.0"}}))
+    monkeypatch.setattr(deps, "_there", lambda *a: pytest.fail("looked up"))
+    [d] = publish(tree)
+    assert d.path is None and "0 packages differ and 1 are missing" in d.reason
+
+
+def test_nothing_is_looked_up_through_a_link_out_of_the_head(tree, env):
+    outside = env["tmp"] / "outside"
+    write(outside / "node_modules" / "z" / "package.json", "{}")
+    (tree[1] / "out").symlink_to(outside)
+    assert not deps._there(str(tree[1]), "out/node_modules/z") and not deps._there(str(tree[1]), "../outside")
+    assert deps._there(str(tree[1]), "packages/a/index.js") and deps._there(str(tree[1]), "out")
+    write(tree[1] / "package-lock.json", lock({**LOCK, "out/b/node_modules/z": {"version": "1.0.0"}}))
+    assert publish(tree)[0].missing == ("out/b/node_modules/z",)  # nothing known to stand in for it
 
 
 def test_a_missing_packages_own_dependencies_are_nobodys(tree):
