@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.8.0](https://github.com/fantashley/agent-bus/compare/v0.7.0...v0.8.0) (2027-01-02)
+
+
+### Features
+
+* **antigravity:** send prompts on stdin, and let a turn open up to 20 pages ([#505](https://github.com/fantashley/agent-bus/issues/505)) ([9249af8](https://github.com/fantashley/agent-bus/commit/9249af82ca36be05c167d3d9f2d479a89ecdc0e9))
+* **doctor:** check Antigravity's launch configurations side by side ([#503](https://github.com/fantashley/agent-bus/issues/503)) ([7f0045b](https://github.com/fantashley/agent-bus/commit/7f0045b49e0f32548981e2efe03393272ce51b94))
+
+
+### Bug Fixes
+
+* **antigravity:** send a slightly long prompt whole instead of with a tiny second part ([#502](https://github.com/fantashley/agent-bus/issues/502)) ([0e7ef95](https://github.com/fantashley/agent-bus/commit/0e7ef959e89d477ae9bb8cbe3f85fdffe72bf539))
+
 ## [0.7.0](https://github.com/fantashley/agent-bus/compare/v0.6.0...v0.7.0) (2027-01-02)
 
 
