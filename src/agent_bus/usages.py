@@ -1898,8 +1898,7 @@ def render(u: Usages, limit: int = MAX_CHARS, per_symbol: int = PER_SYMBOL,
     capped: at most ``per_symbol`` lines each, hits outside test files first (then a count
     and the files of the rest), and ``limit`` characters in all; a name with no room for that
     gets SAMPLE of its hits.
-    A name with over GENERIC_HITS hits is one line: its count and busiest files, or for one the
-    change only reads or a note only names, its count alone (#488); one that
+    A name with over GENERIC_HITS hits is one line: its count and busiest files; one that
     doesn't fit in full is one line of where its hits are, as ``path:line`` numbers (#186).
     The changed definitions are always shown (at worst as that line); the others are left
     out, highest priority last, when even that doesn't fit.  Within a priority, constant-like
@@ -1982,6 +1981,8 @@ def render(u: Usages, limit: int = MAX_CHARS, per_symbol: int = PER_SYMBOL,
                 lines.append(f"  [... {len(hits) - k} more at {_lines_at(hits[k:], mark, enclosing=enclosing)}]")
             return "\n".join(lines)
         if len(hits) > GENERIC_HITS:
+            # Where it is stays, whatever the name: reviewers asked for it three times (#186, and
+            # #212 for the changed files' lines first) and once to drop it as noise (#488).
             busiest = sorted(files, key=lambda p: -files[p])[:6]
             most = ("most in " + ", ".join(f"{mark(p)} ({files[p]})" for p in busiest)
                     + (f" and {len(files) - 6} more files" if len(files) > 6 else "")
@@ -2000,10 +2001,6 @@ def render(u: Usages, limit: int = MAX_CHARS, per_symbol: int = PER_SYMBOL,
             short[n] = f"{head}: not listed, for space; {where[n]}"
             plain[n] = f"{head}: not listed, for space; at " + _lines_at(hits, mark)
         compact[n] = f"{n} ({count}): {where[n]}"
-        if len(hits) > GENERIC_HITS and t.kind in ("read", "mentioned") and mentioned_as is None:
-            # A name the change only reads or a note only names (`Post`, `open`): a few of its
-            # hundreds of lines tell nothing, and took several lines each (#488).
-            full[n] = sample[n] = short[n] = plain[n] = compact[n] = f"{n} ({count}): too common to list"
     reserve = sum(len(plain[n]) + 1 for n in u.names if prio[n] == 0)
     kept: dict[str, str] = {}
     used = 0

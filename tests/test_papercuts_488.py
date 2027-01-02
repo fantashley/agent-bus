@@ -69,18 +69,6 @@ def test_a_name_left_out_for_space_still_says_how_it_was_searched():
     assert "a.apply (not written so at head; every .apply" in usages.render(u, limit=1)
 
 
-def test_a_very_common_name_the_change_only_reads_takes_a_few_words():
-    hits = {n: [("src/a.py", i, n) for i in range(300)] for n in ("open", "host", "Post")}
-    u = usages.Usages(names=list(hits), hits=hits, terms={
-        "open": usages.Term("open", "read"), "host": usages.Term("host", "mentioned"), "Post": usages.Term("Post")})
-    lines = usages.render(u).splitlines()
-    assert "open (300 hits in 1 file): too common to list" in lines
-    assert "host (300 hits in 1 file): too common to list" in lines
-    assert any(l.startswith("Post (300 hits in 1 file): too common to list; most in src/a.py") for l in lines)
-    # A discussion's names are all mentioned ones: where to start reading stays.
-    assert "host (300 hits in 1 file): too common to list; most in" in usages.render(u, mentioned_as="")
-
-
 # ------------------------------------------------------------- generated source files (#486)
 
 def copy(tmp_path, files):
