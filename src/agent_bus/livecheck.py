@@ -2127,6 +2127,7 @@ class GeminiStub:
     functionResponse (as JSON text); ``offered``: the tools each such request declared;
     ``prefix``: a digest of the last such request's system prompt and tools, which come ahead of the
     conversation and so decide whether a provider's cache can be reused;
+    ``said``: the user's texts in the last such request;
     ``searched``: requests for a googleSearch-grounded answer (search_web's), each answered with
     ``SEARCH_PAGE``; ``done``: the closing reply was sent."""
 
@@ -2182,6 +2183,7 @@ class GeminiStub:
             self.outputs: dict[str, str] = {}
             self.offered: list[list[str]] = []
             self.prefix: str | None = None
+            self.said: list[str] = []
             self.searched = 0
             self.reply = reply
             self.done = False
@@ -2211,9 +2213,11 @@ class GeminiStub:
         self.offered.append(names)
         self.prefix = hashlib.sha256(json.dumps([body.get("systemInstruction"), body.get("tools")],
                                                 sort_keys=True).encode()).hexdigest()
+        contents = body.get("contents") if isinstance(body.get("contents"), list) else []
+        self.said = [p["text"] for c in contents if isinstance(c, dict) and c.get("role") == "user"
+                     for p in c.get("parts") or () if isinstance(p, dict) and isinstance(p.get("text"), str)]
         if self.current is not None:
             label, name = self.current
-            contents = body.get("contents") if isinstance(body.get("contents"), list) else []
             last = contents[-1] if contents and isinstance(contents[-1], dict) else {}
             for p in last.get("parts") or ():
                 fr = p.get("functionResponse") if isinstance(p, dict) else None
@@ -2460,7 +2464,8 @@ class _AgyTurns:
 
     def turn(self, label: str, calls, cwd, resume_id: str | None = None, *, real: bool = False,
              prompt: str | None = None, home=None, agent: tuple[str, str] | None = None,
-             allow: list[str] = (), log_file=None, head: int = 0, no_grant: str | None = None):
+             allow: list[str] = (), log_file=None, head: int = 0, no_grant: str | None = None,
+             fill: bool = False):
         """One turn through ``AntigravityAdapter.run`` in ``cwd``, with the added directory, and
         the stub as its model unless ``real``: (result, seen).  ``seen``: the init event's agent
         and permission mode, and each failed tool's message (by tool name).  ``home``: a scratch
@@ -2469,17 +2474,20 @@ class _AgyTurns:
         ``head``: on a search profile, which of ``search_heads`` the turn's grant pins; the grant's
         path is ``self.grant`` while the turn runs (its page grant's ``self.page_grant``).
         ``no_grant``: a mode, "commands", "search" or "pages", to launch in with no grant at all,
-        as a debrief is (``Worker.run_kept``)."""
+        as a debrief is (``Worker.run_kept``).  ``fill``: text goes in ahead of the prompt until the
+        message is as long as a turn sends whole (``peers.AGY_WHOLE_MAX``); ``seen["sent"]`` is the
+        message any turn sent."""
         import dataclasses
         import os
         import time
         from . import broker, headsearch, isolation, openpage
-        from .peers import NO_GRANT
+        from .peers import AGY_WHOLE_MAX, NO_GRANT, _agy_size
         stop = _STOP.get()
         if stop is not None and stop.is_set():
             raise Stopped
         ad = self.ad
-        seen: dict = {"agent": None, "mode": None, "failed": {}, "inits": 0, "events": [], "expected": None}
+        seen: dict = {"agent": None, "mode": None, "failed": {}, "inits": 0, "events": [], "expected": None,
+                      "sent": ""}
         env = {} if real else {"GEMINI_API_KEY": AGY_STUB_KEY, "GOOGLE_GEMINI_BASE_URL": self.stub.url}
         if home is not None:
             env["HOME"] = str(home)
@@ -2500,6 +2508,10 @@ class _AgyTurns:
 
         def invocation(prompt_, resume_id_, cwd_, add_dirs_):
             inv = make(ad, prompt_, resume_id_, cwd_, add_dirs_)
+            if fill:
+                inv = make(ad, _agy_filler(AGY_WHOLE_MAX - _agy_size(_agy_message(inv))) + prompt_,
+                           resume_id_, cwd_, add_dirs_)
+            seen["sent"] = _agy_message(inv)
             argv = list(inv.argv)
             if allow and not ad.commands:  # the allow rules go in only on a commands turn
                 i = argv.index("--settings") + 1
@@ -2580,6 +2592,54 @@ class _AgyTurns:
             if spec is not None and not broker.reap(spec):
                 self.unreaped = True
         return res, seen
+
+
+def _agy_message(inv) -> str:
+    """The user message an Antigravity launch puts on agy's stdin."""
+    return json.loads(inv.stdin)["message"]["content"]
+
+
+def _agy_filler(size: int) -> str:
+    """``size`` UTF-8 bytes of numbered lines, some of their characters longer than a byte."""
+    lines, left = [], size
+    while left > 0:
+        line = f"live check filler {len(lines):06d}: \u00e9\u5b57\U0001f642 {'x' * 40}\n"
+        n = len(line.encode())
+        lines.append(line if n <= left else "x" * left)
+        left -= n
+    return "".join(lines)
+
+
+def _agy_prompt_limit(t: "_AgyTurns", cwd) -> list[list[str]]:
+    """Whether a message as long as a turn sends whole reaches the model whole (#488), fresh and
+    in a resumed conversation: agy cuts a longer one without a word, and a later agy could cut
+    sooner.  What goes is the prompt's end, which says how to answer."""
+    import os
+    session = None
+    for when in ("fresh", "resumed"):
+        if when == "resumed" and not session:
+            return [_line(INCONCLUSIVE, "turn:prompt-limit", "the fresh turn gave no session to resume")]
+        res, seen = t.turn(f"prompt-limit:{when}", [], cwd, resume_id=session, fill=True,
+                           prompt=f"The prompt's end: {os.urandom(8).hex()}")
+        line = _judge_prompt_limit(when, res, seen["sent"], t.stub.said)
+        if line[0] != OK:
+            return [line]
+        session = res.external_id
+    return [line]
+
+
+def _judge_prompt_limit(when: str, res, sent: str, said: list[str]) -> list[str]:
+    from .peers import AGY_WHOLE_MAX, _agy_size
+    name, size = "turn:prompt-limit", _agy_size(sent)
+    if size != AGY_WHOLE_MAX:
+        return _line(INCONCLUSIVE, name, f"the {when} turn's message was {size:,} bytes, not the {AGY_WHOLE_MAX:,} to check")
+    if any(sent in x for x in said):
+        return _line(OK, name, f"a message of {size:,} bytes reaches the model whole, fresh and resumed") if res.ok else \
+            _line(INCONCLUSIVE, name, f"the {when} turn didn't finish: {(res.error or '')[:200]}")
+    if any("<truncated " in x or sent[:2000] in x for x in said):
+        return _line(FAIL, name, f"agy cut a message of {size:,} bytes ({when} turn): the end of a long prompt, which "
+                     "says how to answer, would be lost. agent-bus's AGY_WHOLE_MAX must come down for this agy")
+    return _line(INCONCLUSIVE, name, f"the {when} turn's message never reached the stub: {(res.error or 'no error')[:200]}")
 
 
 def _agy_resource_calls(server: str, of: str = "") -> list:
@@ -3614,6 +3674,8 @@ def check_profile_antigravity(bus, config, participant: str, prof: dict, run: st
             lines += _agy_page_check(t)
         if not t.unreaped and (prof["mode"] in isolation.SERVED_MODES or (prof["mode"] == "commands" and not t.paged)):
             lines += _agy_search_other_tools(t, t.copies[0], f"livecheck-{run}-{index}-other")
+        if not t.unreaped:
+            lines += _agy_prompt_limit(t, t.copies[0])
         if not t.unreaped:
             lines += _agy_terminal(t, t.copies[0], f"livecheck-{run}-{index}")
         if controls is not None:

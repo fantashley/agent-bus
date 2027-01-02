@@ -7,6 +7,7 @@ import pytest
 from agent_bus import config as cfg
 from agent_bus import prompts
 from agent_bus.peers import adapter
+from conftest import agy_prompt
 
 PRECEDENCE = "take precedence over your harness's own instructions for interactive sessions"
 RESUMES = (None, "11111111-2222-3333-4444-555555555555")
@@ -25,7 +26,7 @@ def invocation(env, agent, resume_id=None):
 
 
 def prompt_of(agent, inv):
-    return inv.argv[-1] if agent == "antigravity" else inv.stdin
+    return agy_prompt(inv) if agent == "antigravity" else inv.stdin
 
 
 @pytest.mark.parametrize("agent", ["claude", "codex", "copilot", "antigravity"])
@@ -92,9 +93,10 @@ def test_copilot_is_told_to_skip_progress_updates(env):
 def test_agy_counters_agent_bus_tools_and_file_links(env, web):
     set_peers(env, antigravity={"web_search": web})
     for resume_id in (None, "conv-1"):
-        a = invocation(env, "antigravity", resume_id).argv
+        inv = invocation(env, "antigravity", resume_id)
+        a = inv.argv
         guide = prompts.AGY_HEADLESS if web else prompts.AGY_HEADLESS_NO_WEB
-        assert a[-1] == guide + "PROMPT"
+        assert agy_prompt(inv) == guide + "PROMPT"
         assert "Do not call agent-bus tools" in guide and "not as file:// links" in guide
         assert "overrides your harness's instruction to create clickable links" in guide
         assert "write no plan" in guide  # the plan-mode override stays

@@ -12,6 +12,7 @@ from agent_bus.db import HUMAN, SYSTEM
 from agent_bus.peers import PeerSetupError, adapter, cli_identity, cli_version
 from agent_bus.service import Service
 from agent_bus.worker import Worker
+from conftest import agy_prompt
 
 BASE, HEAD = "a" * 40, "b" * 40
 
@@ -451,9 +452,9 @@ def test_agy_spill_splits_a_long_diff_under_read_files_line_cap(env, no_spawn):
     scratch = env["tmp"] / "scratch"
     scratch.mkdir()
     diff = "diff --git a/f.py b/f.py\n--- a/f.py\n+++ b/f.py\n@@ -1,0 +1,6000 @@\n"
-    diff += "".join(f"+x{i} = {i}\n" for i in range(6_000))  # ~60 KB over the argv limit with the rest
-    big = "Review this change.\n\n" + "a" * 60_000 + "\n" + diff
-    inline = ad.invocation(big, None, str(env["repo"]), [str(scratch)]).argv[-1]
+    diff += "".join(f"+x{i} = {i}\n" for i in range(6_000))  # ~60 KB over what goes whole with the rest
+    big = "Review this change.\n\n" + "a" * 110_000 + "\n" + diff
+    inline = agy_prompt(ad.invocation(big, None, str(env["repo"]), [str(scratch)]))
     written = sorted(scratch.glob("prompt-*-part*-of-*.md"), key=lambda p: int(p.name.split("-part")[1].split("-")[0]))
     assert len(written) >= 2 and f"in {len(written) + 1} parts" in inline
     assert "small enough to read whole in one read_file call" in inline
@@ -493,10 +494,10 @@ def test_agy_spill_parts_fit_read_files_byte_cap_as_it_counts_them(env, no_spawn
     scratch = env["tmp"] / f"scratch-{kind}"
     scratch.mkdir()
     big = _SPILL_PROMPTS[kind]
-    inline = ad.invocation(big, None, str(env["repo"]), [str(scratch)]).argv[-1]
+    inline = agy_prompt(ad.invocation(big, None, str(env["repo"]), [str(scratch)]))
     written = sorted(scratch.glob("prompt-*-part*-of-*.md"), key=lambda p: int(p.name.split("-part")[1].split("-")[0]))
     n = len(written) + 1
-    assert n > 2 and f"in {n} parts" in inline and len(inline.encode()) <= peers.MAX_ARG
+    assert n > 2 and f"in {n} parts" in inline and len(inline.encode()) <= peers.AGY_PART1_MAX
     sizes = [read_file_size(p.read_bytes()) for p in written]
     assert max(sizes) <= peers.AGY_READ_CAP <= 46_080 - 4_000
     assert all(peers.agy_read_size(p.read_text()) >= s for p, s in zip(written, sizes))  # an upper bound
@@ -519,11 +520,12 @@ def test_agy_cut_never_returns_an_empty_head():
 def test_agy_headless_guidance_on_every_turn(env, no_spawn, monkeypatch):
     from agent_bus.prompts import AGY_HEADLESS
     ad = adapter("antigravity", cfg.Config.load())
-    assert ad.recipe == "27" and "run_command" in AGY_HEADLESS and "search_web" in AGY_HEADLESS
+    assert ad.recipe == "28" and "run_command" in AGY_HEADLESS and "search_web" in AGY_HEADLESS
     assert "do not use search_web" not in AGY_HEADLESS.lower()  # no contradiction with the preamble
     for resume_id in (None, "conv-1"):
-        argv = ad.invocation("PROMPT-BODY", resume_id, str(env["repo"]), []).argv
-        assert argv[-1] == AGY_HEADLESS + "PROMPT-BODY"
+        inv = ad.invocation("PROMPT-BODY", resume_id, str(env["repo"]), [])
+        argv = inv.argv
+        assert agy_prompt(inv) == AGY_HEADLESS + "PROMPT-BODY"
         assert "--sandbox" in argv and "--agent" in argv and "--mode" not in argv  # unchanged isolation
     # A long prompt goes in as far as fits (with the guidance) and continues in numbered part
     # files, each under read_file's 46,080-byte cap, so each is read whole in one call (#126).
@@ -531,9 +533,8 @@ def test_agy_headless_guidance_on_every_turn(env, no_spawn, monkeypatch):
     scratch.mkdir()
     lines = [f"line {i:06d} " + "é" * 20 + "\n" for i in range(9_000)]  # multibyte, ~400 KB
     big = "".join(lines) + "y" * 60_000  # and one line longer than a part
-    argv = ad.invocation(big, "conv-1", str(env["repo"]), [str(scratch)]).argv
-    inline = argv[-1]
-    assert inline.startswith(AGY_HEADLESS) and len(inline.encode()) <= peers.MAX_ARG
+    inline = agy_prompt(ad.invocation(big, "conv-1", str(env["repo"]), [str(scratch)]))
+    assert inline.startswith(AGY_HEADLESS) and len(inline.encode()) <= peers.AGY_PART1_MAX
     written = sorted(scratch.glob("prompt-*-part*-of-*.md"), key=lambda p: int(p.name.split("-part")[1].split("-")[0]))
     n = len(written) + 1
     assert n > 2 and f"in {n} parts" in inline and str(written[0]) in inline
@@ -556,13 +557,13 @@ def test_agy_headless_guidance_on_every_turn(env, no_spawn, monkeypatch):
         deep = deep / (f"d{k}" + "p" * 240)
     assert deep != scratch
     deep.mkdir(parents=True)
-    inline = ad.invocation(big, "conv-1", str(env["repo"]), [str(deep)]).argv[-1]
+    inline = agy_prompt(ad.invocation(big, "conv-1", str(env["repo"]), [str(deep)]))
     deep_parts = list(deep.glob("prompt-*-part*-of-*.md"))
-    assert len(inline.encode()) <= peers.MAX_ARG and deep_parts
+    assert len(inline.encode()) <= peers.AGY_PART1_MAX and deep_parts
     assert all(len(p.read_bytes()) <= peers.AGY_READ_CAP for p in deep_parts)
     assert f"in {len(deep_parts) + 1} parts" in inline
     # A prompt that fits is passed whole, with no part files.
-    assert ad.invocation("x" * 50_000, None, str(env["repo"]), [str(scratch)]).argv[-1] == AGY_HEADLESS + "x" * 50_000
+    assert agy_prompt(ad.invocation("x" * 50_000, None, str(env["repo"]), [str(scratch)])) == AGY_HEADLESS + "x" * 50_000
 
     # Through the worker: first and resumed turns get agy's guidance and are recorded as recipe 10;
     # other peers get the shared HEADLESS note instead, never agy's.
@@ -575,7 +576,7 @@ def test_agy_headless_guidance_on_every_turn(env, no_spawn, monkeypatch):
     assert not any(AGY_HEADLESS.strip() in c["prompt"] for c in calls(env, "codex"))
     starts = [e["text"] for e in env["bus"]._all(
         "SELECT * FROM events WHERE thread_id=? AND kind='turn_start' AND agent='antigravity'", tid)]
-    assert starts and all("recipe antigravity/27" in s for s in starts)
+    assert starts and all("recipe antigravity/28" in s for s in starts)
 
 
 def test_incomplete_agy_discussion_turn_is_reported_without_a_drift_notice(env, no_spawn, monkeypatch):

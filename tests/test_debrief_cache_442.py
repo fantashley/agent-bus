@@ -73,7 +73,7 @@ def test_a_debrief_after_a_search_pass_keeps_its_profile_without_a_grant(env, no
     found = [json.loads(x) for x in (env["tmp"] / "searches.jsonl").read_text().splitlines()]
     assert found[0]["status"] == "complete" and found[-1]["error"] == "SEARCH_UNAVAILABLE"
     assert not list((snapshot.work_root() / tid).glob("search-*"))
-    guide = turn["argv"][-1]
+    guide = turn["prompt"]
     assert guide.startswith(prompts.AGY_HEADLESS + prompts.AGY_NO_GRANT.format(tools="search_head"))
     assert [(p["mode"], p["agent"]) for p in profiles(env, tid)] == [("search", agent(last))] * 2
     assert not search.events(env, tid, "cache")
@@ -94,7 +94,7 @@ def test_a_debrief_after_a_commands_pass_keeps_its_profile_without_a_copy(env, n
     assert {k: v for k, v in turn["env"].items() if k != broker.SPEC_ENV} == {
         "GH_TOKEN": None, "SSH_AUTH_SOCK": None, "AWS_SECRET_ACCESS_KEY": None, "GIT_TERMINAL_PROMPT": "0"}
     assert turn["cwd"] == last["cwd"]
-    assert turn["argv"][-1].startswith(prompts.AGY_HEADLESS + prompts.AGY_NO_GRANT.format(tools="run_in_copy"))
+    assert turn["prompt"].startswith(prompts.AGY_HEADLESS + prompts.AGY_NO_GRANT.format(tools="run_in_copy"))
     assert [p["mode"] for p in profiles(env, tid)] == ["commands"] * 2
 
 
@@ -146,8 +146,8 @@ def test_a_debrief_falls_back_to_the_plain_profile(env, no_spawn, monkeypatch, w
         return
     turn, _ = debrief(env, tid)
     assert agent(turn) == "agent-bus-peer-web" and not mcp_rules(turn)
-    assert turn["env"][headsearch.SPEC_ENV] is None and turn["argv"][-1].startswith(prompts.AGY_HEADLESS)
-    assert "switched off for this turn" not in turn["argv"][-1]
+    assert turn["env"][headsearch.SPEC_ENV] is None and turn["prompt"].startswith(prompts.AGY_HEADLESS)
+    assert "switched off for this turn" not in turn["prompt"]
     cache = search.events(env, tid, "cache")
     if said is None:
         assert not cache

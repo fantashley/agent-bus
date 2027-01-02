@@ -1053,7 +1053,9 @@ codex 0.171.0 and 0.172.0, and agy 1.5.13:
   that isn't colocated with git, and given at most
   15 seconds, since every peer's first turn waits for it). A file list that shows a name
   escaped (a control character or non-UTF-8 byte as `\xNN`, a backslash doubled) says so. A
-  prompt too long for one argument goes in as far as fits and continues in numbered part files, all listed in the first part (#442), each small enough for
+  prompt goes in on stdin, whole up to 180,000 bytes (agy cuts a message at about 192,000, without a
+  word; `doctor --live` checks that one this long arrives whole). A longer one goes in up to 150,000
+  bytes and continues in numbered part files, all listed in the first part (#442), each small enough for
   one `read_file` call (agy reads at most 800 lines or 46,080 bytes per call, counting the line
   number it puts before each line; a part stays under 750 lines and 42,000 bytes counted that
   way). Turns also
@@ -1214,7 +1216,7 @@ no other setting.
 - **What it sends:** a GET with fixed headers (`User-Agent: agent-bus`). No cookies, credentials
   or environment values. The fetch runs in a process of its own with an empty environment, but
   for where the CA certificates are.
-- **Limits:** 10 pages and 20 calls a turn (counted on disk, failures included), 20 seconds a page,
+- **Limits:** 20 calls a turn, each a new page or a part of one (counted on disk, failures included), 20 seconds a page,
   2 MiB read (compressed answers are refused) and 128 KiB of text kept, in parts of about 6.5 KB.
 - **The grant and the launch** are as for [Antigravity's search](#antigravitys-search): a grant per
   turn (`pages-<random>/spec.json`, named in `AGENT_BUS_PAGES`), ended with it; the same

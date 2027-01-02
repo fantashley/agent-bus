@@ -15,6 +15,7 @@ from agent_bus.worker import Worker, diff_overview, is_refusal, normalize_verdic
 
 from test_review_rounds import BOTH, calls, git_repo, run_job
 from fake_peer_argv import resumed
+from conftest import agy_prompt
 
 
 def flat(text: str) -> str:
@@ -283,7 +284,7 @@ def test_agy_turns_disable_slash_commands_and_say_read_file_only(env, web):
     conf.peers.setdefault("antigravity", {})["web_search"] = web
     inv = adapter("antigravity", conf).invocation("PROMPT", None, str(env["repo"]), [])
     assert "--disable-slash-commands" in inv.argv
-    preamble = inv.argv[-1]
+    preamble = agy_prompt(inv)
     assert "There is no directory listing or search" in preamble and "write no plan" in preamble
 
 

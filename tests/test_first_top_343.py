@@ -45,7 +45,7 @@ def command_turn(env, monkeypatch, agent):
         monkeypatch.setattr(cls, "commands_unavailable", lambda self: None)
     _, by = run_review(env, monkeypatch, reviewers=(agent,))
     c = by[agent]
-    return c, c.get("prompt") or c["argv"][-1]
+    return c, c["prompt"]
 
 
 COPY_HOLDS = "(its files at the same relative paths, with no untracked or ignored files)"

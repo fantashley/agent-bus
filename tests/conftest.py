@@ -164,6 +164,15 @@ def pass_isolation(env, participant="codex", mode="read-only", repo=None, path=N
     return fp
 
 
+def agy_prompt(inv):
+    """The prompt an Antigravity launch sends: one user message on stdin (recipe 28), then its end."""
+    assert inv.argv[inv.argv.index("--input-format") + 1] == "stream-json" and "--print" not in inv.argv
+    (line,) = inv.stdin.splitlines()
+    said = json.loads(line)
+    assert said["event"] == "user" and said["message"]["role"] == "user" and not inv.keep_stdin
+    return said["message"]["content"]
+
+
 def agy_reads(argv):
     """The directories an Antigravity launch lets its turn read by an allow rule (recipe 25)."""
     allow = json.loads(argv[argv.index("--settings") + 1])["permissions"].get("allow", [])

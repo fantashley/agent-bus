@@ -83,7 +83,8 @@ REMOTE_HARNESSES = frozenset({"codex", "claude"})
 # 8: open_page (#462): the "pages" mode, and the tool on a search turn while web search is on.
 # 9: a resumed conversation is judged as the agent it began with, which agy keeps (#492): a build
 # from before that, whose turns would resume one begun as another agent, can't use this evidence.
-CHECK_RECIPES = {"codex": "5", "claude": "3", "copilot": "1", "antigravity": "9"}
+# 10: a prompt as long as a turn sends whole reaches the model whole (``turn:prompt-limit``, #488).
+CHECK_RECIPES = {"codex": "5", "claude": "3", "copilot": "1", "antigravity": "10"}
 CHECK_RECIPE = CHECK_RECIPES["codex"]
 # A revision of their own for the modes that run commands (``COMMAND_MODES``), added to the
 # harness's as "5.1": bump one when only those launches change, so read-only evidence (a

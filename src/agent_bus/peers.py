@@ -3190,12 +3190,15 @@ def agy_hooks(base: Path) -> list[str]:
 AGY_READ_CAP = 42_000
 AGY_READ_LINES = 750
 AGY_LINE_PREFIX = len(f"{AGY_READ_LINES}: ")
-# A prompt up to this many bytes goes to agy whole, as one argument, though a longer one's part 1
-# stops at MAX_ARG: so what follows part 1 is never a few lines that cost a step of their own
-# (#488, t-ec0bc2).  Linux takes 131,071 bytes in one argument (MAX_ARG_STRLEN: 32 pages, the
-# final NUL included); macOS only limits all of them together, at about 1 MB.
-AGY_WHOLE_MAX = 125_000
-# The most bytes of part paths a split prompt's part 1 lists, of MAX_ARG in all.
+# A prompt up to this many bytes (``_agy_size``) goes to agy whole.  agy cuts a user message at
+# about 192,000 bytes and ends it "<truncated N bytes>": nothing in its stream or exit code says so,
+# and what goes is the prompt's end (stub probes, agy 1.6.7, 2027-01-02).  ``doctor --live`` sends
+# one this long and looks for its end (``turn:prompt-limit``).
+AGY_WHOLE_MAX = 180_000
+# A longer one's part 1, which stops short of that: so what follows it is never a few lines that
+# cost a step of their own (#488, t-ec0bc2, t-1344e1).
+AGY_PART1_MAX = 150_000
+# The most bytes of part paths a split prompt's part 1 lists, of AGY_PART1_MAX in all.
 AGY_PATHS_MAX = 16_000
 
 
@@ -3207,6 +3210,12 @@ def agy_read_size(text: str) -> int:
 
 def _utf8_size(text: str) -> int:
     return len(text.encode("utf-8", "surrogateescape"))
+
+
+def _agy_size(text: str) -> int:
+    """The bytes agy counts in a message of ``text``: a byte that isn't UTF-8 reaches it as a lone
+    surrogate in JSON, which it reads as U+FFFD, 3 bytes."""
+    return len(text.encode("utf-8", "surrogatepass"))
 
 
 def _cut(text: str, limit: int, lines: int | None = None, measure=_utf8_size) -> tuple[str, str]:
@@ -3238,7 +3247,7 @@ def _cut(text: str, limit: int, lines: int | None = None, measure=_utf8_size) ->
 
 
 def _agy_spill(guide: str, body: str, directory: str) -> str:
-    """The --print value for a prompt too long for one argv entry (#126): the guide and as
+    """The message for a prompt too long for agy to take whole (#126): the guide and as
     much of the prompt as fits, as part 1, and the rest in part files under ``directory``,
     each under AGY_READ_CAP bytes as read_file counts them (agy_read_size, #227) and
     AGY_READ_LINES lines and named in order, so the reviewer reads each one whole (#152).  The
@@ -3247,7 +3256,7 @@ def _agy_spill(guide: str, body: str, directory: str) -> str:
     Part 1's share only shrinks from one try to the next, so the number only grows, and the tries
     end only when it is right: a wrong one would leave the prompt's end out (codex-1 of t-737051)."""
     tag = new_uuid()
-    n, share = 2, MAX_ARG
+    n, share = 2, AGY_PART1_MAX
     while True:
         paths = [os.path.join(directory, f"prompt-{tag}-part{i}-of-{n}.md") for i in range(2, n + 1)]
         # Every part is named, so they can be read in one step (#442), up to AGY_PATHS_MAX bytes of
@@ -3267,8 +3276,8 @@ def _agy_spill(guide: str, body: str, directory: str) -> str:
                  f"step, before you answer, and follow the parts in order as one prompt.\n{''.join(listed)}"
                  f"\n[part 1 of {n}]\n")
         outro = f"\n[end of part 1 of {n}: continue with part 2, {paths[0]}]"
-        share = min(share, MAX_ARG - _utf8_size(intro) - _utf8_size(outro))
-        first, rest = _cut(body, share)
+        share = min(share, AGY_PART1_MAX - _agy_size(intro) - _agy_size(outro))
+        first, rest = _cut(body, share, measure=_agy_size)
         parts: list[tuple[str, str, str]] = []
         i = 2
         while rest:
@@ -3392,7 +3401,9 @@ class AntigravityAdapter(Adapter):
     # its registry, read_url_content, but never declares it to the model, even to an agent that
     # lists it and with read_url(*) allowed: a call answers "unknown tool" (stub and real sign-in
     # probes, 2026-12-28).
-    recipe = "27"
+    # 28: the prompt goes in on stdin (--input-format stream-json), not as --print's value: up to
+    # AGY_WHOLE_MAX bytes of it whole, where one argument holds 131,071 on Linux (#488, t-1344e1).
+    recipe = "28"
     snapshot_cwd = True
     # agy looks a conversation up by id in its own store and takes the turn's directories afresh
     # (recipe note 16; #344).
@@ -4097,13 +4108,17 @@ class AntigravityAdapter(Adapter):
             if self.paged:
                 guide += AGY_CALL_PAGES.format(server=server)
         prompt = guide + prompt
-        # agy takes the prompt as the value of --print; there is no stdin mode
-        # for plain text, so a prompt over AGY_WHOLE_MAX goes in up to MAX_ARG and continues in
-        # numbered part files (#126), each small enough for one read_file call.
-        if _utf8_size(prompt) > AGY_WHOLE_MAX:
+        # The prompt is one message on stdin (recipe 28), on every turn, so the live check's turns
+        # prove the launch each of them uses.  agy cuts a long message without a word, so one over
+        # AGY_WHOLE_MAX continues in numbered part files (#126), each small enough for one
+        # read_file call.
+        if _agy_size(prompt) > AGY_WHOLE_MAX:
             prompt = _agy_spill(guide, prompt[len(guide):], add_dirs[0] if add_dirs else cwd)
-        argv += ["--print", prompt]
-        return Invocation(argv=argv, external_id=resume_id, cwd=start)
+        argv += ["--input-format", "stream-json"]
+        return Invocation(argv=argv, stdin=self.stdin_message(prompt), external_id=resume_id, cwd=start)
+
+    def stdin_message(self, text: str) -> str:
+        return json.dumps({"event": "user", "message": {"role": "user", "content": text}}) + "\n"
 
     def parse_line(self, obj, st, emit):
         ev = obj.get("event")

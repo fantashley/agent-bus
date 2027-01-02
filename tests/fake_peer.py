@@ -103,7 +103,8 @@ if behaviour == "hang":
 later_input = []
 stream_reader = None
 if agent == "antigravity":
-    prompt = argv[argv.index("--print") + 1]
+    assert argv[argv.index("--input-format") + 1] == "stream-json" and "--print" not in argv
+    prompt = json.loads(sys.stdin.read())["message"]["content"]
 elif agent == "claude" and "--input-format" in argv and argv[argv.index("--input-format") + 1] == "stream-json":
     import threading
 

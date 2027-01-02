@@ -18,6 +18,7 @@ import pytest
 
 from agent_bus import broker, launcher, mcp_server, peers, prompts, snapshot
 from agent_bus import config as cfg
+from conftest import agy_prompt
 from agent_bus.peers import adapter
 
 from test_peer_commands import conf_data, opt_in, write_conf
@@ -120,19 +121,21 @@ def test_commands_need_the_opt_in_the_host_and_an_mcp_server_with_the_tool(env, 
 
 def test_a_command_turn_allows_only_run_in_copy_and_says_so(env):
     ad = adapter("antigravity", cfg.Config.load())
-    plain = ad.invocation("P", None, str(env["repo"]), []).argv
+    inv = ad.invocation("P", None, str(env["repo"]), [])
+    plain = inv.argv
     settings = json.loads(plain[plain.index("--settings") + 1])
     assert settings == {"permissions": {"deny": ["command(*)", "write_file(*)", "execute_url(*)"]}}
-    assert plain[-1].startswith(prompts.AGY_HEADLESS)
+    assert agy_prompt(inv).startswith(prompts.AGY_HEADLESS)
     ad.commands = {"copy": str(env["repo"]), "spec": "/x/spec.json"}
-    argv = ad.invocation("P", None, str(env["repo"]), []).argv
+    inv = ad.invocation("P", None, str(env["repo"]), [])
+    argv = inv.argv
     settings = json.loads(argv[argv.index("--settings") + 1])
     # The terminal and writes stay denied; only agent-bus's tool is allowed (a headless MCP call
     # is otherwise auto-denied).
     assert settings == {"permissions": {"deny": ["command(*)", "write_file(*)", "execute_url(*)"],
                                         "allow": ad.broker_rules()}}
     assert ad.broker_rules() == ["mcp(agent-bus-peer_agent-bus/run_in_copy)"]  # no server configured here
-    assert argv[-1].startswith(prompts.AGY_HEADLESS_COMMANDS) and "--sandbox" in argv
+    assert agy_prompt(inv).startswith(prompts.AGY_HEADLESS_COMMANDS) and "--sandbox" in argv
     assert "agent-bus's run_in_copy" in prompts.AGY_HEADLESS_COMMANDS
     assert "other than run_in_copy" in prompts.AGY_HEADLESS_COMMANDS_NO_WEB
     # It can search, through the copy's shell, and no longer says it can't (#442).
@@ -160,7 +163,7 @@ def test_an_opted_in_agy_review_runs_through_the_broker(env, no_spawn, monkeypat
     assert spec == copy + ".cmd/spec.json" and not os.path.exists(os.path.dirname(spec))
     assert call["env"] == {"GH_TOKEN": None, "SSH_AUTH_SOCK": None, "AWS_SECRET_ACCESS_KEY": None,
                            "GIT_TERMINAL_PROMPT": "0"}
-    p = call["argv"][-1]
+    p = call["prompt"]
     assert p.startswith(prompts.AGY_HEADLESS_COMMANDS)
     assert prompts.BROKER_COMMANDS.format(limit=broker.MAX_TIMEOUT_S, how=prompts.BROKER_HOW["antigravity"]) in p
     assert prompts.PEER_COMMANDS_NET not in p  # no network, whatever web search says
@@ -172,7 +175,7 @@ def test_without_the_opt_in_agy_stays_read_only(env, no_spawn, monkeypatch):
     tid, by = run_review(env, monkeypatch, reviewers=("antigravity",))
     call = by["antigravity"]
     assert call["env"]["GH_TOKEN"] == "secret" and call["env"][broker.SPEC_ENV] is None
-    assert call["argv"][-1].startswith(prompts.AGY_HEADLESS) and "run_in_copy" not in call["argv"][-1]
+    assert call["prompt"].startswith(prompts.AGY_HEADLESS) and "run_in_copy" not in call["prompt"]
 
 
 def test_a_non_command_turn_never_passes_a_spec_on(env, monkeypatch):
