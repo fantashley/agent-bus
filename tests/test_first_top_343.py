@@ -69,7 +69,7 @@ def test_codex_leads_with_the_head_its_copy_and_its_checks(env, no_spawn, monkey
     top = block(p)
     assert p.index("Head commit:") < p.index("\nThis pass, in short:\n")
     assert [top.index(s) for s in ORDER] == sorted(top.index(s) for s in ORDER)
-    assert f"\n  {c['cwd']}\n" in top and "e.g. `pytest -q tests/test_x.py`" in top
+    assert f"\n  {c['cwd']}\n" in top and "e.g. `pytest -v tests/test_x.py::test_name`" in top
     assert prompts.FIRST_OUTPUT.format(file="<path>") in top and "- How:" not in top
     assert "  " + verdict_skeleton([]) + "\n" in top
     check_once(p)

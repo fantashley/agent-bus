@@ -188,8 +188,10 @@ def _plain(path: str) -> bool:
 def _there(root: str, rel: str) -> bool:
     """Whether ``root`` has ``rel``, looked up only inside it: a directory of the head may be a link
     out of it, and the path comes from the head's lockfile (codex-4 on PR #497)."""
+    if not _plain(rel):
+        return False
     parent = os.path.realpath(os.path.join(root, os.path.dirname(rel)))
-    return _plain(rel) and _within(parent, os.path.realpath(root)) and os.path.lexists(os.path.join(root, rel))
+    return _within(parent, os.path.realpath(root)) and os.path.lexists(os.path.join(root, rel))
 
 
 def _place(path: str) -> tuple[str, str]:

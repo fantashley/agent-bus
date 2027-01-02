@@ -6758,9 +6758,10 @@ def usable_review_dirs(config, repo: str) -> tuple[list[str], list[str]]:
 
 def example_command(dirs: list[str]) -> str:
     """A command turn's example of a targeted test (#319): pytest's when the review_path
-    directories hold one, else a placeholder."""
+    directories hold one, else a placeholder.  One test, named as it runs (#488: whole files hit
+    run_in_copy's time limit, and -q didn't say which test was slow)."""
     if any(os.access(os.path.join(d, "pytest"), os.X_OK) for d in dirs):
-        return "pytest -q tests/test_x.py"
+        return "pytest -v tests/test_x.py::test_name"
     return "<test runner> <one test file>"
 
 
