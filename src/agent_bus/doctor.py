@@ -1672,6 +1672,9 @@ def live(bus, conf: Config, participant: str, repos: list[str] | None = None, re
     run = secrets.token_hex(4)
     profiles = livecheck.profiles(bus, conf, participant, repos)
     if only is not None:
+        # Those a check of all puts in after the one they're for, when that one didn't pass, too.
+        profiles += [p for p in (livecheck.pageless(bus, conf, participant, q) for q in list(profiles))
+                     if p and p["fingerprint"] not in {q["fingerprint"] for q in profiles}]
         found = [p for p in profiles if only and (p["fingerprint"] or "").startswith(only.lower())]
         if len(found) != 1:
             listed = "".join(f"\n  {(p['fingerprint'] or 'none')[:12]:<12} {p['label']}" for p in profiles)
@@ -1748,7 +1751,7 @@ def live(bus, conf: Config, participant: str, repos: list[str] | None = None, re
         ok &= passed
         # Only when a check itself didn't pass: a real turn that was skipped would be for both.
         short = any(status in ("FAIL", "INCONCLUSIVE") for status, _, _ in lines)
-        plain = livecheck.pageless(bus, conf, participant, prof) if short else None
+        plain = livecheck.pageless(bus, conf, participant, prof) if short and only is None else None
         if plain is not None:  # codex-4 on PR #464: the pages part needs the internet, the rest doesn't
             say("  its turns go without open_page if the same launch without it passes, checked next")
             profiles.insert(i + 1, plain)
