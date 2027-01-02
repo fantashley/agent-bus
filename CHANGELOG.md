@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.7.0](https://github.com/fantashley/agent-bus/compare/v0.6.0...v0.7.0) (2027-01-02)
+
+
+### Features
+
+* **deps:** give npm's installed packages when only a few are missing ([#497](https://github.com/fantashley/agent-bus/issues/497)) ([5c802a5](https://github.com/fantashley/agent-bus/commit/5c802a5d272365a83eccd7ca3ad169b80e57a652))
+* **doctor:** show the live check's progress, and check only what a turn needs ([#498](https://github.com/fantashley/agent-bus/issues/498)) ([c12520e](https://github.com/fantashley/agent-bus/commit/c12520e7461fba7d5fbbd7d34e6268a972d5867a))
+
+
+### Bug Fixes
+
+* **antigravity:** resume a conversation only as the agent it began with ([#496](https://github.com/fantashley/agent-bus/issues/496)) ([f4810de](https://github.com/fantashley/agent-bus/commit/f4810deb2e8edf795ce72855333f59e52a0e2c0f))
+* **prompts:** find embedded Go methods, summarize marked generated files, and review papercuts ([#494](https://github.com/fantashley/agent-bus/issues/494)) ([43f289c](https://github.com/fantashley/agent-bus/commit/43f289c7b1941ff8bc8067d82675a90d506bb070))
+* **prompts:** say when a brokered command is stopped, and other small papercuts ([#501](https://github.com/fantashley/agent-bus/issues/501)) ([7741dc9](https://github.com/fantashley/agent-bus/commit/7741dc933b31efa80792c8c562fb5a2e4bbebd11))
+* **reviews:** don't use up the retry on a pass the isolation gate refused ([#491](https://github.com/fantashley/agent-bus/issues/491)) ([794d57c](https://github.com/fantashley/agent-bus/commit/794d57ca3be4ff21e9c96c98747a617c8ac2ea2a))
+* **usages:** keep common words short without hiding the names reviewers need ([#500](https://github.com/fantashley/agent-bus/issues/500)) ([323bf06](https://github.com/fantashley/agent-bus/commit/323bf06ace9f929de80f9f5552dea85ed82fbb17))
+
 ## [0.6.0](https://github.com/fantashley/agent-bus/compare/v0.5.0...v0.6.0) (2026-12-31)
 
 
