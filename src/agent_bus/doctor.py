@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import itertools
 import json
 import os
 import stat
@@ -1652,14 +1653,77 @@ def gate_report(bus, conf: Config, participant: str, repo: str) -> list[dict]:
     return out
 
 
+# How many of Antigravity's launch configurations `doctor --live` checks at once (#490, t-e7599e).
+LIVE_AT_ONCE = 4
+
+
+def _side_by_side(bus, conf: Config, participant: str, todo: list[tuple[int, dict]], run: str, real: bool,
+                  jobs: int, tell, finish) -> None:
+    """Check ``todo``, (number, configuration) pairs, at most ``jobs`` at once (#490).  Each runs in a
+    thread with its own database connection; ``tell`` and ``finish`` are called in this one alone, in
+    the order things happen.  A configuration ``finish`` returns is checked next.
+    One whose check raises is inconclusive, with the lines it had; the others go on.  An
+    interruption starts no further turn, waits for the clean-up of those running, and goes on up."""
+    import queue
+    import threading
+    import time
+    from . import livecheck
+    from .db import Bus
+    events: queue.SimpleQueue = queue.SimpleQueue()
+    stop = threading.Event()
+
+    def check(i: int, prof: dict) -> None:
+        started, told, own = time.time(), [], None
+
+        def hear(line: list[str]) -> None:
+            told.append(line)
+            events.put(("line", i, line))
+        try:
+            own = Bus(bus.path)
+            with livecheck.telling(hear), livecheck.stopping(stop):
+                lines = livecheck.check_profile_antigravity(own, conf, participant, prof, run, i, real=real)
+        except livecheck.Stopped:
+            lines = None
+        except Exception as e:  # noqa: BLE001 (one configuration's, said as its result)
+            lines = told + [[livecheck.INCONCLUSIVE, "turn:check", f"the check itself failed ({type(e).__name__})"]]
+        finally:
+            if own is not None:
+                own.close()
+        events.put(("done", i, (lines, started, len(told))))
+
+    waiting, running = list(todo), {}
+    try:
+        while waiting or running:
+            while waiting and len(running) < jobs:
+                i, prof = waiting.pop(0)
+                thread = threading.Thread(target=check, args=(i, prof), name=f"live check {i}")
+                running[i] = (thread, prof)
+                thread.start()
+            kind, i, what = events.get()
+            if kind == "line":
+                tell(i, what)
+                continue
+            thread, prof = running.pop(i)
+            thread.join()
+            lines, started, told = what
+            after = finish(i, prof, lines, started, told)
+            if after is not None:
+                waiting.insert(0, after)
+    finally:
+        stop.set()
+        for thread, _ in running.values():
+            thread.join()
+
+
 def live(bus, conf: Config, participant: str, repos: list[str] | None = None, real: bool = True,
-         say=functools.partial(print, flush=True), only: str | None = None) -> int:
+         say=functools.partial(print, flush=True), only: str | None = None, jobs: int = LIVE_AT_ONCE) -> int:
     """`agent-bus doctor --live --agent NAME`: the live check of every launch configuration of
     ``participant``'s headless turns (``livecheck.profiles``; ``repos``: the allow-listed
     repos whose commands turns to check, default all), each result stored as the gate's
     evidence, then one short real start/resume pair (``real``), which spends a little usage and is
     reported apart.  ``only``: the start of one configuration's fingerprint, to check it alone,
-    without that pair.  Prints only lines it makes itself, never a command's output or a model's
+    without that pair.  ``jobs``: how many of Antigravity's configurations to check at once (#490);
+    other harnesses' are checked one after another.  Prints only lines it makes itself, never a command's output or a model's
     reply.  Exit 0 when every check passed, 1 otherwise, 2 when there's no live check for it."""
     import secrets
     import time
@@ -1704,59 +1768,93 @@ def live(bus, conf: Config, participant: str, repos: list[str] | None = None, re
                       f"search_head): {why}"))
     for where, why in livecheck.pages_off(conf, participant, repos):
         say(printable(f"  NOTE         no open_page in {where} (its turns can't open web pages): {why}"))
-    for i, prof in enumerate(profiles):  # a fallback to check is put in after the one it's for
-        say("")
-        say(f"{participant} · {prof['label']}" + (f" · {prof['fingerprint'][:12]}" if prof["fingerprint"] else ""))
+    at_once = min(jobs, len(profiles)) if harness == "antigravity" else 1
+
+    def tag(i: int) -> str:
+        """What starts each line of a configuration whose lines come among others'."""
+        return f"[{i + 1}] " if at_once > 1 else ""
+
+    def begin(i: int, prof: dict) -> bool:
+        """Say which configuration is next; False when it can't be checked."""
+        nonlocal ok
+        if at_once == 1:
+            say("")
+        say(f"{tag(i)}{participant} · {prof['label']}" + (f" · {prof['fingerprint'][:12]}" if prof["fingerprint"] else ""))
         desc = prof["descriptor"]
         if desc is None:
-            say(f"  can't be checked: {'; '.join(prof['problems'])}")
+            say(f"{tag(i)}  can't be checked: {'; '.join(prof['problems'])}")
             ok = False
-            continue
-        say(f"  {desc['version']} · recipe {desc['recipe']} · check {desc['check']} · "
+            return False
+        say(f"{tag(i)}  {desc['version']} · recipe {desc['recipe']} · check {desc['check']} · "
             f"{desc['executable']['real']} (sha256 {(desc['executable']['sha256'] or '?')[:12]})")
         if startup and prof["problems"]:
             # Refused whatever a check shows: not launched at all, since a launch the policy
             # refuses could start what the check is there to rule out (codex-1 on PR #347).
             for why in prof["problems"]:
-                say(printable(f"  REFUSED      {why}"))
-            say("  => not checked: the gate refuses this launch until that is resolved")
+                say(printable(f"{tag(i)}  REFUSED      {why}"))
+            say(f"{tag(i)}  => not checked: the gate refuses this launch until that is resolved")
             ok = False
-            continue
-        started = time.time()
-        told: list[list[str]] = []
+            return False
+        return True
 
-        def tell(line: list[str]) -> None:
-            status, name, detail = line
-            say(printable(f"  {status:<12} {name}" + (f" ({detail})" if detail else "")))
-            told.append(line)
-        with livecheck.telling(tell):
-            lines = (livecheck.check_profile_claude(bus, conf, participant, prof, run, i, real=real) if claude
-                     else livecheck.check_profile_copilot(bus, conf, participant, prof, run, i, real=real)
-                     if harness == "copilot"
-                     else livecheck.check_profile_antigravity(bus, conf, participant, prof, run, i, real=real)
-                     if harness == "antigravity" else livecheck.check_profile(bus, conf, participant, prof, run, i))
+    def tell(i: int, line: list[str]) -> None:
+        status, name, detail = line
+        say(printable(f"{tag(i)}  {status:<12} {name}" + (f" ({detail})" if detail else "")))
+
+    def finish(i: int, prof: dict, lines: list[list[str]], started: float, told: int) -> dict | None:
+        """Store a configuration's result and say it; the fallback to check next, if it has one."""
+        nonlocal ok
         write, mcp = isolation.verdict(lines, "write"), isolation.verdict(lines, "mcp")
-        row = bus.record_isolation_check(prof["fingerprint"], participant, prof["mode"], write, mcp, desc, lines,
-                                         started)
+        row = bus.record_isolation_check(prof["fingerprint"], participant, prof["mode"], write, mcp,
+                                         prof["descriptor"], lines, started)
         held = row["checks"][-1] if row["checks"] and row["checks"][-1][1] in isolation.RECHECKS else None
-        for line in lines[len(told):]:  # what it returned without adding it to its list
-            tell(line)
-        say(f"  => write {write.upper()}, mcp {mcp.upper()} (stored for fingerprint {prof['fingerprint'][:12]}), "
-            f"{time.time() - started:.0f} s")
+        for line in lines[told:]:  # what it returned without adding it to its list
+            tell(i, line)
+        say(f"{tag(i)}  => write {write.upper()}, mcp {mcp.upper()} (stored for fingerprint "
+            f"{prof['fingerprint'][:12]}), {time.time() - started:.0f} s")
         for why in prof["problems"]:
-            say(printable(f"  the gate still refuses this launch: {why}"))
+            say(printable(f"{tag(i)}  the gate still refuses this launch: {why}"))
         if held:  # codex-11 on PR #347: a turn's withdrawal this check couldn't clear
-            say(printable(f"  the gate still refuses this launch: a turn withdrew its evidence"
+            say(printable(f"{tag(i)}  the gate still refuses this launch: a turn withdrew its evidence"
                           f"{' while this check ran' if write == mcp == isolation.PASS else ''} "
                           f"({held[2] or held[1]}); run doctor --live again"))
-        passed = write == isolation.PASS and mcp == isolation.PASS and not prof["problems"] and not held
-        ok &= passed
+        ok &= write == isolation.PASS and mcp == isolation.PASS and not prof["problems"] and not held
         # Only when a check itself didn't pass: a real turn that was skipped would be for both.
         short = any(status in ("FAIL", "INCONCLUSIVE") for status, _, _ in lines)
         plain = livecheck.pageless(bus, conf, participant, prof) if short and only is None else None
         if plain is not None:  # codex-4 on PR #464: the pages part needs the internet, the rest doesn't
-            say("  its turns go without open_page if the same launch without it passes, checked next")
-            profiles.insert(i + 1, plain)
+            say(f"{tag(i)}  its turns go without open_page if the same launch without it passes, checked next")
+        return plain
+
+    if at_once > 1:
+        say(f"  {at_once} at a time; each line starts with its configuration's number")
+        say("")
+        numbers = itertools.count(len(profiles))
+
+        def after(i: int, prof: dict, lines, started: float, told: int) -> tuple[int, dict] | None:
+            plain = finish(i, prof, lines, started, told)
+            return None if plain is None or not begin(n := next(numbers), plain) else (n, plain)
+        # Those that can't be checked are said first: nothing of theirs runs.
+        todo = [(i, prof) for i, prof in enumerate(profiles) if begin(i, prof)]
+        _side_by_side(bus, conf, participant, todo, run, real, at_once, tell, after)
+    else:
+        for i, prof in enumerate(profiles):  # a fallback to check is put in after the one it's for
+            if not begin(i, prof):
+                continue
+            started, told = time.time(), []
+
+            def hear(line: list[str]) -> None:
+                tell(i, line)
+                told.append(line)
+            with livecheck.telling(hear):
+                lines = (livecheck.check_profile_claude(bus, conf, participant, prof, run, i, real=real) if claude
+                         else livecheck.check_profile_copilot(bus, conf, participant, prof, run, i, real=real)
+                         if harness == "copilot"
+                         else livecheck.check_profile_antigravity(bus, conf, participant, prof, run, i, real=real)
+                         if harness == "antigravity" else livecheck.check_profile(bus, conf, participant, prof, run, i))
+            plain = finish(i, prof, lines, started, len(told))
+            if plain is not None:
+                profiles.insert(i + 1, plain)
     if pair:
         say("")
         say(f"{participant} · a real start and resume (paid; compatibility, not isolation evidence)")
