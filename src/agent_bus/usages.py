@@ -1897,7 +1897,7 @@ def render(u: Usages, limit: int = MAX_CHARS, per_symbol: int = PER_SYMBOL,
            defs: dict[str, list[Span]] | None = None, defs_cut: bool = False,
            outlined: list[str] | None = None, mentioned_as: str | None = None,
            defs_title: str | None = None, changed: set[str] | frozenset[str] = frozenset(),
-           enclosing: Enclosing | None = None) -> str:
+           enclosing: Enclosing | None = None, within: Collection[str] | None = None) -> str:
     """The hits, grouped by name, fewest hits first (names touched only in tests last), and
     capped: at most ``per_symbol`` lines each, hits outside test files first (then a count
     and the files of the rest), and ``limit`` characters in all; a name with no room for that
@@ -1920,6 +1920,8 @@ def render(u: Usages, limit: int = MAX_CHARS, per_symbol: int = PER_SYMBOL,
     ``defs_title``: the definitions' heading, if not the changed lines' callees'.
     ``changed``: the files the diff changes, whose lines a very common name's line starts with
     (#212: a call site in them is what a reviewer looks for, and was left out at the cap).
+    ``within``: every file of the whole change, for a very common name's incidental uses (below);
+    None when it isn't known, and then such a name has its line as any other.
     ``enclosing``: what a hit sits in (see enclosing()): a Python hit, listed or by line, says
     so as ``(in name first-last)`` (#212), so a reviewer with no search reads the function
     that uses a name in one slice, rather than guessing back to where it starts.  Its legend
@@ -2007,8 +2009,8 @@ def render(u: Usages, limit: int = MAX_CHARS, per_symbol: int = PER_SYMBOL,
             short[n] = full[n] = sample[n] = f"{head}: too common to list; {where[n]}"
             plain[n] = f"{head}: too common to list; {most}" + _lines_at(hits, mark, SAMPLE_CHARS, busiest=True,
                                                                         changed=changed)
-            if mentioned_as is None and t.kind in ("read", "mentioned") and not t.sharp and changed:
-                here = [h for h in hits if h[0] in changed]
+            if mentioned_as is None and t.kind in ("read", "mentioned") and not t.sharp and within is not None:
+                here = [h for h in hits if h[0] in within]
                 if not here:
                     top = busiest[0]
                     first = next(ln for p, ln, _ in hits if p == top)
@@ -2434,7 +2436,7 @@ def note(repo: str, head: str, diff: str, readable: frozenset[str] | set[str] | 
          mention: list[str] | None = None, mentioned_as: str | None = None,
          define: bool = False, seen: dict[str, str] | None = None,
          known: dict[str, str] | None = None, legend: bool = True,
-         files: list[str] | None = None) -> tuple[str, bool, bool]:
+         files: list[str] | None = None, within: Collection[str] | None = None) -> tuple[str, bool, bool]:
     """(rendered hits, whether git grep's output was cut, whether a hit is outside
     ``readable``) for ``diff`` at ``head``, and for the names in ``mention`` (see
     mentioned()), with the outline of its long changed files; ("", False, False) when there
@@ -2444,7 +2446,7 @@ def note(repo: str, head: str, diff: str, readable: frozenset[str] | set[str] | 
     file's whole outline (path -> head), so only what changed since is shown (see outline);
     ``known`` gets the paths whose whole outline at ``head`` this note gives, mapped to it.
     ``legend``: see outline.  ``files``: the Python files the notes name (see named_files),
-    whose outlines come first among the other long files'."""
+    whose outlines come first among the other long files'.  ``within``: see render."""
     # The Python files' scopes, from the full diff (a capped one keeps it as ``raw``), whose
     # hunks rebuild the old sides; the names come from the diff the reviewer sees.
     raw = getattr(diff, "raw", None) or diff
@@ -2524,5 +2526,5 @@ def note(repo: str, head: str, diff: str, readable: frozenset[str] | set[str] | 
         return "", False, False
     return (render(u, readable=readable, defs=defs, defs_cut=defs_cut, outlined=outlined, mentioned_as=mentioned_as,
                    defs_title="Where these names are defined (first-last line):" if define else None,
-                   changed=changed, enclosing=inside),
+                   changed=changed, enclosing=inside, within=within),
             u.truncated, outside)

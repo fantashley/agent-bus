@@ -95,29 +95,41 @@ def common(**terms):
 
 def test_very_common_names_a_change_touches_keep_their_line():  # #186, #212
     u = common(defined=usages.Term("defined"), MAX_IT=usages.Term("MAX_IT", "read", sharp=True))
-    lines = usages.render(u, changed={"src/hit.py"}).splitlines()
+    lines = usages.render(u, within={"src/hit.py"}).splitlines()
     for n in ("defined", "MAX_IT"):
         assert any(l.startswith(n) and "too common to list; most in src/a.py (300); first at" in l for l in lines)
 
 
 def test_an_incidental_very_common_name_shows_its_lines_in_the_changed_files():  # #186, #212
-    text = usages.render(common(inside=usages.Term("inside", "read")), changed={"src/hit.py"})
+    text = usages.render(common(inside=usages.Term("inside", "read")), within={"src/hit.py"})
     assert "too common to list; in the changed files at src/hit.py:1,2" in text and "most in" not in text
 
 
 def test_incidental_very_common_names_with_none_there_share_a_line():  # #488, and still found: #186
     u = common(open=usages.Term("open", "read"), host=usages.Term("host", "mentioned"))
-    lines = usages.render(u, changed={"src/hit.py"}).splitlines()
+    lines = usages.render(u, within={"src/hit.py"}).splitlines()
     assert ("Over 100 hits each, none in the changed files: open (300 hits in 1 file; most in src/a.py:1), "
             "host (300 hits in 1 file; most in src/a.py:1)") in lines
     assert not any(l.startswith(("open", "host")) for l in lines)
     u.cut = {"open"}
-    assert "no hits found in the changed files: open (at least 300 hits" in usages.render(u, changed={"src/hit.py"})
+    assert "no hits found in the changed files: open (at least 300 hits" in usages.render(u, within={"src/hit.py"})
 
 
 def test_a_discussions_very_common_names_keep_their_line():  # t-977f48, t-be30c1
     text = usages.render(common(host=usages.Term("host", "mentioned")), mentioned_as="")
     assert "host (300 hits in 1 file): too common to list; most in src/a.py (300); first at" in text
+
+
+def test_the_changes_files_come_from_git_not_from_a_cut_diff(tree):  # codex-5 on PR #494
+    path, base = tree({"a.go": "a\n", "z.go": "z\n", "keep.go": "k\n"})
+    path, head = tree({"a.go": "b\n", "z.go": "y\n"})
+    refs = {"repo": path, "base_commit_id": base, "head_commit_id": head}
+    assert Worker.change_files(refs) == {"a.go", "z.go"}
+    assert Worker.change_files({**refs, "base_commit_id": "0" * 40}) == {"a.go", "z.go", "keep.go"}
+    assert Worker.change_files({**refs, "base_commit_id": "1" * 40}) is None
+    # Not known: its line as any other name's, no claim about the changed files.
+    text = usages.render(common(host=usages.Term("host", "mentioned")))
+    assert "host" in text and "most in src/a.py (300)" in text and "in the changed files" not in text
 
 
 # ------------------------------------------------------------- generated source files (#486)
@@ -185,8 +197,11 @@ def test_a_change_cant_mark_a_hand_written_file(tree):
     path, head = tree({"moved.go": MARK + "\n" + body + "func old() {}\n"})
     origin = generated_before(path, base, head)
     assert [f for f in ("auth.go", "plain.go", "gen.go", "new.go", "moved.go", "none.go") if origin(f)] == ["gen.go", "new.go"]
+    git(path, "mv", "gen.go", "gen2.go")  # codex-7
+    path, head = tree({"gen2.go": MARK + "\n" + body + "y := 2\n"})
+    assert generated_before(path, base, head)("gen2.go")
     assert generated_before(path, "0" * 40, head)("auth.go")  # all of it is new
-    assert not generated_before(path, "1" * 40, head)("gen.go")
+    assert not generated_before(path, "1" * 40, head)("gen2.go")
 
 
 def test_a_link_is_never_followed_for_the_mark(tmp_path):

@@ -4175,7 +4175,7 @@ class Worker:
         # sparse one holds some; with none, reads come from the working copy (none are sure).
         readable = (None if snap is not None and snap.path and snap.mode == "full"
                     else frozenset(snap.files) if snap is not None and snap.path else frozenset())
-        key = (refs["repo"], refs["head_commit_id"], hashlib.sha256(diff.encode("utf-8", "surrogateescape")).hexdigest(),
+        key = (refs["repo"], refs.get("base_commit_id"), refs["head_commit_id"], hashlib.sha256(diff.encode("utf-8", "surrogateescape")).hexdigest(),
                readable, tuple(mention or ()), None if outlines is None else tuple(sorted(outlines.items())),
                tuple(getattr(self, "named_files", ())))
         # A resumed session given the outline-changes legend before doesn't get it again (#212).
@@ -4187,7 +4187,7 @@ class Worker:
             try:
                 note = usages.note(refs["repo"], refs["head_commit_id"], diff, readable, mention,
                                    seen=outlines, known=known, legend=legend,
-                                   files=list(getattr(self, "named_files", ())))
+                                   files=list(getattr(self, "named_files", ())), within=self.change_files(refs))
             except Exception as e:  # noqa: BLE001 (never what fails a review)
                 cache[key] = ("", False, False, {})
                 self.event("usages", f"no usage search: {e!r}")
@@ -4205,6 +4205,23 @@ class Worker:
         return prompts.USAGES.format(head=refs["head_commit_id"], hits=hits,
                                      capped=prompts.USAGES_CUT if cut else "",
                                      outside=prompts.USAGES_OUTSIDE if outside else "")
+
+    @staticmethod
+    def change_files(refs: dict) -> frozenset[str] | None:
+        """Every file of the whole change, base to head, or None when git can't tell.  Not from a
+        diff: a follow-up's has less, and one cut for its size leaves files out (codex-5 on PR #494)."""
+        if not refs.get("base_commit_id"):
+            return None
+        try:
+            out = subprocess.run(["git", "--no-replace-objects", "diff", "--name-only", "-z", "--no-renames",
+                                  "--no-ext-diff", "--no-textconv", "--ignore-submodules=none",
+                                  snapshot.git_base(refs["base_commit_id"]), f"{refs['head_commit_id']}^{{commit}}", "--"],
+                                 cwd=refs["repo"], env=snapshot._git_env(refs["repo"]), capture_output=True, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if out.returncode != 0:
+            return None
+        return frozenset(n for n in out.stdout.decode("utf-8", "replace").split("\0") if n)
 
     def record_listing(self, refs: dict, snap: snapshot.Snapshot, pushback: bool) -> None:
         """After a delivered pass by a reviewer that can't list files: which head's whole file
@@ -5333,31 +5350,51 @@ def says_generated(top: bytes) -> bool:
 
 def generated_before(repo: str, base: str, head: str) -> Callable[[str], bool]:
     """Whether a file's mark (_GENERATED_MARK) is not the review's own change's doing: it had one
-    near its top at ``base`` already, or ``head`` adds the whole file (and didn't rename it).  Judged
+    near its top at ``base`` already (under its old name, if renamed), or ``head`` adds the whole file.  Judged
     against the review's base for an interdiff too, or one head could add the mark and the next
     edit the code under it (codex-1 on PR #494).  False when git can't tell."""
     env = snapshot._git_env(repo)
     added: set[str] | None = None
+    renamed: dict[str, str] = {}  # new name -> old
 
-    def git(*argv: str) -> bytes | None:
+    def top_of(path: str) -> bytes:
+        """The start of ``path`` at the base, however large it is (codex-6 on PR #494)."""
         try:
-            r = subprocess.run(["git", "--no-replace-objects", *argv], cwd=repo, env=env, capture_output=True, timeout=60)
-        except (OSError, subprocess.SubprocessError):
-            return None
-        return r.stdout if r.returncode == 0 else None
+            proc = subprocess.Popen(["git", "--no-replace-objects", "cat-file", "blob", f"{base}:{path}"], cwd=repo,
+                                    env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        except (OSError, ValueError):
+            return b""
+        timer = threading.Timer(60, proc.kill)
+        timer.start()
+        try:
+            return proc.stdout.read(GENERATED_MARK_BYTES)
+        finally:
+            timer.cancel()
+            proc.kill()
+            proc.stdout.close()
+            proc.wait()
 
     def origin(path: str) -> bool:
         nonlocal added
         if env is None:
             return False
         if added is None:
-            out = git("diff", "--name-only", "-z", "-M", "--diff-filter=A", "--no-ext-diff", "--no-textconv",
-                      snapshot.git_base(base), f"{head}^{{commit}}", "--")
-            added = {n.decode("utf-8", "surrogateescape") for n in (out or b"").split(b"\0") if n}
-        if path in added:
-            return True
-        top = git("cat-file", "blob", f"{base}:{path}") if base != snapshot.ROOT_COMMIT else None
-        return top is not None and says_generated(top)
+            added = set()
+            try:
+                out = subprocess.run(["git", "--no-replace-objects", "diff", "--name-status", "-z", "-M",
+                                      "--diff-filter=AR", "--no-ext-diff", "--no-textconv", snapshot.git_base(base),
+                                      f"{head}^{{commit}}", "--"], cwd=repo, env=env, capture_output=True,
+                                     timeout=60).stdout
+            except (OSError, subprocess.SubprocessError):
+                out = b""
+            fields = iter(out.decode("utf-8", "surrogateescape").split("\0"))
+            for status in fields:
+                if status.startswith("R"):
+                    old = next(fields, "")
+                    renamed[next(fields, "")] = old
+                elif status:
+                    added.add(next(fields, ""))
+        return path in added or (base != snapshot.ROOT_COMMIT and says_generated(top_of(renamed.get(path, path))))
     return origin
 
 
