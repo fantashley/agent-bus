@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 import re
+import subprocess
 import sys
 
 import pytest
@@ -89,6 +90,39 @@ def test_part_1_lists_every_part(env):
     assert len(written) > 3 and all(f"- part {i}: {p}\n" in intro for i, p in enumerate(written, 2))
     assert "together in one step" in intro and "each part ends with the path" not in intro
     assert len(inline.encode()) <= peers.MAX_ARG and whole(inline, written) == text
+
+
+@pytest.mark.parametrize("unit", ["x" * 49 + "\n", "é字🙂" * 5 + "\n"])
+def test_a_small_overflow_goes_whole_so_no_part_is_tiny(env, unit):
+    """#488: a second part of 11 lines cost its reader a step of its own."""
+    room = peers.AGY_WHOLE_MAX - len(prompts.AGY_HEADLESS.encode())
+    for over in (peers.MAX_ARG + 1 - peers.AGY_WHOLE_MAX, 0, 1):  # just over MAX_ARG, the most, one more
+        size = room + over
+        k, pad = divmod(size - len("THE END"), len(unit.encode()))
+        text = unit * k + "p" * pad + "THE END"
+        inline, written = spill(env, text, f"{len(unit)}-{over}")
+        if over <= 0:
+            assert inline == prompts.AGY_HEADLESS + text and not written
+            assert len(inline.encode()) == peers.AGY_WHOLE_MAX + over
+        else:
+            assert len(inline.encode()) <= peers.MAX_ARG and whole(inline, written) == text
+            assert sum(p.stat().st_size for p in written) > peers.AGY_WHOLE_MAX - peers.MAX_ARG
+
+
+def test_a_byte_that_isnt_utf_8_doesnt_stop_the_prompt(env):
+    # A diff of a file in another encoding (#440): its raw bytes count as one each.
+    room = peers.AGY_WHOLE_MAX - len(prompts.AGY_HEADLESS.encode())
+    fits = "\udc80" + "x" * (room - 1)
+    assert spill(env, fits, "fits") == (prompts.AGY_HEADLESS + fits, [])
+    inline, written = spill(env, fits + "x", "over")
+    assert written and "\udc80" in inline
+
+
+def test_a_whole_prompt_fits_in_one_argument_here():
+    # The kernel's own limit for one argument, on whatever system runs this.
+    out = subprocess.run([sys.executable, "-c", "import sys; print(len(sys.argv[1]))", "x" * peers.AGY_WHOLE_MAX],
+                         capture_output=True, text=True, check=True)
+    assert int(out.stdout) == peers.AGY_WHOLE_MAX
 
 
 def test_the_list_is_cut_short_when_the_paths_would_crowd_out_the_prompt(env, monkeypatch):

@@ -3190,6 +3190,11 @@ def agy_hooks(base: Path) -> list[str]:
 AGY_READ_CAP = 42_000
 AGY_READ_LINES = 750
 AGY_LINE_PREFIX = len(f"{AGY_READ_LINES}: ")
+# A prompt up to this many bytes goes to agy whole, as one argument, though a longer one's part 1
+# stops at MAX_ARG: so what follows part 1 is never a few lines that cost a step of their own
+# (#488, t-ec0bc2).  Linux takes 131,071 bytes in one argument (MAX_ARG_STRLEN: 32 pages, the
+# final NUL included); macOS only limits all of them together, at about 1 MB.
+AGY_WHOLE_MAX = 125_000
 # The most bytes of part paths a split prompt's part 1 lists, of MAX_ARG in all.
 AGY_PATHS_MAX = 16_000
 
@@ -4093,9 +4098,9 @@ class AntigravityAdapter(Adapter):
                 guide += AGY_CALL_PAGES.format(server=server)
         prompt = guide + prompt
         # agy takes the prompt as the value of --print; there is no stdin mode
-        # for plain text, so a very long prompt goes in as far as fits and continues in
+        # for plain text, so a prompt over AGY_WHOLE_MAX goes in up to MAX_ARG and continues in
         # numbered part files (#126), each small enough for one read_file call.
-        if len(prompt.encode()) > MAX_ARG:
+        if _utf8_size(prompt) > AGY_WHOLE_MAX:
             prompt = _agy_spill(guide, prompt[len(guide):], add_dirs[0] if add_dirs else cwd)
         argv += ["--print", prompt]
         return Invocation(argv=argv, external_id=resume_id, cwd=start)
