@@ -233,7 +233,7 @@ _WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # bare ``/x``: that is as often a division (``a/b``, ``len(x)/n``, antigravity-1).  Its words are
 # no names the change adds, nor its ``.toml`` an attribute read.  Each start is tried in constant
 # time but for a scheme, whose letters can't start another try (codex-1).
-_PATH = re.compile(r"(?<![\w.~/-])(?:\.{1,2}/|~/|[A-Za-z][\w.-]*://)[^\s\"'`<>()\[\]{},;]*")
+_PATH = re.compile(r"(?<![\w.~/-])(?:\.{1,2}/|~/|[A-Za-z][\w.-]*://(?=[^\s\"'`<>()\[\]{},;]))[^\s\"'`<>()\[\]{},;]*")
 
 
 def _unpath(text: str) -> str:
@@ -967,8 +967,8 @@ def _scan(diff: str, scopes: dict[tuple[str, str], PyScopes] | None = None,
     names added lines read (string keys first, then attributes not called), and which of
     them it touches in a file that isn't a test file.  ``scopes``: the PyScopes of Python
     files' sides (pinned_python); a changed line of one is placed by its line number (#174).
-    Prose files touch nothing (#175).  ``homes`` gets the files in which the changed lines
-    touch each definition (name -> paths)."""
+    Prose files touch nothing (#175).  ``homes`` gets the files, tests
+    aside, whose changed lines define each name or sit in its definition (name -> paths)."""
     keys: dict[str, None] = {}
     attrs: dict[str, None] = {}
     defined: dict[str, None] = {}
@@ -1025,6 +1025,7 @@ def _scan(diff: str, scopes: dict[tuple[str, str], PyScopes] | None = None,
         c = _CLASS.match(body)
         meth = _METHOD.match(body)
         touched: list[str] = []  # the names this line touches, whatever they turn out to be
+        own: list[str] = []  # those it defines or sits in: not what it reads, nor a field
         if line[0] == "+" and not bare.lstrip().startswith("#"):  # nor a C ``#define``, a Rust ``#[...]``
             # An attribute a Python line reads off a standard-library module is the module's (#161).
             py, go = path.endswith(_PY), path.endswith(".go")
@@ -1053,13 +1054,17 @@ def _scan(diff: str, scopes: dict[tuple[str, str], PyScopes] | None = None,
                 if what in ("method", "in_method"):
                     methods.setdefault(name, "def")
                 touched.append(name)
+                if what != "field":
+                    own.append(name)
         elif line[0] in "+-":
             defined.update(dict.fromkeys(found))
             touched += found
+            own += found
             k = _CONST.match(body)
             if k:
                 defined.setdefault(k.group(1))
                 touched.append(k.group(1))
+                own.append(k.group(1))
             f = _FIELD.match(body)
             # One level into the class (a hunk headed by the class line can sit deep in a
             # method, whose annotated locals are further in).
@@ -1072,6 +1077,7 @@ def _scan(diff: str, scopes: dict[tuple[str, str], PyScopes] | None = None,
             elif current and not found:
                 enclosing.setdefault(current)
                 touched.append(current)
+                own.append(current)
                 if method:
                     methods.setdefault(current, method)
         if c:
@@ -1083,10 +1089,9 @@ def _scan(diff: str, scopes: dict[tuple[str, str], PyScopes] | None = None,
         if found:
             current = found[-1]
             method = meth.group(2) if meth else ""
-        if homes is not None and line[0] in "+-":
-            for n in touched:
-                if n in defined or n in enclosing:
-                    homes.setdefault(n, {}).setdefault(path)
+        if homes is not None and not is_test(path):
+            for n in own:
+                homes.setdefault(n, {}).setdefault(path)
         if touched and not is_test(path):
             prod.update(touched)
     return defined, fields, enclosing, methods, {**keys, **attrs}, prod
@@ -1950,19 +1955,19 @@ def narrow(repo: str, head: str, u: Usages, diff: str, scopes: dict[tuple[str, s
     directory), or failing that, for a method or a function called in its own package, its calls.
     Only in code: a comment or a string that names it is no use.  Two searches at most; a name
     neither finds, or that there was no time for, has its line as before."""
-    want = [n for n in u.names if len(u.hits.get(n) or []) > GENERIC_HITS and n.isidentifier()
-            and (t := u.terms.get(n) or Term(n)).kind in ("defined", "enclosing") and not t.test]
-    env = snapshot._git_env(repo) if want else None
+    common = [n for n in u.names if len(u.hits.get(n) or []) > GENERIC_HITS and n.isidentifier()]
+    env = snapshot._git_env(repo) if common else None
     if env is None:
         return
     homes: dict[str, dict[str, None]] = {}
     _scan(diff, scopes, homes)
+    want = [n for n in common if n in homes]  # whatever else the change also has of that name: a field, say
     written: dict[str, list[str]] = {}
     for n in want:
         for path in homes.get(n, ()):
             folder, stem = os.path.basename(os.path.dirname(path)), os.path.basename(path).split(".")[0]
             owner = folder if path.endswith(".go") or stem in ("__init__", "mod", "index") else stem
-            if owner.isidentifier() and not is_test(path) and f"{owner}.{n}" not in written.setdefault(n, []):
+            if owner.isidentifier() and f"{owner}.{n}" not in written.setdefault(n, []):
                 written[n].append(f"{owner}.{n}")
 
     def code_hits(hits: list[tuple[str, int, str]], rx: re.Pattern) -> list[tuple[str, int, str]]:
@@ -2630,7 +2635,7 @@ def note(repo: str, head: str, diff: str, readable: frozenset[str] | set[str] | 
             if q:
                 qualifier.setdefault(last, q.rsplit(".", 1)[-1])
     # Identifiers first here too: the lookup takes what the calls leave (codex-6 on PR #500).
-    extra = sorted(extra, key=_plain)[:MAX_MENTIONED + MAX_READ]
+    extra = sorted(extra, key=lambda n: n not in qualifier and _plain(n))[:MAX_MENTIONED + MAX_READ]
     given = seen_outlines(repo, seen, [p for (side, p), sc in scopes.items()
                                        if side == "+" and sc.chars > LONG_FILE]) if seen else None
     full: set[str] = set()

@@ -52,6 +52,7 @@ def test_trailing_comments_do_not_introduce_symbols():
     ("a.sh", 'echo "ok"#literal; name=value', 'echo "ok"#literal; name=value'),
     ("a.sh", "run_it;# c", "run_it;"),
     ("a.go", " * see cfg.hidden_name for more", ""),
+    ("a.go", "default:// type Ghost is nil", "default:"),  # a label, no URL (antigravity-3)
 ])
 def test_only_comments_are_cut(path, line, kept):
     assert usages._uncomment(line, path) == kept
@@ -210,6 +211,29 @@ def test_the_module_is_the_one_whose_definition_changes(tmp_path):  # codex-7
     assert line.endswith("written z.note: 1 hit in 1 file at src/use.py:3")
     line = near(tmp_path / "both", before, {p: f.replace("return 1", "return 2") for p in ("src/a.py", "src/z.py")})
     assert line.endswith("written a.note or z.note: 2 hits in 1 file at src/use.py:2,3")
+
+
+@pytest.mark.parametrize("other", ["def g(cfg):\n    return cfg.note, cfg['note']\n", "class M:\n    note: str\n"])
+def test_a_file_that_only_reads_the_name_or_has_a_field_of_it_is_no_home(tmp_path, other):  # antigravity-1
+    line = near(tmp_path, {"src/a_job.py": "def note():\n    return 1\n", "src/z_other.py": "x = 1\n",
+                           "src/use.py": "from a_job import note\nz_other.note\nnote()\n"},
+                {"src/a_job.py": "def note():\n    return 2\n", "src/z_other.py": other})
+    assert line.endswith("written note(): 1 hit in 1 file at src/use.py:3")
+
+
+def test_a_changed_test_helper_doesnt_order_the_calls(tmp_path):  # antigravity-1
+    go, ts = "package main\n\nfunc note() {\n\tx(%d)\n}\n", "function note() {\n  x(%d)\n}\n"
+    line = near(tmp_path, {"cmd/main.go": go % 1, "tests/app.ts": ts % 1, "app/a.ts": "note()\n",
+                           "pkg/other.go": "package pkg\n\nvar a = note()\n"},
+                {"cmd/main.go": go % 2, "tests/app.ts": ts % 2})
+    assert "at pkg/other.go:3; app/a.ts:1" in line
+
+
+def test_a_qualified_mention_is_looked_up_with_the_identifiers(tmp_path):  # antigravity-2
+    defs = "".join(f"function {n}() {{}}\n" for n in [*(f"call_{i}" for i in range(19)), "owner"])
+    _, head, _ = change(tmp_path, {"lib.ts": defs, "snapshot.ts": "function ensure() {}\nsnapshot.ensure()\n"}, {})
+    d = diff("a.ts", *(f"call_{i}()" for i in range(19)), "x = y.owner")
+    assert "ensure: snapshot.ts:1" in usages.note(str(tmp_path / "r"), head, d, None, ["snapshot.ensure"])[0]
 
 
 def test_a_comment_or_string_that_names_it_is_no_caller(tmp_path):  # codex-8
