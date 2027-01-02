@@ -3436,9 +3436,10 @@ class Worker:
         # now, so the interdiff checks above compared the diffs as git gave them (codex-3).
         # Generated files, summaries and binary files come last (#450, t-4c3130 P3).
         if not cfg.is_remote(reviewer):
-            full_diff = self.summarize_data(full_diff, snap)
+            origin = generated_before(refs["repo"], refs["base_commit_id"], refs["head_commit_id"])
+            full_diff = self.summarize_data(full_diff, snap, origin=origin)
             if resume and not pushback:
-                inter = self.summarize_data(inter, snap, interdiff=True)
+                inter = self.summarize_data(inter, snap, interdiff=True, origin=origin)
         else:
             # A reviewer on another machine has the diff in its prompt and the head's files,
             # and nothing else: no repository to read the rest of a clipped diff from, or files
@@ -4002,12 +4003,13 @@ class Worker:
         else:
             entries = path.split(os.pathsep) if path else [*dirs, *launch.split(os.pathsep)]
             finds = lambda name: any(broker.runs(os.path.join(d, name), None, masked) for d in entries)  # noqa: E731
-        found = [n for n in RUNTIMES if finds(n)]
+        found = [n for n in (*RUNTIMES, *SERVERS) if finds(n)]
         missing = [n for n in RUNTIMES if n not in found]
         return prompts.COMMANDS_RUNTIMES.format(
             found=", ".join(found) or "none of the usual ones",
             missing=prompts.RUNTIMES_MISSING.format(names=", ".join(missing)) if missing else "",
-            browser=prompts.RUNTIMES_NO_BROWSER if sys.platform == "linux" else "")
+            browser=prompts.RUNTIMES_NO_BROWSER if sys.platform == "linux" else "",
+            postgres=prompts.RUNTIMES_POSTGRES if sys.platform == "linux" and "postgres" in found else "")
 
     def commands_keep(self, snap: snapshot.Snapshot, brief: bool = False) -> str:
         """The directory of a command turn's copy whose files its next pass gets again (keep.py); ""
@@ -4198,7 +4200,7 @@ class Worker:
         # sparse one holds some; with none, reads come from the working copy (none are sure).
         readable = (None if snap is not None and snap.path and snap.mode == "full"
                     else frozenset(snap.files) if snap is not None and snap.path else frozenset())
-        key = (refs["repo"], refs["head_commit_id"], hashlib.sha256(diff.encode("utf-8", "surrogateescape")).hexdigest(),
+        key = (refs["repo"], refs.get("base_commit_id"), refs["head_commit_id"], hashlib.sha256(diff.encode("utf-8", "surrogateescape")).hexdigest(),
                readable, tuple(mention or ()), None if outlines is None else tuple(sorted(outlines.items())),
                tuple(getattr(self, "named_files", ())))
         # A resumed session given the outline-changes legend before doesn't get it again (#212).
@@ -4210,7 +4212,7 @@ class Worker:
             try:
                 note = usages.note(refs["repo"], refs["head_commit_id"], diff, readable, mention,
                                    seen=outlines, known=known, legend=legend,
-                                   files=list(getattr(self, "named_files", ())))
+                                   files=list(getattr(self, "named_files", ())), within=self.change_files(refs))
             except Exception as e:  # noqa: BLE001 (never what fails a review)
                 cache[key] = ("", False, False, {})
                 self.event("usages", f"no usage search: {e!r}")
@@ -4228,6 +4230,23 @@ class Worker:
         return prompts.USAGES.format(head=refs["head_commit_id"], hits=hits,
                                      capped=prompts.USAGES_CUT if cut else "",
                                      outside=prompts.USAGES_OUTSIDE if outside else "")
+
+    @staticmethod
+    def change_files(refs: dict) -> frozenset[str] | None:
+        """Every file of the whole change, base to head, or None when git can't tell.  Not from a
+        diff: a follow-up's has less, and one cut for its size leaves files out (codex-5 on PR #494)."""
+        if not refs.get("base_commit_id"):
+            return None
+        try:
+            out = subprocess.run(["git", "--no-replace-objects", "diff", "--name-only", "-z", "--no-renames",
+                                  "--no-ext-diff", "--no-textconv", "--ignore-submodules=none",
+                                  snapshot.git_base(refs["base_commit_id"]), f"{refs['head_commit_id']}^{{commit}}", "--"],
+                                 cwd=refs["repo"], env=snapshot._git_env(refs["repo"]), capture_output=True, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if out.returncode != 0:
+            return None
+        return frozenset(n for n in out.stdout.decode("utf-8", "replace").split("\0") if n)
 
     def record_listing(self, refs: dict, snap: snapshot.Snapshot, pushback: bool) -> None:
         """After a delivered pass by a reviewer that can't list files: which head's whole file
@@ -4955,31 +4974,72 @@ class Worker:
         text = bare_range_hunks(text, paths)
         if cut or len(text) > RANGE_DIFF_MAX:
             text = text[:RANGE_DIFF_MAX] + "\n[... range-diff truncated; the diff below has the content ...]"
+            text += "\n" + self.changed_patches(git, ranges)
+            text = text.rstrip()
         # A fence longer than any run of backticks in it, so repository text can't close it.
         fence = "`" * max(3, 1 + max((len(m) for m in re.findall(r"`+", text)), default=0))
         return prompts.RANGE_DIFF.format(old_base=old_base[:12], prev=refs["prev_head_commit_id"][:12],
                                          base=refs["base_commit_id"][:12], head=refs["head_commit_id"][:12],
                                          fence=fence, range_diff=text)
 
+    @staticmethod
+    def changed_patches(git, ranges: list[str]) -> str:
+        """Which files' part of the change differs between the two ``ranges`` of a cut range-diff
+        (#488), so a reviewer can tell the change's own edits since its last verdict from what the
+        new base moved: each file's added and removed lines and modes compared, not where the
+        lines are.  One line, or "" when git can't tell."""
+        sides: list[dict[str, list[list[str]]]] = []
+        for r in ranges:
+            out = git("diff", "--no-color", "--no-renames", "--no-ext-diff", "--no-textconv", "--submodule=short",
+                      "--ignore-submodules=none", *DIFF_PREFIXES, "-U0", "--full-index", r, "--")
+            if out is None or out.returncode != 0:
+                return ""
+            side: dict[str, list[list[str]]] = {}
+            for section, lines, paths in _sections(out.stdout):
+                if not paths:
+                    if section.strip():
+                        return ""  # a section that can't be read: nothing certain to say (codex-2)
+                    continue
+                start = next((i for i, l in enumerate(lines) if l.startswith("@@")), None)
+                # A file with no hunks (binary, a mode alone) is told by its headers; any other by
+                # its modes and lines, and a path's sections all count: a file made a symlink has
+                # two (codex-3).
+                side.setdefault(paths[1], []).append(lines if start is None else [
+                    *(l for l in lines[:start] if " mode " in l and not l.startswith(("---", "+++", "diff "))),
+                    *(l for l in lines[start:] if l[:1] in ("+", "-", "\\"))])
+            sides.append(side)
+        old, new = sides
+        differ = sorted(p for p in old.keys() | new.keys() if old.get(p) != new.get(p))
+        same = len(old.keys() | new.keys()) - len(differ)
+        shown = [snapshot.escaped(p) for p in differ[:RANGE_DIFF_FILES]]
+        if len(differ) > len(shown):
+            shown.append(f"and {len(differ) - len(shown)} more")
+        rest = f"; the same in the other {same}" if same and differ else ""
+        return (f"[agent-bus: the change's added and removed lines differ, old against new, in: "
+                f"{', '.join(shown) or 'no file'}{rest}]")
+
     def cap_diff(self, diff: str) -> str:
         # The file list comes from the whole diff, so a truncated one still names every file (#93).
         return Diff(self._cap_diff(diff), diff_overview(diff), raw=diff)
 
-    def summarize_data(self, diff, snap: snapshot.Snapshot, interdiff: bool = False):
+    def summarize_data(self, diff, snap: snapshot.Snapshot, interdiff: bool = False,
+                       origin: Callable[[str], bool] | None = None):
         """``diff`` (a Diff) with its large new data files (summarize_data_files) and large changed
         generated files (summarize_generated, #450) summarized against ``snap``, its long one-line
         changes cut to the change (compact_long_lines, #393) and, on an ``interdiff``, its long
         runs of lines added to a changed data file collapsed (collapse_data_runs, #393), then
-        arranged (arrange_diff)."""
+        arranged (arrange_diff).  ``origin``: marked_generated's."""
         if not isinstance(diff, Diff) or diff.raw is None or not snap.path:
             return self.arrange_diff(diff)
-        summed = summarize_data_files(diff.raw, snap)
-        short = summarize_generated(summed, snap)
+        marked = marked_generated(diff.raw, snap, origin) if origin is not None else frozenset()
+        summed = summarize_data_files(diff.raw, snap, marked)
+        short = summarize_generated(summed, snap, marked)
         if interdiff:
             short = collapse_data_runs(short, snap)
-        return self.arrange_diff(diff, compact_long_lines(short, snap), summed)
+        return self.arrange_diff(diff, compact_long_lines(short, snap), summed, marked)
 
-    def arrange_diff(self, diff, shown: str | None = None, plain: str | None = None):
+    def arrange_diff(self, diff, shown: str | None = None, plain: str | None = None,
+                     marked: frozenset[str] = frozenset()):
         """``diff`` (a Diff) as the reviewer reads it: ``shown`` (its text once summarized; the raw
         diff by default) with generated files and summaries after the rest and binary files in one
         list at the end (arrange, #450), capped again from the uncapped text, so what that saves
@@ -4990,12 +5050,12 @@ class Worker:
         if not isinstance(diff, Diff) or diff.raw is None:
             return diff
         shown = diff.raw if shown is None else shown
-        rest, rows, _ = arrange(shown)
+        rest, rows, _ = arrange(shown, marked)
         out = rest + rows
         if out == diff.raw:
             return diff
         capped = self._cap_diff(out)
-        text, _, sections = arrange(diff.raw if plain is None else plain)
+        text, _, sections = arrange(diff.raw if plain is None else plain, marked)
         # The binary files' sections after the cap, which would cut them first (codex-2 of t-f92f4b).
         plain = self._cap_diff(text) if text else ""
         if sections:
@@ -5246,6 +5306,8 @@ def git_store_env(repo: str) -> dict | None:
 
 # How much of a rebased change's `git range-diff` goes in a follow-up prompt (#135).
 RANGE_DIFF_MAX = 4_000
+# ...and, when it is cut there, how many of the files whose part of the change differs are named (#488).
+RANGE_DIFF_FILES = 40
 # ...and the most commits either side may have for one to be computed.
 RANGE_DIFF_COMMITS = 50
 
@@ -5297,9 +5359,100 @@ def is_generated(path: str) -> bool:
     return name in _GENERATED_NAMES or name.endswith(_GENERATED_EXT)
 
 
-def summarize_data_files(diff: str, snap: snapshot.Snapshot) -> str:
+# The line a code generator puts near the top of a file it writes (#486): Go's convention
+# (`// Code generated by sqlc. DO NOT EDIT.`), and `@generated`, each in a comment of its own.
+_GENERATED_MARK = re.compile(r"^\s*(?://+|/\*+|\*|#+|--+|;+|<!--)\s*(?:Code generated\b.*\bDO NOT EDIT\b|@generated\b)")
+# How much of a file's start is read for it, in lines and in bytes.
+GENERATED_MARK_LINES = 20
+GENERATED_MARK_BYTES = 4_096
+
+
+def says_generated(top: bytes) -> bool:
+    """Whether ``top``, a file's first GENERATED_MARK_BYTES, has _GENERATED_MARK near its start."""
+    return any(_GENERATED_MARK.match(l)
+               for l in top[:GENERATED_MARK_BYTES].decode("utf-8", "replace").splitlines()[:GENERATED_MARK_LINES])
+
+
+def generated_before(repo: str, base: str, head: str) -> Callable[[str], bool]:
+    """Whether a file's mark (_GENERATED_MARK) is not the review's own change's doing: it had one
+    near its top at ``base`` already (under its old name, if renamed), or ``head`` adds the whole file.  Judged
+    against the review's base for an interdiff too, or one head could add the mark and the next
+    edit the code under it (codex-1 on PR #494).  False when git can't tell."""
+    env = snapshot._git_env(repo)
+    added: set[str] | None = None
+    renamed: dict[str, str] = {}  # new name -> old
+
+    def top_of(path: str) -> bytes:
+        """The start of ``path`` at the base, however large it is (codex-6 on PR #494)."""
+        try:
+            proc = subprocess.Popen(["git", "--no-replace-objects", "cat-file", "blob", f"{base}:{path}"], cwd=repo,
+                                    env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        except (OSError, ValueError):
+            return b""
+        timer = threading.Timer(60, proc.kill)
+        timer.start()
+        try:
+            return proc.stdout.read(GENERATED_MARK_BYTES)
+        finally:
+            timer.cancel()
+            proc.kill()
+            proc.stdout.close()
+            proc.wait()
+
+    def origin(path: str) -> bool:
+        nonlocal added
+        if env is None:
+            return False
+        if added is None:
+            added = set()
+            try:
+                out = subprocess.run(["git", "--no-replace-objects", "diff", "--name-status", "-z", "-M",
+                                      "--diff-filter=AR", "--no-ext-diff", "--no-textconv", snapshot.git_base(base),
+                                      f"{head}^{{commit}}", "--"], cwd=repo, env=env, capture_output=True,
+                                     timeout=60).stdout
+            except (OSError, subprocess.SubprocessError):
+                out = b""
+            fields = iter(out.decode("utf-8", "surrogateescape").split("\0"))
+            for status in fields:
+                if status.startswith("R"):
+                    old = next(fields, "")
+                    renamed[next(fields, "")] = old
+                elif status:
+                    added.add(next(fields, ""))
+        return path in added or (base != snapshot.ROOT_COMMIT and says_generated(top_of(renamed.get(path, path))))
+    return origin
+
+
+def marked_generated(diff: str, snap: snapshot.Snapshot, origin: Callable[[str], bool]) -> frozenset[str]:
+    """The files ``diff`` adds or changes that say near their top, in the head's copy ``snap``,
+    that a tool wrote them (_GENERATED_MARK, #486): `sqlc`, `protoc-gen-go` and the like.  Not a
+    file ``origin`` (generated_before) doesn't vouch for: a change can't have its own edits to a
+    hand-written file summarized by marking it."""
+    if not snap.path:
+        return frozenset()
+    have, out = set(snap.files), set()
+    for _section, _lines, paths in _sections(diff):
+        if not paths or paths[1] not in have or is_generated(paths[1]):
+            continue
+        try:
+            fd = os.open(os.path.join(snap.path, paths[1]), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with open(fd, "rb") as f:
+                top = f.read(GENERATED_MARK_BYTES) if stat.S_ISREG(os.fstat(fd).st_mode) else b""
+        except OSError:
+            continue
+        if says_generated(top) and origin(paths[1]):
+            out.add(paths[1])
+    return frozenset(out)
+
+
+# In a summary's note, for a file known as generated only by its own word.
+SAYS_GENERATED = " (it says so itself, near its top)"
+
+
+def summarize_data_files(diff: str, snap: snapshot.Snapshot, marked: frozenset[str] = frozenset()) -> str:
     """``diff`` with each large new data or generated file the copy ``snap`` holds cut to its headers and
     first DATA_HEAD added lines, and a note with its size and its path in the copy (#161).
+    ``marked``: files generated by their own word (marked_generated).
     Code files, changed or deleted files and files not in the copy are never cut here."""
     if not snap.path:
         return diff
@@ -5311,7 +5464,7 @@ def summarize_data_files(diff: str, snap: snapshot.Snapshot) -> str:
         lines = section.split("\n")
         start = next((i for i, l in enumerate(lines) if l.startswith("@@")), None)
         if (not paths or start is None or paths[1] not in have
-                or not (is_data_file(paths[1]) or is_generated(paths[1]))
+                or not (is_data_file(paths[1]) or is_generated(paths[1]) or paths[1] in marked)
                 or not any(l.startswith("new file mode ") for l in lines[:start])):
             out.append(section)
             continue
@@ -5326,8 +5479,9 @@ def summarize_data_files(diff: str, snap: snapshot.Snapshot) -> str:
         shown = sum(1 for l in kept if l.startswith("+"))
         path = paths[1]
         # By its relative path: the short block at the top gives the copy's (#393).
-        kind = "generated" if is_generated(path) else "data"
-        note = (f"{SUMMARY_MARK}new {kind} file {path} summarized: {len(added)} lines, {len(section.encode()):,} bytes "
+        kind = "generated" if is_generated(path) or path in marked else "data"
+        says = SAYS_GENERATED if path in marked else ""
+        note = (f"{SUMMARY_MARK}new {kind} file {path}{says} summarized: {len(added)} lines, {len(section.encode()):,} bytes "
                 f"of diff; only its first lines are shown. Read it in full in the head's copy (its path is at "
                 f"the top): {path}]")
         more = [f"[... {len(added) - shown} more added lines of {path} not shown ...]"] if len(added) > shown else []
@@ -5341,8 +5495,9 @@ def summarize_data_files(diff: str, snap: snapshot.Snapshot) -> str:
 SUMMARY_MARK = "[agent-bus summary: "
 
 
-def summarize_generated(diff: str, snap: snapshot.Snapshot) -> str:
-    """``diff`` with each changed generated file (is_generated) that has more than DATA_LINES
+def summarize_generated(diff: str, snap: snapshot.Snapshot, marked: frozenset[str] = frozenset()) -> str:
+    """``diff`` with each changed generated file (is_generated, or in ``marked``, see
+    marked_generated) that has more than DATA_LINES
     changed lines, or a section over DATA_BYTES, cut to its headers, hunk headers and removed
     lines, under a note (#450).  Each run of added or context lines is replaced by its line range
     in the head's copy ``snap``, in place, so a reviewer can still tell which entry changed
@@ -5354,7 +5509,7 @@ def summarize_generated(diff: str, snap: snapshot.Snapshot) -> str:
     out: list[str] = []
     for section, lines, paths in _sections(diff):
         start = next((i for i, l in enumerate(lines) if l.startswith("@@")), None)
-        if (not paths or start is None or not is_generated(paths[1]) or paths[1] not in have
+        if (not paths or start is None or not (is_generated(paths[1]) or paths[1] in marked) or paths[1] not in have
                 or any(l.startswith(("new file mode ", "deleted file mode ")) for l in lines[:start])):
             out.append(section)
             continue
@@ -5380,7 +5535,8 @@ def summarize_generated(diff: str, snap: snapshot.Snapshot) -> str:
             kept.append(f"[{'+' if op == '+' else '='}{n if n == end else f'{n}-{end}'}]")
         size = len(section.encode())
         path = snapshot.escaped(paths[1])
-        note = (f"{SUMMARY_MARK}generated file {path} summarized: +{added} -{removed} lines, {size:,} bytes of diff. "
+        says = SAYS_GENERATED if paths[1] in marked else ""
+        note = (f"{SUMMARY_MARK}generated file {path}{says} summarized: +{added} -{removed} lines, {size:,} bytes of diff. "
                 f"Every removed line is here; [+a-b] stands for added lines a-b and [=a-b] for unchanged ones. Read "
                 f"those lines in the head's copy (its path is at the top): {path}]")
         short = "\n".join(lines[:start] + [note] + kept) + "\n"
@@ -5411,9 +5567,9 @@ def _binary_row(lines: list[str], paths: tuple[str, str]) -> str | None:
     return f"{status} {snapshot.escaped(paths[1])}{frm}" + (f" (mode {mode})" if mode not in ("", "100644") else "")
 
 
-def arrange(diff: str) -> tuple[str, str, str]:
+def arrange(diff: str, marked: frozenset[str] = frozenset()) -> tuple[str, str, str]:
     """``diff`` in the order a reviewer reads it (#450): (its text files' sections, generated
-    (is_generated) and summarized ones after the rest, each group in git's order; the list of its
+    (is_generated, or in ``marked``) and summarized ones after the rest, each group in git's order; the list of its
     binary files, a row each, which comes last; those files' own sections)."""
     rest: list[str] = []
     last: list[str] = []
@@ -5426,7 +5582,7 @@ def arrange(diff: str) -> tuple[str, str, str]:
         if row is not None:
             rows.append(row + "\n")
             binary.append(section)
-        elif paths and (is_generated(paths[1]) or any(l.startswith(SUMMARY_MARK) for l in lines)):
+        elif paths and (is_generated(paths[1]) or paths[1] in marked or any(l.startswith(SUMMARY_MARK) for l in lines)):
             last.append(section)
         else:
             rest.append(section)
@@ -6570,6 +6726,9 @@ def example_command(dirs: list[str]) -> str:
 # What a command turn's prompt says is on its commands' PATH or isn't (#444): the usual runtimes
 # and build tools, and the tools the prompt itself names.
 RUNTIMES = ("python3", "node", "npm", "go", "cargo", "cc", "make", "pytest", "git", "jj", "rg")
+# Named only where they are found (#488): reviewers of a repo whose review_path has a database server
+# searched for it before reproducing a deadlock.
+SERVERS = ("postgres", "initdb", "psql", "mysqld", "redis-server", "sqlite3")
 
 
 def path_prefix(dirs: list[str]) -> str:

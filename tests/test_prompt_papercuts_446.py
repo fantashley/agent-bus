@@ -221,6 +221,7 @@ def test_a_first_pass_that_runs_commands_names_the_tools_its_path_has(env, no_sp
     executable(env["tmp"] / "extra" / "node")
     monkeypatch.setenv("PATH", f"{env['tmp'] / 'extra'}:{os.environ['PATH']}")
     monkeypatch.setattr(worker, "RUNTIMES", ("node", "no-such-tool"))
+    monkeypatch.setattr(worker, "SERVERS", ("no-such-server",))  # never said to be missing (#488)
     if agent == "claude":
         data = json.loads(cfg.config_path().read_text())
         data["peers"].setdefault("claude", {})["offline_commands"] = True
