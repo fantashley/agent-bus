@@ -3190,7 +3190,7 @@ def agy_hooks(base: Path) -> list[str]:
 AGY_READ_CAP = 42_000
 AGY_READ_LINES = 750
 AGY_LINE_PREFIX = len(f"{AGY_READ_LINES}: ")
-# A prompt up to this many bytes (``_agy_size``) goes to agy whole.  agy cuts a user message at
+# A prompt up to this many bytes goes to agy whole.  agy cuts a user message at
 # about 192,000 bytes and ends it "<truncated N bytes>": nothing in its stream or exit code says so,
 # and what goes is the prompt's end (stub probes, agy 1.6.7, 2027-01-02).  ``doctor --live`` sends
 # one this long and looks for its end (``turn:prompt-limit``).
@@ -3212,10 +3212,11 @@ def _utf8_size(text: str) -> int:
     return len(text.encode("utf-8", "surrogateescape"))
 
 
-def _agy_size(text: str) -> int:
-    """The bytes agy counts in a message of ``text``: a byte that isn't UTF-8 reaches it as a lone
-    surrogate in JSON, which it reads as U+FFFD, 3 bytes."""
-    return len(text.encode("utf-8", "surrogatepass"))
+def _agy_text(text: str) -> str:
+    """``text`` as agy reads it: each byte that isn't UTF-8 (a lone surrogate here) as U+FFFD, in a
+    message and in a file alike.  That is 3 bytes of its limits, so the sizes are right only once
+    this is done (codex-1 of t-41d5b4)."""
+    return re.sub("[\ud800-\udfff]", "\ufffd", text)
 
 
 def _cut(text: str, limit: int, lines: int | None = None, measure=_utf8_size) -> tuple[str, str]:
@@ -3276,8 +3277,8 @@ def _agy_spill(guide: str, body: str, directory: str) -> str:
                  f"step, before you answer, and follow the parts in order as one prompt.\n{''.join(listed)}"
                  f"\n[part 1 of {n}]\n")
         outro = f"\n[end of part 1 of {n}: continue with part 2, {paths[0]}]"
-        share = min(share, AGY_PART1_MAX - _agy_size(intro) - _agy_size(outro))
-        first, rest = _cut(body, share, measure=_agy_size)
+        share = min(share, AGY_PART1_MAX - _utf8_size(intro) - _utf8_size(outro))
+        first, rest = _cut(body, share)
         parts: list[tuple[str, str, str]] = []
         i = 2
         while rest:
@@ -4107,12 +4108,12 @@ class AntigravityAdapter(Adapter):
                                                 limit=headsearch.MAX_HITS)
             if self.paged:
                 guide += AGY_CALL_PAGES.format(server=server)
-        prompt = guide + prompt
+        prompt = guide + _agy_text(prompt)
         # The prompt is one message on stdin (recipe 28), on every turn, so the live check's turns
         # prove the launch each of them uses.  agy cuts a long message without a word, so one over
         # AGY_WHOLE_MAX continues in numbered part files (#126), each small enough for one
         # read_file call.
-        if _agy_size(prompt) > AGY_WHOLE_MAX:
+        if _utf8_size(prompt) > AGY_WHOLE_MAX:
             prompt = _agy_spill(guide, prompt[len(guide):], add_dirs[0] if add_dirs else cwd)
         argv += ["--input-format", "stream-json"]
         return Invocation(argv=argv, stdin=self.stdin_message(prompt), external_id=resume_id, cwd=start)

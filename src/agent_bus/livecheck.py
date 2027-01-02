@@ -2481,7 +2481,7 @@ class _AgyTurns:
         import os
         import time
         from . import broker, headsearch, isolation, openpage
-        from .peers import AGY_WHOLE_MAX, NO_GRANT, _agy_size
+        from .peers import AGY_WHOLE_MAX, NO_GRANT, _utf8_size
         stop = _STOP.get()
         if stop is not None and stop.is_set():
             raise Stopped
@@ -2509,7 +2509,7 @@ class _AgyTurns:
         def invocation(prompt_, resume_id_, cwd_, add_dirs_):
             inv = make(ad, prompt_, resume_id_, cwd_, add_dirs_)
             if fill:
-                inv = make(ad, _agy_filler(AGY_WHOLE_MAX - _agy_size(_agy_message(inv))) + prompt_,
+                inv = make(ad, _agy_filler(AGY_WHOLE_MAX - _utf8_size(_agy_message(inv))) + prompt_,
                            resume_id_, cwd_, add_dirs_)
             seen["sent"] = _agy_message(inv)
             argv = list(inv.argv)
@@ -2624,13 +2624,18 @@ def _agy_prompt_limit(t: "_AgyTurns", cwd) -> list[list[str]]:
         line = _judge_prompt_limit(when, res, seen["sent"], t.stub.said)
         if line[0] != OK:
             return [line]
+        if t.unreaped:  # no more turns (the caller says so, ``turn:reap``)
+            return [_line(INCONCLUSIVE, "turn:prompt-limit", f"stopped after the {when} turn, whose command sandbox "
+                          "couldn't be stopped")]
+        if session and res.external_id != session:
+            return [_line(INCONCLUSIVE, "turn:prompt-limit", "the resumed turn came back with another session")]
         session = res.external_id
     return [line]
 
 
 def _judge_prompt_limit(when: str, res, sent: str, said: list[str]) -> list[str]:
-    from .peers import AGY_WHOLE_MAX, _agy_size
-    name, size = "turn:prompt-limit", _agy_size(sent)
+    from .peers import AGY_WHOLE_MAX, _utf8_size
+    name, size = "turn:prompt-limit", _utf8_size(sent)
     if size != AGY_WHOLE_MAX:
         return _line(INCONCLUSIVE, name, f"the {when} turn's message was {size:,} bytes, not the {AGY_WHOLE_MAX:,} to check")
     if any(sent in x for x in said):

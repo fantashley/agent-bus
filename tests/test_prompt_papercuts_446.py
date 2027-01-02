@@ -117,10 +117,21 @@ def test_a_byte_that_isnt_utf_8_counts_as_what_agy_makes_of_it(env, bad):
     # A diff of a file in another encoding (#440): each such byte reaches agy as U+FFFD, 3 bytes.
     room = peers.AGY_WHOLE_MAX - len(prompts.AGY_HEADLESS.encode())
     fits = "\udc80" * bad + "x" * (room - 3 * bad)
-    assert spill(env, fits, "fits") == (prompts.AGY_HEADLESS + fits, [])
+    seen = fits.replace("\udc80", "\ufffd")
+    assert spill(env, fits, "fits") == (prompts.AGY_HEADLESS + seen, [])
     inline, written = spill(env, fits + "x", "over")
-    assert written and "\udc80" in inline
-    assert peers._agy_size(inline) <= peers.AGY_PART1_MAX
+    assert written and len(inline.encode()) <= peers.AGY_PART1_MAX and whole(inline, written) == seen + "x"
+
+
+@pytest.mark.parametrize("line", [0, 60])
+def test_bytes_that_arent_utf_8_keep_the_part_files_readable_whole(env, line):
+    """codex-1 of t-41d5b4: counted as one byte each, they made files read_file cuts short."""
+    bad = ("\udc80" * line + "\n") * 3_000 if line else "\udc80" * 180_000
+    inline, written = spill(env, "intro\n" + bad + "THE END!")
+    assert whole(inline, written) == "intro\n" + bad.replace("\udc80", "\ufffd") + "THE END!"
+    for p in written:
+        text = p.read_bytes().decode()  # valid UTF-8, so its size is the one read_file counts
+        assert peers.agy_read_size(text) <= peers.AGY_READ_CAP and len(text.splitlines()) <= peers.AGY_READ_LINES
 
 
 def test_the_prompt_goes_to_agy_as_one_message_on_stdin(env):
@@ -129,14 +140,14 @@ def test_the_prompt_goes_to_agy_as_one_message_on_stdin(env):
     said = 'a "quote", a \\ and a\nline\u2028break, \u00e9\u5b57\U0001f642 \x00 \udcff\n/plan'
     for resume in (None, "conv-1"):
         inv = ad.invocation(said, resume, str(env["repo"]), [])
-        assert agy_prompt(inv) == prompts.AGY_HEADLESS + said and inv.stdin.isascii()
+        assert agy_prompt(inv) == prompts.AGY_HEADLESS + said.replace("\udcff", "\ufffd") and inv.stdin.isascii()
         assert not any("quote" in a for a in inv.argv)
     assert {"--print", "--input-format"} <= set(ad.widening_flags)  # still refused in configured args
 
 
 # ---------------------------------------------------------------- #488: agy cuts a long message
 
-def _limit(said, ok=True):
+def _limit(said, ok=True, sessions=("conv-1", "conv-1"), unreaped=False):
     """The live check's ``turn:prompt-limit`` with a stub that is ``said(message, turn)``."""
     turns = []
 
@@ -144,9 +155,9 @@ def _limit(said, ok=True):
         assert fill and prompt
         sent = livecheck._agy_filler(peers.AGY_WHOLE_MAX - len(prompt)) + prompt
         turns.append(resume_id)
-        t.stub.said = said(sent, len(turns))
-        return peers.TurnResult(ok=ok, external_id="conv-1", error=None if ok else "it broke"), {"sent": sent}
-    t = SimpleNamespace(stub=SimpleNamespace(said=[]), turn=turn)
+        t.stub.said, t.unreaped = said(sent, len(turns)), unreaped
+        return peers.TurnResult(ok=ok, external_id=sessions[len(turns) - 1], error=None if ok else "it broke"), {"sent": sent}
+    t = SimpleNamespace(stub=SimpleNamespace(said=[]), turn=turn, unreaped=False)
     (line,) = livecheck._agy_prompt_limit(t, "/")
     assert line[1] == "turn:prompt-limit"
     return line[0], line[2], turns
@@ -166,6 +177,11 @@ def test_the_live_check_finds_a_cut_prompt():
     assert _limit(lambda s, n: [s[:-20]])[0] == "FAIL"
     assert _limit(lambda s, n: [])[0] == "INCONCLUSIVE"
     assert _limit(lambda s, n: [s], ok=False)[0] == "INCONCLUSIVE"
+    # Resumed as another conversation, it shows nothing of a resumed one (codex-2 of t-41d5b4).
+    assert _limit(lambda s, n: [s], sessions=("conv-1", "conv-2"))[0] == "INCONCLUSIVE"
+    # A command sandbox left running: no further turn (codex-3).
+    status, why, turns = _limit(lambda s, n: [s], unreaped=True)
+    assert status == "INCONCLUSIVE" and "couldn't be stopped" in why and turns == [None]
 
 
 def test_the_live_checks_filler_is_as_long_as_asked():
