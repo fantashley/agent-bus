@@ -288,6 +288,42 @@ _STDLIB = frozenset({"os", "sys", "re", "json", "time", "fcntl", "errno", "signa
                      "uuid", "base64", "select", "termios", "contextlib", "dataclasses", "argparse", "sqlite3",
                      "urllib", "posixpath", "builtins", "operator", "asyncio"})
 _BUILTINS = frozenset(dir(builtins))
+# Go's standard packages (#499), as _STDLIB: `time.Time` names nothing of the project's.  Not those
+# whose name is as often a variable (`user`, `url`, `path`, `log`, `template`).
+_GO_STDLIB = frozenset({"atomic", "base64", "bufio", "bytes", "context", "errors", "exec", "filepath", "fmt", "fs",
+                        "hex", "http", "httptest", "io", "json", "maps", "math", "net", "os", "rand", "reflect",
+                        "regexp", "runtime", "signal", "slices", "slog", "sort", "sql", "strconv", "strings",
+                        "sync", "syscall", "testing", "time", "unicode", "utf8"})
+# Words that can come before a ``(`` and call nothing (#499: a Go `func(` and SQL's `IN (` used up
+# the names looked up), by file: another language may have a function of that name.
+_C_WORDS = frozenset({"case", "catch", "delete", "else", "new", "sizeof", "switch", "synchronized", "throw", "using"})
+_JS_WORDS = frozenset({"async", "await", "case", "catch", "delete", "else", "function", "import", "in", "instanceof",
+                       "new", "of", "super", "switch", "throw", "typeof", "void", "yield"})
+_CALL_WORDS = {
+    **dict.fromkeys((".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".vue", ".svelte"), _JS_WORDS),
+    **dict.fromkeys((".c", ".h", ".cc", ".cpp", ".hpp", ".java", ".kt", ".cs", ".php", ".swift"), _C_WORDS),
+    ".go": frozenset({"case", "chan", "defer", "func", "go", "import", "interface", "make", "new", "panic", "range",
+                      "recover", "select", "string", "struct", "switch", "var", "const"}),
+    ".rs": frozenset({"async", "await", "crate", "else", "fn", "impl", "in", "let", "loop", "match", "move", "pub",
+                      "unsafe"}),
+    ".nix": frozenset({"assert", "else", "import", "in", "inherit", "let", "or", "rec", "then", "with"}),
+    ".rb": frozenset({"case", "elsif", "super", "unless", "until", "when", "yield"}),
+}
+# SQL's, in either case in a .sql file, and as written in capitals where SQL sits in a string that a
+# line alone doesn't show.  Not in C, where `CHECK(...)` is a macro.
+_SQL_WORDS = frozenset("""
+    all and any array as avg between by case cast check coalesce conflict count cross delete desc distinct else
+    end except exists filter from full group having in index inner insert intersect into is join key left like
+    limit max min not nothing now null on or order outer over partition primary references returning right
+    select set sum table then union unique update using values when where with""".split())
+_SQL_IN = (".go", ".js", ".jsx", ".mjs", ".ts", ".tsx", ".py", ".rs", ".java", ".kt", ".cs", ".php", ".rb")
+
+
+def _keyword(name: str, path: str) -> bool:
+    """Whether ``name``, on its own in ``path``, is a word of its language rather than a name."""
+    if path.endswith(".sql") or (name.isupper() and path.endswith(_SQL_IN)):
+        return name.lower() in _SQL_WORDS
+    return name in _CALL_WORDS.get(os.path.splitext(path)[1], ())
 _PY_DEF = re.compile(r"\s*(?:async\s+)?(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]*)")
 # A definition keyword just before a name (``def name(`` defines it rather than calling it).
 _DEF_BEFORE = re.compile(r"\b(?:def|class|fn|func|function|macro_rules!)\s+$")
@@ -345,17 +381,42 @@ def _mask(text: str, path: str) -> str:
     return (_STRING_RS if path.endswith(".rs") else _STRING).sub('""', text)
 
 
+# Where a comment starts in a line's code (#499), by the file's language: ``#`` (only after a space
+# outside Python: a shell's ``${x#y}`` is code, and a Nix ``//`` merges), ``--``, else ``//``.
+_HASH = re.compile(r"(?:^|(?<=\s))#")
+_DASHED = (".sql", ".lua", ".hs", ".elm")
+_SLASHES = re.compile(r"/\*.*?(?:\*/|$)|//.*")  # whichever opens first
+_DASHES = re.compile(r"/\*.*?(?:\*/|$)|--.*")
+
+
+def _uncomment(text: str, path: str) -> str:
+    """One line of ``path`` without its comments (#499), its strings and columns kept: in "a nil
+    *T in the interface would not be nil", after a Go line's code, ``would`` is no definition.  A
+    marker in a string literal, a path or a URL starts none."""
+    def blank(m: re.Match) -> str:
+        return " " * len(m.group())
+    code = _unpath((_STRING_RS if path.endswith((".rs", ".nix")) else _STRING).sub(blank, text))
+    if path.endswith(_HASH_COMMENTS):
+        at = code.find("#") if path.endswith(_PY) else m.start() if (m := _HASH.search(code)) else -1
+        return text if at < 0 else text[:at]
+    out, at = [], 0
+    for m in (_DASHES if path.endswith(_DASHED) else _SLASHES).finditer(code):
+        out += [text[at:m.start()], blank(m) if m.group().startswith("/*") else ""]
+        at = m.end()
+    return "".join(out) + text[at:]
+
+
 def _defs(text: str, path: str) -> list[str]:
-    """The names ``text`` (one line of ``path``) defines, outside string literals; none on a
-    comment line (#175)."""
+    """The names ``text`` (one line of ``path``) defines, outside string literals and comments
+    (#175, #499)."""
     if _COMMENT.match(text):
         return []
-    return [d.group(1) for d in _DEF.finditer(_mask(text, path))]
+    return [d.group(1) for d in _DEF.finditer(_mask(_uncomment(text, path), path))]
 
 
 def _added(diff: str) -> set[str]:
     """The words on ``diff``'s added lines that are on none of its removed ones (#186).  Not
-    the words of a prose file or of a path (#266): ``../skills`` in a Nix list made ``skills``
+    the words of a prose file, a comment (#499) or of a path (#266): ``../skills`` in a Nix list made ``skills``
     rank like the change's own new names, ahead of a name the author asked about."""
     plus: set[str] = set()
     minus: set[str] = set()
@@ -370,9 +431,10 @@ def _added(diff: str) -> set[str]:
         if line.startswith("@@"):
             in_hunk = True
             continue
-        if not line.startswith(("+", "-")) or (new if line[0] == "+" else old).endswith(_PROSE):
+        path = new if line[0:1] == "+" else old
+        if not line.startswith(("+", "-")) or path.endswith(_PROSE) or _COMMENT.match(line[1:]):
             continue
-        (plus if line[0] == "+" else minus).update(_WORD.findall(_unpath(line[1:])))
+        (plus if line[0] == "+" else minus).update(_WORD.findall(_unpath(_uncomment(line[1:], path))))
     return plus - minus
 
 
@@ -385,9 +447,9 @@ def _sharp(name: str, added: set[str]) -> bool:
 
 def _plain(name: str) -> bool:
     """Whether ``name`` reads as a plain word rather than an identifier (#304): letters only, all
-    in one case (``owner``, ``HOME``; not ``base_commit_id``, ``codex-cli``, ``maxRetries``,
-    ``TurnResult``, ``v2`` or ``db.close``)."""
-    return name.isalpha() and (name.islower() or name.isupper())
+    in one case or only the first a capital (#499) (``owner``, ``HOME``, ``Before``; not
+    ``base_commit_id``, ``codex-cli``, ``maxRetries``, ``TurnResult``, ``v2`` or ``db.close``)."""
+    return name.isalpha() and (name.islower() or name.isupper() or name.istitle())
 
 
 def _ok(name: str) -> bool:
@@ -906,7 +968,7 @@ def _scan(diff: str, scopes: dict[tuple[str, str], PyScopes] | None = None
             in_hunk = True
             old_ln, new_ln = int(m.group(1)), int(m.group(3))
             rem_old, rem_new = int(m.group(2) or 1), int(m.group(4) or 1)
-            text = _mask(m.group(5), new)
+            text = _mask(_uncomment(m.group(5), new), new)
             d = (_DEF.search(text) or _CALL.search(text)
                  if text and not new.endswith(_PROSE) and not _COMMENT.match(text) else None)
             current = d.group(1) if d else None
@@ -929,21 +991,22 @@ def _scan(diff: str, scopes: dict[tuple[str, str], PyScopes] | None = None
         if path.endswith(_PROSE):
             continue
         found = _defs(body, path)
+        bare = _uncomment(body, path)  # a comment reads nothing (#499)
         c = _CLASS.match(body)
         meth = _METHOD.match(body)
         touched: list[str] = []  # the names this line touches, whatever they turn out to be
         if line[0] == "+" and not body.lstrip().startswith(("#", "//")):
             # An attribute a Python line reads off a standard-library module is the module's (#161).
-            py = path.endswith(_PY)
-            code = _unpath(body)  # a path's ``.toml`` is no attribute (#266)
+            py, go = path.endswith(_PY), path.endswith(".go")
+            code = _unpath(bare)  # a path's ``.toml`` is no attribute (#266)
             # In a Nix, YAML or TOML file a name runs on through hyphens (``pkgs.claude-code``, #299).
             hw = path.endswith(_HYPHENATED)
-            read = [k.group(1) for k in _KEY.finditer(body)], [
+            read = [k.group(1) for k in _KEY.finditer(bare)], [
                 _HWORD.match(code, a.start(1)).group().rstrip("-'") if hw else a.group(1)
                 for a in _ATTR.finditer(code)
                 # Only what is just before the name: a long line is scanned once (as _calls does).
-                if not (py and (r := _RECEIVER.search(code[max(0, a.start() - 80):a.start()]))
-                        and r.group(1) in _STDLIB)]
+                if not ((py or go) and (r := _RECEIVER.search(code[max(0, a.start() - 80):a.start()]))
+                        and r.group(1) in (_STDLIB if py else _GO_STDLIB))]
             keys.update(dict.fromkeys(read[0]))
             attrs.update(dict.fromkeys(read[1]))
             touched += read[0] + read[1]
@@ -1088,24 +1151,24 @@ def terms(diff: str, mention: list[str] | None = None, limit: int = MAX_SYMBOLS,
     found += [Term(n, "gone" if bound else "gone_use", test=test, sharp=not bound and not _plain(n))
               for n, bound, test in removed_names(diff, scopes) if n not in have][:MAX_GONE]
     have = {t.pattern for t in found} | set(out)
-    # By where the change touches them, then constant-like and new names first (#186).
+    # By where the change touches them, then identifiers before plain words (#499: a Go `Before`
+    # pushed out a column's name), then constant-like and new names first (#186).
     added = _added(diff)
     found += [Term(n, "read", test=first(n), sharp=_sharp(n, added))
-              for n in sorted(reads, key=lambda n: (first(n), not _sharp(n, added)))
+              for n in sorted(reads, key=lambda n: (first(n), _plain(n), not _sharp(n, added)))
               if n not in have and _specific(n)][:MAX_READ]
     have = {t.pattern for t in found}
-    # Constant-like and new names first (#186), then the author's identifiers before plain words
-    # (#304: a backticked `base_commit_id` was cut while a note's `owner` was searched).
+    # The author's identifiers before plain words (#304: a backticked `base_commit_id` was cut while
+    # a note's `owner` was searched), then constant-like and new names first (#186).
     found += [Term(n, "mentioned", sharp=_sharp(n, added))
-              for n in sorted(mention or [], key=lambda n: (not _sharp(n, added), _plain(n)))
+              for n in sorted(mention or [], key=lambda n: (_plain(n), not _sharp(n, added)))
               if n not in have][:MAX_MENTIONED]
     return found
 
 
 def _code(text: str, path: str) -> str:
-    """One line of ``path`` as code: string literals emptied and a trailing comment cut (``#``
-    in Python, ``//`` elsewhere)."""
-    return _mask(text, path).split("#" if path.endswith(_PY) else "//", 1)[0]
+    """One line of ``path`` as code: string literals emptied and comments cut."""
+    return _mask(_uncomment(text, path), path)
 
 
 def _calls(diff: str, side: str, scopes: dict[tuple[str, str], PyScopes] | None = None
@@ -1115,7 +1178,8 @@ def _calls(diff: str, side: str, scopes: dict[tuple[str, str], PyScopes] | None 
     Python file parsed on that side (``scopes``, see pinned_python) the calls are its ``ast``
     calls on those lines; elsewhere, ``name(`` in the line's code (_code).  Left out: prose
     files, a Python builtin or keyword called bare, a common standard-library module's own
-    functions (``os.replace``), generic words (``get``, ``run``) and dunders."""
+    functions (``os.replace``), another language's keywords (_keyword) and Go's standard packages'
+    (#499), generic words (``get``, ``run``) and dunders."""
     seen: dict[str, bool] = {}  # name -> whether it is called only in test files so far
     defined: set[str] = set()
     scopes = scopes or {}
@@ -1123,8 +1187,10 @@ def _calls(diff: str, side: str, scopes: dict[tuple[str, str], PyScopes] | None 
     in_hunk = False
     old_ln = new_ln = rem_old = rem_new = 0
 
-    def call(name: str, recv: str, py: bool, test: bool) -> None:
-        if py and ((not recv and (name in _BUILTINS or name in _KEYWORDS)) or recv in _STDLIB):
+    def call(name: str, recv: str, path: str, test: bool) -> None:
+        if path.endswith(_PY) and ((not recv and (name in _BUILTINS or name in _KEYWORDS)) or recv in _STDLIB):
+            return
+        if (not recv and _keyword(name, path)) or (recv in _GO_STDLIB and path.endswith(".go")):
             return
         if name in _SKIP or name in _GENERIC or (name.startswith("__") and name.endswith("__")):
             return
@@ -1154,12 +1220,12 @@ def _calls(diff: str, side: str, scopes: dict[tuple[str, str], PyScopes] | None 
         path = new if side == "+" else old
         if line[0] != side or path.endswith(_PROSE):
             continue
-        py, test = path.endswith(_PY), is_test(path)
+        test = is_test(path)
         index = scopes.get((side, path))
         if index is not None:
             defined.update(index.def_lines.get(ln, ()))
             for name, recv in index.calls.get(ln, ()):
-                call(name, recv, py, test)
+                call(name, recv, path, test)
             continue
         code = _code(line[1:], path)
         if _COMMENT.match(code):
@@ -1171,7 +1237,7 @@ def _calls(diff: str, side: str, scopes: dict[tuple[str, str], PyScopes] | None 
             if _DEF_BEFORE.search(before):
                 continue
             r = _RECEIVER.search(before[:-1]) if before.endswith(".") else None
-            call(c.group(1), r.group(1) if r else "." if before.endswith(".") else "", py, test)
+            call(c.group(1), r.group(1) if r else "." if before.endswith(".") else "", path, test)
     return seen, defined
 
 
@@ -1318,7 +1384,8 @@ def _removed_line_names(code: str, path: str, loads: tuple[str, ...] | None = No
             bound += [w.group() for e in g.split(",") if (w := _HWORD.match(e.strip()))]
     # Not a word after a dot: an attribute of what it follows (``codex-cli.packages.x86_64-linux``
     # uses codex-cli), and a removed call is searched as one (#196).
-    used = [m.group() for m in words.finditer(code) if code[max(0, m.start() - 1):m.start()] != "."]
+    used = [m.group() for m in words.finditer(code)
+            if code[max(0, m.start() - 1):m.start()] != "." and not _keyword(m.group(), path)]
     return bound, attrs, used, local
 
 
@@ -1326,12 +1393,10 @@ def _code_of(text: str, path: str) -> str:
     """One line of ``path`` as code, for the removed names (#299): paths and URLs blanked
     (_unpath), string literals emptied (a Nix file's ``'`` is part of a name) and a trailing
     comment cut; "" for a comment line."""
-    text = _unpath(text)
-    # A ``#`` comment is cut below; a Nix ``// { ... }`` merge is code (antigravity-4).
+    # A ``#`` comment is cut by _uncomment; a Nix ``// { ... }`` merge is code (antigravity-4).
     if not path.endswith(_HASH_COMMENTS) and _COMMENT.match(text):
         return ""
-    code = (_STRING_RS if path.endswith((".rs", ".nix")) else _STRING).sub('""', text)
-    return code.split("#" if path.endswith(_HASH_COMMENTS) else "//", 1)[0]
+    return (_STRING_RS if path.endswith((".rs", ".nix")) else _STRING).sub('""', _unpath(_uncomment(text, path)))
 
 
 def _removed_words(diff: str, scopes: dict[tuple[str, str], PyScopes] | None = None
@@ -1449,8 +1514,11 @@ def removed_names(diff: str, scopes: dict[tuple[str, str], PyScopes] | None = No
     found, _ = _removed_words(diff, scopes)
     out = [(n, b, t) for n, (b, t) in found.items()
            if _specific(n) and n not in _KEYWORDS and n not in _BUILTINS and n not in _STDLIB
-           and n not in _LANG_WORDS and not n.endswith(("-", "'"))]
-    return sorted(out, key=lambda i: (i[2], not i[1]))
+           and n not in _LANG_WORDS and not n.endswith(("-", "'"))
+           # A word of prose, in a multi-line string say, that nothing binds (#499).
+           and (b or n not in _PROSE_WORDS)]
+    # Plain words that are only used after the rest, not left out: one may be a name (#299, #499).
+    return sorted(out, key=lambda i: (i[2], not i[1], not i[1] and _plain(i[0])))
 
 
 # File names that say nothing about what a file holds: a deleted ``default.nix`` or ``README.md``
@@ -1504,6 +1572,9 @@ class Usages:
     loose: dict[str, str] = field(default_factory=dict)
     # Those of ``loose`` whose search for that part failed or ran out of time (codex-4 on PR #494).
     unsearched: set[str] = field(default_factory=set)
+    # A very common changed definition's likelier uses (see narrow): name -> (what was searched,
+    # the hits, whether they are a lower bound).
+    near: dict[str, tuple[str, list[tuple[str, int, str]], bool]] = field(default_factory=dict)
 
 
 def _run_grep(repo: str, env: dict, head: str, flags: list[str], patterns: list[str]
@@ -1733,16 +1804,17 @@ def long_python(repo: str, head: str, paths: list[str]) -> dict[tuple[str, str],
 
 
 def _ranked(u: Usages) -> list[str]:
-    """``u``'s names in the order render gives them room: by priority, constant-like and new
-    names first within one (#186), and of those the identifiers before plain words (#304: a
-    removed line's `owner` before a backticked `base_commit_id`), then fewest hits, then as
-    searched."""
+    """``u``'s names in the order render gives them room: by priority, and within one the plain
+    words that are only read, mentioned or used by a removed line last (#304: a removed line's
+    `owner` before a backticked `base_commit_id`; #499), then constant-like and new names first
+    (#186), then fewest hits, then as searched."""
     index = {n: i for i, n in enumerate(u.names)}
 
     def key(n: str) -> tuple:
         t = u.terms.get(n) or Term(n)
         rank = priority(t)
-        return rank, not t.sharp, rank == KINDS["mentioned"] and _plain(n), len(u.hits.get(n) or []), index[n]
+        weak = t.kind in ("read", "mentioned", "gone_use") and _plain(n)
+        return rank, weak, not t.sharp, len(u.hits.get(n) or []), index[n]
     return sorted(u.names, key=key)
 
 
@@ -1754,6 +1826,8 @@ def _needed_paths(u: Usages, changed: set[str] | frozenset[str] = frozenset()) -
     listed: list[str] = []
     rest: list[str] = []
     for n in _ranked(u):
+        if n in u.near:
+            listed += list(dict.fromkeys(p for p, _, _ in u.near[n][1]))[:PER_SYMBOL]
         hits = sorted(u.hits.get(n) or [], key=lambda h: is_test(h[0]))
         if len(hits) > GENERIC_HITS:
             files: dict[str, int] = {}
@@ -1836,6 +1910,73 @@ def loosen(repo: str, head: str, u: Usages) -> None:
         if run[1]:
             u.cut.add(n)
             u.truncated = True
+
+
+def _homes(diff: str, u: Usages, names: list[str]) -> dict[str, str]:
+    """The file that defines each of ``names`` (changed definitions): one the diff shows it in,
+    else, in a changed file, a hit that defines it."""
+    out: dict[str, str] = {}
+    want = set(names)
+    old = new = ""
+    in_hunk = False
+    for line in diff.split("\n"):
+        if line.startswith("diff --git ") or (not in_hunk and line.startswith(("+++ ", "--- "))):
+            in_hunk = in_hunk and not line.startswith("diff --git ")
+            old, new, _ = _header(line, old, new)
+            continue
+        m = _HUNK.match(line)
+        if m:
+            in_hunk = True
+        text, path = (m.group(5), new) if m else (line[1:], old if line[:1] == "-" else new)
+        if not path.endswith(_PROSE) and any(n in text for n in want):
+            for n in want.intersection(_defs(text, path)):
+                out.setdefault(n, path)
+    files = {f.new for f in _files(diff) if not f.deleted}
+    for n in names:
+        if n not in out:
+            at = next((p for p, _, text in u.hits.get(n) or [] if p in files and n in _defs(text, p)), None)
+            if at:
+                out[n] = at
+    return out
+
+
+def narrow(repo: str, head: str, u: Usages, diff: str) -> None:
+    """The likelier uses of ``u``'s very common changed definitions, in ``u.near`` (#212: a changed
+    `note`, with 320 hits, whose line never reached worker.py's `usages.note(...)`; agreed in
+    t-d7d1b7): the name as its module writes it (a Go file's is its directory), or failing that,
+    for a method or a function called in its own package, its calls.  Two searches at most; a name
+    neither finds, or that there was no time for, has its line as before."""
+    want = [n for n in u.names if len(u.hits.get(n) or []) > GENERIC_HITS and n.isidentifier()
+            and (t := u.terms.get(n) or Term(n)).kind in ("defined", "enclosing") and not t.test]
+    env = snapshot._git_env(repo) if want else None
+    if env is None:
+        return
+    written: dict[str, str] = {}
+    homes = _homes(diff, u, want)
+    for n, path in homes.items():
+        folder, stem = os.path.basename(os.path.dirname(path)), os.path.basename(path).split(".")[0]
+        owner = folder if path.endswith(".go") or stem in ("__init__", "mod", "index") else stem
+        if owner.isidentifier() and owner != n:
+            written[n] = f"{owner}.{n}"
+    found = _grep(repo, env, head, list(dict.fromkeys(written.values()))) if written else None
+    for n, name in written.items() if found else ():
+        hits = [h for h in found[0][name] if not h[0].endswith(_PROSE) and not _COMMENT.match(h[2])]
+        if hits:
+            u.near[n] = (name, hits, found[1])
+    rest = [n for n in want if n not in u.near]
+    run = _run_grep(repo, env, head, ["-E"], [rf"(^|[^A-Za-z0-9_])({'|'.join(rest)})[[:space:]]*\("]) if rest else None
+    if run is None:
+        return
+    rx = {n: re.compile(rf"(?<![A-Za-z0-9_]){n}\s*\(") for n in rest}
+    for n in rest:
+        hits = [(p, ln, text) for p, ln, text in run[0] if n in text and not p.endswith(_PROSE)
+                and not _COMMENT.match(text) and rx[n].search(_code(text, p)) and n not in _defs(text, p)]
+        if hits:
+            # Its own directory's calls first, then its language's: another's `connect(` is another function.
+            home = homes.get(n, "")
+            hits.sort(key=lambda h: (os.path.dirname(h[0]) != os.path.dirname(home),
+                                     os.path.splitext(h[0])[1] != os.path.splitext(home)[1]))
+            u.near[n] = (f"{n}(", hits, run[1])
 
 
 # The hits are repository text: fenced and labelled as data, like the diff (#117 review).
@@ -1993,23 +2134,33 @@ def render(u: Usages, limit: int = MAX_CHARS, per_symbol: int = PER_SYMBOL,
                 lines.append(f"  [... {len(hits) - k} more at {_lines_at(hits[k:], mark, enclosing=enclosing)}]")
             return "\n".join(lines)
         if len(hits) > GENERIC_HITS:
-            # Settled with codex in t-dbc240, over all that reviewers said of such names, which
-            # pulls both ways. Weigh a new report against these before changing it: say where they
-            # are (#186, twice), the changed files' lines first and a changed function's callers
-            # (#212, twice), and in a discussion, whose names are all mentioned (t-977f48,
-            # t-be30c1); against: a 454-hit `prompt` (#212), and lines of noise for `open`, `host`
-            # (#488). So in a review a name the change only reads or a note only names shows its
-            # lines in the changed files, or with none there, shares one line with the others.
+            # Settled with codex and antigravity in t-d7d1b7 (first, without antigravity, in
+            # t-dbc240), over all that reviewers said of such names, which pulls both ways. Weigh a
+            # new report against these before changing it: say where they are (#186, twice), the
+            # changed files' lines first and a changed function's callers (#212, twice), and in a
+            # discussion, whose names are all mentioned (t-977f48, t-be30c1); against: a 454-hit
+            # `prompt` (#212), and lines of noise for `open`, `host` (#488), `would` (t-b4b7d0) and
+            # `Before` (t-af55d0). So in a review a plain word the change only reads or a note only
+            # names, new to the diff or not, shows its lines in the changed files, or with none
+            # there, shares one line with the others; an identifier or a constant keeps its line.
             busiest = sorted(files, key=lambda p: -files[p])[:6]
             most = ("most in " + ", ".join(f"{mark(p)} ({files[p]})" for p in busiest)
                     + (f" and {len(files) - 6} more files" if len(files) > 6 else "")
                     # and a few lines to start reading at (codex-3)
                     + "; first at ")
             where[n] = most + _lines_at(hits, mark, SAMPLE_CHARS, busiest=True, changed=changed, enclosing=enclosing)
+            lead = ""
+            if n in u.near:  # a changed definition's likelier uses first (see narrow)
+                name, near, bound = u.near[n]
+                what = (f"written {name}{')' if name.endswith('(') else ''}: {'at least ' if bound else ''}"
+                        f"{_plural(len(near), 'hit')} in {_plural(len({p for p, _, _ in near}), 'file')} at ")
+                lead = what + _lines_at(near, mark, SAMPLE_CHARS) + "; "
+                where[n] = what + _lines_at(near, mark, enclosing=enclosing) + "; of all, " + where[n]
             short[n] = full[n] = sample[n] = f"{head}: too common to list; {where[n]}"
-            plain[n] = f"{head}: too common to list; {most}" + _lines_at(hits, mark, SAMPLE_CHARS, busiest=True,
-                                                                        changed=changed)
-            if mentioned_as is None and t.kind in ("read", "mentioned") and not t.sharp and within is not None:
+            plain[n] = f"{head}: too common to list; {lead}{'of all, ' if lead else ''}{most}" + _lines_at(
+                hits, mark, SAMPLE_CHARS, busiest=True, changed=changed)
+            if (mentioned_as is None and t.kind in ("read", "mentioned") and within is not None
+                    and _plain(n) and not n.isupper()):
                 here = [h for h in hits if h[0] in within]
                 if not here:
                     top = busiest[0]
@@ -2486,6 +2637,7 @@ def note(repo: str, head: str, diff: str, readable: frozenset[str] | set[str] | 
         return "", False, False
     u.terms = {t.pattern: t for t in found}
     loosen(repo, head, u)
+    narrow(repo, head, u, raw)
     defs, defs_cut = definitions(repo, head, called)
     if extra and len(defs) < MAX_CALLEES:
         more, more_cut = definitions(repo, head, [n for n in extra if n not in defs])
@@ -2496,7 +2648,7 @@ def note(repo: str, head: str, diff: str, readable: frozenset[str] | set[str] | 
             defs[n] = sorted(defs[n], key=lambda w: q not in w[0])
     if not u.names and not defs and not defs_cut and not outlined and not _paths(files or ()):
         return "", False, False
-    shown = ([p for hs in u.hits.values() for p, _, _ in hs] + [p for ws in defs.values() for p, _, _ in ws[:DEF_HITS]]
+    shown = ([p for hs in u.hits.values() for p, _, _ in hs] + [p for _, hs, _ in u.near.values() for p, _, _ in hs] + [p for ws in defs.values() for p, _, _ in ws[:DEF_HITS]]
              + outlined_paths)
     outside = readable is not None and any(p not in readable for p in shown)
     if known is not None:  # only once the outline is sure to be shown
