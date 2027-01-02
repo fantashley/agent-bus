@@ -82,6 +82,9 @@ class Deps:
     store: str = ""        # pnpm's store beside the lockfile, by its path in the checkout
     reach: set[str] = field(default_factory=set)  # the directories of it that this one's links lead to
     workspace: list[tuple[str, str]] = field(default_factory=list)  # (link in dir, path in the head)
+    # The packages the head's lockfile lists that aren't installed (#493), by their path in the
+    # checkout: all of them, those outside ``dir`` too.
+    missing: tuple[str, ...] = ()
     reason: str = ""
 
 
@@ -136,9 +139,14 @@ def _packages(text: bytes, what: str) -> dict[str, dict]:
     raise Skip(f"{what} has no list of packages agent-bus can read (npm 7 or later writes one)")
 
 
-def npm_mismatch(head: bytes, record: bytes, lockfile: str) -> str | None:
-    """How what npm installed (``node_modules/.package-lock.json``) differs from the head's
-    lockfile, or None.  A package the lockfile marks optional may be missing: npm skips one for
+# How many packages may be missing from an install that otherwise matches the head (#493).
+MAX_MISSING = 20
+
+
+def npm_mismatch(head: bytes, record: bytes, lockfile: str) -> tuple[str | None, tuple[str, ...]]:
+    """(How what npm installed (``node_modules/.package-lock.json``) differs from the head's
+    lockfile, or None; the packages that are missing when that is all, at most MAX_MISSING, #493:
+    the rest can be used, where ``stand_in`` finds no other in a missing one's place.)  A package the lockfile marks optional may be missing: npm skips one for
     another platform.  One that came inside another's tarball (``inBundle``) may be in the record
     alone: npm's lockfile often names only the package that brought it, whose integrity covers it (#471)."""
     want, have = _packages(head, f"the head's {lockfile}"), _packages(record, "npm's install record")
@@ -163,11 +171,45 @@ def npm_mismatch(head: bytes, record: bytes, lockfile: str) -> str | None:
     differs = sorted(k for k, v in have.items()
                      if not (same(want[k], v) if k in want else v.get("inBundle") and bundled(k)))
     missing = sorted(k for k, v in want.items() if k not in have and not v.get("optional"))
-    if not (differs or missing):
-        return None
+
+    if not differs and len(missing) <= MAX_MISSING and all(
+            _plain(k) and "node_modules" in k.split("/")[:-1] for k in missing):
+        return None, tuple(missing)
     first = (differs or missing)[0]
     return (f"what is installed isn't what the head's {lockfile} says: {len(differs)} packages differ and "
-            f"{len(missing)} are missing, e.g. {_name(first)}")
+            f"{len(missing)} are missing, e.g. {_name(first)}"), ()
+
+
+def _plain(path: str) -> bool:
+    """Whether a package's path in a lockfile is one below the lockfile: no "..", empty or absolute part."""
+    return all(part not in ("", ".", "..") for part in path.split("/")) and "\0" not in path
+
+
+def _there(root: str, rel: str) -> bool:
+    """Whether ``root`` has ``rel``, looked up only inside it: a directory of the head may be a link
+    out of it, and the path comes from the head's lockfile (codex-4 on PR #497)."""
+    parent = os.path.realpath(os.path.join(root, os.path.dirname(rel)))
+    return _plain(rel) and _within(parent, os.path.realpath(root)) and os.path.lexists(os.path.join(root, rel))
+
+
+def _place(path: str) -> tuple[str, str]:
+    """(what has the ``node_modules`` a package's ``path`` is in, or ""; ``node_modules/<name>``)."""
+    parts = path.split("/")
+    at = len(parts) - 2 - parts[-2::-1].index("node_modules")  # the last one before the package's name
+    return "/".join(parts[:at]), "/".join(parts[at:])
+
+
+def stand_in(path: str, there: Callable[[str], bool]) -> str | None:
+    """The package code would silently get in the place of the missing one at ``path``, or None: Node
+    takes one of the same name from any node_modules further up.  ``there``: whether a reviewer's copy
+    of the head will have that path, from whichever directory or lockfile (codex-2 on PR #497)."""
+    above, name = _place(path)
+    while above:
+        above = above.rpartition("/")[0]
+        other = f"{above}/{name}" if above else name
+        if there(other):
+            return other
+    return None
 
 
 def npm_tree(top: str, d: Deps, record: bytes, checkout: str, links: list[str]) -> None:
@@ -216,27 +258,27 @@ def npm_tree(top: str, d: Deps, record: bytes, checkout: str, links: list[str]) 
 RECORDED = ("package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml")
 
 
-def _installed(lockfile: str, head: bytes, checkout: str) -> tuple[str, bytes]:
+def _installed(lockfile: str, head: bytes, checkout: str) -> tuple[str, bytes, tuple[str, ...]]:
     """(which install record shows that the head's lockfile ``head`` is what was installed in
     ``checkout``, as ``Deps.checked``; the bytes that showed it, to be read again once the copy is
-    made).  By the lockfile's name: npm's and pnpm's installs leave a record, which must agree.  For any other
+    made; the packages that are missing, ``npm_mismatch``'s).  By the lockfile's name: npm's and pnpm's installs leave a record, which must agree.  For any other
     the checkout's own lockfile must be the head's, which says nothing about what is installed."""
     where, name = os.path.split(lockfile)
     if name in ("package-lock.json", "npm-shrinkwrap.json"):
         record = _read(checkout, os.path.join(where, "node_modules", ".package-lock.json"), "npm's install record")
-        why = npm_mismatch(head, record, lockfile)
+        why, missing = npm_mismatch(head, record, lockfile)
         if why:
             raise Skip(why)
-        return "npm", record
+        return "npm", record, missing
     if name == "pnpm-lock.yaml":
         record = _read(checkout, os.path.join(where, "node_modules", ".pnpm", "lock.yaml"), "pnpm's install record")
         if record.replace(b"\r\n", b"\n").strip() != head.replace(b"\r\n", b"\n").strip():
             raise Skip(f"what is installed isn't what the head's {lockfile} says (pnpm's install record differs)")
-        return "pnpm", record
+        return "pnpm", record, ()
     own = _read(checkout, lockfile, f"the checkout's {lockfile}")
     if own != head:
         raise Skip(f"the checkout's {lockfile} isn't the head's")
-    return "", own
+    return "", own, ()
 
 
 # ---------------------------------------------------------------- the copy
@@ -594,7 +636,7 @@ def _collect(repo: str, head: str, wanted: list[dict], masked: list[str], copy: 
     """``publish``'s copies, made by ``copy`` at its ``top``."""
     top, checkout, head = copy.top, os.path.realpath(repo), os.path.realpath(head)
     out = [Deps(dir=w["dir"], lockfile=w["lockfile"]) for w in wanted]
-    records: dict[str, tuple[bytes, str, bytes]] = {}
+    records: dict[str, tuple[bytes, str, bytes, tuple[str, ...]]] = {}
     trees: dict[str, _Tree] = {}
 
     for d in out:
@@ -604,12 +646,18 @@ def _collect(repo: str, head: str, wanted: list[dict], masked: list[str], copy: 
                 lock = _read(head, d.lockfile, f"the head's {d.lockfile}")
                 records[d.lockfile] = (lock, *_installed(d.lockfile, lock, checkout))
             d.checked = records[d.lockfile][1]
+            d.missing = tuple(os.path.join(os.path.dirname(d.lockfile), k) for k in records[d.lockfile][3])
             trees[d.dir] = copy.tree(d)
             d.path = os.path.join(top, d.dir)
         except Skip as e:  # nothing of it is there: ``tree`` leaves nothing when it fails
             d.reason = str(e)
         except OSError as e:
             d.reason = f"it could not be copied ({e.strerror or e})"
+
+    def refuse(d: Deps, why: str) -> None:
+        d.reason, d.path = why, None
+        copy.forget(d, d.reach - {s for o in out if o.path for s in o.reach})
+
     for d in out:  # an install that ran meanwhile may have left a mix of both
         if d.path:
             try:
@@ -619,8 +667,41 @@ def _collect(repo: str, head: str, wanted: list[dict], masked: list[str], copy: 
                 if d.checked == "npm":
                     npm_tree(top, d, records[d.lockfile][2], checkout, trees[d.dir].links)
             except Skip as e:
-                d.reason, d.path = str(e), None
-                copy.forget(d, d.reach - {s for o in out if o.path for s in o.reach})
+                refuse(d, str(e))
+
+    def has(o: Deps, rel: str) -> bool:
+        return bool(o.path) and _within(rel, o.dir) and (_there(top, rel) or rel in trees[o.dir].links)
+
+    def holder(rel: str) -> Deps | None:
+        return next((o for o in out if has(o, rel)), None)
+
+    def stood_in() -> list[tuple[Deps, str, str, str]]:
+        """(The directory to leave out, the missing package, what stands in for it, the lockfile) for
+        each missing package that something in a reviewer's copy would load another one for."""
+        found = []
+        for d in out:
+            for path in d.missing if d.path else ():
+                by = _place(path)[0]
+                user = holder(by) if "node_modules" in by.split("/") else None
+                if "node_modules" in by.split("/") and user is None and not _there(head, by):
+                    continue  # it belonged to a package that is missing itself: nobody loads it
+                other = stand_in(path, lambda rel: _there(head, rel) or holder(rel) is not None)
+                if other is None:
+                    continue
+                had = holder(other)
+                # The one with the package that would load it; for the head's own code, the one it would
+                # get it from, if that is this install's, else the one that lacks it.
+                found.append((user or (had if had and had.lockfile == d.lockfile else None)
+                              or next((o for o in out if o.path and _within(path, o.dir)), d), path, other, d.lockfile))
+        return found
+
+    # Only once it is settled what else isn't given, and one at a time from the top down, as what
+    # stands in is always further up: a directory that isn't given keeps no other out, whatever
+    # their order (antigravity-1 and codex-5 on PR #497).
+    while found := stood_in():
+        d, path, other, lockfile = min(found, key=lambda f: (f[0].dir.count("/"), f[0].dir, f[1]))
+        refuse(d, f"{_name(path)}, which the head's {lockfile} lists, isn't installed, and code would get "
+                  f"{_name(other)} in its place")
     given = [d for d in out if d.path]
     told: set[str] = set()
     for d in given:  # what a package shared by several holds is told with the first that is given

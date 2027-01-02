@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -435,7 +436,6 @@ def test_what_is_never_shown_isnt_in_pnpms_store_either(tree, env, monorepo):
 @pytest.mark.parametrize("change, reason", [
     ({"node_modules/foo": {**FOO, "version": "0.9.0"}}, "1 packages differ and 0 are missing, e.g. node_modules/foo"),
     ({"node_modules/foo": {**FOO, "integrity": "sha512-z"}}, "1 packages differ"),
-    ({"node_modules/foo": None}, "0 packages differ and 1 are missing, e.g. node_modules/foo"),
     ({"node_modules/extra": FOO}, "e.g. node_modules/extra"),
     ({"packages/a/node_modules/foo": FOO}, "e.g. packages/a/node_modules/foo"),  # a nested install counts
     ({"node_modules/foo": {k: v for k, v in FOO.items() if k != "integrity"}}, "1 packages differ"),
@@ -500,7 +500,154 @@ def test_nothing_in_the_slot_is_writable(tree):
 
 def test_a_dev_dependency_that_is_optional_elsewhere_must_be_installed(tree):
     write(tree[1] / "package-lock.json", lock({**LOCK, "node_modules/z": {"version": "1.0.0", "devOptional": True}}))
-    assert "1 are missing, e.g. node_modules/z" in publish(tree)[0].reason
+    assert publish(tree)[0].missing == ("node_modules/z",)
+
+
+def test_a_few_missing_packages_dont_keep_the_rest_out(tree):
+    """#493: an older head lists a package the checkout has dropped since."""
+    def given(**more):
+        write(tree[1] / "package-lock.json", lock({**LOCK, **more}))
+        snapshot._empty(tree[2].path)
+        return publish(tree)[0]
+    z = {"version": "1.0.0", "integrity": "sha512-z"}
+    d = given(**{"node_modules/z": z, "node_modules/foo/node_modules/@s/y": z})
+    assert d.path and d.checked == "npm" and not d.reason
+    assert d.missing == ("node_modules/foo/node_modules/@s/y", "node_modules/z")
+    assert os.path.exists(f"{d.path}/foo/package.json")
+    assert given().missing == ()
+    # A missing one whose importers would get another version from further up is no small gap.
+    for k in ("node_modules/@x/y/node_modules/foo", "packages/a/node_modules/foo"):
+        d = given(**{k: {**FOO, "version": "2.0.0"}})
+        assert d.path is None and d.reason.endswith("isn't installed, and code would get node_modules/foo in its place")
+        assert k in d.reason and os.listdir(tree[2].path) == []
+    # Nothing is lost of one missing elsewhere under the same lockfile: the reviewer is told of it.
+    assert given(**{"packages/a/node_modules/z": z}).missing == ("packages/a/node_modules/z",)
+    # One that differs leaves it all out, as before, and so do many missing ones.
+    assert "1 packages differ and 1 are missing" in given(**{"node_modules/z": z, "node_modules/foo": {**FOO, "version": "9"}}).reason
+    many = {f"node_modules/m{i}": z for i in range(deps.MAX_MISSING + 1)}
+    assert f"{len(many)} are missing" in given(**many).reason
+    many.popitem()
+    assert len(given(**many).missing) == deps.MAX_MISSING
+
+
+@pytest.mark.parametrize("missing, other", [
+    ("node_modules/bar/node_modules/@my-node_modules/foo", "node_modules/@my-node_modules/foo"),
+    ("node_modules/a/node_modules/b/node_modules/c", "node_modules/a/node_modules/c"),
+    ("app/web/node_modules/@s/x", "node_modules/@s/x"),
+    ("node_modules/a/node_modules/@s/node_modules", "node_modules/@s/node_modules"),  # a package's own name
+    ("node_modules/@s/node_modules", None),
+    ("node_modules/x", None), ("node_modules/a/node_modules/x", None)])
+def test_what_node_would_load_in_a_missing_packages_place(missing, other):
+    near = {"node_modules", "node_modules/foo", "node_modules/a/x", "x", "a/node_modules/x"}
+    assert deps.stand_in(missing, lambda p: p in near | {other}) == other
+
+
+def test_a_missing_package_isnt_stood_in_for_by_another_lockfiles(tree, monkeypatch):
+    """codex-2 on PR #497: the app's own install lacks foo 2, and the root's has foo 1 above it."""
+    repo, head, slot = tree
+    app = {"dir": "app/node_modules", "lockfile": "app/package-lock.json"}
+    z = {"version": "1.0.0", "integrity": "sha512-z"}
+    listed = {"": {"name": "app"}, "node_modules/z": z}
+    write(repo / "app" / "node_modules" / ".package-lock.json", installed(listed))
+    write(repo / "app" / "node_modules" / "z" / "package.json", '{"version": "1.0.0"}')
+    write(head / "app" / "package-lock.json", lock({**listed, "node_modules/foo": {**FOO, "version": "2.0.0"}}))
+    root, own = publish(tree, NODE, app)
+    assert root.path and own.path is None and "app/node_modules/foo" in own.reason
+    assert not os.path.exists(os.path.join(os.path.dirname(root.path), "app", "node_modules", "z"))
+    snapshot._empty(slot.path)
+    [own] = publish(tree, app)  # without the root's nothing stands in for it
+    assert own.path and own.missing == ("app/node_modules/foo",)
+    snapshot._empty(slot.path)
+    write(head / "node_modules" / "foo" / "index.js", "tracked")  # the head has one of its own
+    [own] = publish(tree, app)
+    assert own.path is None and "would get node_modules/foo in its place" in own.reason
+
+
+@pytest.mark.parametrize("app_first", [True, False])
+def test_a_directory_that_isnt_given_stands_in_for_nothing(tree, app_first):
+    """antigravity-1 on PR #497: whatever the order the directories are listed in."""
+    repo, head, _ = tree
+    app = {"dir": "app/node_modules", "lockfile": "app/package-lock.json"}
+    write(repo / "app" / "node_modules" / ".package-lock.json", installed({"node_modules/z": FOO}))
+    write(repo / "app" / "node_modules" / "z" / "package.json", '{"version": "1.0.0"}')
+    write(head / "app" / "package-lock.json", lock({"node_modules/z": FOO, "node_modules/foo": {**FOO, "version": "2.0.0"}}))
+    write(repo / "node_modules" / "foo" / "package.json", '{"version": "0.9.0"}')  # not what npm's record says
+    given = {d.dir: d for d in publish(tree, *([app, NODE] if app_first else [NODE, app]))}
+    assert given["node_modules"].path is None and "isn't what is installed" in given["node_modules"].reason
+    assert given["app/node_modules"].path and given["app/node_modules"].missing == ("app/node_modules/foo",)
+
+
+@pytest.mark.parametrize("root_first", [True, False])
+def test_one_lockfiles_directories_are_judged_apart(tree, root_first):
+    repo, head, _ = tree
+    nested = {"dir": "packages/a/node_modules", "lockfile": "package-lock.json"}
+    have = {**LOCK, "packages/a/node_modules/w": FOO, "packages/a/node_modules/x": FOO}
+    write(repo / "node_modules" / ".package-lock.json", installed(have))
+    for name in "wx":
+        write(repo / "packages" / "a" / "node_modules" / name / "package.json", '{"version": "1.0.0"}')
+    write(head / "package-lock.json", lock({**have, "packages/a/node_modules/x/node_modules/w": {**FOO, "version": "2.0.0"}}))
+    given = {d.dir: d for d in publish(tree, *([NODE, nested] if root_first else [nested, NODE]))}
+    assert given["packages/a/node_modules"].path is None and given["node_modules"].path
+
+
+def test_a_directory_isnt_refused_for_a_package_only_another_one_would_load(tree):
+    """codex-5 on PR #497: bar, in packages/a's own, is all that would load packages/node_modules' foo."""
+    repo, head, _ = tree
+    nested = {"dir": "packages/a/node_modules", "lockfile": "package-lock.json"}
+    third = {"dir": "packages/node_modules", "lockfile": "packages/package-lock.json"}
+    have = {**{k: v for k, v in LOCK.items() if k != "node_modules/foo"}, "packages/a/node_modules/bar": FOO}
+    shutil.rmtree(repo / "node_modules" / "foo")
+    (repo / "node_modules" / ".bin" / "foo").unlink()
+    write(repo / "node_modules" / ".package-lock.json", installed(have))
+    write(repo / "packages" / "a" / "node_modules" / "bar" / "package.json", '{"version": "1.0.0"}')
+    write(head / "package-lock.json", lock({**have, "packages/a/node_modules/bar/node_modules/foo": {**FOO, "version": "2.0.0"}}))
+    write(repo / "packages" / "node_modules" / ".package-lock.json", installed({"node_modules/foo": FOO}))
+    write(repo / "packages" / "node_modules" / "foo" / "package.json", '{"version": "1.0.0"}')
+    write(head / "packages" / "package-lock.json", lock({"node_modules/foo": FOO}))
+    for order in ([NODE, nested, third], [third, nested, NODE], [nested, NODE, third]):
+        snapshot._empty(tree[2].path)
+        given = {d.dir: d for d in publish(tree, *order)}
+        assert given["node_modules"].path and given["packages/node_modules"].path
+        assert "packages/node_modules/foo in its place" in given["packages/a/node_modules"].reason
+
+
+@pytest.mark.parametrize("key", ["node_modules/../../canary", "node_modules//canary", "/node_modules/canary",
+                                 "x/../../node_modules/canary", "node_modules/./canary", "node_modules", "x/node_modules"])
+def test_a_lockfile_path_that_leads_elsewhere_is_never_looked_up(tree, monkeypatch, key):
+    """codex-4 on PR #497: the head's lockfile is the change's own, so nobody reviewed it yet."""
+    write(tree[1] / "package-lock.json", lock({**LOCK, key: {"version": "1.0.0"}}))
+    monkeypatch.setattr(deps, "_there", lambda *a: pytest.fail("looked up"))
+    [d] = publish(tree)
+    assert d.path is None and "0 packages differ and 1 are missing" in d.reason
+
+
+def test_nothing_is_looked_up_through_a_link_out_of_the_head(tree, env):
+    outside = env["tmp"] / "outside"
+    write(outside / "node_modules" / "z" / "package.json", "{}")
+    (tree[1] / "out").symlink_to(outside)
+    assert not deps._there(str(tree[1]), "out/node_modules/z") and not deps._there(str(tree[1]), "../outside")
+    assert deps._there(str(tree[1]), "packages/a/index.js") and deps._there(str(tree[1]), "out")
+    write(tree[1] / "package-lock.json", lock({**LOCK, "out/b/node_modules/z": {"version": "1.0.0"}}))
+    assert publish(tree)[0].missing == ("out/b/node_modules/z",)  # nothing known to stand in for it
+
+
+def test_a_missing_packages_own_dependencies_are_nobodys(tree):
+    z = {"version": "1.0.0", "integrity": "sha512-z"}
+    write(tree[1] / "package-lock.json", lock({**LOCK, "node_modules/z": z,
+                                               "node_modules/z/node_modules/foo": {**FOO, "version": "2.0.0"}}))
+    [d] = publish(tree)
+    assert d.path and d.missing == ("node_modules/z", "node_modules/z/node_modules/foo")
+
+
+def test_the_prompt_names_what_isnt_installed(tree):
+    d = deps.Deps(dir="node_modules", lockfile="package-lock.json", path="/slot/d/node_modules", checked="npm",
+                  missing=("node_modules/z", "node_modules/@s/y"))
+    worker = SimpleNamespace(installed_deps=lambda snap: [d])
+    for brief in (False, True):
+        text = " ".join(Worker.commands_deps(worker, None, brief).split())
+        assert "2 of the packages it lists are NOT installed (node_modules/z, node_modules/@s/y): code that imports" in text
+    d.missing = ()
+    assert "NOT installed" not in Worker.commands_deps(worker, None)
 
 
 @pytest.mark.parametrize("change", [
@@ -767,7 +914,7 @@ def test_an_antigravity_turn_may_read_their_copy(env, no_spawn, monkeypatch, tur
     opt_in(env, review_deps=[NODE])
     offline(env)
     monkeypatch.setattr(peers.AntigravityAdapter, "commands_unavailable", lambda self: None)
-    monkeypatch.setattr(deps, "_installed", lambda *a: ("pnpm", b""))
+    monkeypatch.setattr(deps, "_installed", lambda *a: ("pnpm", b"", ()))
     monkeypatch.setattr(deps, "_read", lambda *a: b"")
     install(env["repo"])
     _, by = run_agy(env, monkeypatch)
