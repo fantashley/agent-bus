@@ -48,6 +48,7 @@ def test_trailing_comments_do_not_introduce_symbols():
     # Each language's own (codex-2, codex-3).
     ("a.nix", "x = /* type Ghost */ pkgs.a; # c", "x =                  pkgs.a; "),
     ("a.nix", "// { x = lib.myHelper; }", "// { x = lib.myHelper; }"),
+    ("a.nix", " * type Ghost or cfg.hidden_name or fake_call()", ""),  # codex-9
     ("a.rb", "x=1# c foo.bar()", "x=1"),
     ("a.sh", 'echo "ok"#literal; name=value', 'echo "ok"#literal; name=value'),
     ("a.sh", "run_it;# c", "run_it;"),
@@ -91,6 +92,23 @@ def test_a_word_that_is_also_a_name_is_kept_where_it_is_one(tmp_path):  # codex-
         "async", "of", "CHECK", "go_on"]
     assert usages.callees(diff("a.ts", "const f = async (x: A): B => 1")) == []
     assert usages.callees(diff("a.c", "new(x); catch(x); switch (x)")) == ["new", "catch"]
+
+
+@pytest.mark.parametrize("path, line, called", [
+    ("a.ts", "const f = async (x) => async(x)", ["async"]),
+    ("a.ts", "for (const x of xs) of(x);", ["of"]),
+    ("a.ts", "for (const x of of(y)) {", ["of"]),
+    ("a.ts", "for await (const [a, b] of (xs)) {", []),
+    ("a.go", "if level == MAX { CHECK(x) }", ["CHECK"]),
+    ("a.ts", "CHECK (x)", ["CHECK"]),
+    ("a.go", "WHERE id IN (", []),
+    ("a.go", "AND NOT EXISTS (", []),
+    ("a.go", "), live AS (", []),
+    ("a.ts", "return IN (x)", ["IN"]),
+    ("a.go", "VALUES ($1, count_up($2))", ["count_up"]),
+])
+def test_each_word_is_judged_where_it_is(path, line, called):  # codex-4 again
+    assert usages.callees(diff(path, line)) == called
 
 
 def test_a_nix_merge_and_a_doc_block_are_told_apart():  # codex-3
@@ -234,6 +252,18 @@ def test_a_qualified_mention_is_looked_up_with_the_identifiers(tmp_path):  # ant
     _, head, _ = change(tmp_path, {"lib.ts": defs, "snapshot.ts": "function ensure() {}\nsnapshot.ensure()\n"}, {})
     d = diff("a.ts", *(f"call_{i}()" for i in range(19)), "x = y.owner")
     assert "ensure: snapshot.ts:1" in usages.note(str(tmp_path / "r"), head, d, None, ["snapshot.ensure"])[0]
+
+
+@pytest.mark.parametrize("use, lead", [
+    ("pkg.usages.note()", "usages.note"),  # codex-10
+    ('text = f"{usages.note()}"', "usages.note"),  # codex-11
+    ('text = f"n: {note()}"', "note()"),
+])
+def test_a_full_path_and_an_interpolated_call_are_uses(tmp_path, use, lead):
+    line = near(tmp_path, {"pkg/usages.py": "def note():\n    return 1\n",
+                           "src/b.py": "x = '{usages.note()}'\ny = f\"{{note()}} {d['usages.note']}\"\n", "src/c.py": use + "\n"},
+                {"pkg/usages.py": "def note():\n    return 2\n"})
+    assert line.endswith(f"written {lead}: 1 hit in 1 file at src/c.py:1")
 
 
 def test_a_comment_or_string_that_names_it_is_no_caller(tmp_path):  # codex-8

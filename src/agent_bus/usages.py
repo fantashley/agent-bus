@@ -312,11 +312,12 @@ _CALL_WORDS = {
     ".nix": frozenset({"assert", "else", "import", "in", "inherit", "let", "or", "rec", "then", "with"}),
     ".rb": frozenset({"case", "elsif", "super", "unless", "until", "when", "yield"}),
 }
-# JavaScript's that are names too: ``async`` is one but before an arrow function, ``of`` but in a for.
-_JS_ARROW = re.compile(r"\basync\s*(?=\([^()]*(?:\([^()]*\)[^()]*)*\)\s*(?::[^=]*)?=>)")
-_JS_OF = re.compile(r"\bfor\b[^;]*?\sof\b")
-# SQL's, in either case in a .sql file, and in capitals on a line that reads as SQL (_sql) where SQL
-# sits in a string that a line alone doesn't show.  Not in C, where `CHECK(...)` is a macro.
+# JavaScript's that are names too, by what is around each: ``async`` is a keyword only before an
+# arrow function's parameters, ``of`` only once in a for's head.
+_JS_ARROW = re.compile(r"async\s*\([^()]*(?:\([^()]*\)[^()]*)*\)\s*(?::[^=()]*)?=>")
+_JS_OF = re.compile(r"\bfor\s*(?:await\s*)?\((?:(?!\sof\s)[^;()])*\s$")
+# SQL's, in either case in a .sql file, and in capitals on a line only SQL can be (_SQL_LINE) where
+# SQL sits in a string that a line alone doesn't show.  Not in C, where `CHECK(...)` is a macro.
 _SQL_WORDS = frozenset("""
     all and any array as avg between by case cast check coalesce conflict count cross delete desc distinct else
     end except exists filter from full group having in index inner insert intersect into is join key left like
@@ -325,25 +326,32 @@ _SQL_WORDS = frozenset("""
 _SQL_IN = (".go", ".js", ".jsx", ".mjs", ".ts", ".tsx", ".py", ".rs", ".java", ".kt", ".cs", ".php", ".rb")
 
 
-_SQL_START = re.compile(r"\s*([A-Z]+)(?:\s|$)")
-_CAPITALS = re.compile(r"\b[A-Z]{2,}\b")
+# Two of SQL's words side by side, a clause's word before a name, ``x AS (``, or a ``$1``: no code has these.
+# ``CHECK(x)``, ``CHECK (x)`` or ``MAX { CHECK(x) }`` may be code, and stay (codex-4 on PR #500).
+_SQL_LINE = re.compile(rf"\b(?:{'|'.join(w.upper() for w in sorted(_SQL_WORDS))})\s+"
+                       rf"(?:{'|'.join(w.upper() for w in sorted(_SQL_WORDS))})\b"
+                       r"|\b(?:SELECT|FROM|WHERE|AND|OR|JOIN|INTO|UPDATE|SET|BY|ON|HAVING|RETURNING|WITH)\s+[a-z_*]"
+                       r"|[\w)](?<!\breturn)\s+(?:AS|IN)\s+\("
+                       r"|(?<![\w$])\$\d")
 
 
-def _keywords(code: str, path: str) -> Callable[[str], bool]:
-    """Whether a name on its own in ``code``, a line of ``path`` as code, is a word of its language
-    rather than a name.  Only for a line that wasn't parsed: a parsed call is one (codex-4 on PR #500)."""
+def _keywords(code: str, path: str) -> Callable[[str, int], bool]:
+    """Whether a name on its own at a column of ``code``, a line of ``path`` as code, is a word of its
+    language there rather than a name.  Only for a line that wasn't parsed: a parsed call is one
+    (codex-4 on PR #500)."""
     if path.endswith(".sql"):
-        return lambda name: name.lower() in _SQL_WORDS
+        return lambda name, at: name.lower() in _SQL_WORDS
     words = _CALL_WORDS.get(os.path.splitext(path)[1], frozenset())
-    if path.endswith(_JS) and len(code) < 10_000:  # the patterns below can look ahead from every word
-        words = words | {w for w, rx in (("async", _JS_ARROW), ("of", _JS_OF)) if w in code and rx.search(code)}
-    if path.endswith(_SQL_IN):
-        # As SQL's: two of its words on the line, or one that starts it and isn't written as a call.
-        sql = {w for w in _CAPITALS.findall(code) if w.lower() in _SQL_WORDS}
-        first = _SQL_START.match(code)
-        if len(sql) > 1 or (first and first.group(1) in sql):
-            words = words | sql
-    return words.__contains__
+    sql = path.endswith(_SQL_IN) and _SQL_LINE.search(code) is not None
+    js = path.endswith(_JS)
+
+    def word(name: str, at: int) -> bool:
+        if js and name == "async":  # only so far on each side: a long line is scanned once
+            return _JS_ARROW.match(code[at:at + 400]) is not None
+        if js and name == "of":
+            return _JS_OF.search(code[max(0, at - 200):at]) is not None
+        return name in words or (sql and name.isupper() and name.lower() in _SQL_WORDS)
+    return word
 
 
 _PY_DEF = re.compile(r"\s*(?:async\s+)?(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]*)")
@@ -410,6 +418,7 @@ def _mask(text: str, path: str) -> str:
 _BLOCK = r"/\*.*?(?:\*/|$)"
 _QUOTED = r"""(?P<q>"{3}|'{3}|["'`])(?:\\.|(?!(?P=q)).)*(?:(?P=q)|$)"""
 _QUOTED_RS = r"""(?P<q>["`])(?:\\.|(?!(?P=q)).)*(?:(?P=q)|$)"""
+_NIX_DOC = re.compile(r"\s*\*(?:\s|$)")
 _WORD_START = (".sh", ".bash", ".zsh", ".yml", ".yaml")
 _DASHED = (".sql", ".lua", ".hs", ".elm")
 
@@ -429,6 +438,8 @@ def _uncomment(text: str, path: str) -> str:
     "" for a comment line, a doc block's ``* ...`` included (#175)."""
     if path.endswith(_HASH_COMMENTS):
         scan = _SCAN_NIX if path.endswith(".nix") else _SCAN_WORD if path.endswith(_WORD_START) else _SCAN_HASH
+        if scan is _SCAN_NIX and _NIX_DOC.match(text):  # not its ``//`` merge (codex-9 on PR #500)
+            return ""
     elif _COMMENT.match(text):
         return ""
     else:
@@ -1210,6 +1221,19 @@ def _code(text: str, path: str) -> str:
     return _mask(_uncomment(text, path), path)
 
 
+# What a string literal interpolates (codex-11 on PR #500): an f-string's ``{...}``, and the
+# ``${...}`` or ``#{...}`` of other languages.
+_F_STRING = re.compile(r"""(?<![A-Za-z0-9_])(?:[fF][rR]?|[rR][fF])["']""")
+_F_PART, _PART = re.compile(r"(?<!\{)\{([^{}]+)\}"), re.compile(r"[$#]\{([^{}]+)\}")
+
+
+def _runs(text: str, path: str) -> str:
+    """_code, and after it the code that the line's strings interpolate."""
+    bare = _uncomment(text, path)
+    part = (_F_PART if _F_STRING.search(bare) else None) if path.endswith(_PY) else _PART
+    return " ; ".join([_mask(bare, path), *(_mask(m.group(1), path) for m in (part.finditer(bare) if part else ()))])
+
+
 def _calls(diff: str, side: str, scopes: dict[tuple[str, str], PyScopes] | None = None
            ) -> tuple[dict[str, bool], set[str]]:
     """The names ``diff``'s added (``side`` "+") or removed ("-") lines call, first called first,
@@ -1226,10 +1250,10 @@ def _calls(diff: str, side: str, scopes: dict[tuple[str, str], PyScopes] | None 
     in_hunk = False
     old_ln = new_ln = rem_old = rem_new = 0
 
-    def call(name: str, recv: str, path: str, test: bool, word: Callable[[str], bool] | None = None) -> None:
+    def call(name: str, recv: str, path: str, test: bool, keyword_: bool = False) -> None:
         if path.endswith(_PY) and ((not recv and (name in _BUILTINS or name in _KEYWORDS)) or recv in _STDLIB):
             return
-        if (word is not None and not recv and word(name)) or (recv in _GO_STDLIB and path.endswith(".go")):
+        if (keyword_ and not recv) or (recv in _GO_STDLIB and path.endswith(".go")):
             return
         if name in _SKIP or name in _GENERIC or (name.startswith("__") and name.endswith("__")):
             return
@@ -1275,7 +1299,8 @@ def _calls(diff: str, side: str, scopes: dict[tuple[str, str], PyScopes] | None 
             if _DEF_BEFORE.search(before):
                 continue
             r = _RECEIVER.search(before[:-1]) if before.endswith(".") else None
-            call(c.group(1), r.group(1) if r else "." if before.endswith(".") else "", path, test, word)
+            call(c.group(1), r.group(1) if r else "." if before.endswith(".") else "", path, test,
+                 word(c.group(1), c.start()))
     return seen, defined
 
 
@@ -1426,7 +1451,7 @@ def _removed_line_names(code: str, path: str, loads: tuple[str, ...] | None = No
     # Nor a language's word, nor one of prose (#499: a line inside a multi-line string can't be told).
     word = _keywords(code, path)
     used = [m.group() for m in words.finditer(code) if code[max(0, m.start() - 1):m.start()] != "."
-            and not word(m.group()) and m.group() not in _PROSE_WORDS]
+            and not word(m.group(), m.start()) and m.group() not in _PROSE_WORDS]
     return bound, attrs, used, local
 
 
@@ -1971,11 +1996,11 @@ def narrow(repo: str, head: str, u: Usages, diff: str, scopes: dict[tuple[str, s
                 written[n].append(f"{owner}.{n}")
 
     def code_hits(hits: list[tuple[str, int, str]], rx: re.Pattern) -> list[tuple[str, int, str]]:
-        return [h for h in hits if not h[0].endswith(_PROSE) and rx.search(h[2]) and rx.search(_code(h[2], h[0]))]
+        return [h for h in hits if not h[0].endswith(_PROSE) and rx.search(h[2]) and rx.search(_runs(h[2], h[0]))]
     found = _grep(repo, env, head, list(dict.fromkeys(q for qs in written.values() for q in qs))) if any(
         written.values()) else None
     for n, qs in written.items() if found else ():
-        by = {q: code_hits(found[0][q], re.compile(rf"(?<![A-Za-z0-9_.]){re.escape(q)}(?![A-Za-z0-9_])")) for q in qs}
+        by = {q: code_hits(found[0][q], re.compile(rf"(?<![A-Za-z0-9_]){re.escape(q)}(?![A-Za-z0-9_])")) for q in qs}
         hits = list(dict.fromkeys(h for hs in by.values() for h in hs))
         if hits:
             u.near[n] = (" or ".join(q for q in qs if by[q]), hits, found[1])
