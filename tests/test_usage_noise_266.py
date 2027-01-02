@@ -15,13 +15,14 @@ def test_a_nix_paths_extensions_and_words_are_not_the_changes_names():
     diff = (DATA / "package-nix-266.diff").read_text()
     reads = {t.pattern: t for t in usages.terms(diff) if t.kind == "read"}
     assert not {"toml", "lock", "nix"} & set(reads)
-    assert {"toSource", "fileset", "unions"} <= set(reads)
+    # `unions` is new here but a plain word: it goes after identifiers that aren't new (t-d7d1b7).
+    assert {"toSource", "fileset", "pytestCheckHook"} <= set(reads)
     added = usages._added(diff)
     assert not {"skills", "src", "toml", "lock", "LICENSE"} & added
     assert {"toSource", "unions", "intersection", "hasExt"} <= added
     found = {t.pattern: t for t in usages.terms(diff, mention=["skills", "HOME", "unions"])}
     assert not found["skills"].sharp and not found["HOME"].sharp
-    assert found["unions"].kind == "read" and found["unions"].sharp
+    assert found["unions"].kind == "mentioned" and found["unions"].sharp
 
 
 def test_only_a_paths_extension_is_not_an_attribute_read():
