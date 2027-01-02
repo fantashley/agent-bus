@@ -642,13 +642,14 @@ def gate(bus, config, ad, mode: str, launch_dir: str, cwd: str, path: str | None
     """Whether a headless launch of ``ad`` may go ahead (see ``describe`` for the arguments):
     {"ok": bool, "gated": bool, "error": an ISOLATION_UNVERIFIED message or None,
     "waived": the capabilities let through on a waiver, "fingerprint", "descriptor", "check",
-    "changed": what changed since the last passing check (``_changed``), when that's why}."""
+    "changed": what changed since the last passing check (``_changed``), when that's why,
+    "live_check": the command that checks it (``hint_for``)}."""
     out: dict = {"ok": True, "gated": ad.agent in GATED, "error": None, "waived": [], "fingerprint": None,
-                 "descriptor": None, "check": None, "changed": []}
+                 "descriptor": None, "check": None, "changed": [], "live_check": None}
     if not out["gated"]:
         return out
     name = ad.participant
-    hint = hint_for(config, name, launch_dir)
+    hint = out["live_check"] = hint_for(config, name, launch_dir)
     desc, problems = describe(bus, ad, mode, launch_dir, cwd, path, dirs)
     what = f"{name}'s {mode} turns"
     if desc is not None:

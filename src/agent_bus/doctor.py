@@ -1589,8 +1589,7 @@ def format_report(rep: dict) -> str:
                 lines.append(f"               - {change}")
             if g.get("changed"):
                 # The refusal's own command, which may name the repo (#490).
-                run = re.search(r"`(agent-bus doctor --live [^`]*)`", g["error"])
-                lines.append(f"               run `{run.group(1) if run else f'agent-bus doctor --live --agent {name}'}`, then retry")
+                lines.append(f"               run `{g['live_check']}`, then retry")
         lines.append("")
     if rep.get("reviewer_tools"):
         lines.append("Reviewers run commands in these repos, but may lack test tools or dependencies: their `repos` "
@@ -1638,7 +1637,8 @@ def gate_report(bus, conf: Config, participant: str, repo: str) -> list[dict]:
     for mode, path, dirs in modes:
         g, pageless = isolation.gate_pages(bus, conf, ad, mode, repo, repo, path, dirs)
         out.append({"mode": mode, **({"pageless": pageless.removeprefix("ISOLATION_UNVERIFIED: ")} if pageless else {}), "ok": g["ok"], "error": g["error"], "waived": g["waived"],
-                    "checked_at": g["check"]["checked_at"] if g["check"] else None, "changed": g["changed"]})
+                    "checked_at": g["check"]["checked_at"] if g["check"] else None, "changed": g["changed"],
+                    "live_check": g["live_check"]})
     for _, why in off:  # asked for, and can't run here (#378): its turns stay read-only
         out.append({"mode": "commands", "ok": False, "error": None, "off": why, "waived": [], "checked_at": None,
                     "changed": []})

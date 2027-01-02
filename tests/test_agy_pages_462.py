@@ -380,6 +380,27 @@ def test_doctor_shows_and_checks_the_pages_launch(agy_gated, monkeypatch, capsys
     assert livecheck.pages_off(conf, "antigravity", [repo]) == []  # off on purpose: nothing to say
 
 
+def test_doctor_gives_the_command_for_a_changed_launch_that_is_only_off(agy_gated, monkeypatch, capsys):  # noqa: F811
+    """#501: its refusal is in "off", not "error"."""
+    env, repo = agy_gated, str(agy_gated["repo"])
+    server(env, FEATURES)
+    conf = cfg.Config.load()
+    monkeypatch.setattr(livecheck, "check_profile_antigravity",
+                        lambda *a, **k: [["OK", "mcp:x", ""], ["OK", "write:x", ""], ["OK", "turn:x", ""]])
+    assert doctor.live(env["bus"], conf, "antigravity", [repo], real=False, say=lambda x: None) == 0
+    changed = isolation.describe
+    monkeypatch.setattr(isolation, "describe", lambda *a: (lambda d, p: (d and {**d, "recipe": "agy/next"}, p))(*changed(*a)))
+    rows = {g["mode"]: g for g in doctor.gate_report(env["bus"], conf, "antigravity", repo)}
+    for mode in ("search", "pages"):
+        assert rows[mode]["changed"] and rows[mode]["error"] is None and f"`{rows[mode]['live_check']}`" in rows[mode]["off"]
+    from agent_bus import cli
+    capsys.readouterr()
+    cli.main(["doctor", "--agent", "antigravity", "--repo", repo])
+    out = capsys.readouterr().out
+    assert out.count(f"run `agent-bus doctor --live --agent antigravity --repo {repo}`, then retry") == len(
+        [g for g in rows.values() if g["changed"]])
+
+
 def test_doctor_checks_the_launch_without_pages_only_when_the_one_with_them_doesnt_pass(agy_gated, monkeypatch):  # noqa: F811
     env, repo = agy_gated, str(agy_gated["repo"])
     server(env, FEATURES)

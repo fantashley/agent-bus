@@ -808,8 +808,8 @@ PEER_COMMANDS_NO_NET_BRIEF = """
 BROKER_COMMANDS = """
 - How: {how}
   Each call runs `sh -c <command>` in that copy, in a fresh shell: only files written in the copy
-  last between calls. It is stopped after 60 seconds, or "timeout_s" (at most {limit}); a test that
-  starts processes can be slow here, so name the one test you need.
+  last between calls. It is stopped after 60 seconds, or "timeout_s" (at most {limit}), sooner if
+  your turn is nearly over; a test that starts processes can be slow here, so name the one you need.
 - Network: none. Nothing outside the sandbox is reachable (a test may start its own server on
   127.0.0.1); Unix sockets are blocked."""
 # BROKER_COMMANDS's {how}, by harness: agy reaches the tool through call_mcp_tool and reads with
