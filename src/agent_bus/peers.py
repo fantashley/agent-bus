@@ -7,6 +7,7 @@ response text and the external session id used to resume next round.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import math
@@ -3839,6 +3840,20 @@ class AntigravityAdapter(Adapter):
         # text, but each launch's fingerprint and startup check name its own.
         return f"{base}-{'commands' if self.commands else 'search' if self.search else 'pages'}" + (
             f"-{plugin[0].rsplit('-', 1)[1]}" if plugin else "")
+
+    def plugged_agents(self) -> set[str]:
+        """The agents with agent-bus's plugin that turns of this web mode run as, by the config as it
+        is now: the plugin's name has a digest of its server's spec, so one that began with another
+        server isn't among them (#492)."""
+        names = set()
+        for on in ("commands", "search", "pages"):
+            ad = copy.copy(self)
+            ad.commands = ad.search = ad.pages = None
+            setattr(ad, on, {"spec": NO_GRANT})
+            plugin = ad.peer_plugin()
+            if plugin and ad.plugged:
+                names.add(ad.peer_agent_name(plugin))
+        return names
 
     def peer_agent_text(self, plugin=_RESOLVE) -> tuple[str, str]:
         """(name, the file's text) of the custom agent a turn runs as (``peer_agent``): only

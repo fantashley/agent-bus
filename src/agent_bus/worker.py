@@ -1279,7 +1279,7 @@ class Worker:
                 self.event("search", f"{name} {missing} on this turn: "
                            + (res.error or "").removeprefix("PEER_SETUP: "), name)
                 return None
-            self.note_profile(ad, mode, res)
+            self.note_profile(ad, mode, res, kw.get("resume_id"))
             return self.recheck_sign_in(ad, g, res, **kw)
         finally:
             ad.search = ad.pages = None
@@ -1310,13 +1310,14 @@ class Worker:
                        + (refused.error or "").removeprefix("ISOLATION_UNVERIFIED: "), name)
         return None, plain
 
-    def note_profile(self, ad, mode: str, res: TurnResult) -> None:
+    def note_profile(self, ad, mode: str, res: TurnResult, resumed: str | None) -> None:
         """Record how an agy conversation's latest turn was launched, as a ``profile`` event: its
-        mode, agent, whether it had open_page (#462) and conversation (#442).  A run that never
-        started leaves the earlier record."""
+        mode, agent, whether it had open_page (#462), conversation (#442), and whether that began
+        with it (``resumed``: the one it was to resume, if any; #492).  A run that never started
+        leaves the earlier record."""
         if ad.agent == "antigravity" and res.launched and res.external_id:
             self.event("profile", json.dumps({"mode": mode, "agent": ad.peer_agent_name(), "pages": ad.paged,
-                                              "session": res.external_id}), ad.participant)
+                                              "session": res.external_id, "began": not resumed}), ad.participant)
 
     def last_profile(self, agent: str, session: str | None) -> dict:
         """The newest ``note_profile`` of ``agent``'s ``session`` on this thread, or {}."""
@@ -1334,8 +1335,10 @@ class Worker:
         agy resumes a conversation as the agent it began with, whatever --agent says (1.6.7 says so;
         before, its init event named ours all the same): one begun with web search on would still
         search the web with it off, and one begun without agent-bus's tool never gets it.  Resuming
-        on the plain read-only profile of the same web mode, as a wrap-up does, is fine: the live
-        check covers it (``mcp:plugged``)."""
+        on the plain read-only profile of the same web mode, as a wrap-up does, is fine while the
+        conversation's plugin is the one the config gives now: the live check covers that one alone
+        (``mcp:plugged``).  Only the record of its first turn says what it began as: a later one, or
+        one from before these were kept, names the agent that was asked for."""
         if ad.agent != "antigravity" or not resume_id:
             return None
         began = None
@@ -1344,13 +1347,14 @@ class Worker:
                 found = json.loads(e["text"])
             except ValueError:
                 continue
-            if isinstance(found, dict) and found.get("session") == resume_id and isinstance(found.get("agent"), str):
+            if isinstance(found, dict) and found.get("session") == resume_id and found.get("began") is True \
+                    and isinstance(found.get("agent"), str):
                 began = found["agent"]
                 break
-        if began is None:  # from before these were recorded (#442)
-            return None if ad.web_search else "whether it began with web search on isn't recorded, and web search is off now"
+        if began is None:
+            return "the agent it began as, which agy keeps, isn't recorded"
         asked = ad.peer_agent_name()
-        if began == asked or (not ad.plugged and began.startswith(f"{asked}-")):
+        if began == asked or (not ad.plugged and began in ad.plugged_agents()):
             return None
         return f"it began as {began}, which agy keeps, and this turn needs {asked}"
 
@@ -1408,7 +1412,7 @@ class Worker:
             if why is None:
                 res = self.start_cli(ad, prompt, cwd, timeout, emit, **kw)
                 if res.launched or not res.refused:
-                    self.note_profile(ad, mode, res)
+                    self.note_profile(ad, mode, res, kw.get("resume_id"))
                     return self.recheck_sign_in(ad, g, res, **kw)
                 why = (res.error or "").removeprefix("PEER_SETUP: ")
             what = "debrief" if self.debriefing else "wrap-up"
@@ -1448,7 +1452,7 @@ class Worker:
             if refused:
                 return refused
             res = self.start_cli(ad, prompt, cwd, timeout, emit, **kw)
-            self.note_profile(ad, "read-only", res)
+            self.note_profile(ad, "read-only", res, kw.get("resume_id"))
             return self.recheck_sign_in(ad, g, res, **kw)
         try:
             copy = snapshot.work_copy(snap, self.thread_id)
@@ -1517,7 +1521,7 @@ class Worker:
             if ad.pages:
                 pages = self.grant_pages(ad, timeout, **kw)
             res = self.start_cli(ad, prompt.replace(snap.path, copy), copy, timeout, emit, **kw)
-            self.note_profile(ad, "commands", res)
+            self.note_profile(ad, "commands", res, kw.get("resume_id"))
             res = self.recheck_sign_in(ad, g, res, **kw)
             seen = told and res.ok
             return res

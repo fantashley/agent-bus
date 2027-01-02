@@ -275,11 +275,18 @@ def test_a_conversation_isnt_resumed_as_another_agent(env, no_spawn, opens):
     assert ad.peer_agent_name() == began and w.other_agent(ad, session) is w.other_agent(ad, None) is None
     ad.pages = None  # the plain profile of the same web mode, as a wrap-up's
     assert w.other_agent(ad, session) is None
-    assert w.other_agent(ad, "s-from-before") is None
+    assert "isn't recorded" in w.other_agent(ad, "s-from-before")
+    # A later turn's record names what was asked for, not what the conversation is.
+    bus.add_event(tid, "profile", json.dumps({"agent": "agent-bus-peer-web", "session": "s-resumed", "began": False}),
+                  agent="antigravity")
+    assert "isn't recorded" in w.other_agent(ad, "s-resumed")
+    # Begun with another agent-bus server than the config's now: its plugin would start that one.
+    bus.add_event(tid, "profile", json.dumps({"agent": "agent-bus-peer-web-pages-000000000000", "session": "s-old",
+                                              "began": True}), agent="antigravity")
+    assert "-pages-000000000000, which agy keeps" in w.other_agent(ad, "s-old")
     ad.web_search = False
     why = w.other_agent(ad, session)
     assert began in why and "agent-bus-peer-noweb" in why
-    assert "isn't recorded" in w.other_agent(ad, "s-from-before")
     ran = len(kept.turns(env))
     res = w.start_cli(ad, "P", "/", 90, lambda *a: None, resume_id=session)
     assert not (res.ok or res.launched or res.refused) and len(kept.turns(env)) == ran and not w.turn_ran
@@ -330,7 +337,7 @@ def test_a_wrap_up_keeps_a_pages_launch_without_its_grant(env, monkeypatch):
     ran = []
     fake = SimpleNamespace(debriefing=False, last_profile=lambda *a: {"mode": "pages", "agent": name, "pages": True},
                            broker_why=lambda a: None, isolation_gate=lambda *a: (None, {}),
-                           note_profile=lambda *a: None, start_cli=lambda ad, *a, **kw: ad.run(*a, **kw), recheck_sign_in=lambda ad_, g, res, **kw: res)
+                           note_profile=lambda *a, **kw: None, start_cli=lambda ad, *a, **kw: ad.run(*a, **kw), recheck_sign_in=lambda ad_, g, res, **kw: res)
     ad.run = lambda *a, **k: ran.append((ad.grantless, ad.bus_tools)) or TurnResult(ok=True)
     assert Worker.run_kept(fake, ad, "P", "/", 90, lambda *a: None, resume_id="s").ok
     assert ran == [(True, ["open_page"])] and ad.pages is None

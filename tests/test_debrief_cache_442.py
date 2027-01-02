@@ -134,6 +134,16 @@ def test_a_debrief_falls_back_to_the_plain_profile(env, no_spawn, monkeypatch, w
     else:
         monkeypatch.setattr(headsearch, "unbound", lambda path: "yours")
         said = "could be replaced|isn't the one its launch was checked with"
+    if why in ("server changed", "not recorded", "another session"):
+        # agy would resume it as an agent this build can't vouch for (#492): it isn't asked.
+        ran = len(turns(env))
+        Service(bus, HUMAN).debrief(tid)
+        Worker(bus, bus.jobs(tid)[-1]["id"]).run()
+        assert len(turns(env)) == ran
+        assert any("the conversation can't be resumed: " + ("it began as agent-bus-peer-web-search-"
+                   if why == "server changed" else "the agent it began as") in x for x in search.events(env, tid, "error"))
+        assert [said in x for x in search.events(env, tid, "cache")] == [True] if said else True
+        return
     turn, _ = debrief(env, tid)
     assert agent(turn) == "agent-bus-peer-web" and not mcp_rules(turn)
     assert turn["env"][headsearch.SPEC_ENV] is None and turn["argv"][-1].startswith(prompts.AGY_HEADLESS)
@@ -175,12 +185,14 @@ def test_a_run_that_never_started_records_no_profile():
                          paged=False)
     fake = SimpleNamespace(event=lambda *a: said.append(a))
     for res in (TurnResult(ok=False, launched=False, external_id="s"), TurnResult(ok=False, external_id=None)):
-        Worker.note_profile(fake, ad, "search", res)
+        Worker.note_profile(fake, ad, "search", res, None)
     assert not said
-    Worker.note_profile(fake, ad, "search", TurnResult(ok=False, external_id="s"))  # it failed partway: still sent
-    assert json.loads(said[0][1]) == {"mode": "search", "agent": "a", "pages": False, "session": "s"}
+    Worker.note_profile(fake, ad, "search", TurnResult(ok=False, external_id="s"), None)  # it failed partway: still sent
+    assert json.loads(said[0][1]) == {"mode": "search", "agent": "a", "pages": False, "session": "s", "began": True}
+    Worker.note_profile(fake, ad, "search", TurnResult(ok=True, external_id="s"), "s")
+    assert json.loads(said.pop()[1])["began"] is False  # a resume: agy kept the agent it had (#492)
     ad.agent = "codex"
-    Worker.note_profile(fake, ad, "read-only", TurnResult(ok=True, external_id="s"))
+    Worker.note_profile(fake, ad, "read-only", TurnResult(ok=True, external_id="s"), None)
     assert len(said) == 1
 
 
