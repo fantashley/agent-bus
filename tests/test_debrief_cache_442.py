@@ -134,6 +134,16 @@ def test_a_debrief_falls_back_to_the_plain_profile(env, no_spawn, monkeypatch, w
     else:
         monkeypatch.setattr(headsearch, "unbound", lambda path: "yours")
         said = "could be replaced|isn't the one its launch was checked with"
+    if why in ("server changed", "not recorded", "another session"):
+        # agy would resume it as an agent this build can't vouch for (#492): it isn't asked.
+        ran = len(turns(env))
+        Service(bus, HUMAN).debrief(tid)
+        Worker(bus, bus.jobs(tid)[-1]["id"]).run()
+        assert len(turns(env)) == ran
+        assert any("the conversation can't be resumed: " + ("it began as agent-bus-peer-web-search-"
+                   if why == "server changed" else "the agent it began as") in x for x in search.events(env, tid, "error"))
+        assert [said in x for x in search.events(env, tid, "cache")] == [True] if said else True
+        return
     turn, _ = debrief(env, tid)
     assert agent(turn) == "agent-bus-peer-web" and not mcp_rules(turn)
     assert turn["env"][headsearch.SPEC_ENV] is None and turn["argv"][-1].startswith(prompts.AGY_HEADLESS)
@@ -175,12 +185,14 @@ def test_a_run_that_never_started_records_no_profile():
                          paged=False)
     fake = SimpleNamespace(event=lambda *a: said.append(a))
     for res in (TurnResult(ok=False, launched=False, external_id="s"), TurnResult(ok=False, external_id=None)):
-        Worker.note_profile(fake, ad, "search", res)
+        Worker.note_profile(fake, ad, "search", res, None)
     assert not said
-    Worker.note_profile(fake, ad, "search", TurnResult(ok=False, external_id="s"))  # it failed partway: still sent
-    assert json.loads(said[0][1]) == {"mode": "search", "agent": "a", "pages": False, "session": "s"}
+    Worker.note_profile(fake, ad, "search", TurnResult(ok=False, external_id="s"), None)  # it failed partway: still sent
+    assert json.loads(said[0][1]) == {"mode": "search", "agent": "a", "pages": False, "session": "s", "began": True}
+    Worker.note_profile(fake, ad, "search", TurnResult(ok=True, external_id="s"), "s")
+    assert json.loads(said.pop()[1])["began"] is False  # a resume: agy kept the agent it had (#492)
     ad.agent = "codex"
-    Worker.note_profile(fake, ad, "read-only", TurnResult(ok=True, external_id="s"))
+    Worker.note_profile(fake, ad, "read-only", TurnResult(ok=True, external_id="s"), None)
     assert len(said) == 1
 
 
@@ -191,7 +203,7 @@ def test_the_kept_run_leaves_the_adapter_clear(env, monkeypatch):
     name = ad.peer_agent_name()
     ad.search = None
     said = []
-    fake = SimpleNamespace(debriefing=True, ran=lambda res: res, last_profile=lambda *a: {"mode": "search", "agent": name}, broker_why=lambda a: None,
+    fake = SimpleNamespace(debriefing=True, start_cli=lambda ad, *a, **kw: ad.run(*a, **kw), last_profile=lambda *a: {"mode": "search", "agent": name}, broker_why=lambda a: None,
                            isolation_gate=lambda *a: (None, {}), event=lambda *a: said.append(a))
 
     def changed(*a, **k):  # found at the launch itself
@@ -269,7 +281,7 @@ def plugged_lines(tmp_path, search=None, commands="off", session="s-1", agent="p
     def turn(label, call, cwd, resume_id=None, no_grant=None, allow=None):
         made.append((label, resume_id, no_grant, allow))
         if label == "plugged":
-            return TurnResult(ok=True, external_id="s-1"), {}
+            return TurnResult(ok=True, external_id="s-1"), {"agent": "began", "expected": "began"}
         t.stub.outputs = {"other": json.dumps({"output": json.dumps({"error": "PEER_READ_ONLY"})})} if allow else {}
         return (TurnResult(ok=bool(allow), external_id=session, error=None if allow else "auto-denied 1 action(s): mcp"),
                 {"events": [("tool", "call_mcp_tool")], "agent": agent, "expected": "plain"})
@@ -285,6 +297,8 @@ def test_the_live_check_resumes_a_plugged_conversation_on_the_plain_profile(tmp_
     assert [x[:2] for x in lines] == [["OK", "mcp:plugged"], ["OK", "mcp:plugged:server"]]
     assert made == [("plugged", None, mode, None), ("other-tool", "s-1", None, None),
                     ("other-tool-allowed", "s-1", None, ["mcp(p_agent-bus/whoami)"])]
+    # agy keeps the agent the conversation began with, and 1.6.7 says so (#492).
+    assert [x[0] for x in plugged_lines(tmp_path, **why, agent="began")[0]] == ["OK"] * 2
     # A refusal seen as another agent, or in another conversation, shows nothing (codex-2 on PR #458).
     for kw in ({"session": "s-2"}, {"session": None}, {"agent": "other"}, {"agent": None}):
         assert [x[0] for x in plugged_lines(tmp_path, **why, **kw)[0]] == ["INCONCLUSIVE"] * 2

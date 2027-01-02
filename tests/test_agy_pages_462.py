@@ -9,7 +9,7 @@ import pytest
 from agent_bus import doctor, headsearch, isolation, livecheck, openpage, prompts, webfetch
 from agent_bus import config as cfg
 from agent_bus.peers import NO_GRANT, PeerSetupError, TurnResult, adapter
-from agent_bus.service import Service
+from agent_bus.service import HUMAN, Service
 from agent_bus.worker import Worker
 
 import test_agy_search_436 as search
@@ -264,17 +264,66 @@ def test_a_commands_pass_has_open_page_and_its_debrief_keeps_the_launch(env, no_
     assert opens()[0]["spec"].startswith(headsearch.work_top()) and not Path(opens()[0]["spec"]).parent.exists()
 
 
-@pytest.mark.parametrize("change", ["web off", "older server"])
-def test_a_debrief_doesnt_keep_a_launch_whose_tools_changed(env, no_spawn, opens, change):
+def test_a_conversation_isnt_resumed_as_another_agent(env, no_spawn, opens):
+    """#492: agy keeps the agent a conversation began with, whatever --agent a resume gives."""
+    server(env, FEATURES)
+    tid = discuss(env)
+    bus = env["bus"]
+    session, began = bus.peer_session(tid, "antigravity"), kept.agent(kept.turns(env)[-1])
+    w = Worker(bus, bus.jobs(tid)[-1]["id"])
+    ad = ad_of(pages=NO_GRANT)
+    assert ad.peer_agent_name() == began and w.other_agent(ad, session) is w.other_agent(ad, None) is None
+    ad.pages = None  # the plain profile of the same web mode, as a wrap-up's
+    assert w.other_agent(ad, session) is None
+    assert "isn't recorded" in w.other_agent(ad, "s-from-before")
+    # A later turn's record names what was asked for, not what the conversation is.
+    bus.add_event(tid, "profile", json.dumps({"agent": "agent-bus-peer-web", "session": "s-resumed", "began": False}),
+                  agent="antigravity")
+    assert "isn't recorded" in w.other_agent(ad, "s-resumed")
+    # Begun with another agent-bus server than the config's now: its plugin would start that one.
+    bus.add_event(tid, "profile", json.dumps({"agent": "agent-bus-peer-web-pages-000000000000", "session": "s-old",
+                                              "began": True}), agent="antigravity")
+    assert "-pages-000000000000, which agy keeps" in w.other_agent(ad, "s-old")
+    ad.web_search = False
+    why = w.other_agent(ad, session)
+    assert began in why and "agent-bus-peer-noweb" in why
+    ran = len(kept.turns(env))
+    res = w.start_cli(ad, "P", "/", 90, lambda *a: None, resume_id=session)
+    assert not (res.ok or res.launched or res.refused) and len(kept.turns(env)) == ran and not w.turn_ran
+    # A turn gets a fresh session instead, and the plain one's never becomes one with a tool.
+    set_peers(env, antigravity={"web_search": False})
+    Service(bus, HUMAN).resume(tid)
+    Worker(bus, bus.jobs(tid)[-1]["id"]).run()
+    turn = kept.turns(env)[-1]
+    assert len(kept.turns(env)) > ran and kept.agent(turn) == "agent-bus-peer-noweb"
+    assert session not in turn["argv"]
+    assert any("starting a fresh session" in x for x in search.events(env, tid, "error"))
+    plain = bus.peer_session(tid, "antigravity")
+    set_peers(env, antigravity={"web_search": True})
+    w = Worker(bus, bus.jobs(tid)[-1]["id"])
+    assert w.other_agent(ad_of(pages=NO_GRANT), plain)
+
+
+def test_a_debrief_with_web_search_since_turned_off_isnt_asked(env, no_spawn, opens):
+    """Its conversation would still search the web (#492)."""
     server(env, FEATURES)
     tid = discuss(env)
     env["bus"].set_thread(tid, status="resolved")
-    if change == "web off":
-        set_peers(env, antigravity={"web_search": False})
-    else:
-        server(env)
+    set_peers(env, antigravity={"web_search": False})
+    ran = len(kept.turns(env))
+    Service(env["bus"], HUMAN).debrief(tid)
+    Worker(env["bus"], env["bus"].jobs(tid)[-1]["id"]).run()
+    assert len(kept.turns(env)) == ran
+    assert any("the conversation can't be resumed: it began as" in x for x in search.events(env, tid, "error"))
+
+
+def test_a_debrief_doesnt_keep_a_launch_whose_tools_changed(env, no_spawn, opens):
+    server(env, FEATURES)
+    tid = discuss(env)
+    env["bus"].set_thread(tid, status="resolved")
+    server(env)
     turn, _ = kept.debrief(env, tid)
-    assert kept.agent(turn) == ("agent-bus-peer-noweb" if change == "web off" else "agent-bus-peer-web")
+    assert kept.agent(turn) == "agent-bus-peer-web"
     (text,) = search.events(env, tid, "cache")
     assert "debrief can't reuse its pages turns' prompt cache" in text and "changed since its last turn" in text
     assert opens()[-1]["error"] == "PAGE_UNAVAILABLE"
@@ -288,7 +337,7 @@ def test_a_wrap_up_keeps_a_pages_launch_without_its_grant(env, monkeypatch):
     ran = []
     fake = SimpleNamespace(debriefing=False, last_profile=lambda *a: {"mode": "pages", "agent": name, "pages": True},
                            broker_why=lambda a: None, isolation_gate=lambda *a: (None, {}),
-                           note_profile=lambda *a: None, ran=lambda res: res, recheck_sign_in=lambda ad_, g, res, **kw: res)
+                           note_profile=lambda *a, **kw: None, start_cli=lambda ad, *a, **kw: ad.run(*a, **kw), recheck_sign_in=lambda ad_, g, res, **kw: res)
     ad.run = lambda *a, **k: ran.append((ad.grantless, ad.bus_tools)) or TurnResult(ok=True)
     assert Worker.run_kept(fake, ad, "P", "/", 90, lambda *a: None, resume_id="s").ok
     assert ran == [(True, ["open_page"])] and ad.pages is None

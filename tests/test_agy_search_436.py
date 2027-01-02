@@ -162,7 +162,7 @@ def test_the_search_launch_is_a_configuration_of_its_own(agy_gated):  # noqa: F8
     plain, problems = describe(agy_gated, "read-only")
     assert not problems and "agy_mcp_server" not in plain
     desc, problems = describe(agy_gated, "search")
-    assert not problems and desc["mode"] == "search" and desc["recipe"] == "antigravity/27" and desc["check"] == "8"
+    assert not problems and desc["mode"] == "search" and desc["recipe"] == "antigravity/27" and desc["check"] == "9"
     ad = ad_of()
     name, text = ad.peer_agent_text()
     assert desc["agy_agent"] == {"name": name, "sha256": hashlib.sha256(text.encode()).hexdigest()}
@@ -372,7 +372,7 @@ def test_the_grant_is_revoked_and_the_adapter_cleared_whatever_the_turn_did(env,
                                         text=True).stdout.strip()
     fake = types.SimpleNamespace(thread_id="t-abc123", event=lambda *a: said.append(a),
                                  isolation_gate=lambda ad_, mode, cwd: (None, {"mode": mode}),
-                                 ran=lambda res: res, recheck_sign_in=lambda ad_, g, res, **kw: res, end_pages=lambda *a: None)
+                                 start_cli=lambda ad, *a, **kw: ad.run(*a, **kw), recheck_sign_in=lambda ad_, g, res, **kw: res, end_pages=lambda *a: None)
     with pytest.raises(RuntimeError):
         Worker.run_searching(fake, ad, (store, head), "P", "/", 90, lambda *a: None, peer_tag="tag-9")
     assert seen["tag"] == "tag-9" and seen["grant"].head == head and seen["grant"].git_dir == os.path.join(
