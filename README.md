@@ -1572,7 +1572,7 @@ beforehand in whatever way suits the project (issue #307, agreed on thread t-d5a
   flake has `packages.<system>.review-tools` for its own tests). agent-bus builds, installs and
   runs nothing for it: it only looks at the directories.
 - **How the turn uses them:** the directories, each by its real location, come first on the
-  commands' `PATH`, so the reviewer runs one targeted test as it is (`pytest -q tests/test_x.py`;
+  commands' `PATH`, so the reviewer runs one targeted test as it is (`pytest -v tests/test_x.py::test_name`;
   the prompt shows that example when a directory holds a `pytest`, issue #319, agreed on thread
   t-154bd2); the rule against running the whole suite stays. Codex looks up its sandbox launcher
   (`bwrap`) on the commands' `PATH` before confinement (a decoy `bwrap` there ran unconfined,

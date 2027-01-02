@@ -1,5 +1,5 @@
 """#319: a command turn's ``review_path`` directories are already first on its commands' PATH, so
-a reviewer runs a targeted test as it is (`pytest -q tests/test_x.py`), with no prefix to copy.
+a reviewer runs a targeted test as it is (`pytest -v tests/test_x.py::test_name`), with no prefix to copy.
 Codex looks up its sandbox launcher (bwrap) on the commands' PATH before confinement (a decoy
 bwrap there ran unconfined, codex 0.175.0), so that PATH starts with a directory of agent-bus's
 holding only a copy of the bwrap agent-bus picks (t-154bd2, #320; from its config or a fixed place,
@@ -76,7 +76,7 @@ def test_a_command_turn_gets_the_directories_on_its_commands_path(env, no_spawn,
     block = prompts.FIRST_COPY_COMMANDS.format(brokered="", path=codex["cwd"], network=prompts.PEER_COMMANDS_NET,
                                                adhoc=prompts.FIRST_ADHOC.format(rm=prompts.ADHOC_NO_RM),
                                                output=prompts.FIRST_OUTPUT.format(file="<path>"),
-                                               tools=prompts.COMMANDS_TOOLS.format(example="pytest -q tests/test_x.py"))
+                                               tools=prompts.COMMANDS_TOOLS.format(example="pytest -v tests/test_x.py::test_name"))
     assert block in codex["prompt"] and " PATH=" not in codex["prompt"]
     path = policy_path(codex["argv"])
     assert path is not None
@@ -121,7 +121,7 @@ def test_the_example_is_pytest_s_only_when_a_directory_has_one(tmp_path):
     b.mkdir()
     assert example_command([str(a)]) == "<test runner> <one test file>"
     executable(b / "pytest")
-    assert example_command([str(a), str(b)]) == "pytest -q tests/test_x.py"
+    assert example_command([str(a), str(b)]) == "pytest -v tests/test_x.py::test_name"
 
 
 def test_the_guard_is_a_copy_made_once_and_never_changed(env, host_bwrap):

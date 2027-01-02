@@ -1230,7 +1230,7 @@ def _dispatch(bus: Bus, args: argparse.Namespace) -> int:
                                  f"{cfg.split_address(args.agent)[0]}` there; its own evidence is what counts")
             conf.participant(args.agent)
             return doctor.live(bus, conf, args.agent, repos, real=not args.no_real, only=args.profile)
-        if args.profile:
+        if args.profile is not None:
             raise ValueError("--profile goes with --live")
         repo = os.path.abspath(os.path.expanduser(args.repo or os.getcwd()))
         if not os.path.isdir(repo):

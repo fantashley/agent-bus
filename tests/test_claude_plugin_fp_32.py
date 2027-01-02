@@ -11,6 +11,7 @@ from agent_bus import config as cfg
 from agent_bus import doctor, isolation
 from agent_bus.peers import adapter
 from conftest import pass_isolation
+from test_debrief_gone_344 import set_repos
 from test_claude_gate_32 import (claude_gated, config_dir, discussion, fingerprint, gate, init, install,  # noqa: F401
                                  outcome, policy, settings)
 
@@ -211,6 +212,12 @@ def test_a_plugin_only_change_names_the_plugin_its_parts_and_versions(claude_gat
     report = lines(claude_gated)
     assert "               - plugin p@m 1.0 -> 1.1: ./agents, ./settings.json changed" in report
     assert "               run `agent-bus doctor --live --agent claude`, then retry" in report
+    # In an allow-listed repo, the command names it, as the refusal's does (#490).
+    repo = str(claude_gated["tmp"] / "allowed")
+    os.mkdir(repo)
+    set_repos(claude_gated, [repo])
+    report = doctor.format_report(doctor.report(claude_gated["bus"], cfg.Config.load(), repo, only="claude"))
+    assert f"               run `agent-bus doctor --live --agent claude --repo {repo}`, then retry" in report
 
 
 def test_added_and_removed_plugins_are_named(claude_gated):
