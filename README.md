@@ -848,6 +848,10 @@ calls `debrief(thread, question?, peers?)`, or someone runs `agent-bus debrief <
   can't be read. Its stored path (the repo root the thread started with) and every read repo must
   still be allow-listed. A path that now holds something else (a symlink, a file, a moved parent,
   a directory inside another repo) is refused, never followed: move it aside to debrief.
+- **Antigravity resumes a conversation as the agent it began with**, whatever `--agent` says. So a turn
+  that needs another one (web search turned off since, or a tool the conversation never had) starts a
+  fresh session, and a debrief, which can't, fails and says why. Resuming on the plain read-only profile,
+  as a wrap-up does, is the exception, which the live check covers.
 - **Antigravity's debrief keeps its last turn's profile**, so that its conversation can be read from
   the provider's cache ([#442](https://github.com/fantashley/agent-bus/issues/442), agreed on
   agent-bus thread t-044622). agy lists its MCP servers' tools near the start of its prompt: `run_in_copy` or

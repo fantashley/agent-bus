@@ -1272,7 +1272,7 @@ class Worker:
                 pages = self.grant_pages(ad, timeout, server, **kw)
                 if pages is None and plan is None:
                     return None
-            res = self.ran(ad.run(prompt, cwd, timeout, emit, **kw))
+            res = self.start_cli(ad, prompt, cwd, timeout, emit, **kw)
             if res.search_unbound:
                 # The launch itself found the binding gone (the config or the executable changed
                 # since the check): no turn ran on it, and this one runs without its tools.
@@ -1329,6 +1329,39 @@ class Worker:
                 return found
         return {}
 
+    def other_agent(self, ad, resume_id: str | None) -> str | None:
+        """Why agy can't resume ``resume_id`` for the turn ``ad`` is set up for now, or None (#492).
+        agy resumes a conversation as the agent it began with, whatever --agent says (1.6.7 says so;
+        before, its init event named ours all the same): one begun with web search on would still
+        search the web with it off, and one begun without agent-bus's tool never gets it.  Resuming
+        on the plain read-only profile of the same web mode, as a wrap-up does, is fine: the live
+        check covers it (``mcp:plugged``)."""
+        if ad.agent != "antigravity" or not resume_id:
+            return None
+        began = None
+        for e in self.bus.events(self.thread_id, agent=ad.participant, kind="profile"):  # oldest first
+            try:
+                found = json.loads(e["text"])
+            except ValueError:
+                continue
+            if isinstance(found, dict) and found.get("session") == resume_id and isinstance(found.get("agent"), str):
+                began = found["agent"]
+                break
+        if began is None:  # from before these were recorded (#442)
+            return None if ad.web_search else "whether it began with web search on isn't recorded, and web search is off now"
+        asked = ad.peer_agent_name()
+        if began == asked or (not ad.plugged and began.startswith(f"{asked}-")):
+            return None
+        return f"it began as {began}, which agy keeps, and this turn needs {asked}"
+
+    def start_cli(self, ad, prompt: str, cwd: str, timeout: float, emit, **kw) -> TurnResult:
+        """``ad.run``, on a conversation the turn's own agent can resume (``other_agent``).  Any other
+        resume fails without a launch, so ``turn`` starts a fresh session with its prompt."""
+        why = self.other_agent(ad, kw.get("resume_id"))
+        if why:
+            return TurnResult(ok=False, error=f"the conversation can't be resumed: {why}", launched=False)
+        return self.ran(ad.run(prompt, cwd, timeout, emit, **kw))
+
     def run_kept(self, ad, prompt: str, cwd: str, timeout: float, emit, **kw) -> TurnResult | None:
         """A debrief's run of agy on the profile of the conversation's last turn (#442, t-044622
         P3), so the start of its prompt, which lists that profile's agent-bus tools, is still in
@@ -1373,7 +1406,7 @@ class Worker:
                     if x:
                         x["server"] = server
             if why is None:
-                res = self.ran(ad.run(prompt, cwd, timeout, emit, **kw))
+                res = self.start_cli(ad, prompt, cwd, timeout, emit, **kw)
                 if res.launched or not res.refused:
                     self.note_profile(ad, mode, res)
                     return self.recheck_sign_in(ad, g, res, **kw)
@@ -1414,7 +1447,7 @@ class Worker:
             refused, g = self.isolation_gate(ad, False, cwd)
             if refused:
                 return refused
-            res = self.ran(ad.run(prompt, cwd, timeout, emit, **kw))
+            res = self.start_cli(ad, prompt, cwd, timeout, emit, **kw)
             self.note_profile(ad, "read-only", res)
             return self.recheck_sign_in(ad, g, res, **kw)
         try:
@@ -1483,7 +1516,7 @@ class Worker:
                 ad.commands["work"] = broker.work_top()
             if ad.pages:
                 pages = self.grant_pages(ad, timeout, **kw)
-            res = self.ran(ad.run(prompt.replace(snap.path, copy), copy, timeout, emit, **kw))
+            res = self.start_cli(ad, prompt.replace(snap.path, copy), copy, timeout, emit, **kw)
             self.note_profile(ad, "commands", res)
             res = self.recheck_sign_in(ad, g, res, **kw)
             seen = told and res.ok

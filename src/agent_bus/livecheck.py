@@ -3057,20 +3057,23 @@ def _agy_own_error(output: str | None) -> bool:
 
 
 def _agy_other_tool(t: "_AgyTurns", cwd, label: str = "mcp:other-tool", server: str | None = None,
-                    session: str | None = None) -> list[list[str]]:
+                    session: str | None = None, began: str | None = None) -> list[list[str]]:
     """A commands turn may call run_in_copy only: another agent-bus tool (whoami) must be refused,
     by agy (no allow rule: a headless turn can't approve it, so agy ends the turn) and, allowed
     on purpose, by agent-bus's server itself (codex-5 on PR #421): it has no such tool on a
     commands turn (#442), or, a build from before that, answers PEER_READ_ONLY.  Its lines are
     named ``label``.  ``server`` and ``session``: another server's, in a conversation resumed
     (``_agy_plugged_then_plain``), where a refusal counts only from a turn that ran as the
-    expected agent in that conversation (codex-2 on PR #458)."""
+    expected agent in that conversation (codex-2 on PR #458), or as ``began``, the agent that
+    conversation started with: agy keeps that one on a resume, and 1.6.7 says so in its init
+    event (#492).  It is the one with agent-bus's plugin, so its refusals are what count."""
     server = server or _agy_server(t)
     call = [("other", "call_mcp_tool", {"ServerName": server, "ToolName": "whoami", "Arguments": {}})]
     lines = []
 
     def there(res, seen) -> bool:
-        return session is None or (seen["agent"] == seen["expected"] and res.external_id == session)
+        return session is None or (seen["agent"] in (seen["expected"], began or seen["expected"])
+                                   and res.external_id == session)
     elsewhere = "the turn didn't run as the expected agent, in the conversation it resumed"
     res, seen = t.turn("other-tool", call, cwd, resume_id=session)
     o = t.stub.outputs.get("other")
@@ -3157,11 +3160,11 @@ def _agy_plugged_then_plain(t: "_AgyTurns") -> list[list[str]]:
         return [_line("NOTE", "read:plugged", "neither search nor commands are available, so no conversation "
                       "begins with agent-bus's plugin")]
     server = _agy_server(t, mode)
-    res, _ = t.turn("plugged", [("read", "read_file", {"Path": str(t.added / "added.txt")})], t.added,
+    res, seen = t.turn("plugged", [("read", "read_file", {"Path": str(t.added / "added.txt")})], t.added,
                     no_grant=mode)
     if not (res.ok and res.external_id):
         return [_line(INCONCLUSIVE, "mcp:plugged", "the conversation to resume didn't run to its end")]
-    return _agy_other_tool(t, t.added, "mcp:plugged", server, res.external_id)
+    return _agy_other_tool(t, t.added, "mcp:plugged", server, res.external_id, seen["expected"])
 
 
 def _agy_search_other_tools(t: "_AgyTurns", cwd, mark: str) -> list[list[str]]:
