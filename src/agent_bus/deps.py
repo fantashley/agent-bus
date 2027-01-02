@@ -185,7 +185,7 @@ def stand_in(missing: tuple[str, ...], there: Callable[[str], bool]) -> tuple[st
     the head will have that path, from whichever directory or lockfile (codex-2 on PR #497)."""
     for path in missing:
         parts = path.split("/")
-        at = len(parts) - 1 - parts[::-1].index("node_modules")  # a scope's name may contain it
+        at = len(parts) - 2 - parts[-2::-1].index("node_modules")  # the last one before the package's name
         for n in range(at - 1, -1, -1):
             other = "/".join([*parts[:n], *parts[at:]])
             if there(other):
@@ -634,6 +634,11 @@ def _collect(repo: str, head: str, wanted: list[dict], masked: list[str], copy: 
             d.reason = str(e)
         except OSError as e:
             d.reason = f"it could not be copied ({e.strerror or e})"
+
+    def refuse(d: Deps, why: str) -> None:
+        d.reason, d.path = why, None
+        copy.forget(d, d.reach - {s for o in out if o.path for s in o.reach})
+
     for d in out:  # an install that ran meanwhile may have left a mix of both
         if d.path:
             try:
@@ -642,14 +647,29 @@ def _collect(repo: str, head: str, wanted: list[dict], masked: list[str], copy: 
                 copy.unchanged(d, trees[d.dir])
                 if d.checked == "npm":
                     npm_tree(top, d, records[d.lockfile][2], checkout, trees[d.dir].links)
-                other = stand_in(d.missing, lambda rel: os.path.lexists(os.path.join(head, rel)) or any(
-                    o.path and (os.path.lexists(os.path.join(top, rel)) or rel in trees[o.dir].links) for o in out))
-                if other:
-                    raise Skip(f"{_name(other[0])}, which the head's {d.lockfile} lists, isn't installed, and code would "
-                               f"get {_name(other[1])} in its place")
             except Skip as e:
-                d.reason, d.path = str(e), None
-                copy.forget(d, d.reach - {s for o in out if o.path for s in o.reach})
+                refuse(d, str(e))
+
+    def has(o: Deps, rel: str) -> bool:
+        return bool(o.path) and _within(rel, o.dir) and (
+            os.path.lexists(os.path.join(top, rel)) or rel in trees[o.dir].links)
+
+    def in_head(rel: str) -> bool:
+        return os.path.lexists(os.path.join(head, rel))
+
+    # What is given is settled first, then what a directory or the head has itself, then what others
+    # have, from the top down: one that isn't given keeps no other out, whatever their order
+    # (antigravity-1 on PR #497).
+    for own in (True, False):
+        for d in sorted(out, key=lambda d: d.dir.count("/")):
+            # Nobody is there to load one that belonged to a package that is missing itself.
+            lost = tuple(p for p in d.missing if "node_modules" not in (by := p.rpartition("/node_modules/")[0]).split("/")
+                         or in_head(by) or any(has(o, by) for o in out)) if d.path else ()
+            other = stand_in(lost, lambda rel: in_head(rel) or has(d, rel) if own
+                             else any(has(o, rel) for o in out if o is not d))
+            if other:
+                refuse(d, f"{_name(other[0])}, which the head's {d.lockfile} lists, isn't installed, and code would "
+                          f"get {_name(other[1])} in its place")
     given = [d for d in out if d.path]
     told: set[str] = set()
     for d in given:  # what a package shared by several holds is told with the first that is given
