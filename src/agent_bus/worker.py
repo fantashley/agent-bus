@@ -3416,9 +3416,10 @@ class Worker:
         # now, so the interdiff checks above compared the diffs as git gave them (codex-3).
         # Generated files, summaries and binary files come last (#450, t-4c3130 P3).
         if not cfg.is_remote(reviewer):
-            full_diff = self.summarize_data(full_diff, snap)
+            origin = generated_before(refs["repo"], refs["base_commit_id"], refs["head_commit_id"])
+            full_diff = self.summarize_data(full_diff, snap, origin=origin)
             if resume and not pushback:
-                inter = self.summarize_data(inter, snap, interdiff=True)
+                inter = self.summarize_data(inter, snap, interdiff=True, origin=origin)
         else:
             # A reviewer on another machine has the diff in its prompt and the head's files,
             # and nothing else: no repository to read the rest of a clipped diff from, or files
@@ -4943,20 +4944,27 @@ class Worker:
     def changed_patches(git, ranges: list[str]) -> str:
         """Which files' part of the change differs between the two ``ranges`` of a cut range-diff
         (#488), so a reviewer can tell the change's own edits since its last verdict from what the
-        new base moved: each file's added and removed lines compared, not where they are.  One
-        line, or "" when git can't tell."""
-        sides: list[dict[str, list[str]]] = []
+        new base moved: each file's added and removed lines and modes compared, not where the
+        lines are.  One line, or "" when git can't tell."""
+        sides: list[dict[str, list[list[str]]]] = []
         for r in ranges:
-            out = git("diff", "--no-color", "--no-renames", "--no-ext-diff", "--no-textconv", "-U0", "--full-index", r, "--")
+            out = git("diff", "--no-color", "--no-renames", "--no-ext-diff", "--no-textconv", "--submodule=short",
+                      "--ignore-submodules=none", *DIFF_PREFIXES, "-U0", "--full-index", r, "--")
             if out is None or out.returncode != 0:
                 return ""
-            side: dict[str, list[str]] = {}
-            for _section, lines, paths in _sections(out.stdout):
+            side: dict[str, list[list[str]]] = {}
+            for section, lines, paths in _sections(out.stdout):
                 if not paths:
+                    if section.strip():
+                        return ""  # a section that can't be read: nothing certain to say (codex-2)
                     continue
                 start = next((i for i, l in enumerate(lines) if l.startswith("@@")), None)
-                # A file with no hunks (binary, a mode alone) is told by its headers.
-                side[paths[1]] = lines if start is None else [l for l in lines[start:] if l[:1] in ("+", "-")]
+                # A file with no hunks (binary, a mode alone) is told by its headers; any other by
+                # its modes and lines, and a path's sections all count: a file made a symlink has
+                # two (codex-3).
+                side.setdefault(paths[1], []).append(lines if start is None else [
+                    *(l for l in lines[:start] if " mode " in l and not l.startswith(("---", "+++", "diff "))),
+                    *(l for l in lines[start:] if l[:1] in ("+", "-", "\\"))])
             sides.append(side)
         old, new = sides
         differ = sorted(p for p in old.keys() | new.keys() if old.get(p) != new.get(p))
@@ -4972,15 +4980,16 @@ class Worker:
         # The file list comes from the whole diff, so a truncated one still names every file (#93).
         return Diff(self._cap_diff(diff), diff_overview(diff), raw=diff)
 
-    def summarize_data(self, diff, snap: snapshot.Snapshot, interdiff: bool = False):
+    def summarize_data(self, diff, snap: snapshot.Snapshot, interdiff: bool = False,
+                       origin: Callable[[str], bool] | None = None):
         """``diff`` (a Diff) with its large new data files (summarize_data_files) and large changed
         generated files (summarize_generated, #450) summarized against ``snap``, its long one-line
         changes cut to the change (compact_long_lines, #393) and, on an ``interdiff``, its long
         runs of lines added to a changed data file collapsed (collapse_data_runs, #393), then
-        arranged (arrange_diff)."""
+        arranged (arrange_diff).  ``origin``: marked_generated's."""
         if not isinstance(diff, Diff) or diff.raw is None or not snap.path:
             return self.arrange_diff(diff)
-        marked = marked_generated(diff.raw, snap)
+        marked = marked_generated(diff.raw, snap, origin) if origin is not None else frozenset()
         summed = summarize_data_files(diff.raw, snap, marked)
         short = summarize_generated(summed, snap, marked)
         if interdiff:
@@ -5316,30 +5325,60 @@ GENERATED_MARK_LINES = 20
 GENERATED_MARK_BYTES = 4_096
 
 
-def marked_generated(diff: str, snap: snapshot.Snapshot) -> frozenset[str]:
+def says_generated(top: bytes) -> bool:
+    """Whether ``top``, a file's first GENERATED_MARK_BYTES, has _GENERATED_MARK near its start."""
+    return any(_GENERATED_MARK.match(l)
+               for l in top[:GENERATED_MARK_BYTES].decode("utf-8", "replace").splitlines()[:GENERATED_MARK_LINES])
+
+
+def generated_before(repo: str, base: str, head: str) -> Callable[[str], bool]:
+    """Whether a file's mark (_GENERATED_MARK) is not the review's own change's doing: it had one
+    near its top at ``base`` already, or ``head`` adds the whole file (and didn't rename it).  Judged
+    against the review's base for an interdiff too, or one head could add the mark and the next
+    edit the code under it (codex-1 on PR #494).  False when git can't tell."""
+    env = snapshot._git_env(repo)
+    added: set[str] | None = None
+
+    def git(*argv: str) -> bytes | None:
+        try:
+            r = subprocess.run(["git", "--no-replace-objects", *argv], cwd=repo, env=env, capture_output=True, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return r.stdout if r.returncode == 0 else None
+
+    def origin(path: str) -> bool:
+        nonlocal added
+        if env is None:
+            return False
+        if added is None:
+            out = git("diff", "--name-only", "-z", "-M", "--diff-filter=A", "--no-ext-diff", "--no-textconv",
+                      snapshot.git_base(base), f"{head}^{{commit}}", "--")
+            added = {n.decode("utf-8", "surrogateescape") for n in (out or b"").split(b"\0") if n}
+        if path in added:
+            return True
+        top = git("cat-file", "blob", f"{base}:{path}") if base != snapshot.ROOT_COMMIT else None
+        return top is not None and says_generated(top)
+    return origin
+
+
+def marked_generated(diff: str, snap: snapshot.Snapshot, origin: Callable[[str], bool]) -> frozenset[str]:
     """The files ``diff`` adds or changes that say near their top, in the head's copy ``snap``,
     that a tool wrote them (_GENERATED_MARK, #486): `sqlc`, `protoc-gen-go` and the like.  Not a
-    file that had no such line before: a change can't have its own edits to a hand-written file
-    summarized by adding one."""
+    file ``origin`` (generated_before) doesn't vouch for: a change can't have its own edits to a
+    hand-written file summarized by marking it."""
     if not snap.path:
         return frozenset()
     have, out = set(snap.files), set()
-    for _section, lines, paths in _sections(diff):
+    for _section, _lines, paths in _sections(diff):
         if not paths or paths[1] not in have or is_generated(paths[1]):
             continue
-        start = next((i for i, l in enumerate(lines) if l.startswith("@@")), len(lines))
-        new = any(l.startswith("new file mode ") for l in lines[:start])
-        if not new:
-            plus, minus = (any(l.startswith(op) and _GENERATED_MARK.match(l[1:]) for l in lines[start:]) for op in "+-")
-            if plus and not minus:
-                continue
         try:
             fd = os.open(os.path.join(snap.path, paths[1]), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             with open(fd, "rb") as f:
                 top = f.read(GENERATED_MARK_BYTES) if stat.S_ISREG(os.fstat(fd).st_mode) else b""
         except OSError:
             continue
-        if any(_GENERATED_MARK.match(l) for l in top.decode("utf-8", "replace").splitlines()[:GENERATED_MARK_LINES]):
+        if says_generated(top) and origin(paths[1]):
             out.add(paths[1])
     return frozenset(out)
 

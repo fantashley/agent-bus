@@ -1502,6 +1502,8 @@ class Usages:
     # The qualified names found nowhere as written, whose hits are their last part's on any
     # receiver (name -> that part, see loosen).
     loose: dict[str, str] = field(default_factory=dict)
+    # Those of ``loose`` whose search for that part failed or ran out of time (codex-4 on PR #494).
+    unsearched: set[str] = field(default_factory=set)
 
 
 def _run_grep(repo: str, env: dict, head: str, flags: list[str], patterns: list[str]
@@ -1819,19 +1821,21 @@ def loosen(repo: str, head: str, u: Usages) -> None:
     head", which reads as dead code.  ``u.loose`` names them, with that part."""
     last = {n: m.group(1) for n in u.names if not u.hits.get(n) and n not in u.cut
             and (t := u.terms.get(n)) is not None and t.kind == "mentioned" and (m := _QUALIFIED.fullmatch(n))}
-    env = snapshot._git_env(repo) if last else None
-    if env is None:
+    if not last:
         return
+    u.loose.update(last)
+    env = snapshot._git_env(repo)
     parts = list(dict.fromkeys(last.values()))
-    run = _run_grep(repo, env, head, ["-E"], [rf"\.({'|'.join(map(re.escape, parts))})([^A-Za-z0-9_]|$)"])
+    run = _run_grep(repo, env, head, ["-E"], [rf"\.({'|'.join(map(re.escape, parts))})([^A-Za-z0-9_]|$)"]) if env is not None else None
     if run is None:
+        u.unsearched.update(last)  # said, never "no uses"
         return
     rx = {p: re.compile(rf"\.{re.escape(p)}(?![A-Za-z0-9_])") for p in parts}
     for n, part in last.items():
-        u.loose[n] = part
         u.hits[n] = [(p, ln, text) for p, ln, text in run[0] if not p.endswith(_PROSE) and rx[part].search(text)]
         if run[1]:
             u.cut.add(n)
+            u.truncated = True
 
 
 # The hits are repository text: fenced and labelled as data, like the diff (#117 review).
@@ -1898,7 +1902,8 @@ def render(u: Usages, limit: int = MAX_CHARS, per_symbol: int = PER_SYMBOL,
     capped: at most ``per_symbol`` lines each, hits outside test files first (then a count
     and the files of the rest), and ``limit`` characters in all; a name with no room for that
     gets SAMPLE of its hits.
-    A name with over GENERIC_HITS hits is one line: its count and busiest files; one that
+    A name with over GENERIC_HITS hits is one line: its count, busiest files and first lines
+    (a review's incidental ones take less, see below); one that
     doesn't fit in full is one line of where its hits are, as ``path:line`` numbers (#186).
     The changed definitions are always shown (at worst as that line); the others are left
     out, highest priority last, when even that doesn't fit.  Within a priority, constant-like
@@ -1939,6 +1944,7 @@ def render(u: Usages, limit: int = MAX_CHARS, per_symbol: int = PER_SYMBOL,
     # Room is handed out by priority, constant-like and new names first within one (#186), then
     # fewest hits (_ranked), with the one-line form of every changed definition still to come kept in reserve.
     rank = _ranked(u)
+    incidental: dict[str, str] = {}  # very common names with no line of their own (t-dbc240)
     for n in rank:
         t = u.terms.get(n) or Term(n)
         desc = ", ".join(d for d in (mentioned_as if mentioned_as is not None and t.kind == "mentioned" else _desc(t),
@@ -1947,13 +1953,17 @@ def render(u: Usages, limit: int = MAX_CHARS, per_symbol: int = PER_SYMBOL,
         how = ""
         if n in u.loose:
             # Never "no uses": what the receiver is can't be told from the text (#484).
-            how = f"not written so at head; every .{u.loose[n]}, whatever it is called on"
+            how = (f"not written so at head; .{u.loose[n]} on other receivers wasn't searched" if n in u.unsearched
+                   else f"not written so at head; every .{u.loose[n]}, whatever it is called on")
             desc = f"{desc}; {how}" if desc else how
         if not hits:
             if n not in lower and (t.kind in GONE_KINDS or t.gone):
                 # What a reviewer checking a removal hopes for (#299), in one line.
                 desc = desc.replace(": where it is still used", "")
                 full[n] = sample[n] = short[n] = plain[n] = compact[n] = f"{n} ({desc}): no uses left at head"
+                continue
+            if n in u.unsearched:
+                full[n] = sample[n] = short[n] = plain[n] = compact[n] = f"{n}: {desc}"
                 continue
             full[n] = sample[n] = short[n] = plain[n] = compact[n] = (
                 f"{n}{f' ({desc})' if desc else ''}: "
@@ -1981,8 +1991,13 @@ def render(u: Usages, limit: int = MAX_CHARS, per_symbol: int = PER_SYMBOL,
                 lines.append(f"  [... {len(hits) - k} more at {_lines_at(hits[k:], mark, enclosing=enclosing)}]")
             return "\n".join(lines)
         if len(hits) > GENERIC_HITS:
-            # Where it is stays, whatever the name: reviewers asked for it three times (#186, and
-            # #212 for the changed files' lines first) and once to drop it as noise (#488).
+            # Settled with codex in t-dbc240, over all that reviewers said of such names, which
+            # pulls both ways. Weigh a new report against these before changing it: say where they
+            # are (#186, twice), the changed files' lines first and a changed function's callers
+            # (#212, twice), and in a discussion, whose names are all mentioned (t-977f48,
+            # t-be30c1); against: a 454-hit `prompt` (#212), and lines of noise for `open`, `host`
+            # (#488). So in a review a name the change only reads or a note only names shows its
+            # lines in the changed files, or with none there, shares one line with the others.
             busiest = sorted(files, key=lambda p: -files[p])[:6]
             most = ("most in " + ", ".join(f"{mark(p)} ({files[p]})" for p in busiest)
                     + (f" and {len(files) - 6} more files" if len(files) > 6 else "")
@@ -1992,6 +2007,16 @@ def render(u: Usages, limit: int = MAX_CHARS, per_symbol: int = PER_SYMBOL,
             short[n] = full[n] = sample[n] = f"{head}: too common to list; {where[n]}"
             plain[n] = f"{head}: too common to list; {most}" + _lines_at(hits, mark, SAMPLE_CHARS, busiest=True,
                                                                         changed=changed)
+            if mentioned_as is None and t.kind in ("read", "mentioned") and not t.sharp and changed:
+                here = [h for h in hits if h[0] in changed]
+                if not here:
+                    top = busiest[0]
+                    first = next(ln for p, ln, _ in hits if p == top)
+                    incidental[n] = f"{n} ({count}; most in {mark(top)}:{first})"
+                    continue
+                where[n] = "in the changed files at " + _lines_at(here, mark, SAMPLE_CHARS, enclosing=enclosing)
+                short[n] = full[n] = sample[n] = f"{head}: too common to list; {where[n]}"
+                plain[n] = f"{head}: too common to list; in the changed files at " + _lines_at(here, mark, SAMPLE_CHARS)
         else:
             full[n] = listing(per_symbol)
             # Failing room for that, a sample of the hits rather than none (#156).
@@ -2005,6 +2030,8 @@ def render(u: Usages, limit: int = MAX_CHARS, per_symbol: int = PER_SYMBOL,
     kept: dict[str, str] = {}
     used = 0
     for n in rank:
+        if n in incidental:
+            continue
         if prio[n] == 0:
             reserve -= len(plain[n]) + 1
         for block in dict.fromkeys((full[n], sample[n], short[n], plain[n])):
@@ -2018,7 +2045,7 @@ def render(u: Usages, limit: int = MAX_CHARS, per_symbol: int = PER_SYMBOL,
     out = ([IN_LEGEND] if legend else []) + [kept[n] for n in order if n in kept]
     # The names left out, in the order they had room handed out: where each appears, compactly,
     # while LEFT_CHARS lasts (#186).
-    left = [n for n in rank if n not in kept]
+    left = [n for n in rank if n not in kept and n not in incidental]
     shown, used = [], 0
     for n in list(left):
         line = compact[n]
@@ -2030,6 +2057,15 @@ def render(u: Usages, limit: int = MAX_CHARS, per_symbol: int = PER_SYMBOL,
     if shown:
         out.append("No room for these, so where each appears:")
         out += shown
+    if incidental:
+        found = "no hits found" if any(n in lower for n in incidental) else "none"
+        line = f"Over {GENERIC_HITS} hits each, {found} in the changed files: "
+        for n, text in incidental.items():
+            if len(line) + len(text) + 2 > LEFT_CHARS:
+                left.append(n)  # named below
+            else:
+                line += text + ", "
+        out.append(line[:-2])
     if left:
         out.append(f"[... {_plural(len(left), 'more name')} not shown: {', '.join(left)}]")
     out += _render_defs(defs or {}, mark, defs_cut, defs_title)
